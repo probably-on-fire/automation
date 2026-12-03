@@ -113,7 +113,7 @@ fn shared_card_on_null_reports_both_opened() {
     );
     let json = result(dir.path(), "shared-card-null-default-");
     assert_eq!(json["test"], "shared-card");
-    assert_eq!(json["second_opened"], true, "{json:#}");
+    assert_eq!(json["second_opened"], "yes", "{json:#}");
     let stations = json["stations"].as_array().expect("stations array");
     assert_eq!(stations.len(), 2, "{json:#}");
     // The null device has 8 channels: s1 on 1-2, s2 on 3-4.

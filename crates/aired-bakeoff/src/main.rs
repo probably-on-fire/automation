@@ -26,17 +26,22 @@ enum Cmd {
     Failover(cmd::failover::FailoverArgs),
     /// List every device of every compiled backend.
     Devices(cmd::devices::DevicesArgs),
-    /// Time from starting the output to its first block played, over several runs.
+    /// Time from starting the output to its first block played, over several runs. Exits 1 if
+    /// no run opened the device (the result file is still written).
     OpenTime(cmd::measure::OpenTimeArgs),
-    /// Xruns, lost blocks and latency per period size and background load.
+    /// Xruns, lost blocks and latency per period size and background load. Exits 1 if no row
+    /// opened the device (the result file is still written).
     Dropouts(cmd::measure::DropoutsArgs),
-    /// Play the program tone on each stereo pair in turn and ask whether it was heard.
+    /// Play the program tone on each stereo pair in turn and ask whether it was heard. Exits 1
+    /// if no pair opened (the result file is still written).
     Channels(cmd::interactive::ChannelsArgs),
     /// Two stations on one card: does the second open, and what do both lose.
     SharedCard(cmd::measure::SharedCardArgs),
-    /// Unplug and replug the card: seconds from losing it to audio again.
+    /// Unplug and replug the card: seconds from losing it to reopening it and to audio again.
+    /// Needs a terminal.
     Unplug(cmd::interactive::UnplugArgs),
     /// A short run with engines A and B, written to --out (for the background-context scripts).
+    /// Exits 1 if the device never opened (--out is still written).
     Probe(cmd::measure::ProbeArgs),
     /// Write summary.md from every result file in the results directory.
     Report(cmd::ResultsArg),

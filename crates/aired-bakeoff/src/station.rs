@@ -77,12 +77,27 @@ pub fn engine_args(rt: &Path, station: &str, role: &str, signal: &str) -> Vec<St
         .collect()
 }
 
-/// Child processes, killed and reaped in the order they were started when [`Procs::stop_all`]
-/// runs or the guard is dropped (also on error or panic). Start outputs first so they stop
-/// first and play no engine-less tail.
+/// How long a politely stopped output gets to drain its tap and exit before it is killed.
+pub const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// Child processes. [`Procs::stop_all`] (also run on drop, so on error or panic) first asks
+/// every `aired-output` child to stop (SIGTERM; on Windows CTRL_BREAK to its own process group)
+/// and waits up to [`STOP_GRACE`] for it to exit: it then drains its tap one last time and logs
+/// `stopped`, so no played block is missing from the tap. An output that does not exit in time
+/// is killed. The other children (engines) are killed after the outputs, so an output never
+/// plays an engine-less tail.
+///
+/// The output logs its xrun count every 50 ms and does not log a final count when it stops, so
+/// xruns in its last 50 ms or less can still go unreported.
 #[derive(Default)]
 pub struct Procs {
-    kids: Vec<(String, Child)>,
+    kids: Vec<Kid>,
+}
+
+struct Kid {
+    name: String,
+    bin: String,
+    child: Child,
 }
 
 impl Procs {
@@ -93,7 +108,7 @@ impl Procs {
     /// Starts `bin` from the binaries directory under the label `name`.
     pub fn start(&mut self, name: &str, bin: &str, args: &[String]) -> Result<(), String> {
         let child = spawn(bin, args).map_err(|e| format!("starting {bin} ({name}): {e}"))?;
-        self.kids.push((name.to_owned(), child));
+        self.kids.push(Kid { name: name.to_owned(), bin: bin.to_owned(), child });
         Ok(())
     }
 
@@ -101,16 +116,57 @@ impl Procs {
     pub fn running(&mut self, name: &str) -> bool {
         self.kids
             .iter_mut()
-            .find(|(n, _)| n == name)
-            .is_some_and(|(_, c)| matches!(c.try_wait(), Ok(None)))
+            .find(|k| k.name == name)
+            .is_some_and(|k| matches!(k.child.try_wait(), Ok(None)))
     }
 
-    /// Kills and reaps every child, in start order.
+    /// Stops every output politely (all at once), then kills and reaps everything left.
     pub fn stop_all(&mut self) {
-        for (_, mut c) in self.kids.drain(..) {
-            faults::kill(&mut c);
+        let outputs: Vec<usize> = (0..self.kids.len()).filter(|&i| self.kids[i].bin == "aired-output").collect();
+        let mut asked = Vec::new();
+        for &i in &outputs {
+            let c = &mut self.kids[i].child;
+            if matches!(c.try_wait(), Ok(None)) && ask_to_stop(c.id()) {
+                asked.push(i);
+            }
+        }
+        if !asked.is_empty() {
+            wait_for(|| asked.iter().all(|&i| !matches!(self.kids[i].child.try_wait(), Ok(None))), STOP_GRACE);
+        }
+        for &i in &outputs {
+            faults::kill(&mut self.kids[i].child);
+        }
+        for mut k in self.kids.drain(..) {
+            faults::kill(&mut k.child);
         }
     }
+}
+
+/// Asks process `pid` to stop the way Ctrl-C would. False if that could not be sent.
+#[cfg(unix)]
+fn ask_to_stop(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: kill takes plain integers; the pid is our own unreaped child (checked running
+    // just before), so it cannot belong to another process.
+    unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+}
+
+/// Asks process `pid` to stop the way Ctrl-C would: CTRL_BREAK to its process group (children
+/// are started in their own group, see `procs::spawn`). Fails when the harness has no console.
+#[cfg(windows)]
+fn ask_to_stop(pid: u32) -> bool {
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    // SAFETY: takes plain integers; the group id is our own running child's pid, which is the
+    // id of the process group it was created with.
+    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid).is_ok() }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn ask_to_stop(_pid: u32) -> bool {
+    false
 }
 
 impl Drop for Procs {
@@ -187,6 +243,13 @@ impl Station {
         read_events(&self.events)
     }
 
+    /// The output's events in a few words: each kind with its count, in first-seen order, and
+    /// the last `open_failed` detail (why it could not open), e.g.
+    /// `open_failed ×16 (last: null: no such device: "x")`.
+    pub fn event_summary(&self) -> String {
+        summarise_events(&self.events())
+    }
+
     pub fn event_kinds(&self) -> Vec<String> {
         self.events().iter().map(|e| e["kind"].as_str().unwrap_or("?").to_owned()).collect()
     }
@@ -204,14 +267,14 @@ impl Station {
     ) -> Result<(), String> {
         procs.start(&format!("{}-output", self.name), "aired-output", &spec.args(&self.rt, &self.name))?;
         if !wait_for(|| stop() || self.published(), WARMUP) || stop() {
-            return Err(format!("the output never started playing; its events: {:?}", self.event_kinds()));
+            return Err(format!("the output never started playing; its events: {}", self.event_summary()));
         }
         for (role, signal) in engines {
             procs.start(&format!("{}-{role}", self.name), "aired-testsource", &engine_args(&self.rt, &self.name, role, signal))?;
         }
         let playing = wait_for(|| stop() || self.taps().iter().any(|r| r.source == Source::EngineA), WARMUP);
         if !playing || stop() {
-            return Err(format!("the output never played engine A; its events: {:?}", self.event_kinds()));
+            return Err(format!("the output never played engine A; its events: {}", self.event_summary()));
         }
         Ok(())
     }
@@ -225,6 +288,30 @@ impl Station {
     pub fn xruns(&self) -> u64 {
         xruns_total(&self.events())
     }
+}
+
+/// See [`Station::event_summary`].
+pub fn summarise_events(events: &[Value]) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for e in events {
+        let k = e["kind"].as_str().unwrap_or("?");
+        match counts.iter_mut().find(|(n, _)| n == k) {
+            Some((_, c)) => *c += 1,
+            None => counts.push((k.to_owned(), 1)),
+        }
+    }
+    if counts.is_empty() {
+        return "none".to_owned();
+    }
+    let mut s = counts
+        .iter()
+        .map(|(k, c)| if *c == 1 { k.clone() } else { format!("{k} ×{c}") })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(why) = events.iter().rev().find(|e| e["kind"] == "open_failed").and_then(|e| e["detail"].as_str()) {
+        s += &format!(" (last open_failed: {why})");
+    }
+    s
 }
 
 /// The detail of the first `opened` event, parsed (it is a JSON object written as a string).
@@ -254,6 +341,37 @@ pub fn xruns_total(events: &[Value]) -> u64 {
         .max()
         .unwrap_or(0)
 }
+
+impl Station {
+    /// Everything measured about this station once it has been stopped at `stop_ns`: whether
+    /// it opened (and on what, with what latency), its xruns after start-up (`xruns_at_start`
+    /// are those reported before the measuring began), the [`Played`] fields, and whether its
+    /// output was still running at the end.
+    pub fn figures(&self, stop_ns: u64, xruns_at_start: u64, running_at_end: bool) -> serde_json::Map<String, Value> {
+        let events = self.events();
+        let opened = opened_detail(&events);
+        let p = played(&self.taps(), stop_ns);
+        let mut m = serde_json::Map::new();
+        m.insert("opened".into(), Value::Bool(opened.is_some()));
+        m.insert("latency_ms".into(), serde_json::json!(opened.as_ref().and_then(latency_ms)));
+        m.insert("device_opened".into(), opened.unwrap_or(Value::Null));
+        m.insert("xruns".into(), serde_json::json!(xruns_total(&events).saturating_sub(xruns_at_start)));
+        m.insert("xruns_at_start".into(), serde_json::json!(xruns_at_start));
+        if let Value::Object(p) = serde_json::json!(p) {
+            m.extend(p);
+        }
+        m.insert("output_running_at_end".into(), Value::Bool(running_at_end));
+        m
+    }
+}
+
+/// What the numbers in a result mean; written into its `settings.notes`.
+pub const NOTES: [&str; 4] = [
+    "lost_blocks are counted from the first block played from engine A to when the harness stopped the output; they include tail_lost_blocks (after the last tap record, less 10 blocks)",
+    "xruns exclude the start-up window; xruns_at_start are those reported before the measuring began",
+    "tap wall times are taken in the audio callback when the block is fetched, i.e. before it reaches the speaker by up to latency_ms",
+    "the disk load's read-back mostly hits the page cache; its writes and flushes reach the disk",
+];
 
 /// What a run played, from its first program block (start-up silence before the engines have
 /// seen the output's playhead is not a loss) to when the harness stopped the output.
@@ -340,6 +458,13 @@ mod tests {
         assert!(opened_detail(&[ev("open_failed", "x")]).is_none());
         assert!(opened_detail(&[ev("opened", "plain text")]).is_none());
         assert!(opened_detail(&[json!({ "kind": "opened" })]).is_none());
+    }
+
+    #[test]
+    fn events_summarised() {
+        let events = [ev("open_failed", "a"), ev("open_failed", "no such device"), ev("opened", "{}"), ev("xruns", "{}")];
+        assert_eq!(summarise_events(&events), "open_failed ×2, opened, xruns (last open_failed: no such device)");
+        assert_eq!(summarise_events(&[]), "none");
     }
 
     #[test]

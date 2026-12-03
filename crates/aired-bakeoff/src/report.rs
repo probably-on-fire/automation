@@ -1,16 +1,23 @@
 //! `summary.md` from the result files in a results directory: one table per test, one row per
-//! backend × host API × device (tests that measure several settings per device, such as
-//! dropouts' period × load, get one row per setting).
+//! machine × backend × host API × device × exclusive × setting (the period, plus the load for
+//! dropouts and the stereo pair for channels).
 //!
 //! Choices made here:
 //! - Only `*.json` files directly in the directory are read. A file that is not JSON, not an
 //!   object, or has no known `"test"` is skipped with a warning, never a crash; a missing field
 //!   shows as `–`.
-//! - When several result files of one test share backend, host API and device, the latest one
-//!   (by `started_wall_ns`, then file name) is shown and the others are counted under the table.
-//! - The host API column is the one asked for (`settings.host_api`), else the one the device
-//!   opened on, else `default`. The device column is the device that opened, else the name
-//!   asked for.
+//! - Rows, not files, supersede each other: for each row key the latest complete
+//!   (not interrupted) row is shown; an interrupted row is shown only when no complete row
+//!   exists for its key. The rows not shown are counted under each table.
+//! - The device part of the key is the device name *asked for* (`device`, case-insensitive) and
+//!   the host API part the one asked for, so a failed run and a later successful one on the same
+//!   request share one row. The Device column shows the device that opened, or the name asked
+//!   for marked "(not opened)"; the Host API column the one asked for, else the one opened on,
+//!   else `default`.
+//! - A file that measured no rows at all (a dropouts or channels run that failed before its
+//!   first row) shows one placeholder row, only while no other row for that device exists.
+//! - Every table but devices has an Interrupted column: `yes (N s)` for a row cut short after N
+//!   measured seconds, so a truncated row never looks like a clean one.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -67,15 +74,30 @@ pub fn write_summary(dir: &Path) -> std::io::Result<(PathBuf, Vec<String>)> {
     Ok((path, warnings))
 }
 
+/// One table row with what decides whether it is shown.
+struct Row {
+    key: Vec<String>,
+    /// The key without the setting: the device a placeholder row stands for.
+    device_key: Vec<String>,
+    placeholder: bool,
+    complete: bool,
+    when: (u64, String),
+    cells: Vec<String>,
+}
+
 /// The whole summary.
 pub fn render(results: &[ResultFile], warnings: &[String]) -> String {
     let mut md = String::from("# Bake-off summary\n");
     let hosts: std::collections::BTreeSet<&str> =
         results.iter().filter_map(|r| r.json.get("host").and_then(Value::as_str)).collect();
     if !hosts.is_empty() {
-        md += &format!("\nHost: {}\n", hosts.into_iter().collect::<Vec<_>>().join(", "));
+        md += &format!("\nHosts: {}\n", hosts.into_iter().collect::<Vec<_>>().join(", "));
     }
-    md += &format!("\n{} result files read; the latest per backend × host API × device is shown.\n", results.len());
+    md += &format!(
+        "\n{} result files read. Per row (machine × backend × host API × device × exclusive × setting) \
+         the latest complete result is shown.\n",
+        results.len()
+    );
     if results.is_empty() {
         md += "\nNo results yet.\n";
     }
@@ -84,19 +106,19 @@ pub fn render(results: &[ResultFile], warnings: &[String]) -> String {
         if of_test.is_empty() {
             continue;
         }
+        let all: Vec<Row> = of_test.iter().flat_map(|r| rows(test, r)).collect();
+        let total = all.len();
+        let shown = choose(all);
         md += &format!("\n## {test}\n\n");
-        let (latest, older) = if test == "devices" { latest_devices(&of_test) } else { latest_per_key(&of_test) };
-        let mut header = vec!["Backend", "Host API", "Device"];
-        header.extend(columns(test));
-        md += &row(header.iter().map(|s| (*s).to_owned()));
-        md += &row(header.iter().map(|_| "---".to_owned()));
-        for r in latest {
-            for cells in rows(test, &r.json) {
-                md += &row(cells);
-            }
+        let header = header(test);
+        md += &line(header.iter().map(|s| (*s).to_owned()));
+        md += &line(header.iter().map(|_| "---".to_owned()));
+        let n = shown.len();
+        for r in shown {
+            md += &line(r.cells);
         }
-        if older > 0 {
-            md += &format!("\n{older} older result file(s) not shown.\n");
+        if total > n {
+            md += &format!("\n{} older or interrupted row(s) not shown.\n", total - n);
         }
     }
     if !warnings.is_empty() {
@@ -108,77 +130,54 @@ pub fn render(results: &[ResultFile], warnings: &[String]) -> String {
     md
 }
 
-/// Backend, host API and device of a result (see the module notes).
-fn key(v: &Value) -> (String, String, String) {
-    let opened = opened(v);
-    let backend = text(&v["settings"]["backend"]);
-    let host_api = v["settings"]["host_api"]
-        .as_str()
-        .or_else(|| opened.and_then(|o| o["host_api"].as_str()))
-        .unwrap_or("default")
-        .to_owned();
-    let device = opened
-        .and_then(|o| o["device"].as_str())
-        .or_else(|| v["device"].as_str())
-        .unwrap_or("–")
-        .to_owned();
-    (backend, host_api, device)
-}
-
-/// The result's `device_opened`, or the first row's / station's.
-fn opened(v: &Value) -> Option<&Value> {
-    let first = |list: &str| v[list].as_array().and_then(|a| a.iter().find_map(|r| r.get("device_opened")));
-    [v.get("device_opened"), first("rows"), first("stations")].into_iter().flatten().find(|o| o.is_object())
-}
-
-fn when(r: &ResultFile) -> (u64, &str) {
-    (r.json["started_wall_ns"].as_u64().unwrap_or(0), r.file.as_str())
-}
-
-/// The latest result per key, sorted by key, and how many older ones were dropped.
-fn latest_per_key<'a>(of_test: &[&'a ResultFile]) -> (Vec<&'a ResultFile>, usize) {
-    let mut by_key: BTreeMap<(String, String, String), &ResultFile> = BTreeMap::new();
-    for r in of_test {
-        let k = key(&r.json);
-        match by_key.get(&k) {
-            Some(old) if when(old) >= when(r) => {}
-            _ => {
-                by_key.insert(k, r);
-            }
+/// The rows to show, sorted by key: per key the best (complete first, then latest); a
+/// placeholder only if nothing else exists for its device.
+fn choose(all: Vec<Row>) -> Vec<Row> {
+    let real: std::collections::BTreeSet<Vec<String>> =
+        all.iter().filter(|r| !r.placeholder).map(|r| r.device_key.clone()).collect();
+    let mut best: BTreeMap<Vec<String>, Row> = BTreeMap::new();
+    for r in all {
+        if r.placeholder && real.contains(&r.device_key) {
+            continue;
+        }
+        let better = best.get(&r.key).is_none_or(|b| (r.complete, &r.when) > (b.complete, &b.when));
+        if better {
+            best.insert(r.key.clone(), r);
         }
     }
-    let n = by_key.len();
-    (by_key.into_values().collect(), of_test.len() - n)
+    let mut rows: Vec<Row> = best.into_values().collect();
+    rows.sort_by(|a, b| key_order(&a.key, &b.key));
+    rows
 }
 
-/// A devices file lists every device of one machine: the latest file per host is shown.
-fn latest_devices<'a>(of_test: &[&'a ResultFile]) -> (Vec<&'a ResultFile>, usize) {
-    let mut by_host: BTreeMap<String, &ResultFile> = BTreeMap::new();
-    for r in of_test {
-        let h = text(&r.json["host"]);
-        match by_host.get(&h) {
-            Some(old) if when(old) >= when(r) => {}
-            _ => {
-                by_host.insert(h, r);
-            }
+/// Key order with numeric parts (periods) compared as numbers: 64 before 128.
+fn key_order(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b) {
+        let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(p), Ok(q)) => p.cmp(&q),
+            _ => x.cmp(y),
+        };
+        if o.is_ne() {
+            return o;
         }
     }
-    let n = by_host.len();
-    (by_host.into_values().collect(), of_test.len() - n)
+    a.len().cmp(&b.len())
 }
 
-/// The columns after Backend, Host API and Device.
-fn columns(test: &str) -> Vec<&'static str> {
-    match test {
-        "devices" => vec!["Channels", "Default rate", "44.1 kHz", "48 kHz"],
+/// All columns of a test's table.
+fn header(test: &str) -> Vec<&'static str> {
+    if test == "devices" {
+        return vec!["Host", "Backend", "Host API", "Device", "Channels", "Default rate", "44.1 kHz", "48 kHz"];
+    }
+    let mut h = vec!["Host", "Backend", "Host API", "Device", "Exclusive", "Period"];
+    h.extend(match test {
         "open-time" => vec!["Runs", "Opened", "Min ms", "Median ms", "Max ms"],
-        "dropouts" => vec!["Period", "Load", "Opened", "Xruns", "Lost blocks", "Fallback blocks", "Latency ms", "Note"],
-        "channels" => vec!["Outputs", "Opened", "Heard", "Note"],
-        "shared-card" => vec!["Channels", "Second opened", "s1 xruns", "s1 lost", "s2 xruns", "s2 lost", "Note"],
-        "unplug" => vec!["Device lost seen", "Reopened", "Seconds to audio", "Lost blocks", "Note"],
-        "probe" => vec!["Opened", "First audio ms", "Xruns", "Lost blocks", "Note"],
+        "dropouts" => vec!["Load", "Opened", "Xruns", "Lost blocks", "Fallback blocks", "Latency ms"],
+        "channels" => vec!["Outputs", "Opened", "Heard"],
+        "shared-card" => vec!["Channels", "Second opened", "s1 xruns", "s1 lost", "s2 xruns", "s2 lost"],
+        "unplug" => vec!["Device lost seen", "Reopened", "Seconds to reopen", "Seconds to audio", "Lost blocks"],
+        "probe" => vec!["Opened", "First audio ms", "Xruns", "Lost blocks"],
         "failover" => vec![
-            "Period",
             "Faults",
             "Lost blocks",
             "Fallback blocks",
@@ -186,26 +185,34 @@ fn columns(test: &str) -> Vec<&'static str> {
             "Out of order",
             "Unattributed",
             "Worst fault",
-            "Interrupted",
         ],
         _ => Vec::new(),
-    }
+    });
+    h.extend(["Interrupted", "Note"]);
+    h
 }
 
-/// The table rows (all columns) for one result.
-fn rows(test: &str, v: &Value) -> Vec<Vec<String>> {
-    let (backend, host_api, device) = key(v);
-    let with_key = |rest: Vec<String>| {
-        let mut r = vec![backend.clone(), host_api.clone(), device.clone()];
-        r.extend(rest);
-        r
-    };
-    let list = |name: &str| v[name].as_array().cloned().unwrap_or_default();
-    match test {
-        "devices" => list("devices")
+/// The device a result or row opened (`device_opened`, if an object).
+fn opened_in(v: &Value) -> Option<&Value> {
+    v.get("device_opened").filter(|o| o.is_object())
+}
+
+/// A result's rows. `file` is the whole result; each measured row is `row` (the file itself
+/// for one-row tests).
+fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
+    let v = &r.json;
+    let host = v["host"].as_str().unwrap_or("–").to_owned();
+    let when = (v["started_wall_ns"].as_u64().unwrap_or(0), r.file.clone());
+    let file_interrupted = v["interrupted"].as_bool().unwrap_or(false);
+    if test == "devices" {
+        return v["devices"]
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or_default()
             .iter()
             .map(|d| {
-                vec![
+                let cells = vec![
+                    host.clone(),
                     text(&d["backend"]).to_lowercase(),
                     text(&d["host_api"]),
                     text(&d["name"]),
@@ -213,62 +220,135 @@ fn rows(test: &str, v: &Value) -> Vec<Vec<String>> {
                     text(&d["default_sample_rate"]),
                     text(&d["supports_44k1"]),
                     text(&d["supports_48k"]),
-                ]
+                ];
+                let key = cells[..4].to_vec();
+                Row { device_key: key.clone(), key, placeholder: false, complete: true, when: when.clone(), cells }
             })
-            .collect(),
-        "open-time" => vec![with_key(vec![
-            text(&v["runs_requested"]),
-            text(&v["runs_opened"]),
-            text(&v["min_ms"]),
-            text(&v["median_ms"]),
-            text(&v["max_ms"]),
-        ])],
-        "dropouts" => list("rows")
-            .iter()
-            .map(|r| {
-                with_key(vec![
-                    text(&r["period_frames"]),
-                    text(&r["load"]),
-                    text(&r["opened"]),
-                    text(&r["xruns"]),
-                    text(&r["lost_blocks"]),
-                    text(&r["fallback_blocks"]),
-                    text(&r["latency_ms"]),
-                    note(r),
-                ])
-            })
-            .collect(),
-        "channels" => list("pairs")
-            .iter()
-            .map(|p| with_key(vec![text(&p["outputs"]), text(&p["opened"]), text(&p["heard"]), note(p)]))
-            .collect(),
+            .collect();
+    }
+    let settings = &v["settings"];
+    let backend = text(&settings["backend"]);
+    let host_api_asked = settings["host_api"].as_str();
+    let asked = v["device"].as_str().unwrap_or("–");
+    let exclusive = text(&settings["exclusive"]);
+    let device_key = vec![
+        host.clone(),
+        backend.clone(),
+        host_api_asked.unwrap_or("").to_owned(),
+        asked.to_lowercase(),
+        exclusive.clone(),
+    ];
+    // One row: its own fields first, then the file's.
+    let make = |row: &Value, setting: Vec<String>, rest: Vec<String>, placeholder: bool| {
+        let opened = opened_in(row).or_else(|| opened_in(v));
+        let host_api = host_api_asked
+            .or_else(|| opened.and_then(|o| o["host_api"].as_str()))
+            .unwrap_or("default")
+            .to_owned();
+        let device = match opened.and_then(|o| o["device"].as_str()) {
+            Some(d) => d.to_owned(),
+            None => format!("{asked} (not opened)"),
+        };
+        let interrupted = row["interrupted"].as_bool().unwrap_or(file_interrupted);
+        let mut cells = vec![host.clone(), backend.clone(), host_api, device, exclusive.clone()];
+        cells.extend(setting.iter().cloned());
+        cells.extend(rest);
+        cells.push(if interrupted {
+            match row["measured_seconds"].as_f64().or_else(|| v["measured_seconds"].as_f64()) {
+                Some(s) => format!("yes ({} s)", text(&serde_json::json!(s))),
+                None => "yes".to_owned(),
+            }
+        } else {
+            "no".to_owned()
+        });
+        cells.push(note(row));
+        let mut key = device_key.clone();
+        key.extend(setting);
+        Row { key, device_key: device_key.clone(), placeholder, complete: !interrupted, when: when.clone(), cells }
+    };
+    let period = text(&settings["period_frames"]);
+    let list = |name: &str| v[name].as_array().cloned().unwrap_or_default();
+    match test {
+        "open-time" => vec![make(
+            v,
+            vec![period],
+            vec![text(&v["runs_requested"]), text(&v["runs_opened"]), text(&v["min_ms"]), text(&v["median_ms"]), text(&v["max_ms"])],
+            false,
+        )],
+        "dropouts" => {
+            let rs = list("rows");
+            if rs.is_empty() {
+                let mut row = make(v, vec!["–".to_owned(), "–".to_owned()], vec!["–".to_owned(); 5], true);
+                fill_note(&mut row, "no rows measured");
+                return vec![row];
+            }
+            rs.iter()
+                .map(|x| {
+                    make(
+                        x,
+                        vec![text(&x["period_frames"]), text(&x["load"])],
+                        vec![
+                            text(&x["opened"]),
+                            fig(x, "xruns"),
+                            fig(x, "lost_blocks"),
+                            fig(x, "fallback_blocks"),
+                            fig(x, "latency_ms"),
+                        ],
+                        false,
+                    )
+                })
+                .collect()
+        }
+        "channels" => {
+            let ps = list("pairs");
+            if ps.is_empty() {
+                let mut row = make(v, vec![period, "–".to_owned()], vec!["–".to_owned(), "–".to_owned()], true);
+                fill_note(&mut row, "no pairs measured");
+                return vec![row];
+            }
+            ps.iter()
+                .map(|x| make(x, vec![period.clone(), text(&x["outputs"])], vec![text(&x["opened"]), text(&x["heard"])], false))
+                .collect()
+        }
         "shared-card" => {
             let st = list("stations");
-            let s = |i: usize, f: &str| st.get(i).map_or_else(|| "–".to_owned(), |x| text(&x[f]));
-            vec![with_key(vec![
-                text(&v["channels"]),
-                text(&v["second_opened"]),
-                s(0, "xruns"),
-                s(0, "lost_blocks"),
-                s(1, "xruns"),
-                s(1, "lost_blocks"),
-                note(v),
-            ])]
+            let s = |i: usize, f: &str| st.get(i).map_or_else(|| "–".to_owned(), |x| fig(x, f));
+            let mut row = make(
+                v,
+                vec![period],
+                vec![text(&v["channels"]), text(&v["second_opened"]), s(0, "xruns"), s(0, "lost_blocks"), s(1, "xruns"), s(1, "lost_blocks")],
+                false,
+            );
+            let errs: Vec<String> = st
+                .iter()
+                .filter_map(|x| {
+                    let e = x.get("error").and_then(Value::as_str)?;
+                    Some(format!("{}: {e}", x["station"].as_str().unwrap_or("?")))
+                })
+                .collect();
+            if !errs.is_empty() {
+                fill_note(&mut row, &errs.join("; "));
+            }
+            vec![row]
         }
-        "unplug" => vec![with_key(vec![
-            text(&v["device_lost_seen"]),
-            text(&v["reopened"]),
-            text(&v["seconds_to_audio"]),
-            text(&v["lost_blocks"]),
-            note(v),
-        ])],
-        "probe" => vec![with_key(vec![
-            text(&v["opened"]),
-            text(&v["first_audio_ms"]),
-            text(&v["xruns"]),
-            text(&v["lost_blocks"]),
-            note(v),
-        ])],
+        "unplug" => vec![make(
+            v,
+            vec![period],
+            vec![
+                text(&v["device_lost_seen"]),
+                text(&v["reopened"]),
+                text(&v["seconds_to_reopen"]),
+                text(&v["seconds_to_audio"]),
+                text(&v["lost_blocks"]),
+            ],
+            false,
+        )],
+        "probe" => vec![make(
+            v,
+            vec![period],
+            vec![text(&v["opened"]), fig(v, "first_audio_ms"), fig(v, "xruns"), fig(v, "lost_blocks")],
+            false,
+        )],
         "failover" => {
             let mut sums = [0u64; 4];
             if let Some(t) = v["totals"].as_object() {
@@ -280,25 +360,46 @@ fn rows(test: &str, v: &Value) -> Vec<Vec<String>> {
             }
             let reports = list("reports");
             let worst = reports.iter().filter_map(|r| r["lost_blocks"].as_u64()).max();
-            vec![with_key(vec![
-                text(&v["settings"]["period_frames"]),
-                reports.len().to_string(),
-                sums[0].to_string(),
-                sums[1].to_string(),
-                sums[2].to_string(),
-                sums[3].to_string(),
-                text(&v["unattributed_blocks"]),
-                worst.map_or_else(|| "–".to_owned(), |w| w.to_string()),
-                text(&v["interrupted"]),
-            ])]
+            vec![make(
+                v,
+                vec![period],
+                vec![
+                    reports.len().to_string(),
+                    sums[0].to_string(),
+                    sums[1].to_string(),
+                    sums[2].to_string(),
+                    sums[3].to_string(),
+                    text(&v["unattributed_blocks"]),
+                    worst.map_or_else(|| "–".to_owned(), |w| w.to_string()),
+                ],
+                false,
+            )]
         }
         _ => Vec::new(),
     }
 }
 
-/// `error`, else `note`, else empty.
+/// A measured figure of `row`, or `–` when the row never opened (its zeros would look clean).
+fn fig(row: &Value, field: &str) -> String {
+    if row["opened"] == false { "–".to_owned() } else { text(&row[field]) }
+}
+
+/// Appends `extra` to a row's Note cell (the last one).
+fn fill_note(row: &mut Row, extra: &str) {
+    if let Some(last) = row.cells.last_mut() {
+        if last.is_empty() {
+            *last = extra.to_owned();
+        } else if !last.contains(extra) {
+            *last = format!("{last}; {extra}");
+        }
+    }
+}
+
+/// `error` (else `note`), plus `load_error` as "load: ...".
 fn note(v: &Value) -> String {
-    v.get("error").or_else(|| v.get("note")).filter(|x| !x.is_null()).map(text).unwrap_or_default()
+    let main = v.get("error").or_else(|| v.get("note")).filter(|x| !x.is_null()).map(text);
+    let load = v.get("load_error").and_then(Value::as_str).map(|e| format!("load: {e}"));
+    [main, load].into_iter().flatten().collect::<Vec<_>>().join("; ")
 }
 
 /// A JSON value as table text: numbers to at most two decimals, booleans as yes/no, missing
@@ -326,7 +427,7 @@ fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
-fn row(cells: impl IntoIterator<Item = String>) -> String {
+fn line(cells: impl IntoIterator<Item = String>) -> String {
     let cells: Vec<String> = cells.into_iter().map(|c| cell(&c)).collect();
     format!("| {} |\n", cells.join(" | "))
 }
@@ -340,11 +441,11 @@ mod tests {
     fn report_builds_summary_from_results() {
         let dir = tempfile::tempdir().unwrap();
         let w = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
-        w("dropouts-cpal-ASIO-20261203T120000Z.json", r#"{"test":"dropouts","settings":{"backend":"cpal","host_api":"ASIO"},"device":"focusrite",
+        w("dropouts-cpal-ASIO-20261203T120000Z.json", r#"{"test":"dropouts","host":"pc","settings":{"backend":"cpal","host_api":"ASIO","exclusive":false},"device":"focusrite",
             "device_opened":{"host_api":"ASIO","device":"Focusrite USB ASIO"},
             "rows":[{"period_frames":64,"load":"none","opened":true,"xruns":3,"lost_blocks":7,"fallback_blocks":0,"latency_ms":4.5},
                     {"period_frames":256,"load":"cpu","opened":true,"xruns":0,"lost_blocks":0,"fallback_blocks":0,"latency_ms":9.25}]}"#);
-        w("dropouts-null-default-20261203T120000Z.json", r#"{"test":"dropouts","settings":{"backend":"null","host_api":null},"device":"null",
+        w("dropouts-null-default-20261203T120000Z.json", r#"{"test":"dropouts","host":"pc","settings":{"backend":"null","host_api":null,"exclusive":false},"device":"null",
             "rows":[{"period_frames":128,"load":"disk","opened":false,"error":"no such device"}]}"#);
         w("notes.json", "this is not json");
         w("other.json", r#"{"hello":"world"}"#);
@@ -353,9 +454,9 @@ mod tests {
         assert_eq!(path, dir.path().join("summary.md"));
         let md = std::fs::read_to_string(&path).unwrap();
         assert!(md.contains("## dropouts"), "{md}");
-        assert!(md.contains("| cpal | ASIO | Focusrite USB ASIO | 64 | none |"), "{md}");
-        assert!(md.contains("| cpal | ASIO | Focusrite USB ASIO | 256 | cpu |"), "{md}");
-        assert!(md.contains("| null | default | null | 128 | disk |"), "{md}");
+        assert!(md.contains("| pc | cpal | ASIO | Focusrite USB ASIO | no | 64 | none |"), "{md}");
+        assert!(md.contains("| pc | cpal | ASIO | Focusrite USB ASIO | no | 256 | cpu |"), "{md}");
+        assert!(md.contains("| pc | null | default | null (not opened) | no | 128 | disk |"), "{md}");
         assert!(md.contains("no such device"), "{md}");
         assert_eq!(warnings.len(), 2, "{warnings:?}");
     }
@@ -364,31 +465,131 @@ mod tests {
         ResultFile { file: file.to_owned(), json }
     }
 
+    fn dropouts(file: &str, at: u64, interrupted: bool, rows: Value) -> ResultFile {
+        res(
+            file,
+            json!({"test":"dropouts","host":"pc","started_wall_ns":at,"interrupted":interrupted,
+                "settings":{"backend":"cpal","host_api":"WASAPI","exclusive":false},"device":"spk","rows":rows}),
+        )
+    }
+
+    fn row(period: u64, lost: u64, interrupted: bool, opened: bool) -> Value {
+        let mut r = json!({"period_frames":period,"load":"none","opened":opened,"xruns":0,"lost_blocks":lost,
+            "fallback_blocks":0,"latency_ms":10.0,"interrupted":interrupted,"measured_seconds":2.5});
+        if opened {
+            r["device_opened"] = json!({"device":"Speakers","host_api":"WASAPI"});
+        } else {
+            r["error"] = json!("no such device");
+        }
+        r
+    }
+
+    /// The table's data rows (header and separator dropped).
+    fn table(md: &str, test: &str) -> Vec<String> {
+        let start = md.find(&format!("## {test}\n")).unwrap();
+        md[start..].lines().filter(|l| l.starts_with("| ")).skip(2).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn rows_supersede_rows_and_interrupted_never_wins() {
+        let results = [
+            dropouts("a.json", 1, false, json!([row(64, 1, false, true), row(128, 2, false, true)])),
+            // Later but interrupted: its 64 row does not replace the complete one.
+            dropouts("b.json", 2, true, json!([row(64, 99, true, true)])),
+            // Later and complete, only the 128 row: replaces that row alone.
+            dropouts("c.json", 3, false, json!([row(128, 5, false, true)])),
+            // A later file with no rows at all: no placeholder, since rows exist.
+            dropouts("d.json", 4, true, json!([])),
+        ];
+        let md = render(&results, &[]);
+        let rows = table(&md, "dropouts");
+        assert_eq!(rows.len(), 2, "{md}");
+        // Periods in numeric order.
+        assert!(rows[0].contains("| 64 | none | yes | 0 | 1 |"), "{md}");
+        assert!(rows[1].contains("| 128 | none | yes | 0 | 5 |"), "{md}");
+        assert!(md.contains("3 older or interrupted row(s) not shown."), "{md}");
+    }
+
+    #[test]
+    fn interrupted_row_shown_only_when_alone_and_marked() {
+        let md = render(&[dropouts("b.json", 2, true, json!([row(64, 9, true, true)]))], &[]);
+        let rows = table(&md, "dropouts");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("| yes (2.5 s) |"), "{md}");
+        // A file with no rows shows a placeholder while nothing else exists.
+        let md = render(&[dropouts("d.json", 4, false, json!([]))], &[]);
+        let rows = table(&md, "dropouts");
+        assert_eq!(rows.len(), 1, "{md}");
+        assert!(rows[0].contains("spk (not opened)") && rows[0].contains("no rows measured"), "{md}");
+    }
+
+    #[test]
+    fn failed_then_successful_request_is_one_row() {
+        let results = [
+            dropouts("a.json", 1, false, json!([row(64, 0, false, false)])),
+            dropouts("b.json", 2, false, json!([row(64, 0, false, true)])),
+        ];
+        let md = render(&results, &[]);
+        let rows = table(&md, "dropouts");
+        assert_eq!(rows.len(), 1, "{md}");
+        assert!(rows[0].contains("| Speakers |"), "{md}");
+        // The other way round, the later failure is the latest result and says so.
+        let results = [
+            dropouts("a.json", 2, false, json!([row(64, 0, false, false)])),
+            dropouts("b.json", 1, false, json!([row(64, 0, false, true)])),
+        ];
+        let rows = table(&render(&results, &[]), "dropouts");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("spk (not opened)") && rows[0].contains("no such device"), "{rows:?}");
+    }
+
+    #[test]
+    fn rows_that_never_opened_show_no_figures() {
+        let md = render(&[dropouts("a.json", 1, false, json!([row(64, 0, false, false)]))], &[]);
+        let rows = table(&md, "dropouts");
+        assert!(rows[0].contains("| 64 | none | no | – | – | – | – | no | no such device |"), "{md}");
+    }
+
+    #[test]
+    fn notes_carry_load_and_station_errors() {
+        let mut r = row(64, 0, false, true);
+        r["load_error"] = json!("disk load: No space left on device");
+        let md = render(&[dropouts("a.json", 1, false, json!([r]))], &[]);
+        assert!(md.contains("load: disk load: No space left on device"), "{md}");
+        let shared = res("s.json", json!({"test":"shared-card","host":"pc","settings":{"backend":"null","period_frames":256,"exclusive":false},
+            "device":"null","channels":8,"second_opened":"not_attempted",
+            "stations":[{"station":"s1","error":"the output never started playing"},{"station":"s2","error":"not attempted: s1 failed"}]}));
+        let md = render(&[shared], &[]);
+        assert!(md.contains("| not_attempted |"), "{md}");
+        assert!(md.contains("s1: the output never started playing; s2: not attempted: s1 failed"), "{md}");
+    }
+
     #[test]
     fn table_rendering() {
         let results = [
-            res("open-time-a.json", json!({"test":"open-time","started_wall_ns":1,"settings":{"backend":"cpal","host_api":"WASAPI"},
+            res("open-time-a.json", json!({"test":"open-time","host":"pc1","started_wall_ns":1,"settings":{"backend":"cpal","host_api":"WASAPI","exclusive":true,"period_frames":128},
                 "device":"spk","device_opened":{"device":"Speakers | Realtek"},"runs_requested":10,"runs_opened":10,
-                "min_ms":12.0,"median_ms":15.456,"max_ms":30.1})),
-            // An older run of the same backend, host API and device: not shown, counted.
-            res("open-time-b.json", json!({"test":"open-time","started_wall_ns":0,"settings":{"backend":"cpal","host_api":"WASAPI"},
+                "min_ms":12.0,"median_ms":15.456,"max_ms":30.1,"interrupted":false})),
+            // An older run of the same request and setting: not shown, counted.
+            res("open-time-b.json", json!({"test":"open-time","host":"pc1","started_wall_ns":0,"settings":{"backend":"cpal","host_api":"WASAPI","exclusive":true,"period_frames":128},
                 "device":"spk","device_opened":{"device":"Speakers | Realtek"},"runs_requested":10,"runs_opened":1})),
             res("devices.json", json!({"test":"devices","host":"pc1","devices":[
                 {"backend":"Cpal","host_api":"ASIO","name":"Focusrite","max_output_channels":8,"default_sample_rate":48000,"supports_44k1":true,"supports_48k":true}]})),
-            res("shared.json", json!({"test":"shared-card","settings":{"backend":"null"},"device":"null","channels":8,"second_opened":true,
-                "stations":[{"xruns":0,"lost_blocks":0},{"xruns":1,"lost_blocks":2}]})),
-            res("fo.json", json!({"test":"failover","settings":{"backend":"null","period_frames":256},"device":"null",
+            res("shared.json", json!({"test":"shared-card","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false},"device":"null",
+                "device_opened":{"device":"Null Output"},"channels":8,"second_opened":"yes",
+                "stations":[{"xruns":0,"lost_blocks":0,"error":null},{"xruns":1,"lost_blocks":2,"error":null}]})),
+            res("fo.json", json!({"test":"failover","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false},"device":"null",
                 "totals":{"KillA":{"lost_blocks":1,"fallback_blocks":2,"mismatched_blocks":0,"out_of_order_blocks":0},
                           "KillOutput":{"lost_blocks":40,"fallback_blocks":0,"mismatched_blocks":0,"out_of_order_blocks":0}},
                 "reports":[{"lost_blocks":1},{"lost_blocks":40}],"unattributed_blocks":0,"interrupted":false})),
         ];
         let md = render(&results, &["x.json: skipped".to_owned()]);
-        assert!(md.contains("Host: pc1"), "{md}");
-        assert!(md.contains("| cpal | WASAPI | Speakers \\| Realtek | 10 | 10 | 12 | 15.46 | 30.1 |"), "{md}");
-        assert!(md.contains("1 older result file(s) not shown."), "{md}");
-        assert!(md.contains("| cpal | ASIO | Focusrite | 8 | 48000 | yes | yes |"), "{md}");
-        assert!(md.contains("| null | default | null | 8 | yes | 0 | 0 | 1 | 2 |  |"), "{md}");
-        assert!(md.contains("| null | default | null | 256 | 2 | 41 | 2 | 0 | 0 | 0 | 40 | no |"), "{md}");
+        assert!(md.contains("Hosts: pc1"), "{md}");
+        assert!(md.contains("| pc1 | cpal | WASAPI | Speakers \\| Realtek | yes | 128 | 10 | 10 | 12 | 15.46 | 30.1 | no |  |"), "{md}");
+        assert!(md.contains("1 older or interrupted row(s) not shown."), "{md}");
+        assert!(md.contains("| pc1 | cpal | ASIO | Focusrite | 8 | 48000 | yes | yes |"), "{md}");
+        assert!(md.contains("| pc1 | null | default | Null Output | no | 256 | 8 | yes | 0 | 0 | 1 | 2 | no |  |"), "{md}");
+        assert!(md.contains("| pc1 | null | default | null (not opened) | no | 256 | 2 | 41 | 2 | 0 | 0 | 0 | 40 | no |  |"), "{md}");
         assert!(md.contains("## Skipped files"), "{md}");
         // Tables appear in the fixed order.
         let at = |s: &str| md.find(s).unwrap();
@@ -404,10 +605,11 @@ mod tests {
             res("c.json", json!({"test":"probe"})),
             res("d.json", json!({"test":"unplug","device_opened":"text"})),
             res("e.json", json!({"test":"failover","totals":[1],"reports":{}})),
+            res("f.json", json!({"test":"devices","devices":[1,"x"]})),
         ];
         let md = render(&results, &[]);
         assert!(md.contains("## probe"), "{md}");
-        assert!(md.contains("| – | default | – |"), "{md}");
+        assert!(md.contains("| – | – | default | – (not opened) |"), "{md}");
         assert!(render(&[], &[]).contains("No results yet."));
     }
 }

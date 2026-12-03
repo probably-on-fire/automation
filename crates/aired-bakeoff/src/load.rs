@@ -1,16 +1,23 @@
 //! Background load for the dropouts test: busy CPU threads and a disk that is kept writing and
 //! reading. Both stop and clean up when their handle is dropped, also when a panic unwinds.
 //!
-//! Safety valves (this harness also runs on shared machines):
+//! The busy threads run at normal priority, so they compete with the audio path the way a
+//! busy application would. Overrides, for shared machines and tests:
 //! - [`cpu`] runs one busy thread per logical CPU unless `AIRED_LOAD_CPU_THREADS` says how
-//!   many; on Linux and Windows each busy thread lowers its own priority (nice 19 / lowest),
-//!   which needs no privilege.
-//! - [`disk`] uses a 1 GB file unless `AIRED_LOAD_DISK_MB` says how many MB.
+//!   many.
+//! - Only when asked (`AIRED_LOAD_LOW_PRIORITY=1`, or `low_priority` in [`cpu_with`]) does each
+//!   busy thread lower its own priority: nice 19 on Linux, lowest on Windows (no privilege
+//!   needed); macOS has no simple per-thread equivalent and ignores it.
+//! - [`disk`] uses a 1 GB file unless `AIRED_LOAD_DISK_MB` says how many MB. Its read-back
+//!   mostly hits the page cache; the writes and flushes are what reach the disk.
+//!
+//! A load that under-delivers is visible: [`CpuLoad::threads`] counts threads actually started,
+//! and [`DiskLoad`] reports passes completed, MB moved and the error that stopped it, if any.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
@@ -18,6 +25,8 @@ use std::thread::JoinHandle;
 pub const CPU_THREADS_ENV: &str = "AIRED_LOAD_CPU_THREADS";
 /// Overrides the size in MB of [`disk`]'s file.
 pub const DISK_MB_ENV: &str = "AIRED_LOAD_DISK_MB";
+/// Set to `1` to make the CPU load's threads lower their own priority.
+pub const LOW_PRIORITY_ENV: &str = "AIRED_LOAD_LOW_PRIORITY";
 /// [`disk`]'s default file size.
 pub const DEFAULT_DISK_MB: u64 = 1024;
 /// Unit of disk I/O, and how often the disk thread looks at its stop flag.
@@ -41,27 +50,43 @@ pub fn disk_mb_setting() -> u64 {
     positive_or(std::env::var(DISK_MB_ENV).ok().as_deref(), DEFAULT_DISK_MB)
 }
 
+/// Whether `AIRED_LOAD_LOW_PRIORITY` asks for low-priority CPU load threads (`1`, `true`,
+/// `yes`).
+pub fn low_priority_setting() -> bool {
+    std::env::var(LOW_PRIORITY_ENV).is_ok_and(|v| truthy(&v))
+}
+
+fn truthy(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+}
+
 /// Busy threads; dropping the handle stops and joins them.
 pub struct CpuLoad {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    requested: usize,
+    low_priority: bool,
 }
 
-/// One busy thread per logical CPU (or `AIRED_LOAD_CPU_THREADS`).
+/// One busy thread per logical CPU (or `AIRED_LOAD_CPU_THREADS`), at normal priority unless
+/// `AIRED_LOAD_LOW_PRIORITY=1`.
 pub fn cpu() -> CpuLoad {
-    cpu_with(cpu_threads_setting())
+    cpu_with(cpu_threads_setting(), low_priority_setting())
 }
 
-/// `threads` busy threads (at least one).
-pub fn cpu_with(threads: usize) -> CpuLoad {
+/// `threads` busy threads (at least one); `low_priority`: each lowers its own priority.
+pub fn cpu_with(threads: usize, low_priority: bool) -> CpuLoad {
+    let requested = threads.max(1);
     let stop = Arc::new(AtomicBool::new(false));
-    let handles = (0..threads.max(1))
+    let handles = (0..requested)
         .filter_map(|i| {
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name(format!("cpu-load-{i}"))
                 .spawn(move || {
-                    lower_own_priority();
+                    if low_priority {
+                        lower_own_priority();
+                    }
                     let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ i as u64;
                     while !stop.load(Ordering::Relaxed) {
                         for _ in 0..10_000 {
@@ -74,13 +99,21 @@ pub fn cpu_with(threads: usize) -> CpuLoad {
                 .ok()
         })
         .collect();
-    CpuLoad { stop, threads: handles }
+    CpuLoad { stop, threads: handles, requested, low_priority }
 }
 
 impl CpuLoad {
-    /// Busy threads actually running.
+    /// Busy threads actually started (fewer than asked for if the OS refused some).
     pub fn threads(&self) -> usize {
         self.threads.len()
+    }
+
+    pub fn requested(&self) -> usize {
+        self.requested
+    }
+
+    pub fn low_priority(&self) -> bool {
+        self.low_priority
     }
 }
 
@@ -125,6 +158,15 @@ pub struct DiskLoad {
     thread: Option<JoinHandle<()>>,
     path: PathBuf,
     mb: u64,
+    progress: Arc<DiskProgress>,
+}
+
+/// What the disk thread has done so far.
+#[derive(Default)]
+struct DiskProgress {
+    passes: AtomicU64,
+    mb_moved: AtomicU64,
+    error: Mutex<Option<String>>,
 }
 
 /// [`disk_with`] at 1 GB (or `AIRED_LOAD_DISK_MB`).
@@ -141,20 +183,30 @@ pub fn disk_with(dir: &Path, mb: u64) -> io::Result<DiskLoad> {
     let path = dir.join(format!("aired-disk-load-{}-{n}.tmp", std::process::id()));
     let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
     let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
+    let progress = Arc::new(DiskProgress::default());
+    let (flag, prog) = (stop.clone(), progress.clone());
     let spawned = std::thread::Builder::new().name("disk-load".into()).spawn(move || {
         let mut file = file;
         let mut pass = 0u8;
         while !flag.load(Ordering::Relaxed) {
-            if let Err(e) = disk_pass(&mut file, mb, pass, &flag) {
-                eprintln!("aired-bakeoff: disk load stopped: {e}");
-                return;
+            match disk_pass(&mut file, mb, pass, &flag, &prog.mb_moved) {
+                Ok(true) => {
+                    prog.passes.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => return,
+                Err(e) => {
+                    eprintln!("aired-bakeoff: disk load stopped: {e}");
+                    if let Ok(mut slot) = prog.error.lock() {
+                        *slot = Some(e.to_string());
+                    }
+                    return;
+                }
             }
             pass = pass.wrapping_add(1);
         }
     });
     match spawned {
-        Ok(t) => Ok(DiskLoad { stop, thread: Some(t), path, mb }),
+        Ok(t) => Ok(DiskLoad { stop, thread: Some(t), path, mb, progress }),
         Err(e) => {
             let _ = std::fs::remove_file(&path);
             Err(e)
@@ -162,26 +214,29 @@ pub fn disk_with(dir: &Path, mb: u64) -> io::Result<DiskLoad> {
     }
 }
 
-/// One write-flush-read pass; returns early (Ok) when `stop` is set.
-fn disk_pass(file: &mut File, mb: u64, pass: u8, stop: &AtomicBool) -> io::Result<()> {
+/// One write-flush-read pass, counting MB moved. Ok(true): completed; Ok(false): `stop` was
+/// set part-way.
+fn disk_pass(file: &mut File, mb: u64, pass: u8, stop: &AtomicBool, moved: &AtomicU64) -> io::Result<bool> {
     let mut buf = vec![pass; CHUNK];
     file.seek(SeekFrom::Start(0))?;
     for _ in 0..mb {
         if stop.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(false);
         }
         file.write_all(&buf)?;
+        moved.fetch_add(1, Ordering::Relaxed);
     }
     file.flush()?;
     file.sync_data()?;
     file.seek(SeekFrom::Start(0))?;
     for _ in 0..mb {
         if stop.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(false);
         }
         file.read_exact(&mut buf)?;
+        moved.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(())
+    Ok(true)
 }
 
 impl DiskLoad {
@@ -191,6 +246,21 @@ impl DiskLoad {
 
     pub fn mb(&self) -> u64 {
         self.mb
+    }
+
+    /// Complete write-flush-read passes so far.
+    pub fn passes(&self) -> u64 {
+        self.progress.passes.load(Ordering::Relaxed)
+    }
+
+    /// MB written plus MB read so far.
+    pub fn mb_moved(&self) -> u64 {
+        self.progress.mb_moved.load(Ordering::Relaxed)
+    }
+
+    /// The error that stopped the disk thread (it does not restart), if any.
+    pub fn error(&self) -> Option<String> {
+        self.progress.error.lock().ok().and_then(|e| e.clone())
     }
 }
 
@@ -215,8 +285,9 @@ mod tests {
 
     #[test]
     fn cpu_load_starts_and_stops() {
-        let load = cpu_with(2);
+        let load = cpu_with(2, false);
         assert_eq!(load.threads(), 2);
+        assert!(!load.low_priority());
         std::thread::sleep(Duration::from_millis(100));
         let t = Instant::now();
         drop(load);
@@ -229,7 +300,9 @@ mod tests {
         let load = disk_with(dir.path(), 4).unwrap();
         let path = load.path().to_path_buf();
         assert!(path.starts_with(dir.path()));
-        assert!(wait(|| std::fs::metadata(&path).is_ok_and(|m| m.len() > 0)), "nothing written");
+        assert!(wait(|| load.passes() >= 1), "no pass completed");
+        assert!(load.mb_moved() >= 8, "{} MB moved", load.mb_moved());
+        assert_eq!(load.error(), None);
         let t = Instant::now();
         drop(load);
         assert!(t.elapsed() < Duration::from_secs(2), "took {:?} to stop", t.elapsed());
@@ -247,6 +320,26 @@ mod tests {
         });
         assert!(r.is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn low_priority_threads_also_stop() {
+        let load = cpu_with(1, true);
+        assert_eq!((load.threads(), load.requested()), (1, 1));
+        assert!(load.low_priority());
+        let t = Instant::now();
+        drop(load);
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn truthy_values() {
+        for v in ["1", "true", "YES", " yes "] {
+            assert!(truthy(v), "{v}");
+        }
+        for v in ["0", "", "no", "2"] {
+            assert!(!truthy(v), "{v}");
+        }
     }
 
     #[test]

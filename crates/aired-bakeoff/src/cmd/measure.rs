@@ -7,20 +7,27 @@
 //!   and B only, as the brief says), like a real station. Loss is counted from the first block
 //!   played from engine A to when the harness stopped the output, by `analyze`'s rules,
 //!   including loss after the last tap record (`tail_lost_blocks`, already in `lost_blocks`).
+//!   Outputs are stopped politely so their last blocks reach the tap (see `station::Procs`).
 //! - `xruns` counts xruns from when the station was playing to the end of the measurement;
 //!   `xruns_at_start` those reported while it was starting.
-//! - Load (dropouts) starts once the station is playing and stops before the next row.
+//! - Every row records `measured_seconds` and `interrupted` (Ctrl-C cut it short).
+//! - Load (dropouts) starts once the station is playing and stops at the end of its row. Each
+//!   row records `load_cpu_threads_running`, `load_disk_passes`, `load_disk_mb_moved` and
+//!   `load_error` (null, or why the load did not run as asked).
+//! - A harness failure part-way (cannot create a directory, cannot start a binary) ends the
+//!   run: the rows so far and the failing row with its `error` are still written.
+//! - open-time, dropouts and probe exit 1 when nothing opened; the JSON is written anyway.
 
 use super::failover::positive;
 use super::{Ctx, ResultsArg, Target, stopping};
-use aired_bakeoff::load;
+use aired_bakeoff::load::{self, CpuLoad, DiskLoad};
 use aired_bakeoff::procs::wait_for;
-use aired_bakeoff::station::{Procs, Station, WARMUP, latency_ms, played, sleep_unless};
+use aired_bakeoff::station::{NOTES, OutputSpec, Procs, Station, WARMUP, latency_ms, sleep_unless};
 use aired_output::Source;
 use aired_ring::wall_ns;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ENGINES: [(&str, &str); 3] = [("a", "program"), ("b", "program"), ("fallback", "fallback")];
 
@@ -44,58 +51,95 @@ fn stats(values: &[f64]) -> Option<(f64, f64, f64)> {
     Some((v[0], median, v[n - 1]))
 }
 
-/// A station's figures once it has been stopped at `stop_ns`.
-fn figures(st: &Station, stop_ns: u64, xruns_at_start: u64, running_at_end: bool) -> Map<String, Value> {
-    let opened = st.opened();
-    let p = played(&st.taps(), stop_ns);
-    let mut m = Map::new();
-    m.insert("opened".into(), json!(opened.is_some()));
-    m.insert("latency_ms".into(), json!(opened.as_ref().and_then(latency_ms)));
-    m.insert("device_opened".into(), opened.unwrap_or(Value::Null));
-    m.insert("xruns".into(), json!(st.xruns().saturating_sub(xruns_at_start)));
-    m.insert("xruns_at_start".into(), json!(xruns_at_start));
-    if let Value::Object(p) = json!(p) {
-        m.extend(p);
-    }
-    m.insert("output_running_at_end".into(), json!(running_at_end));
-    m
+/// `NOTES` as JSON, for `settings.notes`.
+pub fn notes() -> Value {
+    json!(NOTES)
 }
 
-/// Starts `st`, runs it for `seconds` while `during` holds whatever it returned (load), stops
-/// it and returns its figures, with `error` set if it never played.
+/// The load running during a dropouts row.
+#[derive(Default)]
+struct Loads {
+    cpu: Option<CpuLoad>,
+    disk: Option<DiskLoad>,
+}
+
+impl Loads {
+    /// What the load actually did, and why it fell short, if it did.
+    fn report(&self) -> Map<String, Value> {
+        let mut problems: Vec<String> = Vec::new();
+        if let Some(c) = &self.cpu {
+            if c.threads() < c.requested() {
+                problems.push(format!("only {} of {} CPU load threads started", c.threads(), c.requested()));
+            }
+        }
+        if let Some(e) = self.disk.as_ref().and_then(DiskLoad::error) {
+            problems.push(format!("disk load: {e}"));
+        }
+        let mut m = Map::new();
+        m.insert("load_cpu_threads_running".into(), json!(self.cpu.as_ref().map_or(0, CpuLoad::threads)));
+        m.insert("load_disk_passes".into(), json!(self.disk.as_ref().map_or(0, DiskLoad::passes)));
+        m.insert("load_disk_mb_moved".into(), json!(self.disk.as_ref().map_or(0, DiskLoad::mb_moved)));
+        m.insert("load_error".into(), if problems.is_empty() { Value::Null } else { json!(problems.join("; ")) });
+        m
+    }
+}
+
+/// Starts `st`; once it plays, starts the load and measures for `window()` (evaluated then);
+/// stops it and returns its figures with `error` (if it never played or the load could not
+/// start), `measured_seconds`, `interrupted` and the load report.
 fn measure(
     st: &Station,
-    spec: &aired_bakeoff::station::OutputSpec,
+    spec: &OutputSpec,
     engines: &[(&str, &str)],
-    seconds: f64,
-    during: &mut dyn FnMut() -> Result<Box<dyn std::any::Any>, String>,
+    window: &dyn Fn() -> Duration,
+    start_load: &mut dyn FnMut() -> Result<Loads, String>,
 ) -> Map<String, Value> {
     let mut procs = Procs::new();
     let started = st.start(&mut procs, spec, engines, &stopping);
     let x0 = st.xruns();
     let mut error = started.err();
-    if error.is_none() {
-        match during() {
-            Ok(guard) => {
-                sleep_unless(Duration::from_secs_f64(seconds), &stopping);
-                drop(guard);
+    let mut interrupted = stopping();
+    let mut measured = 0.0;
+    let mut load_report = Loads::default().report();
+    if error.is_none() && !interrupted {
+        match start_load() {
+            Ok(loads) => {
+                let t = Instant::now();
+                interrupted = !sleep_unless(window(), &stopping);
+                measured = t.elapsed().as_secs_f64();
+                load_report = loads.report();
+                drop(loads);
             }
-            Err(e) => error = Some(e),
+            Err(e) => {
+                load_report.insert("load_error".into(), json!(e.clone()));
+                error = Some(e);
+            }
         }
     }
     let running = procs.running(&format!("{}-output", st.name));
     let stop_ns = wall_ns();
     procs.stop_all();
-    let mut m = figures(st, stop_ns, x0, running);
+    let mut m = st.figures(stop_ns, x0, running);
     if error.is_none() && m["program_played"] != true {
-        error = Some(format!("engine A was never played; events: {:?}", st.event_kinds()));
+        error = Some(format!("engine A was never played; events: {}", st.event_summary()));
     }
+    m.insert("measured_seconds".into(), json!(measured));
+    m.insert("interrupted".into(), json!(interrupted));
+    m.extend(load_report);
     m.insert("error".into(), json!(error));
     m
 }
 
-fn no_load() -> Result<Box<dyn std::any::Any>, String> {
-    Ok(Box::new(()))
+fn no_load() -> Result<Loads, String> {
+    Ok(Loads::default())
+}
+
+/// Says why the exit code is 1 when nothing opened.
+pub fn exit_ok(test: &str, any_opened: bool) -> bool {
+    if !any_opened {
+        eprintln!("aired-bakeoff {test}: the device never opened");
+    }
+    any_opened && !stopping()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -113,78 +157,95 @@ pub struct OpenTimeArgs {
     pub results: ResultsArg,
 }
 
-/// Per run: the output alone (no engines; silence is still a played block), timed from just
-/// before it is spawned to the wall time of its first tap record.
+/// One open-time run in `rt`: the output alone (no engines; silence is still a played block),
+/// timed from just before it is spawned to the wall time of its first tap record (stamped in the
+/// audio callback when the block is fetched).
+fn open_time_run(i: u32, rt: &Path, spec: &OutputSpec) -> Result<Value, String> {
+    let st = Station::new(rt, "open-time")?;
+    let mut procs = Procs::new();
+    let t0 = Instant::now();
+    let spawn_ns = wall_ns();
+    procs.start("open-time-output", "aired-output", &spec.args(rt, &st.name))?;
+    let mut first: Option<u64> = None;
+    let mut exited = false;
+    wait_for(
+        || {
+            first = st.taps().first().map(|r| r.wall_ns);
+            exited = !procs.running("open-time-output");
+            first.is_some() || exited || stopping()
+        },
+        WARMUP,
+    );
+    let interrupted = first.is_none() && stopping();
+    procs.stop_all();
+    let opened = st.opened();
+    let ms = first.map(|f| ms_between(spawn_ns, f));
+    let error = match (ms, exited) {
+        (Some(_), _) => None,
+        (None, true) => Some(format!("the output exited; events: {}", st.event_summary())),
+        (None, false) if interrupted => Some("interrupted".to_owned()),
+        (None, false) => Some(format!("no block played within {} s; events: {}", WARMUP.as_secs(), st.event_summary())),
+    };
+    match ms {
+        Some(ms) => println!("aired-bakeoff open-time: run {i}: {ms:.1} ms"),
+        None => println!("aired-bakeoff open-time: run {i}: {}", error.as_deref().unwrap_or("?")),
+    }
+    Ok(json!({
+        "run": i,
+        "opened": opened.is_some(),
+        "first_block_ms": ms,
+        "latency_ms": opened.as_ref().and_then(latency_ms),
+        "device_opened": opened,
+        "measured_seconds": t0.elapsed().as_secs_f64(),
+        "interrupted": interrupted,
+        "error": error,
+    }))
+}
+
 pub fn open_time(args: &OpenTimeArgs) -> Result<bool, String> {
     let ctx = Ctx::new("open-time", args.results.results_dir.as_deref())?;
     let run = ctx.run_dir()?;
     let spec = args.target.spec(args.period_frames, 1);
+    let t0 = Instant::now();
     let mut runs: Vec<Value> = Vec::new();
-    let mut times: Vec<f64> = Vec::new();
-    let mut first_opened = Value::Null;
+    let mut harness_error: Option<String> = None;
     for i in 1..=args.runs {
         if stopping() {
             break;
         }
-        let rt = run.sub(&format!("r{i}"))?;
-        let st = Station::new(&rt, "open-time")?;
-        let mut procs = Procs::new();
-        let spawn_ns = wall_ns();
-        procs.start("open-time-output", "aired-output", &spec.args(&rt, &st.name))?;
-        let mut first: Option<u64> = None;
-        let mut exited = false;
-        wait_for(
-            || {
-                first = st.taps().first().map(|r| r.wall_ns);
-                exited = !procs.running("open-time-output");
-                first.is_some() || exited || stopping()
-            },
-            WARMUP,
-        );
-        procs.stop_all();
-        let opened = st.opened();
-        if first_opened.is_null() {
-            if let Some(o) = &opened {
-                first_opened = o.clone();
+        match run.sub(&format!("r{i}")).and_then(|rt| open_time_run(i, &rt, &spec)) {
+            Ok(r) => runs.push(r),
+            Err(e) => {
+                runs.push(json!({ "run": i, "opened": false, "interrupted": false, "error": e }));
+                harness_error = Some(e);
+                break;
             }
         }
-        let ms = first.map(|f| ms_between(spawn_ns, f));
-        let error = match (ms, exited) {
-            (Some(_), _) => None,
-            (None, true) => Some(format!("the output exited; events: {:?}", st.event_kinds())),
-            (None, false) if stopping() => Some("interrupted".to_owned()),
-            (None, false) => Some(format!("no block played within {} s; events: {:?}", WARMUP.as_secs(), st.event_kinds())),
-        };
-        match ms {
-            Some(ms) => {
-                times.push(ms);
-                println!("aired-bakeoff open-time: run {i}: {ms:.1} ms");
-            }
-            None => println!("aired-bakeoff open-time: run {i}: {}", error.as_deref().unwrap_or("?")),
-        }
-        runs.push(json!({
-            "run": i,
-            "opened": opened.is_some(),
-            "first_block_ms": ms,
-            "latency_ms": opened.as_ref().and_then(latency_ms),
-            "error": error,
-        }));
     }
+    let times: Vec<f64> = runs.iter().filter_map(|r| r["first_block_ms"].as_f64()).collect();
     let s = stats(&times);
-    let mut m = ctx.header(&args.target, json!({ "period_frames": args.period_frames, "runs": args.runs }));
-    m.insert("device_opened".into(), first_opened);
+    let interrupted = (runs.len() < args.runs as usize && harness_error.is_none())
+        || runs.iter().any(|r| r["interrupted"] == true);
+    let mut m = ctx.header(&args.target, json!({ "period_frames": args.period_frames, "runs": args.runs, "notes": notes() }));
+    m.insert(
+        "device_opened".into(),
+        runs.iter().find_map(|r| r.get("device_opened").filter(|o| o.is_object()).cloned()).unwrap_or(Value::Null),
+    );
     m.insert("runs_requested".into(), json!(args.runs));
     m.insert("runs_opened".into(), json!(times.len()));
     m.insert("min_ms".into(), json!(s.map(|x| x.0)));
     m.insert("median_ms".into(), json!(s.map(|x| x.1)));
     m.insert("max_ms".into(), json!(s.map(|x| x.2)));
+    m.insert("measured_seconds".into(), json!(t0.elapsed().as_secs_f64()));
+    m.insert("interrupted".into(), json!(interrupted));
+    m.insert("error".into(), json!(harness_error));
     m.insert("runs".into(), json!(runs));
     drop(run);
     ctx.write_for(&args.target, m)?;
     if let Some((min, med, max)) = s {
         println!("aired-bakeoff open-time: min {min:.1} ms, median {med:.1} ms, max {max:.1} ms");
     }
-    Ok(!stopping())
+    Ok(exit_ok("open-time", !times.is_empty()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -225,6 +286,10 @@ pub struct DropoutsArgs {
     /// Busy threads for the CPU load. Default: AIRED_LOAD_CPU_THREADS, else one per logical CPU.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub load_cpu_threads: Option<u32>,
+    /// CPU load threads lower their own priority (also AIRED_LOAD_LOW_PRIORITY=1). Default:
+    /// normal priority, like a busy application.
+    #[arg(long)]
+    pub load_low_priority: bool,
     /// Size of the disk load's file in MB. Default: AIRED_LOAD_DISK_MB, else 1024.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub load_disk_mb: Option<u64>,
@@ -232,11 +297,39 @@ pub struct DropoutsArgs {
     pub results: ResultsArg,
 }
 
+/// The load settings a dropouts run uses.
+struct LoadSettings {
+    cpu_threads: usize,
+    low_priority: bool,
+    disk_mb: u64,
+}
+
+/// One dropouts row in `rt`.
+fn dropouts_row(args: &DropoutsArgs, period: u32, ld: Load, rt: &Path, ls: &LoadSettings) -> Result<Map<String, Value>, String> {
+    let st = Station::new(rt, "dropouts")?;
+    let spec = args.target.spec(period, 1);
+    let mut start_load = || -> Result<Loads, String> {
+        let cpu = matches!(ld, Load::Cpu | Load::Both).then(|| load::cpu_with(ls.cpu_threads, ls.low_priority));
+        let disk = match ld {
+            Load::Disk | Load::Both => {
+                Some(load::disk_with(rt, ls.disk_mb).map_err(|e| format!("starting the disk load: {e}"))?)
+            }
+            _ => None,
+        };
+        Ok(Loads { cpu, disk })
+    };
+    let window = Duration::from_secs_f64(args.seconds);
+    Ok(measure(&st, &spec, &ENGINES, &|| window, &mut start_load))
+}
+
 pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
     let ctx = Ctx::new("dropouts", args.results.results_dir.as_deref())?;
     let run = ctx.run_dir()?;
-    let cpu_threads = args.load_cpu_threads.map_or_else(load::cpu_threads_setting, |n| n as usize);
-    let disk_mb = args.load_disk_mb.unwrap_or_else(load::disk_mb_setting);
+    let ls = LoadSettings {
+        cpu_threads: args.load_cpu_threads.map_or_else(load::cpu_threads_setting, |n| n as usize),
+        low_priority: args.load_low_priority || load::low_priority_setting(),
+        disk_mb: args.load_disk_mb.unwrap_or_else(load::disk_mb_setting),
+    };
     let mut rows: Vec<Value> = Vec::new();
     'outer: for &period in &args.periods {
         for &ld in &args.load {
@@ -244,49 +337,62 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
                 break 'outer;
             }
             println!("aired-bakeoff dropouts: period {period}, load {} for {} s", ld.name(), args.seconds);
-            let rt = run.sub(&format!("p{period}-{}", ld.name()))?;
-            let st = Station::new(&rt, "dropouts")?;
-            let spec = args.target.spec(period, 1);
-            let mut start_load = || -> Result<Box<dyn std::any::Any>, String> {
-                let cpu = matches!(ld, Load::Cpu | Load::Both).then(|| load::cpu_with(cpu_threads));
-                let disk = match ld {
-                    Load::Disk | Load::Both => {
-                        Some(load::disk_with(&rt, disk_mb).map_err(|e| format!("starting the disk load: {e}"))?)
-                    }
-                    _ => None,
-                };
-                Ok(Box::new((cpu, disk)))
-            };
             let mut row = Map::new();
             row.insert("period_frames".into(), json!(period));
             row.insert("load".into(), json!(ld.name()));
-            row.extend(measure(&st, &spec, &ENGINES, args.seconds, &mut start_load));
+            let measured = run
+                .sub(&format!("p{period}-{}", ld.name()))
+                .and_then(|rt| dropouts_row(args, period, ld, &rt, &ls));
+            let failed = measured.is_err();
+            match measured {
+                Ok(m) => row.extend(m),
+                Err(e) => {
+                    row.insert("opened".into(), json!(false));
+                    row.insert("interrupted".into(), json!(false));
+                    row.insert("measured_seconds".into(), json!(0.0));
+                    row.insert("error".into(), json!(e));
+                }
+            }
             println!(
-                "aired-bakeoff dropouts: period {period}, load {}: xruns {}, lost {}, latency {} ms{}",
+                "aired-bakeoff dropouts: period {period}, load {}: xruns {}, lost {}, latency {} ms{}{}",
                 ld.name(),
-                row["xruns"],
-                row["lost_blocks"],
-                row["latency_ms"],
-                row["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default()
+                row.get("xruns").unwrap_or(&Value::Null),
+                row.get("lost_blocks").unwrap_or(&Value::Null),
+                row.get("latency_ms").unwrap_or(&Value::Null),
+                row.get("error").and_then(Value::as_str).map(|e| format!(" ({e})")).unwrap_or_default(),
+                row.get("load_error").and_then(Value::as_str).map(|e| format!(" (load: {e})")).unwrap_or_default(),
             );
             rows.push(Value::Object(row));
+            if failed {
+                break 'outer;
+            }
         }
     }
+    // Threads that actually ran in the rows with a CPU load (0 if none had one).
+    let running = rows.iter().filter_map(|r| r["load_cpu_threads_running"].as_u64()).max().unwrap_or(0);
     let mut m = ctx.header(
         &args.target,
         json!({
             "periods": args.periods,
             "seconds": args.seconds,
             "loads": args.load.iter().map(|l| l.name()).collect::<Vec<_>>(),
-            "load_cpu_threads": cpu_threads,
-            "load_disk_mb": disk_mb,
+            "load_cpu_threads": running,
+            "load_cpu_threads_requested": ls.cpu_threads,
+            "load_low_priority": ls.low_priority,
+            "load_disk_mb": ls.disk_mb,
+            "notes": notes(),
         }),
     );
-    m.insert("device_opened".into(), rows.iter().find_map(|r| r.get("device_opened").filter(|v| v.is_object()).cloned()).unwrap_or(Value::Null));
+    let any_opened = rows.iter().any(|r| r["opened"] == true);
+    m.insert(
+        "device_opened".into(),
+        rows.iter().find_map(|r| r.get("device_opened").filter(|v| v.is_object()).cloned()).unwrap_or(Value::Null),
+    );
+    m.insert("interrupted".into(), json!(stopping() || rows.iter().any(|r| r["interrupted"] == true)));
     m.insert("rows".into(), json!(rows));
     drop(run);
     ctx.write_for(&args.target, m)?;
-    Ok(!stopping())
+    Ok(exit_ok("dropouts", any_opened))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -310,57 +416,87 @@ fn second_first_channel(channels: u16) -> u16 {
     if channels >= 4 { 3 } else { 1 }
 }
 
+/// `second_opened`: "not_attempted" when the first station did not start (the second is then
+/// never started), else "yes" or "no".
+fn second_opened(first_started: bool, second_opened: bool) -> &'static str {
+    match (first_started, second_opened) {
+        (false, _) => "not_attempted",
+        (true, true) => "yes",
+        (true, false) => "no",
+    }
+}
+
 pub fn shared_card(args: &SharedCardArgs) -> Result<bool, String> {
     let ctx = Ctx::new("shared-card", args.results.results_dir.as_deref())?;
-    let mut m = ctx.header(&args.target, json!({ "period_frames": args.period_frames, "seconds": args.seconds }));
+    let mut m = ctx.header(&args.target, json!({ "period_frames": args.period_frames, "seconds": args.seconds, "notes": notes() }));
     let info = match args.target.device_info() {
         Ok(i) => i,
         Err(e) => {
             m.insert("error".into(), json!(e));
+            m.insert("measured_seconds".into(), json!(0.0));
             ctx.write_for(&args.target, m)?;
             return Err(e);
         }
     };
     let channels = info.max_output_channels;
     let run = ctx.run_dir()?;
-    let stations = [(Station::new(run.path(), "s1")?, 1u16), (Station::new(run.path(), "s2")?, second_first_channel(channels))];
+    let s1 = Station::new(run.path(), "s1")?;
+    let s2 = Station::new(run.path(), "s2")?;
+    let firsts = [1u16, second_first_channel(channels)];
     let mut procs = Procs::new();
-    let mut errors: Vec<Option<String>> = Vec::new();
-    let mut x0 = Vec::new();
-    for (st, first) in &stations {
-        println!("aired-bakeoff shared-card: starting {} on outputs {}–{}", st.name, first, first + 1);
-        let r = st.start(&mut procs, &args.target.spec(args.period_frames, *first), &ENGINES, &stopping);
-        if let Err(e) = &r {
-            eprintln!("aired-bakeoff shared-card: {}: {e}", st.name);
-        }
-        errors.push(r.err());
-        x0.push(st.xruns());
+    println!("aired-bakeoff shared-card: starting s1 on outputs 1–2");
+    let r1 = s1.start(&mut procs, &args.target.spec(args.period_frames, firsts[0]), &ENGINES, &stopping);
+    let x1 = s1.xruns();
+    let (r2, x2) = if r1.is_ok() {
+        println!("aired-bakeoff shared-card: starting s2 on outputs {}–{}", firsts[1], firsts[1] + 1);
+        let r = s2.start(&mut procs, &args.target.spec(args.period_frames, firsts[1]), &ENGINES, &stopping);
+        (Some(r), s2.xruns())
+    } else {
+        (None, 0)
+    };
+    let mut measured = 0.0;
+    let mut interrupted = stopping();
+    if r1.is_ok() && !interrupted {
+        let t = Instant::now();
+        interrupted = !sleep_unless(Duration::from_secs_f64(args.seconds), &stopping);
+        measured = t.elapsed().as_secs_f64();
     }
-    // Both up (or the second failed): run, unless the first never played.
-    if errors[0].is_none() {
-        sleep_unless(Duration::from_secs_f64(args.seconds), &stopping);
-    }
-    let running: Vec<bool> = stations.iter().map(|(st, _)| procs.running(&format!("{}-output", st.name))).collect();
+    let running = [procs.running("s1-output"), procs.running("s2-output")];
     let stop_ns = wall_ns();
     procs.stop_all();
+    let first_ok = r1.is_ok();
     let mut out: Vec<Value> = Vec::new();
-    for (i, (st, first)) in stations.iter().enumerate() {
+    for (i, (st, x0, res)) in [(&s1, x1, Some(r1)), (&s2, x2, r2)].into_iter().enumerate() {
         let mut s = Map::new();
         s.insert("station".into(), json!(st.name));
-        s.insert("first_channel".into(), json!(first));
-        s.insert("outputs".into(), json!(format!("{}–{}", first, first + 1)));
-        s.extend(figures(st, stop_ns, x0[i], running[i]));
-        s.insert("error".into(), json!(errors[i]));
+        s.insert("first_channel".into(), json!(firsts[i]));
+        s.insert("outputs".into(), json!(format!("{}–{}", firsts[i], firsts[i] + 1)));
+        match res {
+            Some(res) => {
+                s.insert("attempted".into(), json!(true));
+                s.extend(st.figures(stop_ns, x0, running[i]));
+                s.insert("measured_seconds".into(), json!(measured));
+                s.insert("interrupted".into(), json!(interrupted));
+                s.insert("error".into(), json!(res.err()));
+            }
+            None => {
+                s.insert("attempted".into(), json!(false));
+                s.insert("opened".into(), json!(false));
+                s.insert("error".into(), json!("not attempted: s1 did not start"));
+            }
+        }
         out.push(Value::Object(s));
     }
-    let second_opened = out[1]["opened"] == true;
+    let second = second_opened(first_ok, out[1]["opened"] == true);
     println!(
-        "aired-bakeoff shared-card: second opened: {second_opened}; s1 xruns {} lost {}; s2 xruns {} lost {}",
+        "aired-bakeoff shared-card: second opened: {second}; s1 xruns {} lost {}; s2 xruns {} lost {}",
         out[0]["xruns"], out[0]["lost_blocks"], out[1]["xruns"], out[1]["lost_blocks"]
     );
     m.insert("channels".into(), json!(channels));
     m.insert("device_opened".into(), out[0]["device_opened"].clone());
-    m.insert("second_opened".into(), json!(second_opened));
+    m.insert("second_opened".into(), json!(second));
+    m.insert("measured_seconds".into(), json!(measured));
+    m.insert("interrupted".into(), json!(interrupted));
     m.insert("stations".into(), json!(out));
     drop(procs);
     drop(run);
@@ -399,25 +535,23 @@ pub fn probe(args: &ProbeArgs) -> Result<bool, String> {
     let spec = args.target.spec(args.period_frames, 1);
     let total = Duration::from_secs_f64(args.seconds);
     let spawn_ns = wall_ns();
-    let t0 = std::time::Instant::now();
-    let mut row = measure(&st, &spec, &ENGINES[..2], 0.0, &mut || {
-        sleep_unless(total.saturating_sub(t0.elapsed()), &stopping);
-        no_load()
-    });
+    let t0 = Instant::now();
+    let mut row = measure(&st, &spec, &ENGINES[..2], &|| total.saturating_sub(t0.elapsed()), &mut no_load);
     let taps = st.taps();
     let first_audio = taps.iter().find(|r| matches!(r.source, Source::EngineA | Source::EngineB));
     row.insert("first_audio_ms".into(), json!(first_audio.map(|r| ms_between(spawn_ns, r.wall_ns))));
     row.insert("first_block_ms".into(), json!(taps.first().map(|r| ms_between(spawn_ns, r.wall_ns))));
-    let mut m = ctx.header(&args.target, json!({ "period_frames": args.period_frames, "seconds": args.seconds }));
+    row.insert("measured_seconds".into(), json!(t0.elapsed().as_secs_f64()));
+    let opened = row["opened"] == true;
+    let mut m = ctx.header(&args.target, json!({ "period_frames": args.period_frames, "seconds": args.seconds, "notes": notes() }));
     m.extend(row);
     m.insert("pid".into(), json!(std::process::id()));
     m.insert("ended_wall_ns".into(), json!(wall_ns()));
-    m.insert("interrupted".into(), json!(stopping()));
     drop(run);
     let text = serde_json::to_string_pretty(&Value::Object(m)).map_err(|e| e.to_string())? + "\n";
     std::fs::write(&args.out, text).map_err(|e| format!("cannot write {}: {e}", args.out.display()))?;
     println!("aired-bakeoff probe: results in {}", args.out.display());
-    Ok(!stopping())
+    Ok(exit_ok("probe", opened))
 }
 
 #[cfg(test)]
@@ -442,8 +576,28 @@ mod tests {
     }
 
     #[test]
+    fn second_opened_is_tri_state() {
+        assert_eq!(second_opened(false, false), "not_attempted");
+        assert_eq!(second_opened(false, true), "not_attempted");
+        assert_eq!(second_opened(true, true), "yes");
+        assert_eq!(second_opened(true, false), "no");
+    }
+
+    #[test]
     fn ms_between_is_signed() {
         assert_eq!(ms_between(1_000_000, 3_500_000), 2.5);
         assert_eq!(ms_between(3_000_000, 1_000_000), -2.0);
+    }
+
+    #[test]
+    fn load_report_flags_shortfalls() {
+        let none = Loads::default().report();
+        assert_eq!(none["load_error"], Value::Null);
+        assert_eq!(none["load_cpu_threads_running"], 0);
+        assert_eq!(none["load_disk_passes"], 0);
+        let cpu = Loads { cpu: Some(load::cpu_with(1, false)), disk: None };
+        let r = cpu.report();
+        assert_eq!(r["load_cpu_threads_running"], 1);
+        assert_eq!(r["load_error"], Value::Null);
     }
 }

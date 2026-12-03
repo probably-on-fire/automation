@@ -31,10 +31,21 @@ pub fn bin_dir() -> PathBuf {
 
 /// Starts `bin` (no extension; the platform's is added) from [`bin_dir`] with `args`.
 /// Stdin and stdout are closed; stderr is inherited so a child's complaints stay visible.
+///
+/// On Windows each child gets its own process group, so the harness can send it CTRL_BREAK
+/// alone (see `station::Procs::stop_all`) and a Ctrl-C typed at the console reaches only the
+/// harness, which then stops its children itself.
 pub fn spawn(bin: &str, args: &[String]) -> std::io::Result<Child> {
     let path = bin_dir().join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-    Command::new(path)
-        .args(args)
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// CREATE_NEW_PROCESS_GROUP.
+        const NEW_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(NEW_GROUP);
+    }
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
