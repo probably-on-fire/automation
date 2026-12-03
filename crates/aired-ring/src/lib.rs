@@ -1,1 +1,172 @@
-//! Shared-memory rings and control blocks.
+//! Shared-memory rings and control blocks: the lock-free hand-off between engine processes and
+//! the output process.
+//!
+//! Each engine writes 10 ms blocks into its own ring file (one writer, any number of readers).
+//! Each output process publishes how far it has played in a small control file.
+//! All shared fields are accessed only through atomics on the mapping, so readers and writers
+//! in different processes never race on plain memory.
+
+#[cfg(not(target_endian = "little"))]
+compile_error!("aired-ring's file layouts are little-endian; big-endian targets are not supported");
+
+mod control;
+mod mapfile;
+mod ring;
+
+pub use control::{ControlBlock, PlayheadSnapshot, PlayheadWatcher};
+pub use ring::{BlockSource, RingReader, RingWriter};
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Shape of the audio carried by a ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub block_frames: u32,
+    pub slots: u32,
+}
+
+impl Geometry {
+    /// The program feed: stereo, 10 ms blocks, 64 slots.
+    pub fn program(sample_rate: u32) -> Geometry {
+        Geometry { sample_rate, channels: 2, block_frames: sample_rate / 100, slots: 64 }
+    }
+
+    /// Interleaved samples in one block.
+    pub fn block_samples(&self) -> usize {
+        self.block_frames as usize * self.channels as usize
+    }
+
+    /// Length of one block in nanoseconds (always 10 ms).
+    pub fn block_ns(&self) -> u64 {
+        10_000_000
+    }
+}
+
+/// Which source a ring carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    EngineA,
+    EngineB,
+    Fallback,
+    Live,
+}
+
+impl Role {
+    pub fn file_stem(&self) -> &'static str {
+        match self {
+            Role::EngineA => "engine-a",
+            Role::EngineB => "engine-b",
+            Role::Fallback => "fallback",
+            Role::Live => "live",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum RingError {
+    Io(std::io::Error),
+    BadStationId(String),
+    BadMagic,
+    VersionMismatch { found: u32 },
+    GeometryMismatch { expected: Geometry, found: Geometry },
+    SizeMismatch { expected: u64, found: u64 },
+}
+
+impl fmt::Display for RingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RingError::Io(e) => write!(f, "i/o error: {e}"),
+            RingError::BadStationId(id) => {
+                write!(f, "bad station id {id:?} (must match ^[a-z0-9-]{{1,32}}$)")
+            }
+            RingError::BadMagic => write!(f, "file is not an aired ring or control file"),
+            RingError::VersionMismatch { found } => write!(f, "unsupported file version {found}"),
+            RingError::GeometryMismatch { expected, found } => {
+                write!(f, "geometry mismatch: expected {expected:?}, found {found:?}")
+            }
+            RingError::SizeMismatch { expected, found } => {
+                write!(f, "file size mismatch: expected {expected} bytes, found {found}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RingError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for RingError {
+    fn from(e: std::io::Error) -> Self {
+        RingError::Io(e)
+    }
+}
+
+fn valid_station_id(station: &str) -> bool {
+    (1..=32).contains(&station.len())
+        && station.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// `<runtime>/<station>`, after checking the station id matches `^[a-z0-9-]{1,32}$`.
+pub fn station_dir(runtime: &Path, station: &str) -> Result<PathBuf, RingError> {
+    if !valid_station_id(station) {
+        return Err(RingError::BadStationId(station.to_owned()));
+    }
+    Ok(runtime.join(station))
+}
+
+/// `<runtime>/<station>/<role>.ring`
+pub fn ring_path(runtime: &Path, station: &str, role: Role) -> Result<PathBuf, RingError> {
+    Ok(station_dir(runtime, station)?.join(format!("{}.ring", role.file_stem())))
+}
+
+/// `<runtime>/<station>/output-<output>.ctl`
+pub fn ctl_path(runtime: &Path, station: &str, output: &str) -> Result<PathBuf, RingError> {
+    Ok(station_dir(runtime, station)?.join(format!("output-{output}.ctl")))
+}
+
+/// `<runtime>/<station>/output-<output>.tap`
+pub fn tap_path(runtime: &Path, station: &str, output: &str) -> Result<PathBuf, RingError> {
+    Ok(station_dir(runtime, station)?.join(format!("output-{output}.tap")))
+}
+
+/// `<runtime>/<station>/output-<output>.events.jsonl`
+pub fn events_path(runtime: &Path, station: &str, output: &str) -> Result<PathBuf, RingError> {
+    Ok(station_dir(runtime, station)?.join(format!("output-{output}.events.jsonl")))
+}
+
+/// Nanoseconds since the Unix epoch (0 if the clock reads before 1970).
+pub fn wall_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Milliseconds since the Unix epoch, for heartbeat fields.
+pub(crate) fn wall_ms() -> u64 {
+    wall_ns() / 1_000_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn station_ids() {
+        for ok in ["s1", "wwkz-fm", "a", &"x".repeat(32)] {
+            assert!(valid_station_id(ok), "{ok}");
+        }
+        for bad in ["", "WWKZ", "wwkz fm", "../x", "a/b", "é", &"x".repeat(33)] {
+            assert!(!valid_station_id(bad), "{bad}");
+        }
+    }
+}
