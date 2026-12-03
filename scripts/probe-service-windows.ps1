@@ -94,9 +94,11 @@ $wrapper = Join-Path $tmp 'run.cmd'
 $waitSeconds = [int][math]::Ceiling($Seconds) + 60
 
 $taskRegistered = $false
+$created = $false
 $exitCode = 1
 try {
     New-Item -ItemType Directory -Path $tmp | Out-Null
+    $created = $true
     # Only SYSTEM and administrators may touch what SYSTEM is about to execute. Well-known SIDs
     # (S-1-5-18 = SYSTEM, S-1-5-32-544 = Administrators), so it works on any Windows language;
     # one call, so inheritance is never removed without the grants being made.
@@ -186,7 +188,7 @@ finally {
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
         } catch { }
     }
-    if (Test-Path -LiteralPath $tmp) {
+    if ($created -and (Test-Path -LiteralPath $tmp)) {
         # The task may need a moment to release its files after being stopped.
         for ($i = 0; $i -lt 10; $i++) {
             try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 500 }

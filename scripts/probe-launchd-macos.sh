@@ -53,6 +53,11 @@ case "$backend" in cpal|portaudio|null) ;; *) die_usage "--backend must be cpal,
 case "$seconds" in ''|*[!0-9.]*|.|*.*.*) die_usage "--seconds must be a positive number" ;; esac
 case "$seconds" in *[1-9]*) ;; *) die_usage "--seconds must be a positive number" ;; esac
 
+# A ".." component could make the directory walk below touch the wrong folder.
+has_dotdot() { case "$1" in ..|../*|*/../*|*/..) return 0 ;; esac; return 1; }
+if [ -n "$results_dir" ] && has_dotdot "$results_dir"; then die_usage "--results-dir must not contain a .. component"; fi
+if [ -n "$bin_dir" ] && has_dotdot "$bin_dir"; then die_usage "--bin-dir must not contain a .. component"; fi
+
 # Make a path absolute without needing it to exist (macOS has no `realpath -m`).
 absolute() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
 # Text safe inside a property-list <string>.
@@ -84,7 +89,7 @@ base="probe-background-$(file_part "$backend")-$(file_part "${host_api:-default}
 label="com.aired.probe.$$.$(date +%s)"
 plist="/Library/LaunchDaemons/$label.plist"
 
-tmp=""
+tmp=""; tmpf=""
 loaded=0; cleaned=0
 cleanup() {
     [ "$dry_run" -eq 0 ] || return 0
@@ -92,6 +97,7 @@ cleanup() {
     cleaned=1
     if [ "$loaded" -eq 1 ]; then launchctl bootout "system/$label" >/dev/null 2>&1; fi
     rm -f "$plist"
+    if [ -n "$tmpf" ]; then rm -f "$tmpf"; fi
     if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
 }
 trap cleanup EXIT
@@ -214,22 +220,28 @@ while [ ! -e "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
     created_dirs=("$d" ${created_dirs[@]+"${created_dirs[@]}"}); d=$(dirname "$d")
 done
 mkdir -p "$results_dir" || fail "cannot create $results_dir"
-# Create the destination exclusively (noclobber): an existing file or symlink of that name is never written through.
+# Hand the directories we created back to the person who ran sudo, at once (never pre-existing ones).
+if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+    for d in ${created_dirs[@]+"${created_dirs[@]}"}; do chown -h "$SUDO_UID:$SUDO_GID" "$d"; done
+fi
+# Copy to a private temporary file in the results dir, check it, then move it into place without
+# overwriting anything: a failed copy leaves no partial result behind (cleanup removes the temp).
+tmpf="$results_dir/.$base.tmp.$$"
+( set -C; : > "$tmpf" ) 2>/dev/null || { tmpf=""; fail "cannot create a temporary file in $results_dir"; }
+cat "$out" > "$tmpf" || fail "cannot copy the result into $results_dir"
+if [ -L "$tmpf" ] || [ ! -f "$tmpf" ] || [ ! -s "$tmpf" ]; then fail "the copied result in $results_dir is not a non-empty plain file"; fi
+if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then chown -h "$SUDO_UID:$SUDO_GID" "$tmpf" || fail "cannot hand the result file to $SUDO_UID"; fi
 dest=""; n=1
 while [ "$n" -lt 1000 ]; do
     if [ "$n" -eq 1 ]; then cand="$results_dir/$base.json"; else cand="$results_dir/$base-$n.json"; fi
-    if ( set -C; : > "$cand" ) 2>/dev/null; then dest="$cand"; break; fi
+    if [ ! -e "$cand" ] && [ ! -L "$cand" ]; then
+        mv -n "$tmpf" "$cand" 2>/dev/null
+        if [ ! -e "$tmpf" ] && [ -f "$cand" ] && [ ! -L "$cand" ]; then dest="$cand"; tmpf=""; break; fi
+    fi
     n=$((n + 1))
 done
-[ -n "$dest" ] || fail "cannot create a result file in $results_dir"
-if [ -L "$dest" ] || [ ! -f "$dest" ]; then fail "$dest is not a plain file; refusing to use it"; fi
-cat "$out" > "$dest" || fail "cannot copy the result to $dest"
+[ -n "$dest" ] || fail "cannot place the result file in $results_dir"
 echo "Result copied to $dest"
-# Hand what we created back to the person who ran sudo (never anything that already existed).
-if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
-    for d in ${created_dirs[@]+"${created_dirs[@]}"}; do chown -h "$SUDO_UID:$SUDO_GID" "$d"; done
-    chown -h "$SUDO_UID:$SUDO_GID" "$dest"
-fi
 
 if grep -q '"opened": *true' "$dest"; then
     echo "PASS: the sound card opened in the background context."
