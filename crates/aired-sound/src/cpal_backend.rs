@@ -2,7 +2,14 @@
 //!
 //! Device ids are `"<host>:<device name>"`, where `<host>` is cpal's host name (`"WASAPI"`,
 //! `"ALSA"`, `"JACK"`, `"PipeWire"`, `"CoreAudio"`, ...). Only devices that can play `f32`
-//! are listed, because that is the only format this backend opens.
+//! are listed, because that is the only format this backend opens; raw ALSA `hw:` devices
+//! usually offer no f32, so use their `plughw:` twins. ALSA's `null` PCM is never listed: it
+//! has no clock and would let an output render as fast as the CPU allows.
+//!
+//! Linux hosts: ALSA always, JACK always (skipped when no server runs). PipeWire only when
+//! aired-sound is built with `--features aired-sound/pipewire`, which needs libpipewire-0.3-dev
+//! headers compatible with 0.3.53 (Ubuntu 24.04 or newer). Without it, PipeWire systems are
+//! reached through their ALSA or JACK compatibility layers.
 
 use crate::{
     Backend, BackendKind, DeviceInfo, EventFn, OutputStream, RenderFn, SoundError, StreamConfig,
@@ -85,20 +92,38 @@ fn host_by_name(name: &str) -> Option<HostId> {
     cpal::available_hosts().into_iter().find(|h| h.name().eq_ignore_ascii_case(name))
 }
 
-fn f32_output_ranges(dev: &cpal::Device) -> Vec<cpal::SupportedStreamConfigRange> {
+type ConfigRange = cpal::SupportedStreamConfigRange;
+
+fn f32_output_ranges(dev: &cpal::Device) -> Vec<ConfigRange> {
     match dev.supported_output_configs() {
         Ok(it) => it.filter(|r| r.sample_format() == SampleFormat::F32).collect(),
         Err(_) => Vec::new(),
     }
 }
 
-fn describe(host: HostId, dev: &cpal::Device) -> Option<DeviceInfo> {
-    let name = dev.description().ok()?.name().to_string();
-    let ranges = f32_output_ranges(dev);
-    let max_output_channels = ranges.iter().map(|r| r.channels()).max().unwrap_or(0);
-    if max_output_channels == 0 {
+/// Devices never offered, matched on cpal's per-host device id (for ALSA: the PCM name, not
+/// its localized description).
+pub(crate) fn hidden_device(host_name: &str, cpal_device_id: &str) -> bool {
+    host_name == "ALSA" && cpal_device_id == "null"
+}
+
+/// The device's name and f32 output ranges, if this backend can use it.
+fn usable(host: HostId, dev: &cpal::Device) -> Option<(String, Vec<ConfigRange>)> {
+    let cpal_id = dev.id().ok()?;
+    if hidden_device(host.name(), cpal_id.id()) {
         return None;
     }
+    let name = dev.description().ok()?.name().to_string();
+    let ranges = f32_output_ranges(dev);
+    if ranges.iter().all(|r| r.channels() == 0) {
+        return None;
+    }
+    Some((name, ranges))
+}
+
+fn describe(host: HostId, dev: &cpal::Device) -> Option<DeviceInfo> {
+    let (name, ranges) = usable(host, dev)?;
+    let max_output_channels = ranges.iter().map(|r| r.channels()).max().unwrap_or(0);
     let supports = |rate: u32| {
         ranges.iter().any(|r| r.min_sample_rate() <= rate && rate <= r.max_sample_rate())
     };
@@ -229,6 +254,26 @@ fn build(
     }
 }
 
+/// Builds with the host's default buffer size and, only if that succeeds, sends `note` (the
+/// buffer-size fallback notice). `events` sits behind a Mutex here so the note can be sent after
+/// the stream owns it; the lock is taken only on rare stream errors (never for xruns, never in
+/// the data callback).
+fn build_default_with_note(
+    dev: &cpal::Device,
+    config: cpal::StreamConfig,
+    render: RenderFn,
+    events: EventFn,
+    xruns: Arc<AtomicU64>,
+    note: StreamEvent,
+) -> Result<cpal::Stream, cpal::Error> {
+    let shared = Arc::new(Mutex::new(events));
+    let fwd = shared.clone();
+    let ev: EventFn = Box::new(move |e| (fwd.lock().unwrap_or_else(|p| p.into_inner()))(e));
+    let stream = build(dev, config, render, ev, xruns).map_err(|(e, _)| e)?;
+    (shared.lock().unwrap_or_else(|p| p.into_inner()))(note);
+    Ok(stream)
+}
+
 impl Backend for CpalBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Cpal
@@ -243,7 +288,7 @@ impl Backend for CpalBackend {
         device_id: &str,
         cfg: &StreamConfig,
         render: RenderFn,
-        mut events: EventFn,
+        events: EventFn,
         xruns: Arc<AtomicU64>,
     ) -> Result<Box<dyn OutputStream>, SoundError> {
         if cfg.exclusive {
@@ -260,14 +305,17 @@ impl Backend for CpalBackend {
         let (host_name, name) = split_device_id(device_id).ok_or_else(no_such)?;
         let host_id = host_by_name(host_name).ok_or_else(no_such)?;
         let host = cpal::host_from_id(host_id).map_err(|e| sound_error(host_id.name(), &e))?;
-        let dev = host
+        // The same device `devices()` listed under this id: the first usable one with the name.
+        let (dev, ranges) = host
             .output_devices()
             .map_err(|e| sound_error(host_id.name(), &e))?
-            .find(|d| d.description().is_ok_and(|desc| desc.name() == name))
+            .find_map(|d| match usable(host_id, &d) {
+                Some((n, ranges)) if n == name => Some((d, ranges)),
+                _ => None,
+            })
             .ok_or_else(no_such)?;
 
-        let ranges = f32_output_ranges(&dev);
-        let rate_ok = |r: &cpal::SupportedStreamConfigRange| {
+        let rate_ok = |r: &ConfigRange| {
             r.min_sample_rate() <= cfg.sample_rate && cfg.sample_rate <= r.max_sample_rate()
         };
         let wanted = ranges.iter().find(|r| r.channels() == cfg.channels && rate_ok(r));
@@ -307,21 +355,29 @@ impl Backend for CpalBackend {
             let fixed = config(BufferSize::Fixed(cfg.period_frames));
             match build(&dev, fixed, render, events, xruns.clone()) {
                 Ok(s) => s,
-                // The host refused the fixed size after all: retry with its default size.
-                Err((err, Some((render, mut events))))
+                // The host refused the fixed size after all: retry with its default size; if
+                // that fails too, the buffer size was not the reason, so report the first error.
+                Err((err, Some((render, events))))
                     if err.kind() == ErrorKind::UnsupportedConfig =>
                 {
-                    events(fallback_note(&err.to_string()));
-                    build(&dev, config(BufferSize::Default), render, events, xruns)
-                        .map_err(|(e, _)| sound_error(device_id, &e))?
+                    let note = fallback_note(&err.to_string());
+                    let default = config(BufferSize::Default);
+                    build_default_with_note(&dev, default, render, events, xruns, note)
+                        .map_err(|_| sound_error(device_id, &err))?
+                }
+                Err((err, None)) if err.kind() == ErrorKind::UnsupportedConfig => {
+                    return Err(SoundError::Backend(format!(
+                        "{device_id}: fixed buffer size refused ({err}) and cpal did not hand \
+                         back the callbacks within {RECOVER_TIMEOUT:?}; not retried"
+                    )));
                 }
                 Err((err, _)) => return Err(sound_error(device_id, &err)),
             }
         } else {
             let why = format!("outside the device's range {:?}", range.buffer_size());
-            events(fallback_note(&why));
-            build(&dev, config(BufferSize::Default), render, events, xruns)
-                .map_err(|(e, _)| sound_error(device_id, &e))?
+            let default = config(BufferSize::Default);
+            build_default_with_note(&dev, default, render, events, xruns, fallback_note(&why))
+                .map_err(|e| sound_error(device_id, &e))?
         };
         Ok(Box::new(CpalStream { stream: Some(stream), sample_rate: cfg.sample_rate }))
     }
@@ -349,7 +405,8 @@ impl OutputStream for CpalStream {
         }
     }
 
-    /// One period: what cpal reports as the frames per callback.
+    /// One period, as cpal reports it (frames per callback). The real output latency is higher:
+    /// ALSA buffers two periods, and the hardware and driver add their own.
     fn latency_ms(&self) -> Option<f64> {
         let frames = self.stream.as_ref()?.buffer_size().ok()?;
         Some(f64::from(frames) * 1000.0 / f64::from(self.sample_rate))
@@ -364,7 +421,7 @@ impl Drop for CpalStream {
 
 #[cfg(test)]
 mod tests {
-    use super::{carry, device_id, sound_error, split_device_id, stream_event};
+    use super::{carry, device_id, hidden_device, sound_error, split_device_id, stream_event};
     use crate::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -383,6 +440,16 @@ mod tests {
         assert_eq!(split_device_id("WASAPI"), None);
         assert_eq!(split_device_id(":x"), None);
         assert_eq!(split_device_id("JACK:"), None);
+    }
+
+    #[test]
+    fn alsa_null_pcm_is_hidden() {
+        assert!(hidden_device("ALSA", "null"));
+        assert!(!hidden_device("ALSA", "default"));
+        assert!(!hidden_device("ALSA", "pulse"));
+        assert!(!hidden_device("ALSA", "nullx"));
+        assert!(!hidden_device("JACK", "null"));
+        assert!(!hidden_device("WASAPI", "null"));
     }
 
     #[test]
@@ -434,7 +501,8 @@ mod tests {
     #[test]
     fn exclusive_is_unsupported() {
         let r = try_open("ALSA:x", true);
-        let ok = matches!(r, Err(SoundError::UnsupportedConfig(ref m)) if m.contains("unsupported"));
+        let ok =
+            matches!(r, Err(SoundError::UnsupportedConfig(ref m)) if m.contains("unsupported"));
         assert!(ok);
     }
 

@@ -8,14 +8,18 @@ publish = false
 [features]
 default = ["cpal"]
 cpal = ["dep:cpal"]
+# cpal's PipeWire host (Linux only; a no-op elsewhere). Opt-in: it needs libpipewire-0.3-dev
+# headers compatible with 0.3.53 (Ubuntu 24.04 or newer; 22.04 ships 0.3.48 and fails to build).
+# Without it, PipeWire systems are still reached through their ALSA or JACK compatibility layers.
+pipewire = ["cpal", "cpal/pipewire"]
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 cpal = { workspace = true, optional = true }
 
-# JACK and PipeWire hosts on Linux only (ALSA is always built in by cpal there).
+# JACK host on Linux only (ALSA is always built in by cpal there). PipeWire: feature `pipewire`.
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = { workspace = true, optional = true, features = ["jack", "pipewire"] }
+cpal = { workspace = true, optional = true, features = ["jack"] }
 
 [lints]
 workspace = true
