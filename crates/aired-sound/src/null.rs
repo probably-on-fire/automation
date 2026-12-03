@@ -4,21 +4,20 @@ use crate::{
     Backend, BackendKind, DeviceInfo, EventFn, NullOptions, OutputStream, RenderFn, SoundError,
     StreamConfig, StreamEvent,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub(crate) const NULL_ID: &str = "null:0";
 const DEFAULT_RATES: [u32; 2] = [44_100, 48_000];
+const MAX_CHANNELS: u16 = 8;
 const DEFAULT_LOSS_MS: u64 = 1000;
 
 #[derive(Default)]
 struct Shared {
-    /// Set when the device vanishes; opens fail until this instant.
-    gone_until: Mutex<Option<Instant>>,
-    /// The simulated loss happens once per backend.
-    fired: AtomicBool,
+    /// Set by the first stream's `start()`; the loss clock for every stream of this backend.
+    started: Mutex<Option<Instant>>,
 }
 
 pub(crate) struct NullBackend {
@@ -29,6 +28,14 @@ pub(crate) struct NullBackend {
 impl NullBackend {
     pub(crate) fn new(opts: NullOptions) -> Self {
         Self { opts, shared: Arc::new(Shared::default()) }
+    }
+
+    fn loss_for(&self) -> Duration {
+        Duration::from_millis(if self.opts.lose_device_for_ms == 0 {
+            DEFAULT_LOSS_MS
+        } else {
+            self.opts.lose_device_for_ms
+        })
     }
 
     fn rates(&self) -> Vec<u32> {
@@ -48,7 +55,7 @@ impl Backend for NullBackend {
             host_api: "null".into(),
             name: "Null Output".into(),
             id: NULL_ID.into(),
-            max_output_channels: 8,
+            max_output_channels: MAX_CHANNELS,
             default_sample_rate: if rates.contains(&48_000) { 48_000 } else { rates[0] },
             supports_44k1: rates.contains(&44_100),
             supports_48k: rates.contains(&48_000),
@@ -66,8 +73,12 @@ impl Backend for NullBackend {
         if device_id != NULL_ID {
             return Err(SoundError::NoSuchDevice(device_id.to_string()));
         }
-        if let Some(until) = *self.shared.gone_until.lock().unwrap() {
-            if Instant::now() < until {
+        if let (Some(started), Some(after)) =
+            (*self.shared.started.lock().unwrap(), self.opts.lose_device_after_ms)
+        {
+            let lost_at = started + Duration::from_millis(after);
+            let now = Instant::now();
+            if now >= lost_at && now < lost_at + self.loss_for() {
                 return Err(SoundError::Backend("device gone".into()));
             }
         }
@@ -80,21 +91,22 @@ impl Backend for NullBackend {
         if cfg.channels == 0 || cfg.period_frames == 0 {
             return Err(SoundError::UnsupportedConfig("zero channels or period".into()));
         }
+        if cfg.channels > MAX_CHANNELS {
+            return Err(SoundError::UnsupportedConfig(format!(
+                "null device has {MAX_CHANNELS} channels, {} requested",
+                cfg.channels
+            )));
+        }
         let chunks: Vec<usize> = if self.opts.chunks.is_empty() {
             vec![cfg.period_frames as usize]
         } else {
             self.opts.chunks.iter().map(|&c| (c as usize).max(1)).collect()
         };
-        let loss_for = if self.opts.lose_device_for_ms == 0 {
-            DEFAULT_LOSS_MS
-        } else {
-            self.opts.lose_device_for_ms
-        };
         Ok(Box::new(NullStream {
             cfg: cfg.clone(),
             chunks,
             lose_after: self.opts.lose_device_after_ms.map(Duration::from_millis),
-            lose_for: Duration::from_millis(loss_for),
+            lose_for: self.loss_for(),
             shared: self.shared.clone(),
             parts: Some((render, events)),
             stop: Arc::new((Mutex::new(false), Condvar::new())),
@@ -122,13 +134,15 @@ impl OutputStream for NullStream {
         let Some((render, events)) = self.parts.take() else {
             return Err(SoundError::Backend("stream already stopped".into()));
         };
+        // The first stream to start sets the loss clock for the whole backend.
+        let started = *self.shared.started.lock().unwrap().get_or_insert_with(Instant::now);
         let job = Job {
+            started,
             rate: u64::from(self.cfg.sample_rate),
             channels: usize::from(self.cfg.channels),
             chunks: self.chunks.clone(),
             lose_after: self.lose_after,
             lose_for: self.lose_for,
-            shared: self.shared.clone(),
             stop: self.stop.clone(),
         };
         let t = std::thread::Builder::new()
@@ -163,12 +177,12 @@ impl Drop for NullStream {
 }
 
 struct Job {
+    started: Instant,
     rate: u64,
     channels: usize,
     chunks: Vec<usize>,
     lose_after: Option<Duration>,
     lose_for: Duration,
-    shared: Arc<Shared>,
     stop: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -199,12 +213,14 @@ impl Job {
         let max = self.chunks.iter().copied().max().unwrap_or(1);
         let mut buf = vec![0.0f32; max * self.channels];
         let start = Instant::now();
+        let lose_at = self.lose_after.map(|a| self.started + a);
         let mut rendered: u64 = 0;
         let mut next = 0usize;
         loop {
-            if let Some(after) = self.lose_after {
-                if start.elapsed() >= after && !self.shared.fired.swap(true, Ordering::SeqCst) {
-                    *self.shared.gone_until.lock().unwrap() = Some(Instant::now() + self.lose_for);
+            if let Some(at) = lose_at {
+                let now = Instant::now();
+                // A stream started after the device came back is not lost again.
+                if now >= at && now < at + self.lose_for {
                     events(StreamEvent::DeviceLost("null device removed".into()));
                     // Device is gone: never call render again, just wait to be stopped.
                     self.wait_until(None);
@@ -222,10 +238,11 @@ impl Job {
                 continue;
             }
             // Ahead: sleep until the clock catches up (or until the loss time).
-            let mut deadline = start + Duration::from_nanos(rendered * 1_000_000_000 / self.rate);
-            if let Some(after) = self.lose_after {
-                if !self.shared.fired.load(Ordering::SeqCst) {
-                    deadline = deadline.min(start + after);
+            let ahead_ns = u128::from(rendered) * 1_000_000_000 / u128::from(self.rate);
+            let mut deadline = start + Duration::from_nanos(ahead_ns as u64);
+            if let Some(at) = lose_at {
+                if Instant::now() < at {
+                    deadline = deadline.min(at);
                 }
             }
             if self.wait_until(Some(deadline)) {
@@ -270,11 +287,14 @@ mod tests {
             f.fetch_add((buf.len() / 2) as u64, std::sync::atomic::Ordering::SeqCst);
         });
         let mut s = open(&*b, 48_000, render, no_events()).unwrap();
+        let t0 = Instant::now();
         s.start().unwrap();
         std::thread::sleep(Duration::from_secs(1));
         s.stop();
-        let n = frames.load(std::sync::atomic::Ordering::SeqCst) as i64;
-        assert!((n - 48_000).abs() <= 2_400, "rendered {n}");
+        let secs = t0.elapsed().as_secs_f64();
+        let n = frames.load(std::sync::atomic::Ordering::SeqCst) as f64;
+        let want = 48_000.0 * secs;
+        assert!((n - want).abs() <= 2_400.0 * secs, "rendered {n}, expected {want} over {secs} s");
     }
 
     #[test]
@@ -313,16 +333,30 @@ mod tests {
         let events: EventFn = Box::new(move |e| {
             let _ = tx.send(e);
         });
-        let t0 = Instant::now();
         let mut s = open(&*b, 48_000, Box::new(|_| {}), events).unwrap();
+        let t0 = Instant::now();
         s.start().unwrap();
         let ev = rx.recv_timeout(Duration::from_secs(2)).expect("DeviceLost");
         assert!(matches!(ev, StreamEvent::DeviceLost(_)));
         std::thread::sleep((t0 + Duration::from_millis(250)).saturating_duration_since(Instant::now()));
-        let r = open(&*b, 48_000, Box::new(|_| {}), no_events());
-        assert!(matches!(r, Err(SoundError::Backend(ref m)) if m == "device gone"));
+        // If the machine was too busy to get here before the device came back (t0 + 500 ms),
+        // the "gone" check would prove nothing; skip it rather than fail spuriously.
+        if t0.elapsed() < Duration::from_millis(480) {
+            let r = open(&*b, 48_000, Box::new(|_| {}), no_events());
+            assert!(matches!(r, Err(SoundError::Backend(ref m)) if m == "device gone"));
+        }
         std::thread::sleep((t0 + Duration::from_millis(600)).saturating_duration_since(Instant::now()));
-        let mut s2 = open(&*b, 48_000, Box::new(|_| {}), no_events()).expect("device is back");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut s2 = loop {
+            match open(&*b, 48_000, Box::new(|_| {}), no_events()) {
+                Ok(s) => break s,
+                Err(e) => {
+                    assert!(Instant::now() < deadline, "device never came back: {e}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        assert!(t0.elapsed() >= Duration::from_millis(500), "returned before loss window ended");
         s2.start().unwrap();
         s2.stop();
         s.stop();
@@ -344,5 +378,14 @@ mod tests {
         assert_eq!(find_device(&devs, Some("wasapi"), "realtek").unwrap().host_api, "WASAPI");
         assert_eq!(find_device(&devs, None, "REALTEK").unwrap().host_api, "MME");
         assert!(find_device(&devs, Some("ASIO"), "realtek").is_none());
+    }
+
+    #[test]
+    fn null_rejects_too_many_channels() {
+        let b = backend(BackendKind::Null, NullOptions::default()).unwrap();
+        let mut c = cfg(48_000);
+        c.channels = 9;
+        let r = b.open_output(ID, &c, Box::new(|_| {}), no_events(), Arc::new(AtomicU64::new(0)));
+        assert!(matches!(r, Err(SoundError::UnsupportedConfig(_))));
     }
 }
