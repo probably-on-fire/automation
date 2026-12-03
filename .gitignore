@@ -1,3 +1,5 @@
 /target
 /bakeoff-results/**/run-*
+# Raw results stay on the machine (and are zipped and sent back); they are not committed.
+/bakeoff-results/
 asiosdk*/

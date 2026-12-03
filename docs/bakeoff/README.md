@@ -89,7 +89,9 @@ sound system that was built in.
 
 Pick one card, one sound system ("host API", such as WASAPI on Windows, Core Audio on a Mac, ALSA
 or JACK on Linux) and run the steps in this order. Use the names exactly as `devices` prints them.
-Write `--device` as part of the card's name; capitals do not matter. Replace the three values
+Write `--device` as the card's whole name, or as part of it; capitals do not matter. A whole name
+always picks that card. A part that fits more than one card picks the first of them and the run
+prints a `WARNING` naming the others (and records it as `device_warning`): give the whole name then. Replace the three values
 below, and run the whole list once for **cpal** and once for **portaudio**.
 
 On Windows use `target\release\aired-bakeoff.exe`; the arguments are the same.
@@ -139,8 +141,10 @@ Every run writes a new file; nothing is overwritten.
    **Warning:** the "cpu" and "both" loads keep every processor core busy, and the "disk" and "both"
    loads write and read back a 1 GB file. Run this on a test machine, never on a computer that is
    on air. To lighten it: `--load-cpu-threads 2` (fewer busy cores), `--load-low-priority` (the
-   busy threads yield to other programs), `--load-disk-mb 100` (a smaller file),
-   `--load none` (no load at all), `--seconds 30` (shorter runs). Only the loaded runs say how the
+   busy threads yield to other programs), `--load none` (no load at all), `--seconds 30` (shorter
+   runs). `--load-disk-mb 100` only makes the file smaller, **not** the disk traffic: the disk load
+   rewrites and rereads its file as fast as it can, so a 64 MB file moved about 72 GB in 30
+   seconds on a server. Use `--load cpu` or `--load none` to keep the disk out of it. Only the loaded runs say how the
    card behaves on a busy PC, so please run the full set at least once per machine.
 5. **shared-card**: starts two stations on the one card and sees whether the second can open it and
    what each loses. Skip it for a card that cannot be shared and note that.
@@ -148,7 +152,9 @@ Every run writes a new file; nothing is overwritten.
    $BIN shared-card --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
    ```
 6. **failover**: for 12 minutes, kills and freezes the stand-in engines, the fallback player and
-   the output on a schedule, and measures what each fault cost on air.
+   the output on a schedule, and measures what each fault cost on air. One fault every 30
+   seconds, none at the very end: a 12-minute run gives 23 faults (3 of each kind, 2 of the last,
+   "kill fallback"). A run of 3 minutes or less never reaches the output faults.
    ```
    $BIN failover --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
    ```
@@ -214,17 +220,47 @@ The result is then saved with `"interrupted": true`.
 - **Opened:** whether the card could be started at all with these settings.
 - **Open time (ms)** and **First audio (ms):** how long from starting the output until the card
   actually played the first block of program audio. Smaller is better; seconds would be a problem.
-- **Xruns:** the number of times the driver reported that it ran out of audio to play (or was
-  handed too much). Any xrun can be an audible click. Zero is the goal.
+- **Xruns:** the number of times the backend reported that the card ran out of audio to play.
+  Any xrun can be an audible click. Zero is the goal. This is only what the backend reports:
+  on **WASAPI** neither cpal nor PortAudio reports output underruns at all, so 0 xruns there
+  means nothing; look at stalled blocks and listen.
 - **Lost blocks:** the number of 10 ms pieces of program audio that never reached the card in
   order. This is what listeners would hear as a gap. Zero is the goal.
+- **Stalled blocks:** 10 ms pieces of time in which the output fetched no audio at all, because
+  it was frozen, the card stopped asking for audio, or a restarted output was still opening the
+  card. The output carries on with the next piece afterwards, so this time shows up here and not
+  under lost blocks. Lost + stalled is the time off air. Zero is the goal.
+- **Max gap ms:** the longest wait between two moments the output fetched audio. About one
+  buffer is normal; hundreds of milliseconds is a stall.
+- **Blocks per second** (`played_blocks_per_second` in the files): 100 is real time. Clearly
+  more means the "card" has no real clock and runs too fast; clearly less means it ran slow.
 - **Fallback blocks:** pieces the output had to take from the fallback player because both engines
   were late or dead. A few during `failover` are expected, because that test breaks things on purpose.
-- **Latency (ms):** the delay between the engine writing audio and the card playing it. Lower is
-  better, but never at the price of lost blocks.
+- **Latency (ms):** as each backend itself defines it, so **not comparable between cpal and
+  PortAudio**: cpal reports the size of one callback, PortAudio the output latency the sound
+  system claims, the null backend one period. None of them is the real delay to the speaker.
 - **Seconds to reopen / to audio** (unplug): how long the output took to find the card again and
   then to play again.
 - **Second opened** (shared-card): whether a second station could use the same card at the same time.
+
+### How the numbers are made: caveats
+
+- **Audio thread priority differs between the two libraries as built here.** cpal is built
+  without its `realtime` option, so its audio threads run at normal priority on every system.
+  PortAudio raises its own audio thread on Windows WASAPI (through MMCSS), but not on Linux ALSA.
+  Under the CPU-load runs on Windows this tilts the comparison against cpal; that is our build,
+  not the library.
+- **Keep periods at or below 1024 frames at 48 kHz.** The stand-in engines prepare 100 ms of
+  audio ahead. A card that asks for more than that in one go gets silence for the rest, and it
+  is counted as lost blocks. If the events show cpal fell back to the "host's default buffer
+  size", distrust that row's lost blocks.
+- **The engines and the output talk through files on disk** (memory-mapped, in the results
+  folder), not through locked memory. The disk load writes to the same disk, so the disk-load
+  rows measure that arrangement as well as the sound library. Both libraries are affected alike.
+- **"Kill output" in failover is not all the library's.** It includes the harness noticing the
+  exit (up to 20 ms), a fixed 100 ms wait before the restart, starting the new process, and up to
+  50 ms of audio the killed output had played but not yet recorded. Only opening the card is the
+  library's part; compare it with the open-time result.
 
 ## 6. Listen while it plays
 
