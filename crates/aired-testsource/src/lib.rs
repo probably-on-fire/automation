@@ -93,19 +93,40 @@ mod tests {
         assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
     }
 
+    /// Independent reference: integer phase in u128, then f64, written out here on purpose.
+    fn reference(n: u64, hz: u128, amplitude: f64) -> f32 {
+        let rem = (u128::from(n) * hz) % 48_000;
+        let phase = 2.0 * std::f64::consts::PI * rem as f64 / 48_000.0;
+        (phase.sin() * amplitude) as f32
+    }
+
     #[test]
     fn blocks_are_phase_continuous() {
-        let k = 41;
+        let k = 41u64;
         let a = render(Signal::Program, k);
         let b = render(Signal::Program, k + 1);
-        let frames = g().block_frames as u64;
-        let n = (k + 1) * frames;
+        let n = (k + 1) * 480;
         let last = a.len() - 2;
-        for (c, hz) in [440u64, 660].into_iter().enumerate() {
-            let want_last = sample(n - 1, hz, 0.25, 48_000);
-            let want_first = sample(n, hz, 0.25, 48_000);
+        for (c, hz) in [440u128, 660].into_iter().enumerate() {
+            let want_last = reference(n - 1, hz, 0.25);
+            let want_first = reference(n, hz, 0.25);
             assert!((a[last + c] - want_last).abs() < 1e-6);
             assert!((b[c] - want_first).abs() < 1e-6);
+            assert_eq!(a[last + c].to_bits(), want_last.to_bits());
+            assert_eq!(b[c].to_bits(), want_first.to_bits());
+        }
+    }
+
+    #[test]
+    fn fallback_and_live_tone_render_expected_tones() {
+        for (signal, hz, amp) in [(Signal::Fallback, 330u128, 0.25), (Signal::LiveTone, 1000, 0.05)] {
+            let v = render(signal, 3_000);
+            for i in [0u64, 1, 100, 479] {
+                let want = reference(3_000 * 480 + i, hz, amp);
+                for c in 0..2 {
+                    assert_eq!(v[i as usize * 2 + c].to_bits(), want.to_bits(), "{signal:?} i={i} c={c}");
+                }
+            }
         }
     }
 
@@ -122,15 +143,17 @@ mod tests {
 
     #[test]
     fn huge_index_still_exact() {
-        let index = 179_000_000_000u64;
-        let v = render(Signal::Program, index);
-        for i in [0u64, 1, 239, 479] {
-            let n = u128::from(index) * 480 + u128::from(i);
-            for (c, hz) in [440u128, 660].into_iter().enumerate() {
-                let rem = (n * hz) % 48_000;
-                let phase = 2.0 * std::f64::consts::PI * rem as f64 / 48_000.0;
-                let want = (phase.sin() * 0.25) as f32;
-                assert_eq!(v[i as usize * 2 + c].to_bits(), want.to_bits(), "i={i} c={c}");
+        // 179e9 is about now / 10 ms; 1e14 makes n * hz exceed u64::MAX, so u64 arithmetic would wrap.
+        for index in [179_000_000_000u64, 100_000_000_000_000] {
+            let v = render(Signal::Program, index);
+            for i in [0u64, 1, 239, 479] {
+                let n = u128::from(index) * 480 + u128::from(i);
+                for (c, hz) in [440u128, 660].into_iter().enumerate() {
+                    let rem = (n * hz) % 48_000;
+                    let phase = 2.0 * std::f64::consts::PI * rem as f64 / 48_000.0;
+                    let want = (phase.sin() * 0.25) as f32;
+                    assert_eq!(v[i as usize * 2 + c].to_bits(), want.to_bits(), "index={index} i={i} c={c}");
+                }
             }
         }
     }
