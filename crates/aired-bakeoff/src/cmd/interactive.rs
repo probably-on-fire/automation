@@ -9,8 +9,10 @@
 //!   run with the pairs so far written and the error in the failing pair.
 //! - `unplug` needs a terminal; without one it says so and exits (code 1) before starting
 //!   anything. It waits up to 2 minutes for the output's `device_lost` event, then up to 2
-//!   minutes for an `opened` event after it on the same device (device id, else name, of the
-//!   first `opened`), then for the first engine A/B tap record after that `opened`.
+//!   minutes for an `opened` event after it on the same device (same host API and device name
+//!   as the first `opened`; not the device id, which for PortAudio is an index that can move
+//!   when devices are re-enumerated), then for the first engine A/B tap record after that
+//!   `opened`.
 //!   `seconds_to_reopen` is device_lost → that `opened` (mostly the person's replug delay);
 //!   `seconds_to_audio` is device_lost → that first record. If the output reopened on a
 //!   different device, that is recorded and neither figure is given. It keeps playing 5 s more
@@ -187,13 +189,13 @@ impl Recovery {
     }
 }
 
-/// Whether two `opened` details name the same device: by device id when both have one, else by
-/// name.
+/// Whether two `opened` details name the same device: the same host API and device name. Not
+/// the device id: PortAudio's is its index in the current listing, which can change when a
+/// device is unplugged and the list is re-enumerated.
 fn same_device(a: &Value, b: &Value) -> bool {
-    match (a["device_id"].as_str(), b["device_id"].as_str()) {
-        (Some(x), Some(y)) => x == y,
-        _ => a["device"].as_str().is_some_and(|x| Some(x) == b["device"].as_str()),
-    }
+    let name = |v: &Value| v["device"].as_str().map(str::to_owned);
+    let api = |v: &Value| v["host_api"].as_str().map(str::to_owned);
+    name(a).is_some() && name(a) == name(b) && api(a) == api(b)
 }
 
 fn wall(e: &Value) -> Option<u64> {
@@ -322,7 +324,7 @@ mod tests {
     const S: u64 = 1_000_000_000;
 
     fn opened(at: u64, id: &str, name: &str) -> Value {
-        let d = json!({ "device_id": id, "device": name, "latency_ms": 5.0 }).to_string();
+        let d = json!({ "device_id": id, "device": name, "host_api": "ALSA", "latency_ms": 5.0 }).to_string();
         json!({ "wall_ns": at, "kind": "opened", "detail": d })
     }
 
@@ -386,9 +388,22 @@ mod tests {
     }
 
     #[test]
-    fn same_device_falls_back_to_name() {
-        assert!(same_device(&json!({"device":"A"}), &json!({"device":"A","device_id":"x"})));
-        assert!(!same_device(&json!({"device":"A","device_id":"1"}), &json!({"device":"A","device_id":"2"})));
+    fn same_device_is_host_api_and_name() {
+        // PortAudio: the index moved after re-enumeration, same device.
+        let a = json!({"device":"USB Audio","host_api":"ALSA","device_id":"3"});
+        assert!(same_device(&a, &json!({"device":"USB Audio","host_api":"ALSA","device_id":"5"})));
+        // Same index, another device: not the same.
+        assert!(!same_device(&a, &json!({"device":"HDA Intel","host_api":"ALSA","device_id":"3"})));
+        // Same name on another host API: not the same.
+        assert!(!same_device(&a, &json!({"device":"USB Audio","host_api":"JACK","device_id":"3"})));
         assert!(!same_device(&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn recovery_on_a_moved_index_counts() {
+        let events = [opened(S, "3", "USB Audio"), lost(4 * S), opened(6 * S, "5", "USB Audio")];
+        let r = recovery(&events, &[tap(7 * S, Source::EngineA)]);
+        assert_eq!(r.same_device, Some(true));
+        assert_eq!(r.seconds_to_audio(), Some(3.0));
     }
 }

@@ -370,17 +370,21 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
     }
     // Threads that actually ran in the rows with a CPU load (0 if none had one).
     let running = rows.iter().filter_map(|r| r["load_cpu_threads_running"].as_u64()).max().unwrap_or(0);
+    // Load settings no row used are null, so an unloaded run does not look loaded.
+    let cpu_used = args.load.iter().any(|l| matches!(l, Load::Cpu | Load::Both));
+    let disk_used = args.load.iter().any(|l| matches!(l, Load::Disk | Load::Both));
+    let if_used = |used: bool, v: Value| if used { v } else { Value::Null };
     let mut m = ctx.header(
         &args.target,
         json!({
             "periods": args.periods,
             "seconds": args.seconds,
             "loads": args.load.iter().map(|l| l.name()).collect::<Vec<_>>(),
-            "load_cpu_threads": running,
-            "load_cpu_threads_requested": ls.cpu_threads,
+            "load_cpu_threads": if_used(cpu_used, json!(running)),
+            "load_cpu_threads_requested": if_used(cpu_used, json!(ls.cpu_threads)),
             "logical_cpus": std::thread::available_parallelism().map_or(1, |n| n.get()),
-            "load_low_priority": ls.low_priority,
-            "load_disk_mb": ls.disk_mb,
+            "load_low_priority": if_used(cpu_used, json!(ls.low_priority)),
+            "load_disk_mb": if_used(disk_used, json!(ls.disk_mb)),
             "notes": notes(),
         }),
     );

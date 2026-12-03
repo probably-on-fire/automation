@@ -6,14 +6,18 @@
 //! - Only `*.json` files directly in the directory are read. A file that is not JSON, not an
 //!   object, or has no known `"test"` is skipped with a warning, never a crash; a missing field
 //!   shows as `–`.
-//! - Rows, not files, supersede each other: for each row key the latest complete
-//!   (not interrupted) row is shown; an interrupted row is shown only when no complete row
-//!   exists for its key. The rows not shown are counted under each table.
-//! - The device part of the key is the device name *asked for* (`device`, case-insensitive) and
-//!   the host API part the one asked for, so a failed run and a later successful one on the same
-//!   request share one row. The Device column shows the device that opened, or the name asked
-//!   for marked "(not opened)"; the Host API column the one asked for, else the one opened on,
-//!   else `default`.
+//! - Rows, not files, supersede each other, and only rows with the same outcome: a row that
+//!   failed (an error, or nothing measured) never hides a row that measured, nor the other way
+//!   round; both are shown. Within one key and outcome the latest complete (not interrupted) row
+//!   is shown; an interrupted row only when no complete one exists. The rows not shown are
+//!   counted under each table.
+//! - The device part of the key is the device that *opened* (`device_opened`), so two requests
+//!   that opened the same device share rows; a row that did not open is keyed on the name asked
+//!   for, marked "(not opened)". The host API part is the one asked for. The Device column shows
+//!   the same; the Host API column the one asked for, else the one opened on, else `default`.
+//! - Probe rows say whether they ran in the foreground or as a background service (a file named
+//!   `probe-background-*`, as the service scripts write it), and are keyed on it.
+//! - Numbers inside key parts sort as numbers: period 64 before 128, outputs 1–2 before 11–12.
 //! - A file that measured no rows at all (a dropouts or channels run that failed before its
 //!   first row) shows one placeholder row, only while no other row for that device exists.
 //! - Every table but devices has an Interrupted column: `yes (N s)` for a row cut short after N
@@ -76,8 +80,9 @@ pub fn write_summary(dir: &Path) -> std::io::Result<(PathBuf, Vec<String>)> {
 
 /// One table row with what decides whether it is shown.
 struct Row {
+    /// The row's key, ending with its outcome ("measured" or "failed").
     key: Vec<String>,
-    /// The key without the setting: the device a placeholder row stands for.
+    /// The request (device asked for, no setting): what a placeholder row stands for.
     device_key: Vec<String>,
     placeholder: bool,
     complete: bool,
@@ -94,10 +99,20 @@ pub fn render(results: &[ResultFile], warnings: &[String]) -> String {
         md += &format!("\nHosts: {}\n", hosts.into_iter().collect::<Vec<_>>().join(", "));
     }
     md += &format!(
-        "\n{} result files read. Per row (machine × backend × host API × device × exclusive × setting) \
-         the latest complete result is shown.\n",
+        "\n{} result files read. Per row (machine × backend × host API × device opened × exclusive × \
+         setting × outcome) the latest complete result is shown; a failed row never hides a \
+         measured one or the other way round.\n",
         results.len()
     );
+    md += "\nHow to read the columns: **Lost blocks** are 10 ms blocks of program that never reached \
+           the card; **Stalled blocks** are 10 ms of wall-clock time in which the output fetched \
+           nothing (frozen, not called back, or opening a device), so lost + stalled is the time \
+           off air; **Max gap ms** is the longest wait between two callbacks that fetched a block. \
+           **Xruns** are whatever the backend reports: cpal reports none for WASAPI output and \
+           PortAudio's WASAPI host never flags an output underflow, so 0 xruns on WASAPI means \
+           nothing (the stalled column still sees a device that stops calling back). **Latency** is \
+           as each backend defines it (cpal: one callback; PortAudio: the host API's claimed \
+           output latency; null: one period) and is not comparable between backends.\n";
     if results.is_empty() {
         md += "\nNo results yet.\n";
     }
@@ -150,11 +165,18 @@ fn choose(all: Vec<Row>) -> Vec<Row> {
     rows
 }
 
-/// Key order with numeric parts (periods) compared as numbers: 64 before 128.
+/// The number a key part starts with, if any: `128` → 128, `11–12` → 11.
+fn leading_number(s: &str) -> Option<u64> {
+    let digits: &str = &s[..s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len())];
+    digits.parse().ok()
+}
+
+/// Key order with parts that start with a number compared by that number first: periods 64
+/// before 128, outputs 1–2 before 11–12.
 fn key_order(a: &[String], b: &[String]) -> std::cmp::Ordering {
     for (x, y) in a.iter().zip(b) {
-        let o = match (x.parse::<u64>(), y.parse::<u64>()) {
-            (Ok(p), Ok(q)) => p.cmp(&q),
+        let o = match (leading_number(x), leading_number(y)) {
+            (Some(p), Some(q)) => p.cmp(&q).then_with(|| x.cmp(y)),
             _ => x.cmp(y),
         };
         if o.is_ne() {
@@ -175,19 +197,47 @@ fn header(test: &str) -> Vec<&'static str> {
     }
     h.extend(match test {
         "open-time" => vec!["Runs", "Opened", "Min ms", "Median ms", "Max ms"],
-        "dropouts" => vec!["Load", "Opened", "Xruns", "Lost blocks", "Fallback blocks", "Latency ms"],
+        "dropouts" => vec![
+            "Load",
+            "Opened",
+            "Xruns",
+            "Lost blocks",
+            "Stalled blocks",
+            "Max gap ms",
+            "Fallback blocks",
+            "Latency ms (backend's own)",
+        ],
         "channels" => vec!["Outputs", "Opened", "Heard"],
-        "shared-card" => vec!["Channels", "Second opened", "s1 xruns", "s1 lost", "s2 xruns", "s2 lost"],
-        "unplug" => vec!["Device lost seen", "Reopened", "Seconds to reopen", "Seconds to audio", "Lost blocks"],
-        "probe" => vec!["Opened", "First audio ms", "Xruns", "Lost blocks"],
+        "shared-card" => vec![
+            "Channels",
+            "Second opened",
+            "s1 xruns",
+            "s1 lost",
+            "s1 stalled",
+            "s2 xruns",
+            "s2 lost",
+            "s2 stalled",
+        ],
+        "unplug" => vec![
+            "Device lost seen",
+            "Reopened",
+            "Seconds to reopen",
+            "Seconds to audio",
+            "Lost blocks",
+            "Stalled blocks",
+        ],
+        "probe" => vec!["Run as", "Opened", "First audio ms", "Xruns", "Lost blocks", "Stalled blocks"],
         "failover" => vec![
             "Faults",
             "Lost blocks",
+            "Stalled blocks",
             "Fallback blocks",
             "Mismatched",
             "Out of order",
             "Unattributed",
-            "Worst fault",
+            "Worst fault (lost + stalled)",
+            "Max gap ms",
+            "Xruns",
         ],
         _ => Vec::new(),
     });
@@ -234,6 +284,7 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
     let host_api_asked = settings["host_api"].as_str();
     let asked = v["device"].as_str().unwrap_or("–");
     let exclusive = text(&settings["exclusive"]);
+    // The request, for placeholder rows.
     let device_key = vec![
         host.clone(),
         backend.clone(),
@@ -267,10 +318,17 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
             "no".to_owned()
         });
         cells.push(note(row));
-        let mut key = device_key.clone();
+        let mut key = vec![host.clone(), backend.clone(), host_api_asked.unwrap_or("").to_owned()];
+        key.push(match opened.and_then(|o| o["device"].as_str()) {
+            Some(d) => d.to_lowercase(),
+            None => format!("{} (not opened)", asked.to_lowercase()),
+        });
+        key.push(exclusive.clone());
         key.extend(setting);
         key.extend(extra);
-        let complete = !interrupted && !failed(row);
+        let is_failed = failed(row);
+        key.push(if is_failed { "failed" } else { "measured" }.to_owned());
+        let complete = !interrupted && !is_failed;
         Row { key, device_key: device_key.clone(), placeholder, complete, when: when.clone(), cells }
     };
     let period = text(&settings["period_frames"]);
@@ -287,7 +345,7 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
         "dropouts" => {
             let rs = list("rows");
             if rs.is_empty() {
-                let mut row = make(v, vec!["–".to_owned(), seconds, "–".to_owned()], vec![], vec!["–".to_owned(); 5], true);
+                let mut row = make(v, vec!["–".to_owned(), seconds, "–".to_owned()], vec![], vec!["–".to_owned(); 7], true);
                 fill_note(&mut row, "no rows measured");
                 return vec![row];
             }
@@ -303,6 +361,8 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                             text(&x["opened"]),
                             fig(x, "xruns"),
                             fig(x, "lost_blocks"),
+                            fig(x, "stalled_blocks"),
+                            fig(x, "max_callback_gap_ms"),
                             fig(x, "fallback_blocks"),
                             fig(x, "latency_ms"),
                         ],
@@ -334,7 +394,16 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                 v,
                 vec![period, seconds],
                 vec![],
-                vec![text(&v["channels"]), text(&v["second_opened"]), s(0, "xruns"), s(0, "lost_blocks"), s(1, "xruns"), s(1, "lost_blocks")],
+                vec![
+                    text(&v["channels"]),
+                    text(&v["second_opened"]),
+                    s(0, "xruns"),
+                    s(0, "lost_blocks"),
+                    s(0, "stalled_blocks"),
+                    s(1, "xruns"),
+                    s(1, "lost_blocks"),
+                    s(1, "stalled_blocks"),
+                ],
                 false,
             );
             let errs: Vec<String> = st
@@ -359,39 +428,61 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                 text(&v["seconds_to_reopen"]),
                 text(&v["seconds_to_audio"]),
                 text(&v["lost_blocks"]),
+                text(&v["stalled_blocks"]),
             ],
             false,
         )],
-        "probe" => vec![make(
-            v,
-            vec![period, seconds],
-            vec![],
-            vec![text(&v["opened"]), fig(v, "first_audio_ms"), fig(v, "xruns"), fig(v, "lost_blocks")],
-            false,
-        )],
+        "probe" => {
+            let run_as = if r.file.starts_with("probe-background") { "background" } else { "foreground" };
+            vec![make(
+                v,
+                vec![period, seconds, run_as.to_owned()],
+                vec![],
+                vec![
+                    text(&v["opened"]),
+                    fig(v, "first_audio_ms"),
+                    fig(v, "xruns"),
+                    fig(v, "lost_blocks"),
+                    fig(v, "stalled_blocks"),
+                ],
+                false,
+            )]
+        }
         "failover" => {
-            let mut sums = [0u64; 4];
+            // Lost, stalled, fallback, mismatched, out of order; stalled is None for files
+            // written before it was measured.
+            let fields = ["lost_blocks", "stalled_blocks", "fallback_blocks", "mismatched_blocks", "out_of_order_blocks"];
+            let mut sums: [Option<u64>; 5] = [None; 5];
             if let Some(t) = v["totals"].as_object() {
                 for x in t.values() {
-                    for (i, f) in ["lost_blocks", "fallback_blocks", "mismatched_blocks", "out_of_order_blocks"].iter().enumerate() {
-                        sums[i] += x[*f].as_u64().unwrap_or(0);
+                    for (i, f) in fields.iter().enumerate() {
+                        if let Some(n) = x[*f].as_u64() {
+                            sums[i] = Some(sums[i].unwrap_or(0) + n);
+                        }
                     }
                 }
             }
             let reports = list("reports");
-            let worst = reports.iter().filter_map(|r| r["lost_blocks"].as_u64()).max();
+            let worst = reports
+                .iter()
+                .filter_map(|r| Some(r["lost_blocks"].as_u64()? + r["stalled_blocks"].as_u64().unwrap_or(0)))
+                .max();
+            let num = |n: Option<u64>| n.map_or_else(|| "–".to_owned(), |n| n.to_string());
             vec![make(
                 v,
                 vec![period],
                 vec![],
                 vec![
                     reports.len().to_string(),
-                    sums[0].to_string(),
-                    sums[1].to_string(),
-                    sums[2].to_string(),
-                    sums[3].to_string(),
+                    num(sums[0]),
+                    num(sums[1]),
+                    num(sums[2]),
+                    num(sums[3]),
+                    num(sums[4]),
                     text(&v["unattributed_blocks"]),
-                    worst.map_or_else(|| "–".to_owned(), |w| w.to_string()),
+                    num(worst),
+                    text(&v["max_callback_gap_ms"]),
+                    text(&v["xruns"]),
                 ],
                 false,
             )]
@@ -595,37 +686,88 @@ mod tests {
     }
 
     #[test]
-    fn failed_then_successful_request_is_one_row() {
+    fn failed_and_measured_rows_are_both_shown() {
+        // Whichever came later, a failure and a measurement of the same request are both shown.
+        for (failed_at, ok_at) in [(1, 2), (2, 1)] {
+            let results = [
+                dropouts("a.json", failed_at, false, json!([row(64, 0, false, false)])),
+                dropouts("b.json", ok_at, false, json!([row(64, 0, false, true)])),
+            ];
+            let md = render(&results, &[]);
+            let rows = table(&md, "dropouts");
+            assert_eq!(rows.len(), 2, "{md}");
+            assert!(rows.iter().any(|r| r.contains("| Speakers |") && !r.contains("no such device")), "{md}");
+            assert!(rows.iter().any(|r| r.contains("spk (not opened)") && r.contains("no such device")), "{md}");
+        }
+        // Two failures of one request: only the later one.
+        let mut later = row(64, 0, false, false);
+        later["error"] = json!("device busy");
         let results = [
             dropouts("a.json", 1, false, json!([row(64, 0, false, false)])),
-            dropouts("b.json", 2, false, json!([row(64, 0, false, true)])),
-        ];
-        let md = render(&results, &[]);
-        let rows = table(&md, "dropouts");
-        assert_eq!(rows.len(), 1, "{md}");
-        assert!(rows[0].contains("| Speakers |"), "{md}");
-        // The other way round, the later failure (an error) does not supersede the clean row.
-        let results = [
-            dropouts("a.json", 2, false, json!([row(64, 0, false, false)])),
-            dropouts("b.json", 1, false, json!([row(64, 0, false, true)])),
+            dropouts("b.json", 2, false, json!([later])),
         ];
         let rows = table(&render(&results, &[]), "dropouts");
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].contains("| Speakers |") && !rows[0].contains("no such device"), "{rows:?}");
-        // With nothing clean to show, the failure is shown.
-        let rows = table(&render(&results[..1], &[]), "dropouts");
-        assert!(rows[0].contains("spk (not opened)") && rows[0].contains("no such device"), "{rows:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("device busy"), "{rows:?}");
+    }
+
+    #[test]
+    fn rows_are_keyed_on_the_device_that_opened() {
+        // Two requests ("spk" and "speak") that opened the same device: one set of rows.
+        let mut other = dropouts("b.json", 2, false, json!([row(64, 4, false, true)]));
+        other.json["device"] = json!("speak");
+        let results = [dropouts("a.json", 1, false, json!([row(64, 1, false, true)])), other];
+        let rows = table(&render(&results, &[]), "dropouts");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("| none | yes | 0 | 4 |"), "{rows:?}");
+    }
+
+    #[test]
+    fn channel_pairs_sort_by_number() {
+        let pair = |outputs: &str| json!({"outputs":outputs,"opened":true,"heard":"not asked","measured_seconds":3.0,
+            "device_opened":{"device":"Card"}});
+        let f = res("c.json", json!({"test":"channels","host":"pc","settings":{"backend":"cpal","period_frames":256,"exclusive":false},
+            "device":"card","pairs":[pair("1–2"), pair("11–12"), pair("3–4"), pair("9–10")]}));
+        let rows = table(&render(&[f], &[]), "channels");
+        let order: Vec<&str> = rows.iter().map(|r| r.split(" | ").nth(6).unwrap()).collect();
+        assert_eq!(order, ["1–2", "3–4", "9–10", "11–12"]);
+        assert_eq!(leading_number("11–12"), Some(11));
+        assert_eq!(leading_number("x"), None);
+    }
+
+    #[test]
+    fn probe_rows_say_foreground_or_background_and_both_show() {
+        let probe = |opened: bool| {
+            let mut v = json!({"test":"probe","host":"pc","started_wall_ns":1,"interrupted":false,
+                "settings":{"backend":"portaudio","host_api":"ALSA","period_frames":256,"exclusive":false,"seconds":20.0},
+                "device":"pulse","opened":opened,"first_audio_ms":30.0,"xruns":0,"lost_blocks":0,"stalled_blocks":0,
+                "measured_seconds":20.0,"error":null});
+            if opened {
+                v["device_opened"] = json!({"device":"pulse","host_api":"ALSA"});
+            } else {
+                v["error"] = json!("no such device");
+            }
+            v
+        };
+        let results = [
+            res("probe-background-portaudio-ALSA-1.json", probe(false)),
+            res("probe-foreground-portaudio-2.json", probe(true)),
+        ];
+        let rows = table(&render(&results, &[]), "probe");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("| background | no |") && r.contains("no such device")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("| foreground | yes | 30 | 0 | 0 | 0 |")), "{rows:?}");
     }
 
     #[test]
     fn rows_that_never_opened_show_no_figures() {
         let md = render(&[dropouts("a.json", 1, false, json!([row(64, 0, false, false)]))], &[]);
         let rows = table(&md, "dropouts");
-        assert!(rows[0].contains("| 64 | 120 | none | no | – | – | – | – | no | no such device |"), "{md}");
+        assert!(rows[0].contains("| 64 | 120 | none | no | – | – | – | – | – | – | no | no such device |"), "{md}");
     }
 
     #[test]
-    fn rows_with_errors_or_nothing_measured_show_no_figures_and_never_win() {
+    fn rows_with_errors_or_nothing_measured_show_no_figures_and_never_hide_measured_rows() {
         let clean = row(64, 3, false, true);
         let mut errored = row(64, 0, false, true);
         errored["error"] = json!("engine A was never played");
@@ -634,12 +776,13 @@ mod tests {
         for bad in [errored, empty] {
             // Alone: shown, with dashes.
             let rows = table(&render(&[dropouts("b.json", 2, false, json!([bad.clone()]))], &[]), "dropouts");
-            assert!(rows[0].contains("| none | yes | – | – | – | – |"), "{rows:?}");
-            // Later than a clean row: the clean one stays.
+            assert!(rows[0].contains("| none | yes | – | – | – | – | – | – |"), "{rows:?}");
+            // Later than a clean row: both are shown, the clean one with its figures.
             let results = [dropouts("a.json", 1, false, json!([clean.clone()])), dropouts("b.json", 2, false, json!([bad]))];
             let rows = table(&render(&results, &[]), "dropouts");
-            assert_eq!(rows.len(), 1);
-            assert!(rows[0].contains("| none | yes | 0 | 3 |"), "{rows:?}");
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(rows.iter().any(|r| r.contains("| none | yes | 0 | 3 |")), "{rows:?}");
+            assert!(rows.iter().any(|r| r.contains("| none | yes | – | – |")), "{rows:?}");
         }
     }
 
@@ -743,8 +886,17 @@ mod tests {
         assert!(md.contains("| pc1 | cpal | WASAPI | Speakers \\| Realtek | yes | 128 | 10 | 10 | 12 | 15.46 | 30.1 | no |  |"), "{md}");
         assert!(md.contains("1 older or interrupted row(s) not shown."), "{md}");
         assert!(md.contains("| pc1 | cpal | ASIO | Focusrite | 8 | 48000 | yes | yes |"), "{md}");
-        assert!(md.contains("| pc1 | null | default | Null Output | no | 256 | 60 | 8 | yes | 0 | 0 | 1 | 2 | no |  |"), "{md}");
-        assert!(md.contains("| pc1 | null | default | null (not opened) | no | 256 | 2 | 41 | 2 | 0 | 0 | 0 | 40 | no |  |"), "{md}");
+        assert!(md.contains("| pc1 | null | default | Null Output | no | 256 | 60 | 8 | yes | 0 | 0 | – | 1 | 2 | – | no |  |"), "{md}");
+        // An older failover file without stalled figures: dashes, not zeros.
+        assert!(md.contains("| pc1 | null | default | null (not opened) | no | 256 | 2 | 41 | – | 2 | 0 | 0 | 0 | 40 | – | – | no |  |"), "{md}");
+        let fo = res("fo2.json", json!({"test":"failover","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false},"device":"null",
+            "device_opened":{"device":"Null Output"},
+            "totals":{"FreezeOutput":{"lost_blocks":3,"stalled_blocks":30,"fallback_blocks":2,"mismatched_blocks":0,"out_of_order_blocks":0},
+                      "KillOutput":{"lost_blocks":17,"stalled_blocks":4,"fallback_blocks":0,"mismatched_blocks":0,"out_of_order_blocks":0}},
+            "reports":[{"lost_blocks":3,"stalled_blocks":30},{"lost_blocks":17,"stalled_blocks":4}],
+            "unattributed_blocks":0,"max_callback_gap_ms":309.4,"xruns":0,"interrupted":false}));
+        let md2 = render(&[fo], &[]);
+        assert!(md2.contains("| Null Output | no | 256 | 2 | 20 | 34 | 2 | 0 | 0 | 0 | 33 | 309.4 | 0 | no |  |"), "{md2}");
         assert!(md.contains("## Skipped files"), "{md}");
         // Tables appear in the fixed order.
         let at = |s: &str| md.find(s).unwrap();
