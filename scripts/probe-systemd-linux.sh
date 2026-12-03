@@ -86,6 +86,22 @@ stamp=$(date -u +%Y%m%dT%H%M%SZ)
 base="probe-background-$(file_part "$backend")-$(file_part "${host_api:-default}")-$stamp"
 unit="aired-probe-$$-$(date +%s).service"
 
+tmp=""
+cleaned=0; bgpid=""
+cleanup() {
+    [ "$dry_run" -eq 0 ] || return 0
+    [ "$cleaned" -eq 0 ] || return 0
+    cleaned=1
+    if [ -n "$bgpid" ]; then kill "$bgpid" >/dev/null 2>&1; fi
+    systemctl stop "$unit" >/dev/null 2>&1
+    systemctl reset-failed "$unit" >/dev/null 2>&1
+    if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+}
+trap cleanup EXIT
+trap 'echo "interrupted" >&2; exit 130' INT
+trap 'echo "terminated" >&2; exit 143' TERM
+trap 'echo "hangup" >&2; exit 129' HUP
+
 if [ "$dry_run" -eq 1 ]; then
     tmp="/tmp/aired-probe.XXXXXX"
 else
@@ -123,20 +139,6 @@ if [ "$dry_run" -eq 1 ]; then
     exit 0
 fi
 
-cleaned=0; bgpid=""
-cleanup() {
-    [ "$cleaned" -eq 0 ] || return 0
-    cleaned=1
-    if [ -n "$bgpid" ]; then kill "$bgpid" >/dev/null 2>&1; fi
-    systemctl stop "$unit" >/dev/null 2>&1
-    systemctl reset-failed "$unit" >/dev/null 2>&1
-    rm -rf "$tmp"
-}
-trap cleanup EXIT
-trap 'echo "interrupted" >&2; exit 130' INT
-trap 'echo "terminated" >&2; exit 143' TERM
-trap 'echo "hangup" >&2; exit 129' HUP
-
 chmod 755 "$tmp"
 echo "Running the probe as system unit $unit (up to $wait_s s)..."
 # Run in the background and wait, so Ctrl-C reaches our trap at once (bash would otherwise
@@ -158,16 +160,27 @@ if [ ! -s "$out" ]; then
     fail "the probe wrote no result file (status $rc); nothing copied"
 fi
 
-made_dir=0; [ -d "$results_dir" ] || made_dir=1
+# Directories this script is about to create (outermost first); existing ones are never touched.
+created_dirs=(); d="$results_dir"
+while [ ! -e "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
+    created_dirs=("$d" ${created_dirs[@]+"${created_dirs[@]}"}); d=$(dirname "$d")
+done
 mkdir -p "$results_dir" || fail "cannot create $results_dir"
-dest="$results_dir/$base.json"; n=2
-while [ -e "$dest" ]; do dest="$results_dir/$base-$n.json"; n=$((n + 1)); done
-cp "$out" "$dest" || fail "cannot copy the result to $dest"
+# Create the destination exclusively (noclobber): an existing file or symlink of that name is never written through.
+dest=""; n=1
+while [ "$n" -lt 1000 ]; do
+    if [ "$n" -eq 1 ]; then cand="$results_dir/$base.json"; else cand="$results_dir/$base-$n.json"; fi
+    if ( set -C; : > "$cand" ) 2>/dev/null; then dest="$cand"; break; fi
+    n=$((n + 1))
+done
+[ -n "$dest" ] || fail "cannot create a result file in $results_dir"
+if [ -L "$dest" ] || [ ! -f "$dest" ]; then fail "$dest is not a plain file; refusing to use it"; fi
+cat "$out" > "$dest" || fail "cannot copy the result to $dest"
 echo "Result copied to $dest"
 # Hand what we created back to the person who ran sudo (never anything that already existed).
 if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
-    [ "$made_dir" -eq 0 ] || chown "$SUDO_UID:$SUDO_GID" "$results_dir"
-    chown "$SUDO_UID:$SUDO_GID" "$dest"
+    for d in ${created_dirs[@]+"${created_dirs[@]}"}; do chown -h "$SUDO_UID:$SUDO_GID" "$d"; done
+    chown -h "$SUDO_UID:$SUDO_GID" "$dest"
 fi
 
 if grep -q '"opened": *true' "$dest"; then

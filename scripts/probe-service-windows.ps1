@@ -96,9 +96,11 @@ $waitSeconds = [int][math]::Ceiling($Seconds) + 60
 $taskRegistered = $false
 $exitCode = 1
 try {
-    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-    # Only SYSTEM and administrators may touch what SYSTEM is about to execute.
-    & icacls.exe $tmp /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    # Only SYSTEM and administrators may touch what SYSTEM is about to execute. Well-known SIDs
+    # (S-1-5-18 = SYSTEM, S-1-5-32-544 = Administrators), so it works on any Windows language;
+    # one call, so inheritance is never removed without the grants being made.
+    & icacls.exe $tmp /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls could not lock down $tmp (exit code $LASTEXITCODE)" }
 
     # A tiny wrapper so the task gets AIRED_BIN_DIR and its output goes to a log. In a .cmd file a

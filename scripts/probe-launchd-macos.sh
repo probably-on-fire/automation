@@ -84,6 +84,21 @@ base="probe-background-$(file_part "$backend")-$(file_part "${host_api:-default}
 label="com.aired.probe.$$.$(date +%s)"
 plist="/Library/LaunchDaemons/$label.plist"
 
+tmp=""
+loaded=0; cleaned=0
+cleanup() {
+    [ "$dry_run" -eq 0 ] || return 0
+    [ "$cleaned" -eq 0 ] || return 0
+    cleaned=1
+    if [ "$loaded" -eq 1 ]; then launchctl bootout "system/$label" >/dev/null 2>&1; fi
+    rm -f "$plist"
+    if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+}
+trap cleanup EXIT
+trap 'echo "interrupted" >&2; exit 130' INT
+trap 'echo "terminated" >&2; exit 143' TERM
+trap 'echo "hangup" >&2; exit 129' HUP
+
 if [ "$dry_run" -eq 1 ]; then tmp="/private/tmp/aired-probe.XXXXXX"
 else tmp=$(mktemp -d /private/tmp/aired-probe.XXXXXX) || fail "cannot make a temporary folder"; fi
 out="$tmp/probe.json"
@@ -155,19 +170,6 @@ if [ "$dry_run" -eq 1 ]; then
     exit 0
 fi
 
-loaded=0; cleaned=0
-cleanup() {
-    [ "$cleaned" -eq 0 ] || return 0
-    cleaned=1
-    if [ "$loaded" -eq 1 ]; then launchctl bootout "system/$label" >/dev/null 2>&1; fi
-    rm -f "$plist"
-    rm -rf "$tmp"
-}
-trap cleanup EXIT
-trap 'echo "interrupted" >&2; exit 130' INT
-trap 'echo "terminated" >&2; exit 143' TERM
-trap 'echo "hangup" >&2; exit 129' HUP
-
 chmod 755 "$tmp"
 printf '%s\n' "$plist_text" > "$plist" || fail "cannot write $plist"
 chown root:wheel "$plist" && chmod 644 "$plist" || fail "cannot set owner and mode on $plist"
@@ -178,15 +180,19 @@ if ! launchctl bootstrap system "$plist"; then
 fi
 loaded=1
 
-# Done when the result file exists and the job is no longer running (it starts at load). If the
-# job has stopped and left no result, give up at once rather than wait out the timeout.
-deadline=$((SECONDS + wait_s)); timed_out=1; seen_running=0
+# Done when the result file exists and the job is no longer running (it starts at load). Give up
+# early only on positive evidence that the job has stopped without a result: launchctl answered
+# and reports a state other than "running" (or a last exit code) after we saw it run, or 15 s
+# after the start. Any odd or failed answer means: keep waiting until the deadline.
+deadline=$((SECONDS + wait_s)); timed_out=1; seen_running=0; start=$SECONDS
 while [ "$SECONDS" -lt "$deadline" ]; do
-    if launchctl print "system/$label" 2>/dev/null | grep -q 'state = running'; then
+    info=$(launchctl print "system/$label" 2>/dev/null); lrc=$?
+    state=""; [ "$lrc" -eq 0 ] && state=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*state = //p' | head -n 1)
+    if [ "$state" = "running" ]; then
         seen_running=1
-    else
+    elif [ "$lrc" -eq 0 ] && [ -n "$state" ]; then
         if [ -s "$out" ]; then timed_out=0; break; fi
-        if [ "$seen_running" -eq 1 ] || [ $((SECONDS + wait_s - deadline)) -gt 10 ]; then
+        if [ "$seen_running" -eq 1 ] || { [ $((SECONDS - start)) -gt 15 ] && printf '%s\n' "$info" | grep -q 'last exit code'; }; then
             echo "The job stopped without writing a result." >&2
             timed_out=0; break
         fi
@@ -202,16 +208,27 @@ loaded=0
 [ -s "$log" ] && { echo "--- what the job printed ---"; cat "$log"; echo "----------------------------"; }
 [ -s "$out" ] || fail "the probe wrote no result file; nothing copied"
 
-made_dir=0; [ -d "$results_dir" ] || made_dir=1
+# Directories this script is about to create (outermost first); existing ones are never touched.
+created_dirs=(); d="$results_dir"
+while [ ! -e "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
+    created_dirs=("$d" ${created_dirs[@]+"${created_dirs[@]}"}); d=$(dirname "$d")
+done
 mkdir -p "$results_dir" || fail "cannot create $results_dir"
-dest="$results_dir/$base.json"; n=2
-while [ -e "$dest" ]; do dest="$results_dir/$base-$n.json"; n=$((n + 1)); done
-cp "$out" "$dest" || fail "cannot copy the result to $dest"
+# Create the destination exclusively (noclobber): an existing file or symlink of that name is never written through.
+dest=""; n=1
+while [ "$n" -lt 1000 ]; do
+    if [ "$n" -eq 1 ]; then cand="$results_dir/$base.json"; else cand="$results_dir/$base-$n.json"; fi
+    if ( set -C; : > "$cand" ) 2>/dev/null; then dest="$cand"; break; fi
+    n=$((n + 1))
+done
+[ -n "$dest" ] || fail "cannot create a result file in $results_dir"
+if [ -L "$dest" ] || [ ! -f "$dest" ]; then fail "$dest is not a plain file; refusing to use it"; fi
+cat "$out" > "$dest" || fail "cannot copy the result to $dest"
 echo "Result copied to $dest"
 # Hand what we created back to the person who ran sudo (never anything that already existed).
 if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
-    [ "$made_dir" -eq 0 ] || chown "$SUDO_UID:$SUDO_GID" "$results_dir"
-    chown "$SUDO_UID:$SUDO_GID" "$dest"
+    for d in ${created_dirs[@]+"${created_dirs[@]}"}; do chown -h "$SUDO_UID:$SUDO_GID" "$d"; done
+    chown -h "$SUDO_UID:$SUDO_GID" "$dest"
 fi
 
 if grep -q '"opened": *true' "$dest"; then
