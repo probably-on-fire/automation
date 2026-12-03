@@ -1,0 +1,234 @@
+# Aired sound-card bake-off: how to run it on one machine
+
+The bake-off tests two ways of talking to a sound card, called **cpal** and **PortAudio**. Each is a
+software library that opens the card and hands it audio. We run the same tests through both, on
+each operating system and each card we can get, and then pick the better one per system. The
+results come out as small text files (JSON) that you send back.
+
+## What has and has not been checked
+
+Please read this first. It tells you how much to trust the tools.
+
+- The bake-off program itself has so far only been run on a machine with **no sound card**,
+  using its built-in "null" backend, which pretends to be a card. No real card has been measured yet.
+- The **Windows** background script (`scripts/probe-service-windows.ps1`) has **never been run**.
+  It was written carefully but could not be tested.
+- The **macOS** script and the **Linux** script have **not been run in their real mode** by the
+  author. Both were only syntax-checked and run in a "dry run" that prints what they would do.
+- Run each script once with `--backend null` (see step 7) before you trust it with a real card.
+  If a script misbehaves, that is a finding to report, not something you did wrong.
+
+## 1. What to install
+
+### Windows 10 or 11 (64-bit)
+
+- Rust, from <https://rustup.rs>, with the **MSVC** toolchain (the default on Windows).
+- Visual Studio 2022 (or the free "Build Tools") with the workload **Desktop development with C++**
+  (this adds the MSVC v143 compiler and a Windows SDK).
+- **CMake** (<https://cmake.org/download>, or `winget install Kitware.CMake`). PortAudio is built with it.
+- **LLVM** (`winget install LLVM.LLVM`). Then set an environment variable
+  `LIBCLANG_PATH` to `C:\Program Files\LLVM\bin` and open a new terminal.
+- Git.
+
+### macOS (Apple silicon or Intel)
+
+- Xcode command-line tools: `xcode-select --install`
+- Rust, from <https://rustup.rs>
+- CMake and LLVM from Homebrew: `brew install cmake llvm`. If the build cannot find libclang, set
+  `LIBCLANG_PATH="$(brew --prefix llvm)/lib"`.
+- Git (comes with the Xcode tools).
+
+### Ubuntu 22.04 or 24.04 (64-bit)
+
+```
+sudo apt install build-essential cmake pkg-config clang libclang-dev \
+    libasound2-dev libjack-jackd2-dev libpipewire-0.3-dev git
+```
+
+and Rust from <https://rustup.rs>. (`libpipewire-0.3-dev` is only needed for the optional PipeWire
+build below, but installing it does no harm on 24.04 or newer.)
+
+## 2. Get the source
+
+```
+git clone <the aired-automation repository address> aired-automation
+cd aired-automation/aired
+git submodule update --init
+```
+
+The last line downloads PortAudio into `third_party/portaudio`. Without it the build fails.
+Run every command below from this `aired` folder (the "repository root").
+
+## 3. Build
+
+```
+cargo build --release --workspace
+```
+
+This makes the programs in `target/release/` (on Windows `target\release\`): `aired-bakeoff`,
+`aired-output` and `aired-testsource`. The three must stay together in one folder.
+cpal and PortAudio are both built in by default.
+
+Optional extras. They are off by default, and each is a "feature" you add to the build line:
+
+- **PipeWire through cpal (Linux only).** Needs Ubuntu 24.04 or newer, because 22.04 ships a
+  PipeWire development package too old to compile. Without this, PipeWire systems are still
+  reachable through their ALSA or JACK compatibility layers.
+  `cargo build --release --workspace --features aired-sound/pipewire`
+- **JACK through PortAudio (Linux only).** The result then needs `libjack.so.0` at run time.
+  cpal already reaches JACK without it, so this is only for comparing PortAudio's JACK directly.
+  `cargo build --release --workspace --features aired-sound/portaudio-jack`
+- **ASIO (Windows).** Not available yet. It needs Steinberg's ASIO SDK, which you must download
+  yourself and accept its licence for, and it arrives with a later task. There is no ASIO switch
+  in the build today, so do not look for one.
+
+Check what got built: `target/release/aired-bakeoff devices` lists every sound card of every
+sound system that was built in.
+
+## 4. Order of runs for one machine
+
+Pick one card, one sound system ("host API", such as WASAPI on Windows, Core Audio on a Mac, ALSA
+or JACK on Linux) and run the steps in this order. Use the names exactly as `devices` prints them.
+Write `--device` as part of the card's name; capitals do not matter. Replace the three values
+below, and run the whole list once for **cpal** and once for **portaudio**.
+
+On Windows use `target\release\aired-bakeoff.exe`; the arguments are the same.
+
+```
+BIN=target/release/aired-bakeoff
+BACKEND=cpal            # or portaudio
+HOSTAPI=ALSA            # name as shown by `devices`; leave out --host-api to let the backend choose
+DEVICE="USB Audio"      # part of the card's name
+```
+
+Results are written to `bakeoff-results/<computer name>/` unless you give `--results-dir`.
+Every run writes a new file; nothing is overwritten.
+
+1. **devices**: lists the cards. Write down which one you test, and which sound systems appear.
+   ```
+   $BIN devices
+   ```
+2. **channels**: plays a test tone on each stereo pair of the card in turn and asks you whether you
+   heard it. Answer `y` or `n` at each prompt. Needs a terminal.
+   ```
+   $BIN channels --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
+   ```
+3. **open-time**: starts the output ten times and times how long the card takes to produce sound.
+   ```
+   $BIN open-time --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
+   ```
+4. **dropouts**: the main test. It plays for 2 minutes at each of five buffer sizes (64, 128, 256,
+   512 and 1024 frames), once with the computer idle and once under each kind of load. That is
+   20 runs of 2 minutes, about 40 minutes.
+   ```
+   $BIN dropouts --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
+   ```
+   **Warning:** the "cpu" and "both" loads keep every processor core busy, and the "disk" and "both"
+   loads write and read back a 1 GB file. Run this on a test machine, never on a computer that is
+   on air. To lighten it: `--load-cpu-threads 2` (fewer busy cores), `--load-low-priority` (the
+   busy threads yield to other programs), `--load-disk-mb 100` (a smaller file),
+   `--load none` (no load at all), `--seconds 30` (shorter runs). Only the loaded runs say how the
+   card behaves on a busy PC, so please run the full set at least once per machine.
+5. **shared-card**: starts two stations on the one card and sees whether the second can open it and
+   what each loses. Skip it for a card that cannot be shared and note that.
+   ```
+   $BIN shared-card --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
+   ```
+6. **failover**: for 12 minutes, kills and freezes the stand-in engines, the fallback player and
+   the output on a schedule, and measures what each fault cost on air.
+   ```
+   $BIN failover --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
+   ```
+7. **probe, in the foreground and in the background.** Some sound drivers work for a logged-in
+   user but refuse to open when the program runs as a background service, which is how a station
+   will run it. First the foreground one (a 20-second run):
+   ```
+   $BIN probe --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE" --out probe-foreground.json
+   ```
+   Then the background one, with the script for your system. Each starts a one-off background job,
+   waits for it, copies the result into the results folder as
+   `probe-background-<backend>-<host-api>-<timestamp>.json`, and removes everything it made.
+   It tells you `PASS` or says that the card did not open. Try it first with the null backend,
+   which needs no card and should say `PASS`.
+   - **Windows**, in a PowerShell opened with "Run as administrator" (this creates a one-off
+     scheduled task that runs as `SYSTEM`, in the session services use):
+     ```
+     scripts\probe-service-windows.ps1 -Backend null -Device Null
+     scripts\probe-service-windows.ps1 -Backend cpal -HostApi WASAPI -Device "USB Audio"
+     ```
+     If PowerShell refuses to run the script, use
+     `powershell -ExecutionPolicy Bypass -File scripts\probe-service-windows.ps1 ...`.
+   - **macOS** (this installs a temporary LaunchDaemon and deletes it again):
+     ```
+     sudo scripts/probe-launchd-macos.sh --backend null --device Null
+     sudo scripts/probe-launchd-macos.sh --backend $BACKEND --host-api "$HOSTAPI" --device "$DEVICE"
+     ```
+   - **Linux** (this runs the probe as a temporary systemd service, with `systemd-run`):
+     ```
+     scripts/probe-systemd-linux.sh --backend null --device Null --dry-run   # shows what it would do
+     sudo scripts/probe-systemd-linux.sh --backend null --device Null
+     sudo scripts/probe-systemd-linux.sh --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
+     ```
+   All three scripts also accept `--results-dir` / `-ResultsDir` and `--bin-dir` / `-BinDir`.
+   If the background run does not open the card, the result is still saved and the script exits
+   with an error. That is a real answer. Do not "fix" it, just send it back.
+
+   **What "opened: false" means on Linux.** A systemd service has no logged-in user, so it has no
+   per-user PulseAudio or PipeWire sound server and no `XDG_RUNTIME_DIR`. The script does not
+   supply them on purpose. So a card that only works through a user's sound server will fail here,
+   and that is exactly what we want to know. A card used directly through ALSA should open.
+   On macOS the same question is whether Core Audio gives a background job the card; on Windows,
+   whether the driver works in session 0.
+8. **unplug** (USB cards only): asks you to unplug the card and plug it back in while a station
+   plays, and times how long the output takes to recover. Needs a terminal. Follow the prompts.
+   ```
+   $BIN unplug --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
+   ```
+9. **report**: after all runs, turns every result file in the folder into one `summary.md` table.
+   ```
+   $BIN report
+   ```
+
+If a step reports that the device never opened, it still writes its file and exits with an error.
+Keep going with the next step; the failure is part of the answer. Press Ctrl-C to stop a run early.
+The result is then saved with `"interrupted": true`.
+
+## 5. What the numbers mean
+
+- **Opened:** whether the card could be started at all with these settings.
+- **Open time (ms)** and **First audio (ms):** how long from starting the output until the card
+  actually played the first block of program audio. Smaller is better; seconds would be a problem.
+- **Xruns:** the number of times the driver reported that it ran out of audio to play (or was
+  handed too much). Any xrun can be an audible click. Zero is the goal.
+- **Lost blocks:** the number of 10 ms pieces of program audio that never reached the card in
+  order. This is what listeners would hear as a gap. Zero is the goal.
+- **Fallback blocks:** pieces the output had to take from the fallback player because both engines
+  were late or dead. A few during `failover` are expected, because that test breaks things on purpose.
+- **Latency (ms):** the delay between the engine writing audio and the card playing it. Lower is
+  better, but never at the price of lost blocks.
+- **Seconds to reopen / to audio** (unplug): how long the output took to find the card again and
+  then to play again.
+- **Second opened** (shared-card): whether a second station could use the same card at the same time.
+
+## 6. Listen while it plays
+
+Your ears catch what the numbers do not. Please note, in a text file in the results folder:
+
+- During `channels`: was the tone clean (no crackle, no buzz), and on the right outputs?
+- During `dropouts` under load: any clicks, pops, or short gaps? At which buffer size?
+- During `failover`: when an engine was killed, did you hear a gap or only a smooth switch?
+- After `unplug`: did the audio come back by itself, and was it clean?
+- Anything odd: a level jump, wrong speed or pitch, a hum.
+
+## 7. What to send back
+
+Send the whole `bakeoff-results/<computer name>/` folder (zip it). Before you do, run `report`
+again so `summary.md` is current. Add a few lines saying:
+
+- the operating system and version, and the card (make, model, driver version, USB or built in),
+- which sound systems you tried (WASAPI, Core Audio, ALSA, JACK, PipeWire ...),
+- which build options you used (for example PipeWire on or off),
+- your listening notes from step 6,
+- anything in this guide that was wrong or unclear.
+
+The `run-*` folders in the results folder are temporary and are deleted by the program; ignore them.
