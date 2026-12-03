@@ -35,7 +35,8 @@ enum Cmd {
     /// Play the program tone on each stereo pair in turn and ask whether it was heard. Exits 1
     /// if no pair opened (the result file is still written).
     Channels(cmd::interactive::ChannelsArgs),
-    /// Two stations on one card: does the second open, and what do both lose.
+    /// Two stations on one card: does the second open, and what do both lose. Exits 1 if
+    /// neither station opened (the result file is still written).
     SharedCard(cmd::measure::SharedCardArgs),
     /// Unplug and replug the card: seconds from losing it to reopening it and to audio again.
     /// Needs a terminal.

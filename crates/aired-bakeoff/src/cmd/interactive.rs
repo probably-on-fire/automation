@@ -374,7 +374,8 @@ mod tests {
         // Not lost yet.
         let r = recovery(&[opened(S, "usb:1", "F")], &[tap(2 * S, Source::EngineA)]);
         assert_eq!(r, Recovery::default());
-        // Lost, not reopened: taps before the loss do not count.
+        // Lost, not reopened: a program record after the loss but before any reopen does not
+        // count as audio again.
         let r = recovery(&[opened(S, "usb:1", "F"), lost(4 * S)], &[tap(5 * S, Source::EngineA)]);
         assert!(r.lost.is_some() && r.reopened.is_none() && r.audio_at.is_none());
         assert!(!r.settled());

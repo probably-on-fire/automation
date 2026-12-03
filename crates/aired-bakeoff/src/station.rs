@@ -366,11 +366,12 @@ impl Station {
 }
 
 /// What the numbers in a result mean; written into its `settings.notes`.
-pub const NOTES: [&str; 4] = [
+pub const NOTES: [&str; 5] = [
     "lost_blocks are counted from the first block played from engine A to when the harness stopped the output; they include tail_lost_blocks (after the last tap record, less 10 blocks)",
     "xruns exclude the start-up window; xruns_at_start are those reported before the measuring began",
     "tap wall times are taken in the audio callback when the block is fetched, i.e. before it reaches the speaker by up to latency_ms",
     "the disk load's read-back mostly hits the page cache; its writes and flushes reach the disk",
+    "unplug: seconds_to_audio runs to the first engine A/B record after the reopening `opened` event, which the output logs just after starting the stream, so it can be a few ms late",
 ];
 
 /// What a run played, from its first program block (start-up silence before the engines have

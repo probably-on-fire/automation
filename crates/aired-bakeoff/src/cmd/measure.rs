@@ -378,6 +378,7 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
             "loads": args.load.iter().map(|l| l.name()).collect::<Vec<_>>(),
             "load_cpu_threads": running,
             "load_cpu_threads_requested": ls.cpu_threads,
+            "logical_cpus": std::thread::available_parallelism().map_or(1, |n| n.get()),
             "load_low_priority": ls.low_priority,
             "load_disk_mb": ls.disk_mb,
             "notes": notes(),
@@ -498,10 +499,11 @@ pub fn shared_card(args: &SharedCardArgs) -> Result<bool, String> {
     m.insert("measured_seconds".into(), json!(measured));
     m.insert("interrupted".into(), json!(interrupted));
     m.insert("stations".into(), json!(out));
+    let any_opened = out.iter().any(|s| s["opened"] == true);
     drop(procs);
     drop(run);
     ctx.write_for(&args.target, m)?;
-    Ok(!stopping())
+    Ok(exit_ok("shared-card", any_opened))
 }
 
 // ---------------------------------------------------------------------------------------------

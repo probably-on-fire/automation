@@ -170,6 +170,9 @@ fn header(test: &str) -> Vec<&'static str> {
         return vec!["Host", "Backend", "Host API", "Device", "Channels", "Default rate", "44.1 kHz", "48 kHz"];
     }
     let mut h = vec!["Host", "Backend", "Host API", "Device", "Exclusive", "Period"];
+    if matches!(test, "dropouts" | "shared-card" | "probe") {
+        h.push("Seconds");
+    }
     h.extend(match test {
         "open-time" => vec!["Runs", "Opened", "Min ms", "Median ms", "Max ms"],
         "dropouts" => vec!["Load", "Opened", "Xruns", "Lost blocks", "Fallback blocks", "Latency ms"],
@@ -239,8 +242,10 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
         exclusive.clone(),
     ];
     // One row: its own fields first, then the file's.
-    let make = |row: &Value, setting: Vec<String>, rest: Vec<String>, placeholder: bool| {
-        let opened = opened_in(row).or_else(|| opened_in(v));
+    // `setting` is shown and keyed; `extra` is keyed only (parameters the cells summarise).
+    let make = |row: &Value, setting: Vec<String>, extra: Vec<String>, rest: Vec<String>, placeholder: bool| {
+        // A row that says it did not open never borrows the file's (another row's) device.
+        let opened = if row["opened"] == false { None } else { opened_in(row).or_else(|| opened_in(v)) };
         let host_api = host_api_asked
             .or_else(|| opened.and_then(|o| o["host_api"].as_str()))
             .unwrap_or("default")
@@ -264,29 +269,36 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
         cells.push(note(row));
         let mut key = device_key.clone();
         key.extend(setting);
-        Row { key, device_key: device_key.clone(), placeholder, complete: !interrupted, when: when.clone(), cells }
+        key.extend(extra);
+        let complete = !interrupted && !failed(row);
+        Row { key, device_key: device_key.clone(), placeholder, complete, when: when.clone(), cells }
     };
     let period = text(&settings["period_frames"]);
+    let seconds = text(&settings["seconds"]);
     let list = |name: &str| v[name].as_array().cloned().unwrap_or_default();
     match test {
         "open-time" => vec![make(
             v,
             vec![period],
+            vec![],
             vec![text(&v["runs_requested"]), text(&v["runs_opened"]), text(&v["min_ms"]), text(&v["median_ms"]), text(&v["max_ms"])],
             false,
         )],
         "dropouts" => {
             let rs = list("rows");
             if rs.is_empty() {
-                let mut row = make(v, vec!["–".to_owned(), "–".to_owned()], vec!["–".to_owned(); 5], true);
+                let mut row = make(v, vec!["–".to_owned(), seconds, "–".to_owned()], vec![], vec!["–".to_owned(); 5], true);
                 fill_note(&mut row, "no rows measured");
                 return vec![row];
             }
             rs.iter()
                 .map(|x| {
-                    make(
+                    let ld = x["load"].as_str().unwrap_or("–");
+                    let (label, extra) = load_label(ld, settings);
+                    let mut row = make(
                         x,
-                        vec![text(&x["period_frames"]), text(&x["load"])],
+                        vec![text(&x["period_frames"]), seconds.clone(), label],
+                        extra,
                         vec![
                             text(&x["opened"]),
                             fig(x, "xruns"),
@@ -295,19 +307,24 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                             fig(x, "latency_ms"),
                         ],
                         false,
-                    )
+                    );
+                    let loaded = matches!(ld, "disk" | "both");
+                    if loaded && x["load_disk_passes"].as_u64() == Some(0) && x["load_error"].is_null() && !failed(x) {
+                        fill_note(&mut row, "load: 0 disk passes");
+                    }
+                    row
                 })
                 .collect()
         }
         "channels" => {
             let ps = list("pairs");
             if ps.is_empty() {
-                let mut row = make(v, vec![period, "–".to_owned()], vec!["–".to_owned(), "–".to_owned()], true);
+                let mut row = make(v, vec![period, "–".to_owned()], vec![], vec!["–".to_owned(), "–".to_owned()], true);
                 fill_note(&mut row, "no pairs measured");
                 return vec![row];
             }
             ps.iter()
-                .map(|x| make(x, vec![period.clone(), text(&x["outputs"])], vec![text(&x["opened"]), text(&x["heard"])], false))
+                .map(|x| make(x, vec![period.clone(), text(&x["outputs"])], vec![], vec![text(&x["opened"]), text(&x["heard"])], false))
                 .collect()
         }
         "shared-card" => {
@@ -315,7 +332,8 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
             let s = |i: usize, f: &str| st.get(i).map_or_else(|| "–".to_owned(), |x| fig(x, f));
             let mut row = make(
                 v,
-                vec![period],
+                vec![period, seconds],
+                vec![],
                 vec![text(&v["channels"]), text(&v["second_opened"]), s(0, "xruns"), s(0, "lost_blocks"), s(1, "xruns"), s(1, "lost_blocks")],
                 false,
             );
@@ -334,6 +352,7 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
         "unplug" => vec![make(
             v,
             vec![period],
+            vec![],
             vec![
                 text(&v["device_lost_seen"]),
                 text(&v["reopened"]),
@@ -345,7 +364,8 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
         )],
         "probe" => vec![make(
             v,
-            vec![period],
+            vec![period, seconds],
+            vec![],
             vec![text(&v["opened"]), fig(v, "first_audio_ms"), fig(v, "xruns"), fig(v, "lost_blocks")],
             false,
         )],
@@ -363,6 +383,7 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
             vec![make(
                 v,
                 vec![period],
+                vec![],
                 vec![
                     reports.len().to_string(),
                     sums[0].to_string(),
@@ -379,9 +400,48 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
     }
 }
 
-/// A measured figure of `row`, or `–` when the row never opened (its zeros would look clean).
+/// Whether a row failed to measure: an `error`, or nothing measured (`measured_seconds` 0).
+fn failed(row: &Value) -> bool {
+    !row["error"].is_null() || row["measured_seconds"].as_f64() == Some(0.0)
+}
+
+/// A measured figure of `row`, or `–` when the row never opened or failed to measure (its zeros
+/// would look clean).
 fn fig(row: &Value, field: &str) -> String {
-    if row["opened"] == false { "–".to_owned() } else { text(&row[field]) }
+    if row["opened"] == false || failed(row) { "–".to_owned() } else { text(&row[field]) }
+}
+
+/// The Load cell and the extra key parts for a dropouts row. Plain `cpu` / `disk` / `both` mean
+/// the brief's defaults: one busy thread per logical CPU at normal priority, a 1024 MB file;
+/// anything else is spelled out, e.g. `cpu (2 threads, low priority)`, `disk (8 MB)`. Loaded
+/// rows are keyed on the thread count asked for, the priority and the disk size.
+fn load_label(load: &str, settings: &Value) -> (String, Vec<String>) {
+    if !matches!(load, "cpu" | "disk" | "both") {
+        return (load.to_owned(), Vec::new());
+    }
+    let threads = settings["load_cpu_threads_requested"].as_u64().or_else(|| settings["load_cpu_threads"].as_u64());
+    let logical = settings["logical_cpus"].as_u64();
+    let low = settings["load_low_priority"].as_bool().unwrap_or(false);
+    let mb = settings["load_disk_mb"].as_u64();
+    let mut parts: Vec<String> = Vec::new();
+    if matches!(load, "cpu" | "both") {
+        if let Some(t) = threads {
+            if logical != Some(t) {
+                parts.push(format!("{t} thread{}", if t == 1 { "" } else { "s" }));
+            }
+        }
+        if low {
+            parts.push("low priority".to_owned());
+        }
+    }
+    if matches!(load, "disk" | "both") {
+        if let Some(m) = mb.filter(|&m| m != crate::load::DEFAULT_DISK_MB) {
+            parts.push(format!("{m} MB"));
+        }
+    }
+    let label = if parts.is_empty() { load.to_owned() } else { format!("{load} ({})", parts.join(", ")) };
+    let opt = |x: Option<u64>| x.map_or_else(|| "–".to_owned(), |n| n.to_string());
+    (label, vec![low.to_string(), opt(threads), opt(mb)])
 }
 
 /// Appends `extra` to a row's Note cell (the last one).
@@ -441,11 +501,11 @@ mod tests {
     fn report_builds_summary_from_results() {
         let dir = tempfile::tempdir().unwrap();
         let w = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
-        w("dropouts-cpal-ASIO-20261203T120000Z.json", r#"{"test":"dropouts","host":"pc","settings":{"backend":"cpal","host_api":"ASIO","exclusive":false},"device":"focusrite",
+        w("dropouts-cpal-ASIO-20261203T120000Z.json", r#"{"test":"dropouts","host":"pc","settings":{"backend":"cpal","host_api":"ASIO","exclusive":false,"seconds":120.0,"logical_cpus":8,"load_cpu_threads_requested":8,"load_disk_mb":1024},"device":"focusrite",
             "device_opened":{"host_api":"ASIO","device":"Focusrite USB ASIO"},
             "rows":[{"period_frames":64,"load":"none","opened":true,"xruns":3,"lost_blocks":7,"fallback_blocks":0,"latency_ms":4.5},
                     {"period_frames":256,"load":"cpu","opened":true,"xruns":0,"lost_blocks":0,"fallback_blocks":0,"latency_ms":9.25}]}"#);
-        w("dropouts-null-default-20261203T120000Z.json", r#"{"test":"dropouts","host":"pc","settings":{"backend":"null","host_api":null,"exclusive":false},"device":"null",
+        w("dropouts-null-default-20261203T120000Z.json", r#"{"test":"dropouts","host":"pc","settings":{"backend":"null","host_api":null,"exclusive":false,"seconds":120.0},"device":"null",
             "rows":[{"period_frames":128,"load":"disk","opened":false,"error":"no such device"}]}"#);
         w("notes.json", "this is not json");
         w("other.json", r#"{"hello":"world"}"#);
@@ -454,9 +514,9 @@ mod tests {
         assert_eq!(path, dir.path().join("summary.md"));
         let md = std::fs::read_to_string(&path).unwrap();
         assert!(md.contains("## dropouts"), "{md}");
-        assert!(md.contains("| pc | cpal | ASIO | Focusrite USB ASIO | no | 64 | none |"), "{md}");
-        assert!(md.contains("| pc | cpal | ASIO | Focusrite USB ASIO | no | 256 | cpu |"), "{md}");
-        assert!(md.contains("| pc | null | default | null (not opened) | no | 128 | disk |"), "{md}");
+        assert!(md.contains("| pc | cpal | ASIO | Focusrite USB ASIO | no | 64 | 120 | none |"), "{md}");
+        assert!(md.contains("| pc | cpal | ASIO | Focusrite USB ASIO | no | 256 | 120 | cpu |"), "{md}");
+        assert!(md.contains("| pc | null | default | null (not opened) | no | 128 | 120 | disk |"), "{md}");
         assert!(md.contains("no such device"), "{md}");
         assert_eq!(warnings.len(), 2, "{warnings:?}");
     }
@@ -466,10 +526,21 @@ mod tests {
     }
 
     fn dropouts(file: &str, at: u64, interrupted: bool, rows: Value) -> ResultFile {
+        dropouts_with(file, at, interrupted, rows, json!({}))
+    }
+
+    /// A dropouts file whose settings are the defaults (120 s, 8 logical CPUs, 8 threads,
+    /// normal priority, 1024 MB) overridden by `settings`.
+    fn dropouts_with(file: &str, at: u64, interrupted: bool, rows: Value, settings: Value) -> ResultFile {
+        let mut s = json!({"backend":"cpal","host_api":"WASAPI","exclusive":false,"seconds":120.0,"logical_cpus":8,
+            "load_cpu_threads_requested":8,"load_low_priority":false,"load_disk_mb":1024});
+        if let (Some(m), Some(o)) = (s.as_object_mut(), settings.as_object()) {
+            m.extend(o.clone());
+        }
         res(
             file,
             json!({"test":"dropouts","host":"pc","started_wall_ns":at,"interrupted":interrupted,
-                "settings":{"backend":"cpal","host_api":"WASAPI","exclusive":false},"device":"spk","rows":rows}),
+                "settings":s,"device":"spk","rows":rows}),
         )
     }
 
@@ -505,8 +576,8 @@ mod tests {
         let rows = table(&md, "dropouts");
         assert_eq!(rows.len(), 2, "{md}");
         // Periods in numeric order.
-        assert!(rows[0].contains("| 64 | none | yes | 0 | 1 |"), "{md}");
-        assert!(rows[1].contains("| 128 | none | yes | 0 | 5 |"), "{md}");
+        assert!(rows[0].contains("| 64 | 120 | none | yes | 0 | 1 |"), "{md}");
+        assert!(rows[1].contains("| 128 | 120 | none | yes | 0 | 5 |"), "{md}");
         assert!(md.contains("3 older or interrupted row(s) not shown."), "{md}");
     }
 
@@ -533,13 +604,16 @@ mod tests {
         let rows = table(&md, "dropouts");
         assert_eq!(rows.len(), 1, "{md}");
         assert!(rows[0].contains("| Speakers |"), "{md}");
-        // The other way round, the later failure is the latest result and says so.
+        // The other way round, the later failure (an error) does not supersede the clean row.
         let results = [
             dropouts("a.json", 2, false, json!([row(64, 0, false, false)])),
             dropouts("b.json", 1, false, json!([row(64, 0, false, true)])),
         ];
         let rows = table(&render(&results, &[]), "dropouts");
         assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("| Speakers |") && !rows[0].contains("no such device"), "{rows:?}");
+        // With nothing clean to show, the failure is shown.
+        let rows = table(&render(&results[..1], &[]), "dropouts");
         assert!(rows[0].contains("spk (not opened)") && rows[0].contains("no such device"), "{rows:?}");
     }
 
@@ -547,7 +621,88 @@ mod tests {
     fn rows_that_never_opened_show_no_figures() {
         let md = render(&[dropouts("a.json", 1, false, json!([row(64, 0, false, false)]))], &[]);
         let rows = table(&md, "dropouts");
-        assert!(rows[0].contains("| 64 | none | no | – | – | – | – | no | no such device |"), "{md}");
+        assert!(rows[0].contains("| 64 | 120 | none | no | – | – | – | – | no | no such device |"), "{md}");
+    }
+
+    #[test]
+    fn rows_with_errors_or_nothing_measured_show_no_figures_and_never_win() {
+        let clean = row(64, 3, false, true);
+        let mut errored = row(64, 0, false, true);
+        errored["error"] = json!("engine A was never played");
+        let mut empty = row(64, 0, false, true);
+        empty["measured_seconds"] = json!(0.0);
+        for bad in [errored, empty] {
+            // Alone: shown, with dashes.
+            let rows = table(&render(&[dropouts("b.json", 2, false, json!([bad.clone()]))], &[]), "dropouts");
+            assert!(rows[0].contains("| none | yes | – | – | – | – |"), "{rows:?}");
+            // Later than a clean row: the clean one stays.
+            let results = [dropouts("a.json", 1, false, json!([clean.clone()])), dropouts("b.json", 2, false, json!([bad]))];
+            let rows = table(&render(&results, &[]), "dropouts");
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].contains("| none | yes | 0 | 3 |"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn not_opened_row_in_a_mixed_file_keeps_its_own_name() {
+        let mut f = dropouts("a.json", 1, false, json!([row(64, 0, false, true), row(128, 0, false, false)]));
+        f.json["device_opened"] = json!({"device":"Speakers","host_api":"WASAPI"});
+        let rows = table(&render(&[f], &[]), "dropouts");
+        assert!(rows[0].contains("| Speakers |"), "{rows:?}");
+        assert!(rows[1].contains("| spk (not opened) |"), "{rows:?}");
+    }
+
+    #[test]
+    fn run_length_and_load_parameters_are_keyed_and_shown() {
+        // Differing only in seconds: two rows.
+        let results = [
+            dropouts_with("a.json", 1, false, json!([row(64, 0, false, true)]), json!({})),
+            dropouts_with("b.json", 2, false, json!([row(64, 0, false, true)]), json!({"seconds": 2.0})),
+        ];
+        let rows = table(&render(&results, &[]), "dropouts");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("| 64 | 120 | none |")) && rows.iter().any(|r| r.contains("| 64 | 2 | none |")), "{rows:?}");
+        // Differing only in priority: two rows, the low-priority one labelled.
+        let mut cpu = row(64, 0, false, true);
+        cpu["load"] = json!("cpu");
+        let results = [
+            dropouts_with("a.json", 1, false, json!([cpu.clone()]), json!({})),
+            dropouts_with("b.json", 2, false, json!([cpu.clone()]), json!({"load_low_priority": true})),
+        ];
+        let rows = table(&render(&results, &[]), "dropouts");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("| 64 | 120 | cpu | yes |")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("| 64 | 120 | cpu (low priority) |")), "{rows:?}");
+        // Unloaded rows ignore load parameters.
+        let results = [
+            dropouts_with("a.json", 1, false, json!([row(64, 0, false, true)]), json!({})),
+            dropouts_with("b.json", 2, false, json!([row(64, 0, false, true)]), json!({"load_disk_mb": 8})),
+        ];
+        assert_eq!(table(&render(&results, &[]), "dropouts").len(), 1);
+    }
+
+    #[test]
+    fn load_labels() {
+        let s = json!({"logical_cpus":8,"load_cpu_threads_requested":8,"load_low_priority":false,"load_disk_mb":1024});
+        assert_eq!(load_label("none", &s).0, "none");
+        assert_eq!(load_label("cpu", &s).0, "cpu");
+        assert_eq!(load_label("disk", &s).0, "disk");
+        let s = json!({"logical_cpus":8,"load_cpu_threads_requested":2,"load_low_priority":true,"load_disk_mb":8});
+        assert_eq!(load_label("cpu", &s).0, "cpu (2 threads, low priority)");
+        assert_eq!(load_label("disk", &s).0, "disk (8 MB)");
+        assert_eq!(load_label("both", &s).0, "both (2 threads, low priority, 8 MB)");
+        // An older file without logical_cpus spells out its thread count.
+        assert_eq!(load_label("cpu", &json!({"load_cpu_threads":1})).0, "cpu (1 thread)");
+    }
+
+    #[test]
+    fn zero_disk_passes_are_flagged() {
+        let mut d = row(64, 0, false, true);
+        d["load"] = json!("disk");
+        d["load_disk_passes"] = json!(0);
+        d["load_error"] = Value::Null;
+        let md = render(&[dropouts("a.json", 1, false, json!([d]))], &[]);
+        assert!(md.contains("load: 0 disk passes"), "{md}");
     }
 
     #[test]
@@ -575,7 +730,7 @@ mod tests {
                 "device":"spk","device_opened":{"device":"Speakers | Realtek"},"runs_requested":10,"runs_opened":1})),
             res("devices.json", json!({"test":"devices","host":"pc1","devices":[
                 {"backend":"Cpal","host_api":"ASIO","name":"Focusrite","max_output_channels":8,"default_sample_rate":48000,"supports_44k1":true,"supports_48k":true}]})),
-            res("shared.json", json!({"test":"shared-card","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false},"device":"null",
+            res("shared.json", json!({"test":"shared-card","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false,"seconds":60.0},"device":"null",
                 "device_opened":{"device":"Null Output"},"channels":8,"second_opened":"yes",
                 "stations":[{"xruns":0,"lost_blocks":0,"error":null},{"xruns":1,"lost_blocks":2,"error":null}]})),
             res("fo.json", json!({"test":"failover","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false},"device":"null",
@@ -588,7 +743,7 @@ mod tests {
         assert!(md.contains("| pc1 | cpal | WASAPI | Speakers \\| Realtek | yes | 128 | 10 | 10 | 12 | 15.46 | 30.1 | no |  |"), "{md}");
         assert!(md.contains("1 older or interrupted row(s) not shown."), "{md}");
         assert!(md.contains("| pc1 | cpal | ASIO | Focusrite | 8 | 48000 | yes | yes |"), "{md}");
-        assert!(md.contains("| pc1 | null | default | Null Output | no | 256 | 8 | yes | 0 | 0 | 1 | 2 | no |  |"), "{md}");
+        assert!(md.contains("| pc1 | null | default | Null Output | no | 256 | 60 | 8 | yes | 0 | 0 | 1 | 2 | no |  |"), "{md}");
         assert!(md.contains("| pc1 | null | default | null (not opened) | no | 256 | 2 | 41 | 2 | 0 | 0 | 0 | 40 | no |  |"), "{md}");
         assert!(md.contains("## Skipped files"), "{md}");
         // Tables appear in the fixed order.
