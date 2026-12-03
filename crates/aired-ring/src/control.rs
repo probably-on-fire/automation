@@ -23,7 +23,11 @@ const RELIST_EVERY: Duration = Duration::from_millis(500);
 /// How many times `snapshot` retries while a publish is in progress before giving up.
 const SNAPSHOT_TRIES: u32 = 64;
 
-/// Block `playhead_block` started playing at wall-clock time `playhead_wall_ns`.
+/// What an output publishes from its audio callback each time it fetches a block:
+/// `playhead_block` is the next block it will fetch (the one just fetched plus one), and
+/// `playhead_wall_ns` is when it fetched the one before it, `playhead_block - 1`. So block
+/// `playhead_block` is due about one block (10 ms) after `playhead_wall_ns`, not at it; an output
+/// restarting from a snapshot with `start_block` therefore lands one block ahead (skips one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayheadSnapshot {
     pub playhead_block: u64,

@@ -119,7 +119,7 @@ fn measure(
     let running = procs.running(&format!("{}-output", st.name));
     let stop_ns = wall_ns();
     procs.stop_all();
-    let mut m = st.figures(stop_ns, x0, running);
+    let mut m = st.figures(stop_ns, x0, running, spec.period_frames);
     if error.is_none() && m["program_played"] != true {
         error = Some(format!("engine A was never played; events: {}", st.event_summary()));
     }
@@ -475,7 +475,7 @@ pub fn shared_card(args: &SharedCardArgs) -> Result<bool, String> {
         match res {
             Some(res) => {
                 s.insert("attempted".into(), json!(true));
-                s.extend(st.figures(stop_ns, x0, running[i]));
+                s.extend(st.figures(stop_ns, x0, running[i], args.period_frames));
                 s.insert("measured_seconds".into(), json!(measured));
                 s.insert("interrupted".into(), json!(interrupted));
                 s.insert("error".into(), json!(res.err()));

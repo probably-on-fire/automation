@@ -1,7 +1,7 @@
 //! Running a station (an output process plus stand-in engines) for a measurement, and reading
 //! back what it played: its tap records, its events, its xruns and its stream latency.
 
-use crate::analyze::{Counts, count, tail_loss};
+use crate::analyze::{Counts, count, stall_slack_ns, tail_loss, timing};
 use crate::faults;
 use crate::procs::{read_events, spawn, wait_for};
 use aired_output::{Source, TapRecord, checksum, read_taps};
@@ -87,8 +87,8 @@ pub const STOP_GRACE: Duration = Duration::from_secs(3);
 /// is killed. The other children (engines) are killed after the outputs, so an output never
 /// plays an engine-less tail.
 ///
-/// The output logs its xrun count every 50 ms and does not log a final count when it stops, so
-/// xruns in its last 50 ms or less can still go unreported.
+/// The output logs its xrun count every 50 ms and a final count before `stopped`; only an
+/// output that is killed (not stopped politely) can leave its last 50 ms of xruns unreported.
 #[derive(Default)]
 pub struct Procs {
     kids: Vec<Kid>,
@@ -345,12 +345,19 @@ pub fn xruns_total(events: &[Value]) -> u64 {
 impl Station {
     /// Everything measured about this station once it has been stopped at `stop_ns`: whether
     /// it opened (and on what, with what latency), its xruns after start-up (`xruns_at_start`
-    /// are those reported before the measuring began), the [`Played`] fields, and whether its
-    /// output was still running at the end.
-    pub fn figures(&self, stop_ns: u64, xruns_at_start: u64, running_at_end: bool) -> serde_json::Map<String, Value> {
+    /// are those reported before the measuring began), the [`Played`] fields (stalls judged
+    /// against `period_frames`, the period asked for), any device-choice warning, and whether
+    /// its output was still running at the end.
+    pub fn figures(
+        &self,
+        stop_ns: u64,
+        xruns_at_start: u64,
+        running_at_end: bool,
+        period_frames: u32,
+    ) -> serde_json::Map<String, Value> {
         let events = self.events();
         let opened = opened_detail(&events);
-        let p = played(&self.taps(), stop_ns);
+        let p = played(&self.taps(), stop_ns, stall_slack_ns(period_frames, SAMPLE_RATE));
         let mut m = serde_json::Map::new();
         m.insert("opened".into(), Value::Bool(opened.is_some()));
         m.insert("latency_ms".into(), serde_json::json!(opened.as_ref().and_then(latency_ms)));
@@ -360,23 +367,42 @@ impl Station {
         if let Value::Object(p) = serde_json::json!(p) {
             m.extend(p);
         }
+        let warning = device_warning(&events);
+        if let Some(w) = &warning {
+            println!("aired-bakeoff: WARNING: {w}");
+        }
+        m.insert("device_warning".into(), serde_json::json!(warning));
         m.insert("output_running_at_end".into(), Value::Bool(running_at_end));
         m
     }
 }
 
+/// The detail of the output's first `device_ambiguous` event: `--device` matched more than
+/// one device and the output chose one (see `aired_sound::choose_device`).
+pub fn device_warning(events: &[Value]) -> Option<String> {
+    events
+        .iter()
+        .find(|e| e["kind"] == "device_ambiguous")
+        .map(|e| e["detail"].as_str().unwrap_or("?").to_owned())
+}
+
 /// What the numbers in a result mean; written into its `settings.notes`.
-pub const NOTES: [&str; 5] = [
+pub const NOTES: [&str; 10] = [
     "lost_blocks are counted from the first block played from engine A to when the harness stopped the output; they include tail_lost_blocks (after the last tap record, less 10 blocks)",
-    "xruns exclude the start-up window; xruns_at_start are those reported before the measuring began",
+    "stalled_blocks are wall-clock time in which the output fetched no block (it resumes at the next index after a pause, so this leaves no index gap): for consecutive tap records, wall time beyond the index spacing, counted when above two periods plus 20 ms; lost_blocks + stalled_blocks is the time off air. max_callback_gap_ms is the longest wall-clock gap between consecutive records; played_blocks_per_second is 100 at real time",
+    "xruns exclude the start-up window; xruns_at_start are those reported before the measuring began. xruns are whatever the backend reports: cpal reports none on WASAPI output and PortAudio's WASAPI host never flags an output underflow, so 0 xruns on WASAPI means nothing; stalled_blocks still see a device that stops calling back",
+    "latency_ms is as each backend defines it and is not comparable between backends: cpal reports one callback's frames, PortAudio the output latency the host API claims, null one period",
+    "audio thread priority differs by build, not by library: cpal is built without its `realtime` feature, so its callback threads run at normal priority on every host; PortAudio's WASAPI host raises its own thread through MMCSS, and its ALSA host does not (rtSched off). Loaded rows on Windows are therefore tilted against cpal",
+    "engines render 10 blocks (100 ms) ahead; a device callback asking for more than that gets silence for the rest, booked as lost blocks. Keep periods at or below 1024 frames at 48 kHz, and distrust lost counts when the events show cpal fell back to the host's default buffer size",
+    "rings are memory-mapped files in the runtime directory under the results directory (a real disk), not locked in memory; the disk load writes to the same disk, so disk-load rows measure this IPC placement as well as the sound layer",
     "tap wall times are taken in the audio callback when the block is fetched, i.e. before it reaches the speaker by up to latency_ms",
-    "the disk load's read-back mostly hits the page cache; its writes and flushes reach the disk",
+    "the disk load's read-back mostly hits the page cache; its writes and flushes reach the disk. load_disk_mb is the size of its file, not the traffic: it rewrites and rereads that file as fast as it can (load_disk_mb_moved says how much moved)",
     "unplug: seconds_to_audio runs to the first engine A/B record after the reopening `opened` event, which the output logs just after starting the stream, so it can be a few ms late",
 ];
 
 /// What a run played, from its first program block (start-up silence before the engines have
 /// seen the output's playhead is not a loss) to when the harness stopped the output.
-#[derive(Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Serialize, Debug, Clone, Copy, Default, PartialEq)]
 pub struct Played {
     /// Tap records in the file.
     pub records: u64,
@@ -391,11 +417,15 @@ pub struct Played {
     pub out_of_order_blocks: u64,
     /// Loss after the last record, less [`TAIL_ALLOWANCE_BLOCKS`].
     pub tail_lost_blocks: u64,
+    /// Wall-clock time in which the output fetched nothing (not part of `lost_blocks`).
+    pub stalled_blocks: u64,
+    pub max_callback_gap_ms: Option<f64>,
+    pub played_blocks_per_second: Option<f64>,
 }
 
-/// Counts what `taps` lost (see [`crate::analyze::analyze`] for the definitions), against the
-/// program signal, given when the output was stopped.
-pub fn played(taps: &[TapRecord], stop_wall_ns: u64) -> Played {
+/// Counts what `taps` lost and stalled (see [`crate::analyze::analyze`] for the definitions,
+/// `slack_ns` for stalls), against the program signal, given when the output was stopped.
+pub fn played(taps: &[TapRecord], stop_wall_ns: u64, slack_ns: u64) -> Played {
     let first = taps.iter().position(|r| r.source == Source::EngineA).unwrap_or(taps.len());
     let from = &taps[first..];
     let g = Geometry::program(SAMPLE_RATE);
@@ -405,8 +435,9 @@ pub fn played(taps: &[TapRecord], stop_wall_ns: u64) -> Played {
         render_block(Signal::Program, index, g, &mut b);
         checksum(&b)
     };
-    let c: Counts = count(from, &expected);
+    let c: Counts = count(from, &expected, slack_ns);
     let (tail, _) = tail_loss(from, &[], stop_wall_ns, TAIL_ALLOWANCE_BLOCKS);
+    let t = timing(from);
     Played {
         records: taps.len() as u64,
         records_analysed: from.len() as u64,
@@ -416,6 +447,9 @@ pub fn played(taps: &[TapRecord], stop_wall_ns: u64) -> Played {
         mismatched_blocks: c.mismatched_blocks,
         out_of_order_blocks: c.out_of_order_blocks,
         tail_lost_blocks: tail,
+        stalled_blocks: c.stalled_blocks,
+        max_callback_gap_ms: t.max_callback_gap_ms,
+        played_blocks_per_second: t.played_blocks_per_second,
     }
 }
 
@@ -511,17 +545,33 @@ mod tests {
         taps.extend((2..10).map(|i| rec(i, Source::EngineA, &mut b)));
         taps.extend((12..20).map(|i| rec(i, Source::EngineA, &mut b)));
         let stop = taps.last().unwrap().wall_ns + 5 * 10_000_000;
-        let p = played(&taps, stop);
+        let slack = stall_slack_ns(256, SAMPLE_RATE);
+        let p = played(&taps, stop, slack);
         assert_eq!(p.records, 18);
         assert_eq!(p.records_analysed, 16);
         assert!(p.program_played);
-        assert_eq!((p.lost_blocks, p.tail_lost_blocks), (2, 0));
+        assert_eq!((p.lost_blocks, p.tail_lost_blocks, p.stalled_blocks), (2, 0, 0));
+        assert_eq!(p.max_callback_gap_ms, Some(30.0));
         // Stopped 1 s after the last record: 100 blocks less the allowance are lost too.
-        let p = played(&taps, taps.last().unwrap().wall_ns + 100 * 10_000_000);
+        let p = played(&taps, taps.last().unwrap().wall_ns + 100 * 10_000_000, slack);
         assert_eq!((p.lost_blocks, p.tail_lost_blocks), (2 + 90, 90));
         // No program at all: nothing analysed, flagged.
-        let p = played(&taps[..2], stop);
+        let p = played(&taps[..2], stop, slack);
         assert!(!p.program_played);
         assert_eq!(p.lost_blocks, 0);
+        // The output paused 500 ms between blocks 15 and 16: no index gap, 50 stalled blocks.
+        let mut paused = taps.clone();
+        for r in paused.iter_mut().filter(|r| r.block_index >= 16) {
+            r.wall_ns += 500_000_000;
+        }
+        let p = played(&paused, paused.last().unwrap().wall_ns, slack);
+        assert_eq!((p.lost_blocks, p.stalled_blocks), (2, 50));
+    }
+
+    #[test]
+    fn ambiguous_device_is_warned() {
+        assert_eq!(device_warning(&[ev("opened", "{}")]), None);
+        let events = [ev("device_ambiguous", "\"x\" matches 2 devices"), ev("opened", "{}")];
+        assert_eq!(device_warning(&events).as_deref(), Some("\"x\" matches 2 devices"));
     }
 }

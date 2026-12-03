@@ -97,6 +97,12 @@ impl Backend for NullBackend {
                 cfg.channels
             )));
         }
+        if let Some(only) = self.opts.only_channels.filter(|&c| c != cfg.channels) {
+            return Err(SoundError::UnsupportedConfig(format!(
+                "null device only plays {only} channels, {} requested",
+                cfg.channels
+            )));
+        }
         let chunks: Vec<usize> = if self.opts.chunks.is_empty() {
             vec![cfg.period_frames as usize]
         } else {
@@ -387,5 +393,17 @@ mod tests {
         c.channels = 9;
         let r = b.open_output(ID, &c, Box::new(|_| {}), no_events(), Arc::new(AtomicU64::new(0)));
         assert!(matches!(r, Err(SoundError::UnsupportedConfig(_))));
+    }
+
+    #[test]
+    fn null_only_channels_refuses_other_counts() {
+        let b = backend(BackendKind::Null, NullOptions { only_channels: Some(8), ..Default::default() }).unwrap();
+        let open = |channels: u16| {
+            let mut c = cfg(48_000);
+            c.channels = channels;
+            b.open_output(ID, &c, Box::new(|_| {}), no_events(), Arc::new(AtomicU64::new(0)))
+        };
+        assert!(matches!(open(2), Err(SoundError::UnsupportedConfig(_))));
+        assert!(open(8).is_ok());
     }
 }

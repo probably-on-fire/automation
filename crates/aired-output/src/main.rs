@@ -2,8 +2,10 @@
 //! else the fallback, else silence, on the wall clock.
 //!
 //! It never exits because of a device problem: any failure to open goes round the open loop
-//! again (every second), and a lost device is dropped and reopened on clock. The audio callback
-//! never allocates, locks, does I/O or panics; everything else (tap file, events file,
+//! again (every second), and a lost device is dropped and reopened on clock. The block to start
+//! at is chosen in the stream's first audio callback, not before the device is opened, so the
+//! time a device takes to open and start is skipped, not added as lasting lag. The audio
+//! callback never allocates, locks, does I/O or panics; everything else (tap file, events file,
 //! heartbeat) happens on the main thread.
 
 use aired_output::{Cursor, TAP_RECORD_BYTES, TapRecord, checksum, select_block, start_block};
@@ -12,7 +14,8 @@ use aired_ring::{
     tap_path, wall_ns,
 };
 use aired_sound::{
-    Backend, BackendKind, NullOptions, OutputStream, StreamConfig, StreamEvent, find_device,
+    Backend, BackendKind, NullOptions, OutputStream, SoundError, StreamConfig, StreamEvent,
+    choose_device,
 };
 use clap::Parser;
 use std::fs::{File, OpenOptions};
@@ -32,6 +35,8 @@ const TICK: Duration = Duration::from_millis(50);
 const RETRY: Duration = Duration::from_secs(1);
 /// Consecutive open failures before switching to the fallback backend (and back again).
 const FAILURES_PER_BACKEND: u32 = 3;
+/// At most one `stream_error` event this often; the ones in between are counted in the next.
+const STREAM_ERROR_EVERY: Duration = Duration::from_secs(1);
 
 /// Set by Ctrl-C / SIGTERM.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -57,7 +62,8 @@ struct Args {
     backend_fallback: Option<BackendKind>,
     #[arg(long)]
     host_api: Option<String>,
-    /// Case-insensitive substring of the device name.
+    /// Device name: an exact (case-insensitive) match wins, else the first device whose name
+    /// contains it; a name that matches several devices is logged as `device_ambiguous`.
     #[arg(long)]
     device: String,
     /// 1-based channel for left; right goes to the next one.
@@ -81,6 +87,9 @@ struct Args {
     /// Null backend: how long the device stays lost (0 = the backend's default).
     #[arg(long, default_value_t = 0)]
     null_lose_device_for_ms: u64,
+    /// Null backend: refuse every channel count but this one.
+    #[arg(long)]
+    null_only_channels: Option<u16>,
 }
 
 fn main() -> ExitCode {
@@ -125,6 +134,7 @@ fn main() -> ExitCode {
             chunks: args.null_chunks.clone(),
             lose_device_after_ms: args.null_lose_device_after_ms,
             lose_device_for_ms: args.null_lose_device_for_ms,
+            only_channels: args.null_only_channels,
         },
         args,
         geometry,
@@ -138,6 +148,9 @@ fn main() -> ExitCode {
         last_xruns: 0,
         last_overflow: 0,
         backends: Vec::new(),
+        first: None,
+        warned_ambiguous: false,
+        stream_errors: StreamErrors::default(),
     };
     out.run();
     ExitCode::SUCCESS
@@ -466,9 +479,39 @@ impl TapFile {
     }
 }
 
+/// The start block chosen in a stream's first callback, for the main thread to log.
+struct FirstCallback {
+    block: AtomicU64,
+    /// When it was chosen (wall ns); 0 until then.
+    wall_ns: AtomicU64,
+}
+
+impl FirstCallback {
+    fn new() -> FirstCallback {
+        FirstCallback { block: AtomicU64::new(0), wall_ns: AtomicU64::new(0) }
+    }
+
+    /// Audio thread, once.
+    fn set(&self, block: u64, wall_ns: u64) {
+        self.block.store(block, Ordering::Relaxed);
+        // Release: a reader that sees the time sees the block too.
+        self.wall_ns.store(wall_ns.max(1), Ordering::Release);
+    }
+
+    /// The start block and when it was chosen, once the first callback has run.
+    fn get(&self) -> Option<(u64, u64)> {
+        let w = self.wall_ns.load(Ordering::Acquire);
+        (w != 0).then(|| (self.block.load(Ordering::Relaxed), w))
+    }
+}
+
 /// Everything the audio callback owns. Built fresh for each stream.
 struct Render {
     cursor: Cursor,
+    /// True until the first callback has chosen the start block.
+    pending_start: bool,
+    block_ns: u64,
+    first: Arc<FirstCallback>,
     /// Engine A, engine B, fallback, live.
     sources: [Option<Arc<RingReader>>; 4],
     scratch: Vec<f32>,
@@ -481,8 +524,20 @@ impl Render {
     /// The audio callback. No allocation, no locks, no I/O, no panics: `Cursor::fill`,
     /// `select_block` and `checksum` are allocation-free, the ring reads and the control-block
     /// publish are plain atomics on mapped memory, and the tap push is wait-free.
+    ///
+    /// The first call chooses the start block from the last published playhead and the wall
+    /// clock now (`start_block`: one bounded snapshot of the control block and a clock read), so
+    /// the time spent opening and starting the device is skipped rather than played late.
     fn render(&mut self, out: &mut [f32]) {
-        let Render { cursor, sources, scratch, tap, overflow, control } = self;
+        let Render { cursor, pending_start, block_ns, first, sources, scratch, tap, overflow, control } =
+            self;
+        if *pending_start {
+            *pending_start = false;
+            let now = wall_ns();
+            let start = start_block(control.snapshot(), now, *block_ns);
+            cursor.restart_at(start);
+            first.set(start, now);
+        }
         let [a, b, fallback, live] = sources;
         cursor.fill(out, &mut |index, block| {
             let source =
@@ -533,6 +588,26 @@ impl StallWatch {
     }
 }
 
+/// Rate limit for `stream_error` events.
+#[derive(Default)]
+struct StreamErrors {
+    last: Option<Instant>,
+    /// Errors since the last event that were not logged.
+    held: u64,
+}
+
+impl StreamErrors {
+    /// Whether to log this error now, and how many were held back before it.
+    fn admit(&mut self, now: Instant) -> Option<u64> {
+        if self.last.is_some_and(|t| now.duration_since(t) < STREAM_ERROR_EVERY) {
+            self.held += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.held))
+    }
+}
+
 /// Why `play` returned.
 enum Ended {
     Lost,
@@ -556,6 +631,11 @@ struct Output {
     last_overflow: u64,
     /// Backends are created once and kept, so their state survives reopens.
     backends: Vec<(BackendKind, Box<dyn Backend>)>,
+    /// The current stream's first-callback report, until it has been logged.
+    first: Option<Arc<FirstCallback>>,
+    /// `device_ambiguous` is logged once per process.
+    warned_ambiguous: bool,
+    stream_errors: StreamErrors,
 }
 
 impl Output {
@@ -599,7 +679,10 @@ impl Output {
         }
     }
 
-    /// One attempt to find, open and start the device on backend `kind`.
+    /// One attempt to find, open and start the device on backend `kind`. If the device refuses
+    /// the channel count (the smallest that holds the chosen pair) as unsupported, it is tried
+    /// once more with all of the device's channels: shared-mode hosts often offer only their mix
+    /// format's count. The cursor zero-fills every channel but the pair.
     fn try_open(
         &mut self,
         kind: BackendKind,
@@ -609,36 +692,59 @@ impl Output {
             .map_err(|e| format!("{name}: {e}"))?;
         let devices = backend.devices().map_err(|e| format!("{name}: listing devices: {e}"))?;
         let host_api = self.args.host_api.as_deref();
-        let dev = find_device(&devices, host_api, &self.args.device).ok_or_else(|| {
+        let choice = choose_device(&devices, host_api, &self.args.device).ok_or_else(|| {
             format!(
                 "{name}: no such device: {:?}{}",
                 self.args.device,
                 host_api.map(|h| format!(" on host API {h:?}")).unwrap_or_default()
             )
         })?;
+        if !choice.also_matched.is_empty() && !self.warned_ambiguous {
+            self.warned_ambiguous = true;
+            self.events.log(
+                "device_ambiguous",
+                &format!(
+                    "{name}: --device {:?} is part of {} device names; playing the first, {:?}, \
+                     not {:?} (give the whole name to choose another)",
+                    self.args.device,
+                    choice.also_matched.len() + 1,
+                    choice.device.name,
+                    choice.also_matched
+                ),
+            );
+        }
+        let dev = choice.device;
         let first_channel = self.args.first_channel; // 1-based, at most u16::MAX - 1
-        let channels = 2.max(first_channel + 1);
-        let cfg = StreamConfig {
-            sample_rate: self.args.sample_rate,
-            channels,
-            period_frames: self.args.period_frames,
-            exclusive: self.args.exclusive,
-        };
-        let first_block =
-            start_block(self.control.snapshot(), wall_ns(), self.geometry.block_ns());
-        let (producer, consumer) = rtrb::RingBuffer::new(TAP_CAPACITY);
-        let mut render = Render {
-            // Cannot panic: first_channel - 1 + 2 == channels.
-            cursor: Cursor::new(first_block, self.geometry, channels, first_channel - 1),
-            sources: self.sources.clone(),
-            scratch: vec![0.0; self.geometry.block_samples()],
-            tap: producer,
-            overflow: self.overflow.clone(),
-            control: self.control.clone(),
-        };
-        let (tx, rx) = mpsc::channel();
-        let mut stream = backend
-            .open_output(
+        let wanted = 2.max(first_channel + 1);
+        let mut tries = vec![wanted];
+        if dev.max_output_channels > wanted {
+            tries.push(dev.max_output_channels);
+        }
+        let mut refused: Vec<String> = Vec::new();
+        for channels in tries {
+            let cfg = StreamConfig {
+                sample_rate: self.args.sample_rate,
+                channels,
+                period_frames: self.args.period_frames,
+                exclusive: self.args.exclusive,
+            };
+            let first = Arc::new(FirstCallback::new());
+            let (producer, consumer) = rtrb::RingBuffer::new(TAP_CAPACITY);
+            let mut render = Render {
+                // The start block is chosen in the first callback. Cannot panic:
+                // first_channel - 1 + 2 <= wanted <= channels.
+                cursor: Cursor::new(0, self.geometry, channels, first_channel - 1),
+                pending_start: true,
+                block_ns: self.geometry.block_ns(),
+                first: first.clone(),
+                sources: self.sources.clone(),
+                scratch: vec![0.0; self.geometry.block_samples()],
+                tap: producer,
+                overflow: self.overflow.clone(),
+                control: self.control.clone(),
+            };
+            let (tx, rx) = mpsc::channel();
+            let opened = backend.open_output(
                 &dev.id,
                 &cfg,
                 Box::new(move |out: &mut [f32]| render.render(out)),
@@ -647,24 +753,40 @@ impl Output {
                     let _ = tx.send(e);
                 }),
                 self.xruns.clone(),
-            )
-            .map_err(|e| format!("{name}: {:?} on {:?}: {e}", dev.name, dev.host_api))?;
-        self.taps.push(consumer);
-        stream.start().map_err(|e| format!("{name}: starting {:?}: {e}", dev.name))?;
-        let detail = serde_json::json!({
-            "backend": name,
-            "host_api": dev.host_api,
-            "device": dev.name,
-            "device_id": dev.id,
-            "sample_rate": cfg.sample_rate,
-            "channels": cfg.channels,
-            "first_channel": first_channel,
-            "period_frames": cfg.period_frames,
-            "exclusive": cfg.exclusive,
-            "latency_ms": stream.latency_ms(),
-            "start_block": first_block,
-        });
-        Ok((stream, rx, detail.to_string()))
+            );
+            let mut stream = match opened {
+                Ok(s) => s,
+                Err(SoundError::UnsupportedConfig(m)) => {
+                    refused.push(format!("{channels} channels: {m}"));
+                    continue;
+                }
+                Err(e) => return Err(format!("{name}: {:?} on {:?}: {e}", dev.name, dev.host_api)),
+            };
+            self.taps.push(consumer);
+            stream.start().map_err(|e| format!("{name}: starting {:?}: {e}", dev.name))?;
+            self.first = Some(first);
+            let detail = serde_json::json!({
+                "backend": name,
+                "host_api": dev.host_api,
+                "device": dev.name,
+                "device_id": dev.id,
+                "device_name_exact": choice.exact,
+                "sample_rate": cfg.sample_rate,
+                "channels": cfg.channels,
+                "channels_asked": wanted,
+                "first_channel": first_channel,
+                "period_frames": cfg.period_frames,
+                "exclusive": cfg.exclusive,
+                "latency_ms": stream.latency_ms(),
+            });
+            return Ok((stream, rx, detail.to_string()));
+        }
+        Err(format!(
+            "{name}: {:?} on {:?}: unsupported configuration: {}",
+            dev.name,
+            dev.host_api,
+            refused.join("; ")
+        ))
     }
 
     /// Runs the main loop while the stream plays.
@@ -688,7 +810,14 @@ impl Output {
                 let lost = match rx.try_recv() {
                     Ok(StreamEvent::DeviceLost(msg)) => msg,
                     Ok(StreamEvent::Error(msg)) => {
-                        eprintln!("aired-output: stream error: {msg}");
+                        if let Some(held) = self.stream_errors.admit(Instant::now()) {
+                            let more = if held > 0 {
+                                format!(" ({held} more since the last stream_error event)")
+                            } else {
+                                String::new()
+                            };
+                            self.events.log("stream_error", &format!("{msg}{more}"));
+                        }
                         continue;
                     }
                     Err(TryRecvError::Empty) => break,
@@ -727,6 +856,10 @@ impl Output {
 
     fn housekeeping(&mut self) {
         self.drain_taps();
+        if let Some((block, at)) = self.first.as_ref().and_then(|f| f.get()) {
+            self.first = None;
+            self.events.log("first_callback", &format!("{{\"start_block\":{block},\"wall_ns\":{at}}}"));
+        }
         let x = self.xruns.load(Ordering::Relaxed);
         if x != self.last_xruns {
             let d = x.wrapping_sub(self.last_xruns);
@@ -758,13 +891,14 @@ impl Output {
         }
     }
 
-    /// Stops and drops the stream, drains the tap one last time, then logs `stopped`.
+    /// Stops and drops the stream, then a last housekeeping pass (drains the tap, logs the
+    /// remaining xrun and tap-overflow counts), then logs `stopped`.
     fn finish(&mut self, stream: Option<Box<dyn OutputStream>>) {
         if let Some(mut s) = stream {
             s.stop();
             drop(s);
         }
-        self.drain_taps();
+        self.housekeeping();
         self.events.log("stopped", "stop requested");
     }
 }
@@ -855,9 +989,33 @@ fn install_stop_handlers() {}
 #[cfg(test)]
 mod tests {
     use super::{
-        Events, STALE_CONTROL_KEEP, STALL_TICKS, StallWatch, TAP_RECORD_BYTES, TapFile,
-        prune_stale,
+        Events, FirstCallback, STALE_CONTROL_KEEP, STALL_TICKS, STREAM_ERROR_EVERY, StallWatch,
+        StreamErrors, TAP_RECORD_BYTES, TapFile, prune_stale,
     };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stream_errors_are_rate_limited_and_counted() {
+        let mut e = StreamErrors::default();
+        let t0 = Instant::now();
+        assert_eq!(e.admit(t0), Some(0));
+        assert_eq!(e.admit(t0 + Duration::from_millis(10)), None);
+        assert_eq!(e.admit(t0 + Duration::from_millis(500)), None);
+        assert_eq!(e.admit(t0 + STREAM_ERROR_EVERY), Some(2));
+        assert_eq!(e.admit(t0 + 3 * STREAM_ERROR_EVERY), Some(0));
+    }
+
+    #[test]
+    fn first_callback_is_seen_once_set() {
+        let f = FirstCallback::new();
+        assert_eq!(f.get(), None);
+        f.set(1234, 99);
+        assert_eq!(f.get(), Some((1234, 99)));
+        // A zero clock still reads as set.
+        let f = FirstCallback::new();
+        f.set(7, 0);
+        assert_eq!(f.get(), Some((7, 1)));
+    }
     use aired_output::{Source, TapRecord, read_taps};
 
     /// A private temp directory removed on drop (aired-output has no tempfile dev-dependency).

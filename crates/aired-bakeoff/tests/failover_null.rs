@@ -1,5 +1,5 @@
 //! The failover run on the null backend: engine faults lose nothing, output faults lose at most
-//! a second each. Takes about 50 s.
+//! a second each, and a frozen output shows up as stalled time. Takes about 50 s.
 //!
 //! Needs the other binaries built first: `cargo build --workspace`.
 
@@ -104,21 +104,34 @@ fn engine_faults_lose_nothing_on_null_backend() {
         let n = |field: &str| r[field].as_u64().unwrap_or_else(|| panic!("{field} missing in {r}"));
         let (lost, fallback, mismatched) = (n("lost_blocks"), n("fallback_blocks"), n("mismatched_blocks"));
         let out_of_order = n("out_of_order_blocks");
-        let ctx = format!("{kind}: lost {lost}, fallback {fallback}, mismatched {mismatched}, out of order {out_of_order}");
+        let stalled = n("stalled_blocks");
+        let gap = r["max_callback_gap_ms"].as_f64().unwrap_or_else(|| panic!("max_callback_gap_ms missing in {r}"));
+        let ctx = format!(
+            "{kind}: lost {lost}, stalled {stalled}, fallback {fallback}, mismatched {mismatched}, \
+             out of order {out_of_order}, max gap {gap:.1} ms"
+        );
         println!("{ctx}");
         // The output never rewinds: a block played twice or out of order is a fault anywhere.
         assert_eq!(out_of_order, 0, "{ctx}");
         match kind.as_str() {
             "KillA" | "KillB" | "FreezeA" | "FreezeB" | "KillFallback" => {
-                assert_eq!((lost, fallback, mismatched), (0, 0, 0), "{ctx}");
+                assert_eq!((lost, fallback, mismatched, stalled), (0, 0, 0, 0), "{ctx}");
             }
             "KillBoth" => {
                 assert_eq!(lost, 0, "{ctx}");
                 assert!(fallback <= 50, "{ctx}");
                 assert_eq!(mismatched, 0, "{ctx}");
             }
-            "FreezeOutput" | "KillOutput" => {
-                assert!(lost <= 100, "{ctx}");
+            "FreezeOutput" => {
+                // Frozen 300 ms: no index gap, about 30 blocks of wall-clock stall.
+                assert!(lost <= 10, "{ctx}");
+                assert!((20..=45).contains(&stalled), "{ctx}");
+                assert!(gap >= 280.0, "{ctx}");
+                assert_eq!(mismatched, 0, "{ctx}");
+            }
+            "KillOutput" => {
+                assert!(lost + stalled <= 100, "{ctx}");
+                assert!(lost + stalled >= 10, "{ctx}");
                 assert_eq!(mismatched, 0, "{ctx}");
             }
             other => panic!("unknown fault kind {other}"),
@@ -129,6 +142,9 @@ fn engine_faults_lose_nothing_on_null_backend() {
         assert!(seen.contains_key(kind), "no {kind} fault injected: {seen:?}");
     }
     assert_eq!(json["unattributed_blocks"].as_u64(), Some(0), "{json:#}");
+    let rate = json["played_blocks_per_second"].as_f64().expect("played_blocks_per_second");
+    assert!((90.0..=101.0).contains(&rate), "played {rate} blocks per second");
+    assert!(json["xruns"].is_u64(), "xruns missing");
 
     // Every kill really happened: each one shows up as a restart of that child.
     let restarts = |name: &str| json["restarts"][name].as_u64().unwrap_or_else(|| panic!("no restarts for {name}"));

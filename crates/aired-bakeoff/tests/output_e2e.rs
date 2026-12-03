@@ -170,6 +170,29 @@ fn plays_program_continuously() {
     let kinds = run.kinds();
     assert_eq!(kinds.first().map(String::as_str), Some("opened"), "events: {kinds:?}");
     assert!(!kinds.iter().any(|k| k == "source_unavailable" || k == "device_lost"), "events: {kinds:?}");
+    // The start block is chosen in the first callback, and is the first block played.
+    let first = run.events().into_iter().find(|e| e["kind"] == "first_callback").expect("first_callback event");
+    let detail: serde_json::Value = serde_json::from_str(first["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["start_block"].as_u64(), taps.first().map(|r| r.block_index), "{detail}");
+}
+
+/// A device that refuses the stereo pair's channel count is opened with all of its channels
+/// instead, and the pair still plays.
+#[test]
+fn refused_channel_count_retries_with_all_channels() {
+    let mut run = start(&["--null-only-channels", "8", "--first-channel", "3"], true, |_| {});
+    assert!(run.wait_for_source(Source::EngineA, Duration::from_secs(5)), "never played engine A");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(run.kids.running(run.output), "output exited");
+    let opened = run.events().into_iter().find(|e| e["kind"] == "opened").expect("opened event");
+    let detail: serde_json::Value = serde_json::from_str(opened["detail"].as_str().unwrap()).unwrap();
+    assert_eq!((detail["channels"].as_u64(), detail["channels_asked"].as_u64()), (Some(8), Some(4)), "{detail}");
+    assert!(!run.kinds().iter().any(|k| k == "open_failed"), "events: {:?}", run.events());
+    let taps = run.taps();
+    let recs = from_first(&taps, Source::EngineA);
+    assert!(recs.len() >= 50, "only {} records", recs.len());
+    assert_consecutive(recs);
+    assert_all_program_from(recs, Source::EngineA);
 }
 
 #[test]

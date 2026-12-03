@@ -84,7 +84,7 @@ fn channel_pair(args: &ChannelsArgs, first: u16, rt: &Path, prompter: Option<&Pr
     let mut m = Map::new();
     m.insert("outputs".into(), json!(outputs));
     m.insert("first_channel".into(), json!(first));
-    m.extend(st.figures(stop_ns, x0, running));
+    m.extend(st.figures(stop_ns, x0, running, args.period_frames));
     m.insert("heard".into(), json!(heard));
     m.insert("measured_seconds".into(), json!(measured));
     m.insert("interrupted".into(), json!(interrupted));
@@ -286,7 +286,7 @@ pub fn unplug(args: &UnplugArgs) -> Result<bool, String> {
     let stop_ns = wall_ns();
     procs.stop_all();
     rec = recovery(&st.events(), &st.taps());
-    m.extend(st.figures(stop_ns, x0, running));
+    m.extend(st.figures(stop_ns, x0, running, args.period_frames));
     // The original device, not a later reopen.
     m.insert("device_opened".into(), opened_detail(&st.events()).unwrap_or(Value::Null));
     m.insert("device_lost_seen".into(), json!(rec.lost.is_some()));

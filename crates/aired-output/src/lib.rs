@@ -223,6 +223,14 @@ impl Cursor {
     pub fn next_unfetched(&self) -> u64 {
         self.next_index
     }
+
+    /// Drops the rest of the current block; the next `next` call asks for `index`. No
+    /// allocation: safe in the audio callback (the output uses it to choose its start block in
+    /// the first callback, once the device is really playing).
+    pub fn restart_at(&mut self, index: u64) {
+        self.next_index = index;
+        self.pos = self.block_frames;
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +505,28 @@ mod tests {
         cur.fill(&mut buf, &mut next);
         assert_eq!(cur.next_unfetched(), 47);
         assert!(buf.iter().all(|&x| x == 0.25));
+    }
+
+    #[test]
+    fn restart_at_drops_the_current_block() {
+        let g = G();
+        let bf = g.block_frames as usize;
+        let mut cur = Cursor::new(0, g, 2, 0);
+        let calls = RefCell::new(Vec::new());
+        let mut next = |k: u64, block: &mut [f32]| {
+            calls.borrow_mut().push(k);
+            block.fill(k as f32);
+        };
+        // Half of block 0 played, then the start is moved to 1000.
+        let mut buf = vec![0.0; bf]; // bf / 2 frames
+        cur.fill(&mut buf, &mut next);
+        cur.restart_at(1000);
+        assert_eq!(cur.next_unfetched(), 1000);
+        let mut buf = vec![0.0; 2 * bf * 2];
+        cur.fill(&mut buf, &mut next);
+        assert_eq!(calls.into_inner(), vec![0, 1000, 1001]);
+        assert!(buf[..bf * 2].iter().all(|&x| x == 1000.0));
+        assert!(buf[bf * 2..].iter().all(|&x| x == 1001.0));
     }
 
     #[test]
