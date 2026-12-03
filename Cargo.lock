@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "aired-output"
+version = "0.1.0"
+dependencies = [
+ "aired-ring",
+ "aired-testsource",
+]
+
+[[package]]
 name = "aired-ring"
 version = "0.1.0"
 dependencies = [
