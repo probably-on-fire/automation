@@ -1,0 +1,13 @@
+[package]
+name = "aired-testsource"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+aired-ring = { path = "../aired-ring" }
+clap = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true
