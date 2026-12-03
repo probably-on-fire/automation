@@ -4,8 +4,9 @@
 //! Without the feature it does nothing.
 //!
 //! Needs CMake, a C compiler and libclang (for bindgen); on Linux also the ALSA headers
-//! (libasound2-dev) and, optionally, the JACK headers (libjack-jackd2-dev: JACK is built in
-//! when CMake finds them).
+//! (libasound2-dev). PortAudio's JACK host is built only with the feature `portaudio-jack`
+//! (needs libjack-jackd2-dev, and links libjack); otherwise it is off whatever is installed, so
+//! the link set does not depend on the build machine.
 //!
 //! `AIRED_PORTAUDIO_CHECK_ONLY=1` skips the C build and only generates the bindings, so that
 //! `cargo check --target <another OS>` works on a machine with no C compiler for that target.
@@ -44,13 +45,21 @@ mod portaudio {
 
         if env::var_os(CHECK_ONLY).is_none_or(|v| v.is_empty() || v == "0") {
             build_c(&src, &out, &os);
+        } else {
+            println!("cargo:warning=PortAudio C build skipped (check only)");
         }
         bindings(&src, &out, &os);
     }
 
     /// Static PortAudio via CMake, installed into OUT_DIR; then the link lines.
     fn build_c(src: &Path, out: &Path, os: &str) {
-        let dst = cmake::Config::new(src)
+        let jack = if cfg!(feature = "portaudio-jack") { "ON" } else { "OFF" };
+        let mut config = cmake::Config::new(src);
+        if os != "windows" && os != "macos" {
+            // PortAudio's CMake builds JACK in whenever it finds the headers; decide it here.
+            config.define("PA_USE_JACK", jack);
+        }
+        let dst = config
             .out_dir(out)
             // Optimised even in debug builds: it is the audio path, and NDEBUG keeps PortAudio's
             // asserts out of it. It also keeps MSVC on the release C runtime that Rust links.
@@ -88,7 +97,7 @@ mod portaudio {
                 }
             }
             _ => {
-                // Link exactly what CMake built in (it enables ALSA and JACK when it finds them).
+                // Link exactly what CMake built in (ALSA when found; JACK as chosen above).
                 let cache = std::fs::read_to_string(out.join("build/CMakeCache.txt"))
                     .expect("reading PortAudio's CMakeCache.txt");
                 let on = |opt: &str| cache.lines().any(|l| l == format!("{opt}:BOOL=ON"));

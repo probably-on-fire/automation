@@ -3,12 +3,21 @@
 //!
 //! `host_api` is PortAudio's host API name (`"Windows WASAPI"`, `"MME"`, `"Core Audio"`,
 //! `"ALSA"`, `"JACK Audio Connection Kit"`, ...). A device id is PortAudio's device index as a
-//! string; it is only valid in this process, and only until PortAudio is re-initialized (it
-//! enumerates devices once, at `Pa_Initialize`). Only devices with output channels are listed.
-//! ALSA's `null` PCM is never listed: it has no clock and would let an output render as fast as
-//! the CPU allows.
+//! string, valid for the listing that produced it only: PortAudio enumerates devices at
+//! `Pa_Initialize`, so `devices()` re-initializes PortAudio whenever no stream is open (that is
+//! how a replugged or newly added card, or a changed default, is seen), and indexes can shift.
+//! Call `open_output` right after a fresh `devices()` (aired-output does); `open_output` checks
+//! the index against the current list. Only devices with output channels are listed. ALSA's
+//! `null` PCM is never listed: it has no clock and would let an output render as fast as the CPU
+//! allows.
 //!
-//! Streams are output-only, interleaved `f32`, with `period_frames` frames per callback.
+//! Linux: ALSA is always built in. JACK only with the crate feature `portaudio-jack` (it then
+//! links libjack, so the binary needs libjack.so.0 at run time); cpal covers JACK otherwise.
+//!
+//! Streams are output-only, interleaved `f32`, with `period_frames` frames per callback. A
+//! stream whose actual sample rate differs from the requested one by more than 0.01% is closed
+//! and refused (PortAudio's ALSA host accepts any rate within 1%, which would play at the wrong
+//! speed).
 //! `exclusive = true` is only possible on Windows WASAPI (`PaWasapiStreamInfo` with
 //! `paWinWasapiExclusive`); on any other host API it is `UnsupportedConfig`.
 //!
@@ -34,38 +43,98 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Held around every PortAudio call made outside its callbacks.
-static PA_LOCK: Mutex<()> = Mutex::new(());
-
-fn pa_lock() -> MutexGuard<'static, ()> {
-    PA_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+/// Process-wide PortAudio state. Its mutex (`pa_lock`) is held around every PortAudio call
+/// made outside the two callbacks; the callbacks never take it.
+struct PaState {
+    /// Live `Holder`s: one per backend and one per open stream.
+    holders: usize,
+    /// Open `PaOutput` streams. PortAudio is never terminated while this is above zero.
+    open_streams: usize,
+    /// Whether this process holds PortAudio's (single) initialization.
+    initialised: bool,
+    /// How many times `devices()` has (re-)initialized PortAudio.
+    reinits: u64,
 }
 
-/// One successful `Pa_Initialize`, paired with one `Pa_Terminate` when dropped. PortAudio
-/// counts them and only shuts down at the last `Pa_Terminate`, so several backends can live in
-/// one process. Every open stream holds a clone, so PortAudio is never terminated under it.
-struct Library;
+static PA: Mutex<PaState> =
+    Mutex::new(PaState { holders: 0, open_streams: 0, initialised: false, reinits: 0 });
 
-impl Library {
-    fn init() -> Result<Arc<Library>, SoundError> {
-        let _g = pa_lock();
-        // SAFETY: serialised by PA_LOCK. On success it is paired with exactly one Pa_Terminate
-        // (Drop below); on failure PortAudio has not counted it, so no Pa_Terminate is owed.
-        let err = unsafe { sys::Pa_Initialize() };
-        if err != sys::paNoError {
-            return Err(SoundError::Backend(format!("Pa_Initialize: {}", error_text(err))));
-        }
-        Ok(Arc::new(Library))
+fn pa_lock() -> MutexGuard<'static, PaState> {
+    PA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What `devices()` does before listing.
+#[derive(Debug, PartialEq, Eq)]
+enum Enumerate {
+    /// A stream is open: list what PortAudio already knows.
+    Keep,
+    /// Not initialized (a re-initialization failed earlier): initialize.
+    Init,
+    /// No stream open: terminate and initialize, so PortAudio enumerates the devices afresh.
+    Reinit,
+}
+
+fn enumerate_plan(open_streams: usize, initialised: bool) -> Enumerate {
+    match (initialised, open_streams) {
+        (false, _) => Enumerate::Init,
+        (true, 0) => Enumerate::Reinit,
+        (true, _) => Enumerate::Keep,
     }
 }
 
-impl Drop for Library {
-    fn drop(&mut self) {
-        let _g = pa_lock();
-        // SAFETY: pairs the successful Pa_Initialize in `init`; serialised by PA_LOCK. No stream
-        // opened through this count is still open: each holds an Arc of this value.
+/// Initializes PortAudio if this process has not. Call under the lock.
+fn ensure_initialised(st: &mut PaState) -> Result<(), SoundError> {
+    if st.initialised {
+        return Ok(());
+    }
+    // SAFETY: serialised by the lock. The process holds at most one initialization
+    // (`initialised`), paired with one Pa_Terminate; a failed Pa_Initialize is not counted by
+    // PortAudio, so nothing is owed then.
+    let err = unsafe { sys::Pa_Initialize() };
+    if err != sys::paNoError {
+        return Err(SoundError::Backend(format!("Pa_Initialize: {}", error_text(err))));
+    }
+    st.initialised = true;
+    Ok(())
+}
+
+/// Terminates PortAudio if initialized and no stream is open. Call under the lock.
+fn terminate_if_idle(st: &mut PaState) {
+    if st.initialised && st.open_streams == 0 {
+        // SAFETY: serialised by the lock; pairs this process's one Pa_Initialize, and no stream
+        // is open, so none is closed under its owner.
         unsafe { sys::Pa_Terminate() };
+        st.initialised = false;
     }
+}
+
+/// Keeps PortAudio usable while it lives: held by every backend and every open stream. When the
+/// last one goes, PortAudio is terminated.
+struct Holder;
+
+impl Holder {
+    /// A new holder; initializes PortAudio if needed. Call under the lock.
+    fn acquire(st: &mut PaState) -> Result<Holder, SoundError> {
+        ensure_initialised(st)?;
+        st.holders += 1;
+        Ok(Holder)
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let mut st = pa_lock();
+        st.holders -= 1;
+        if st.holders == 0 {
+            terminate_if_idle(&mut st);
+        }
+    }
+}
+
+/// How many times `devices()` has (re-)initialized PortAudio (for tests).
+#[cfg(test)]
+pub(crate) fn reinit_count() -> u64 {
+    pa_lock().reinits
 }
 
 /// A C string from PortAudio, or "" for null.
@@ -83,8 +152,10 @@ fn error_text(err: sys::PaError) -> String {
     // SAFETY: Pa_GetErrorText accepts any code and returns a static string.
     let text = c_string(unsafe { sys::Pa_GetErrorText(err) });
     if err == sys::paUnanticipatedHostError {
-        // SAFETY: returns a pointer to PortAudio's static per-thread record (or null); it is
-        // read at once, before any other PortAudio call.
+        // SAFETY: returns a pointer to PortAudio's one process-global record (or null). Any
+        // thread, audio threads included, may overwrite it, so it is used for diagnostic text
+        // only; the text pointer it holds is a static string or PortAudio-owned buffer that
+        // stays allocated while PortAudio is initialized, and it is copied at once.
         let info = unsafe { sys::Pa_GetLastHostErrorInfo() };
         if !info.is_null() {
             // SAFETY: non-null pointer to that static record.
@@ -136,9 +207,9 @@ struct Dev {
     low_latency: f64,
 }
 
-/// The device at `index`, if it exists, has outputs and is not hidden. Call under PA_LOCK.
+/// The device at `index`, if it exists, has outputs and is not hidden. Call under the lock.
 fn device(index: sys::PaDeviceIndex) -> Option<Dev> {
-    // SAFETY: under PA_LOCK while initialized; any index is accepted (null if out of range).
+    // SAFETY: under the lock while initialized; any index is accepted (null if out of range).
     let info = unsafe { sys::Pa_GetDeviceInfo(index) };
     if info.is_null() {
         return None;
@@ -182,15 +253,15 @@ fn params(
     }
 }
 
-/// `Ok` if PortAudio says it can open this output format. Call under PA_LOCK.
+/// `Ok` if PortAudio says it can open this output format. Call under the lock.
 fn format_supported(p: &sys::PaStreamParameters, rate: f64) -> Result<(), sys::PaError> {
-    // SAFETY: under PA_LOCK while initialized; `p` is a valid output description whose host
+    // SAFETY: under the lock while initialized; `p` is a valid output description whose host
     // specific pointer (if any) outlives this call. No input parameters.
     let err = unsafe { sys::Pa_IsFormatSupported(ptr::null(), p, rate) };
     if err == sys::paFormatIsSupported as sys::PaError { Ok(()) } else { Err(err) }
 }
 
-/// Call under PA_LOCK.
+/// Call under the lock.
 fn describe(dev: &Dev) -> DeviceInfo {
     let p = params(dev, 2.min(dev.max_output_channels), dev.low_latency, ptr::null_mut());
     DeviceInfo {
@@ -209,7 +280,7 @@ fn describe(dev: &Dev) -> DeviceInfo {
 #[cfg(test)]
 pub(crate) fn default_output_id() -> Option<String> {
     let _g = pa_lock();
-    // SAFETY: under PA_LOCK; callers hold an initialized backend.
+    // SAFETY: under the lock; callers hold an initialized backend.
     let index = unsafe { sys::Pa_GetDefaultOutputDevice() };
     (index != sys::paNoDevice).then(|| index.to_string())
 }
@@ -218,10 +289,10 @@ pub(crate) fn default_output_id() -> Option<String> {
 #[cfg(test)]
 pub(crate) fn default_output_id_on(host_api: &str) -> Option<String> {
     let _g = pa_lock();
-    // SAFETY: under PA_LOCK; callers hold an initialized backend.
+    // SAFETY: under the lock; callers hold an initialized backend.
     let count = unsafe { sys::Pa_GetHostApiCount() };
     (0..count).find_map(|i| {
-        // SAFETY: under PA_LOCK; i is a valid host API index; the record is copied at once.
+        // SAFETY: under the lock; i is a valid host API index; the record is copied at once.
         let info = unsafe { sys::Pa_GetHostApiInfo(i).as_ref() }?;
         let ok = c_string(info.name) == host_api && info.defaultOutputDevice != sys::paNoDevice;
         ok.then(|| info.defaultOutputDevice.to_string())
@@ -242,13 +313,147 @@ fn wasapi_exclusive() -> sys::PaWasapiStreamInfo {
     info
 }
 
+/// True if a stream really running at `actual` Hz plays `requested` Hz at the right speed:
+/// within 0.01% (1 frame in 10 000; a 48 kHz stream off by more drifts over 8.6 s a day).
+fn rate_matches(requested: f64, actual: f64) -> bool {
+    requested > 0.0 && actual.is_finite() && (actual - requested).abs() <= requested * 1e-4
+}
+
+/// Closes a stream that was opened but never started, then frees its callback state. Call
+/// under the lock.
+///
+/// # Safety
+/// `stream` and `state` come from a successful `Pa_OpenStream` (with `state` as its user data)
+/// and the stream was never started; neither is used afterwards.
+unsafe fn close_unstarted(stream: *mut sys::PaStream, state: *mut CallbackState) {
+    // SAFETY: per the contract: a stopped stream runs no callbacks, and after Pa_CloseStream
+    // PortAudio has forgotten `state`, which came from Box::into_raw.
+    unsafe {
+        if sys::Pa_CloseStream(stream) == sys::paNoError {
+            drop(Box::from_raw(state));
+        }
+        // If the close failed `state` is leaked rather than freed under PortAudio.
+    }
+}
+
 pub(crate) struct PortAudioBackend {
-    lib: Arc<Library>,
+    _holder: Holder,
 }
 
 impl PortAudioBackend {
     pub(crate) fn new() -> Result<Self, SoundError> {
-        Ok(Self { lib: Library::init()? })
+        Ok(Self { _holder: Holder::acquire(&mut pa_lock())? })
+    }
+
+    /// `open_output` without the box.
+    fn open(
+        &self,
+        device_id: &str,
+        cfg: &StreamConfig,
+        render: RenderFn,
+        events: EventFn,
+        xruns: Arc<AtomicU64>,
+    ) -> Result<PaOutput, SoundError> {
+        if cfg.channels == 0 || cfg.period_frames == 0 || cfg.sample_rate == 0 {
+            return Err(SoundError::UnsupportedConfig(
+                "zero sample rate, channels or period is unsupported".into(),
+            ));
+        }
+        let no_such = || SoundError::NoSuchDevice(device_id.to_string());
+        let index: sys::PaDeviceIndex = device_id.parse().map_err(|_| no_such())?;
+        let rate = f64::from(cfg.sample_rate);
+
+        let mut st = pa_lock();
+        if !st.initialised {
+            return Err(SoundError::Backend(
+                "PortAudio is not initialized (re-initializing it failed); the next device \
+                 listing retries"
+                    .into(),
+            ));
+        }
+        // Checks the index against the current device list.
+        let dev = device(index).ok_or_else(no_such)?;
+        if cfg.exclusive && dev.host_type != sys::paWASAPI {
+            return Err(SoundError::UnsupportedConfig(format!(
+                "{device_id}: exclusive mode is unsupported on host API {:?} \
+                 (only on Windows WASAPI)",
+                dev.host_api
+            )));
+        }
+        if cfg.channels > dev.max_output_channels {
+            return Err(SoundError::UnsupportedConfig(format!(
+                "{device_id}: {} output channels is unsupported ({} has {})",
+                cfg.channels, dev.name, dev.max_output_channels
+            )));
+        }
+        #[cfg(windows)]
+        let mut wasapi = wasapi_exclusive();
+        #[cfg(windows)]
+        let host_specific: *mut c_void =
+            if cfg.exclusive { (&raw mut wasapi).cast() } else { ptr::null_mut() };
+        #[cfg(not(windows))]
+        let host_specific: *mut c_void = ptr::null_mut();
+        // At least two periods of buffering, so one late callback is not an underrun.
+        let latency = dev.low_latency.max(2.0 * f64::from(cfg.period_frames) / rate);
+        let p = params(&dev, cfg.channels, latency, host_specific);
+        if let Err(err) = format_supported(&p, rate) {
+            return Err(open_error(device_id, err, &error_text(err), cfg));
+        }
+
+        let state = Box::into_raw(Box::new(CallbackState {
+            render: UnsafeCell::new(render),
+            events: UnsafeCell::new(events),
+            xruns,
+            channels: usize::from(cfg.channels),
+            stopping: AtomicBool::new(true),
+            poisoned: AtomicBool::new(false),
+        }));
+        let mut stream: *mut sys::PaStream = ptr::null_mut();
+        // SAFETY: under the lock while initialized. `p` (and the WASAPI info it may point to)
+        // lives through the call; PortAudio copies it. `state` is a live heap pointer that stays
+        // valid until after Pa_CloseStream (see PaOutput::stop and close_unstarted).
+        let err = unsafe {
+            sys::Pa_OpenStream(
+                &mut stream,
+                ptr::null(),
+                &p,
+                rate,
+                c_ulong::from(cfg.period_frames),
+                sys::paNoFlag,
+                Some(data_callback),
+                state.cast(),
+            )
+        };
+        if err != sys::paNoError {
+            // SAFETY: the open failed, so PortAudio holds no copy of `state`; it is ours.
+            drop(unsafe { Box::from_raw(state) });
+            return Err(open_error(device_id, err, &error_text(err), cfg));
+        }
+        // PortAudio's ALSA host accepts any rate within 1% of the request.
+        // SAFETY: under the lock; `stream` is open; the record is copied at once.
+        let actual = unsafe { sys::Pa_GetStreamInfo(stream).as_ref() }.map(|i| i.sampleRate);
+        if !actual.is_some_and(|a| rate_matches(rate, a)) {
+            // SAFETY: just opened with `state` as user data, never started, not used again.
+            unsafe { close_unstarted(stream, state) };
+            let runs = actual.map_or("an unknown rate".into(), |a| format!("{a} Hz"));
+            return Err(SoundError::UnsupportedConfig(format!(
+                "{device_id}: sample rate {} Hz is unsupported (device runs at {runs})",
+                cfg.sample_rate
+            )));
+        }
+        // SAFETY: under the lock; `stream` was just opened and is stopped, as required.
+        let err = unsafe { sys::Pa_SetStreamFinishedCallback(stream, Some(finished_callback)) };
+        if err != sys::paNoError {
+            let text = error_text(err);
+            // SAFETY: just opened with `state` as user data, never started, not used again.
+            unsafe { close_unstarted(stream, state) };
+            return Err(SoundError::Backend(format!("{device_id}: {text}")));
+        }
+        st.open_streams += 1;
+        // Cannot fail: PortAudio is initialized.
+        let holder = Holder::acquire(&mut st)?;
+        drop(st);
+        Ok(PaOutput { stream, state, _holder: holder })
     }
 }
 
@@ -257,9 +462,28 @@ impl Backend for PortAudioBackend {
         BackendKind::PortAudio
     }
 
+    /// Re-initializes PortAudio first when no stream of this process is open, so cards added,
+    /// removed or replugged since the last listing (and a changed default) are seen; device ids
+    /// from an earlier listing may then mean other devices. Rates are probed by opening each
+    /// device (ALSA opens the PCM), so call this only when no stream is open: a busy device
+    /// reads as supporting neither rate.
     fn devices(&self) -> Result<Vec<DeviceInfo>, SoundError> {
-        let _g = pa_lock();
-        // SAFETY: under PA_LOCK; initialized while `self.lib` lives.
+        let mut st = pa_lock();
+        match enumerate_plan(st.open_streams, st.initialised) {
+            Enumerate::Keep => {}
+            Enumerate::Init => {
+                ensure_initialised(&mut st)?;
+                st.reinits += 1;
+            }
+            Enumerate::Reinit => {
+                terminate_if_idle(&mut st);
+                // On failure `initialised` stays false: open_output refuses with Backend, and
+                // the next devices() tries again.
+                ensure_initialised(&mut st)?;
+                st.reinits += 1;
+            }
+        }
+        // SAFETY: under the lock; initialized (checked above).
         let count = unsafe { sys::Pa_GetDeviceCount() };
         if count < 0 {
             return Err(SoundError::Backend(format!("Pa_GetDeviceCount: {}", error_text(count))));
@@ -275,89 +499,7 @@ impl Backend for PortAudioBackend {
         events: EventFn,
         xruns: Arc<AtomicU64>,
     ) -> Result<Box<dyn OutputStream>, SoundError> {
-        if cfg.channels == 0 || cfg.period_frames == 0 || cfg.sample_rate == 0 {
-            return Err(SoundError::UnsupportedConfig(
-                "zero sample rate, channels or period is unsupported".into(),
-            ));
-        }
-        let no_such = || SoundError::NoSuchDevice(device_id.to_string());
-        let index: sys::PaDeviceIndex = device_id.parse().map_err(|_| no_such())?;
-        let rate = f64::from(cfg.sample_rate);
-
-        let (stream, state) = {
-            let _g = pa_lock();
-            let dev = device(index).ok_or_else(no_such)?;
-            if cfg.exclusive && dev.host_type != sys::paWASAPI {
-                return Err(SoundError::UnsupportedConfig(format!(
-                    "{device_id}: exclusive mode is unsupported on host API {:?} \
-                     (only on Windows WASAPI)",
-                    dev.host_api
-                )));
-            }
-            if cfg.channels > dev.max_output_channels {
-                return Err(SoundError::UnsupportedConfig(format!(
-                    "{device_id}: {} output channels is unsupported ({} has {})",
-                    cfg.channels, dev.name, dev.max_output_channels
-                )));
-            }
-            #[cfg(windows)]
-            let mut wasapi = wasapi_exclusive();
-            #[cfg(windows)]
-            let host_specific: *mut c_void =
-                if cfg.exclusive { (&raw mut wasapi).cast() } else { ptr::null_mut() };
-            #[cfg(not(windows))]
-            let host_specific: *mut c_void = ptr::null_mut();
-            // At least two periods of buffering, so one late callback is not an underrun.
-            let latency = dev.low_latency.max(2.0 * f64::from(cfg.period_frames) / rate);
-            let p = params(&dev, cfg.channels, latency, host_specific);
-            if let Err(err) = format_supported(&p, rate) {
-                return Err(open_error(device_id, err, &error_text(err), cfg));
-            }
-
-            let state = Box::into_raw(Box::new(CallbackState {
-                render: UnsafeCell::new(render),
-                events: UnsafeCell::new(events),
-                xruns,
-                channels: usize::from(cfg.channels),
-                stopping: AtomicBool::new(true),
-                poisoned: AtomicBool::new(false),
-            }));
-            let mut stream: *mut sys::PaStream = ptr::null_mut();
-            // SAFETY: under PA_LOCK while initialized. `p` (and the WASAPI info it may point
-            // to) lives through the call; PortAudio copies it. `state` is a live heap pointer
-            // that stays valid until after Pa_CloseStream (see PaOutput::stop).
-            let err = unsafe {
-                sys::Pa_OpenStream(
-                    &mut stream,
-                    ptr::null(),
-                    &p,
-                    rate,
-                    c_ulong::from(cfg.period_frames),
-                    sys::paNoFlag,
-                    Some(data_callback),
-                    state.cast(),
-                )
-            };
-            if err != sys::paNoError {
-                // SAFETY: the open failed, so PortAudio holds no copy of `state`; it is ours.
-                drop(unsafe { Box::from_raw(state) });
-                return Err(open_error(device_id, err, &error_text(err), cfg));
-            }
-            // SAFETY: under PA_LOCK; `stream` was just opened and is stopped, as required.
-            let err = unsafe { sys::Pa_SetStreamFinishedCallback(stream, Some(finished_callback)) };
-            if err != sys::paNoError {
-                let text = error_text(err);
-                // SAFETY: under PA_LOCK; the stream never started, so no callback can run, and
-                // after Pa_CloseStream PortAudio has forgotten `state`.
-                unsafe {
-                    sys::Pa_CloseStream(stream);
-                    drop(Box::from_raw(state));
-                }
-                return Err(SoundError::Backend(format!("{device_id}: {text}")));
-            }
-            (stream, state)
-        };
-        Ok(Box::new(PaOutput { stream, state, _lib: self.lib.clone() }))
+        Ok(Box::new(self.open(device_id, cfg, render, events, xruns)?))
     }
 }
 
@@ -430,13 +572,22 @@ struct PaOutput {
     /// Freed (and nulled) only after Pa_CloseStream has returned.
     state: *mut CallbackState,
     /// Dropped after `Drop::drop` has closed the stream, so PortAudio is terminated last.
-    _lib: Arc<Library>,
+    _holder: Holder,
 }
 
 impl PaOutput {
     fn state(&self) -> Option<&CallbackState> {
         // SAFETY: `state` is null or a live CallbackState owned by this stream.
         unsafe { self.state.as_ref() }
+    }
+
+    /// The rate the stream really runs at, as PortAudio reports it.
+    #[cfg(test)]
+    fn actual_rate(&self) -> Option<f64> {
+        self.state()?;
+        let _g = pa_lock();
+        // SAFETY: under the lock; `stream` is open. The record is copied at once.
+        unsafe { sys::Pa_GetStreamInfo(self.stream).as_ref() }.map(|i| i.sampleRate)
     }
 }
 
@@ -445,12 +596,16 @@ impl OutputStream for PaOutput {
         let Some(state) = self.state() else {
             return Err(SoundError::Backend("stream already stopped".into()));
         };
-        state.stopping.store(false, Ordering::SeqCst);
+        // `was_stopping` is false if the stream is already running: a failed second start must
+        // not switch loss detection off.
+        let was_stopping = state.stopping.swap(false, Ordering::SeqCst);
         let _g = pa_lock();
-        // SAFETY: under PA_LOCK; `stream` is open (state is non-null only while it is).
+        // SAFETY: under the lock; `stream` is open (state is non-null only while it is).
         let err = unsafe { sys::Pa_StartStream(self.stream) };
         if err != sys::paNoError {
-            state.stopping.store(true, Ordering::SeqCst);
+            if was_stopping {
+                state.stopping.store(true, Ordering::SeqCst);
+            }
             return Err(SoundError::Backend(format!("Pa_StartStream: {}", error_text(err))));
         }
         Ok(())
@@ -460,8 +615,8 @@ impl OutputStream for PaOutput {
     fn stop(&mut self) {
         let Some(state) = self.state() else { return };
         state.stopping.store(true, Ordering::SeqCst);
-        let _g = pa_lock();
-        // SAFETY: under PA_LOCK; `stream` is open. Pa_AbortStream (an error if already
+        let mut st = pa_lock();
+        // SAFETY: under the lock; `stream` is open. Pa_AbortStream (an error if already
         // stopped, which is fine) and Pa_CloseStream return only once PortAudio's callbacks for
         // this stream have finished; only then is `state` freed.
         let closed = unsafe {
@@ -469,11 +624,13 @@ impl OutputStream for PaOutput {
             sys::Pa_CloseStream(self.stream)
         };
         if closed == sys::paNoError {
-            // SAFETY: from Box::into_raw in open_output; PortAudio has forgotten it.
+            // SAFETY: from Box::into_raw in `open`; PortAudio has forgotten it.
             drop(unsafe { Box::from_raw(self.state) });
+            st.open_streams -= 1;
         }
         // If the close failed we cannot know that no callback still runs, so `state` is
-        // leaked rather than freed under it.
+        // leaked rather than freed under it, and the stream stays counted as open: PortAudio
+        // is then never terminated (nor re-enumerated) under it.
         self.state = ptr::null_mut();
         self.stream = ptr::null_mut();
     }
@@ -483,7 +640,7 @@ impl OutputStream for PaOutput {
     fn latency_ms(&self) -> Option<f64> {
         self.state()?;
         let _g = pa_lock();
-        // SAFETY: under PA_LOCK; `stream` is open. The record is copied at once.
+        // SAFETY: under the lock; `stream` is open. The record is copied at once.
         let info = unsafe { sys::Pa_GetStreamInfo(self.stream).as_ref() }?;
         Some(info.outputLatency * 1000.0)
     }
@@ -500,9 +657,17 @@ impl Drop for PaOutput {
 mod tests {
     use super::{default_output_id, default_output_id_on};
     use crate::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, MutexGuard};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
+
+    /// PortAudio's state is process-wide and these tests count re-initializations and open
+    /// streams, so the tests that touch PortAudio run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn pa() -> Box<dyn Backend> {
         backend(BackendKind::PortAudio, NullOptions::default()).expect("PortAudio backend")
@@ -538,6 +703,30 @@ mod tests {
     }
 
     #[test]
+    fn enumerates_afresh_only_with_no_stream_open() {
+        use super::{Enumerate, enumerate_plan};
+        assert_eq!(enumerate_plan(0, true), Enumerate::Reinit);
+        assert_eq!(enumerate_plan(1, true), Enumerate::Keep);
+        assert_eq!(enumerate_plan(3, true), Enumerate::Keep);
+        assert_eq!(enumerate_plan(0, false), Enumerate::Init);
+    }
+
+    #[test]
+    fn rate_must_match_within_a_hundredth_of_a_percent() {
+        use super::rate_matches;
+        assert!(rate_matches(48_000.0, 48_000.0));
+        assert!(rate_matches(48_000.0, 48_004.0));
+        assert!(rate_matches(48_000.0, 47_996.0));
+        assert!(!rate_matches(48_000.0, 48_005.0));
+        assert!(!rate_matches(48_000.0, 48_480.0)); // ALSA's 1% tolerance
+        assert!(!rate_matches(48_000.0, 44_100.0));
+        assert!(!rate_matches(48_000.0, f64::NAN));
+        assert!(!rate_matches(48_000.0, f64::INFINITY));
+        assert!(!rate_matches(48_000.0, 0.0));
+        assert!(!rate_matches(0.0, 0.0));
+    }
+
+    #[test]
     fn refused_formats_say_unsupported() {
         let c = cfg(44_100, 6, false);
         for err in [
@@ -566,6 +755,7 @@ mod tests {
     /// Pa_Initialize; dropping one must not shut PortAudio down under the other.
     #[test]
     fn backends_initialize_and_terminate_in_pairs() {
+        let _serial = serial();
         let a = pa();
         let b = pa();
         let listed = a.devices().unwrap().len();
@@ -578,6 +768,7 @@ mod tests {
 
     #[test]
     fn bad_ids_and_zero_configs_are_refused() {
+        let _serial = serial();
         let b = pa();
         for id in ["", "x", "-1", "99999", "1.5"] {
             let r = try_open(b.as_ref(), id, &cfg(48_000, 2, false));
@@ -597,6 +788,7 @@ mod tests {
     #[test]
     #[ignore = "needs a real sound device"]
     fn portaudio_lists_host_apis_and_devices() {
+        let _serial = serial();
         let b = pa();
         assert_eq!(b.kind(), BackendKind::PortAudio);
         let t0 = Instant::now();
@@ -624,6 +816,7 @@ mod tests {
     #[test]
     #[ignore = "needs a real sound device"]
     fn portaudio_plays_one_second_of_silence() {
+        let _serial = serial();
         let b = pa();
         let dev = default_output(b.as_ref());
         let rate = dev.default_sample_rate;
@@ -674,6 +867,7 @@ mod tests {
     #[test]
     #[ignore = "needs a real sound device"]
     fn portaudio_wasapi_exclusive_opens_or_says_why() {
+        let _serial = serial();
         let b = pa();
         let devs = b.devices().unwrap();
         let dev = if cfg!(windows) {
@@ -712,6 +906,66 @@ mod tests {
                 assert!(!m.is_empty());
             }
             Err(e) => panic!("{}: unexpected error {e:?}", dev.name),
+        }
+    }
+    #[test]
+    #[ignore = "needs a real sound device"]
+    fn devices_reenumerates_when_no_stream_open() {
+        let _serial = serial();
+        let b = pa();
+        let n0 = super::reinit_count();
+        let first = b.devices().unwrap();
+        let second = b.devices().unwrap();
+        assert_eq!(super::reinit_count(), n0 + 2, "each listing with no stream open re-enumerates");
+        let ids = |d: &[DeviceInfo]| {
+            d.iter().map(|d| (d.id.clone(), d.name.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&first), ids(&second));
+
+        let dev = default_output(b.as_ref());
+        let cfg = StreamConfig {
+            sample_rate: dev.default_sample_rate,
+            channels: 2.min(dev.max_output_channels),
+            period_frames: dev.default_sample_rate / 100,
+            exclusive: false,
+        };
+        let n1 = super::reinit_count();
+        let xruns = Arc::new(AtomicU64::new(0));
+        let mut s =
+            b.open_output(&dev.id, &cfg, Box::new(|_| {}), Box::new(|_| {}), xruns).unwrap();
+        let during = b.devices().unwrap();
+        assert_eq!(super::reinit_count(), n1, "re-enumerated with a stream open");
+        assert_eq!(ids(&during), ids(&first));
+        s.stop();
+        drop(s);
+        b.devices().unwrap();
+        assert_eq!(super::reinit_count(), n1 + 1, "no re-enumeration after the stream closed");
+    }
+
+    #[test]
+    #[ignore = "needs a real sound device"]
+    fn portaudio_opens_at_exactly_48k() {
+        let _serial = serial();
+        let b = super::PortAudioBackend::new().unwrap();
+        let dev = default_output(&b);
+        let cfg = StreamConfig {
+            sample_rate: 48_000,
+            channels: 2.min(dev.max_output_channels),
+            period_frames: 480,
+            exclusive: false,
+        };
+        let xruns = Arc::new(AtomicU64::new(0));
+        match b.open(&dev.id, &cfg, Box::new(|_| {}), Box::new(|_| {}), xruns) {
+            Ok(s) => {
+                let actual = s.actual_rate().expect("stream info");
+                eprintln!("{} ({}): opened at 48000 Hz, runs at {actual} Hz", dev.id, dev.name);
+                assert!(super::rate_matches(48_000.0, actual), "runs at {actual} Hz");
+            }
+            Err(SoundError::UnsupportedConfig(m)) => {
+                eprintln!("{} ({}): refused: {m}", dev.id, dev.name);
+                assert!(m.contains("unsupported"), "{m}");
+            }
+            Err(e) => panic!("{}: {e:?}", dev.id),
         }
     }
 }

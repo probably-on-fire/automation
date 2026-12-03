@@ -11,6 +11,10 @@ cpal = ["dep:cpal"]
 # PortAudio v19.7.0, vendored as the git submodule third_party/portaudio and built from source
 # (static) by build.rs with CMake; bindings made by bindgen, which needs libclang.
 portaudio = ["dep:cmake", "dep:bindgen"]
+# PortAudio's JACK host (Linux). Opt-in: it links libjack, so the binary then needs libjack.so.0
+# at run time (and libjack-jackd2-dev to build). Off by default so the same source always gives
+# the same link set; cpal already covers JACK and loads it dynamically.
+portaudio-jack = ["portaudio"]
 # cpal's PipeWire host (Linux only; a no-op elsewhere). Opt-in: it needs libpipewire-0.3-dev
 # headers compatible with 0.3.53 (Ubuntu 24.04 or newer; 22.04 ships 0.3.48 and fails to build).
 # Without it, PipeWire systems are still reached through their ALSA or JACK compatibility layers.
