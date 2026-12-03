@@ -26,7 +26,9 @@ impl Source {
 }
 
 /// Builds block `index` into `out`: engine A, else engine B, else the fallback, else silence;
-/// then adds the live block if `live` has it, and clamps every sample to [-1.0, 1.0].
+/// then adds the live block if `live` has it. Finally every finite sample is clamped to
+/// [-1.0, 1.0] and every NaN or ±infinity becomes 0.0, so an engine bug can never send
+/// non-finite values or full-scale DC to the card.
 ///
 /// `out` and `scratch` are both `block_samples()` long; `scratch` receives the live block.
 /// A source that fails part-way may scribble on `out`; the next source or the silence path
@@ -40,28 +42,29 @@ pub fn select_block(
     out: &mut [f32],
     scratch: &mut [f32],
 ) -> Source {
+    debug_assert_eq!(out.len(), scratch.len(), "select_block: out and scratch differ in length");
     let order = [(a, Source::EngineA), (b, Source::EngineB), (fallback, Source::Fallback)];
     let mut chosen = Source::Silence;
     for (src, tag) in order {
-        if let Some(src) = src
-            && src.read_block(index, out)
-        {
-            chosen = tag;
-            break;
+        if let Some(src) = src {
+            if src.read_block(index, out) {
+                chosen = tag;
+                break;
+            }
         }
     }
     if chosen == Source::Silence {
         out.fill(0.0);
     }
-    if let Some(live) = live
-        && live.read_block(index, scratch)
-    {
-        for (o, l) in out.iter_mut().zip(scratch.iter()) {
-            *o += *l;
+    if let Some(live) = live {
+        if live.read_block(index, scratch) {
+            for (o, l) in out.iter_mut().zip(scratch.iter()) {
+                *o += *l;
+            }
         }
     }
     for o in out.iter_mut() {
-        *o = o.clamp(-1.0, 1.0);
+        *o = if o.is_finite() { o.clamp(-1.0, 1.0) } else { 0.0 };
     }
     chosen
 }
@@ -296,6 +299,53 @@ mod tests {
         assert!(out.iter().all(|&x| x == 0.3));
         select_block(1, Some(&src(-1.5, &[1])), None, None, Some(&src(0.3, &[])), &mut out, &mut scratch);
         assert!(out.iter().all(|&x| x == -1.0));
+    }
+
+    /// Returns a fixed block pattern for every index.
+    struct Pattern(Vec<f32>);
+
+    impl BlockSource for Pattern {
+        fn read_block(&self, _index: u64, out: &mut [f32]) -> bool {
+            for (o, p) in out.iter_mut().zip(self.0.iter().cycle()) {
+                *o = *p;
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn non_finite_samples_become_silence() {
+        let (mut out, mut scratch) = bufs();
+        let check = |out: &[f32]| {
+            assert!(out.iter().all(|x| x.is_finite() && (-1.0..=1.0).contains(x)), "{out:?}");
+        };
+        // Pattern per 6 samples: NaN, +inf, -inf, 2.0, -0.5, -3.0.
+        let a = Pattern(vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0, -0.5, -3.0]);
+        assert_eq!(select_block(0, Some(&a), None, None, None, &mut out, &mut scratch), Source::EngineA);
+        for chunk in out.chunks_exact(6) {
+            assert_eq!(chunk, [0.0, 0.0, 0.0, 1.0, -0.5, -1.0]);
+        }
+        check(&out);
+        // Program -inf plus live +inf is NaN before the final pass: silence. A finite pair
+        // next to it is added and clamped normally.
+        let a = Pattern(vec![f32::NEG_INFINITY, 0.9]);
+        let live = Pattern(vec![f32::INFINITY, 0.3]);
+        select_block(0, Some(&a), None, None, Some(&live), &mut out, &mut scratch);
+        for chunk in out.chunks_exact(2) {
+            assert_eq!(chunk, [0.0, 1.0]);
+        }
+        check(&out);
+        // Non-finite live on top of finite program, and on top of silence.
+        let live = Pattern(vec![f32::NAN, 0.25]);
+        select_block(0, Some(&Pattern(vec![0.5])), None, None, Some(&live), &mut out, &mut scratch);
+        for chunk in out.chunks_exact(2) {
+            assert_eq!(chunk, [0.0, 0.75]);
+        }
+        select_block(0, None, None, None, Some(&live), &mut out, &mut scratch);
+        for chunk in out.chunks_exact(2) {
+            assert_eq!(chunk, [0.0, 0.25]);
+        }
+        check(&out);
     }
 
     /// Reference FNV-1a 64, written byte by byte.
