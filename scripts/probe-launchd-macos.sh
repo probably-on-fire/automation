@@ -178,10 +178,19 @@ if ! launchctl bootstrap system "$plist"; then
 fi
 loaded=1
 
-# Done when the result file exists and the job is no longer running (it starts at load).
-deadline=$((SECONDS + wait_s)); timed_out=1
+# Done when the result file exists and the job is no longer running (it starts at load). If the
+# job has stopped and left no result, give up at once rather than wait out the timeout.
+deadline=$((SECONDS + wait_s)); timed_out=1; seen_running=0
 while [ "$SECONDS" -lt "$deadline" ]; do
-    if [ -s "$out" ] && ! launchctl print "system/$label" 2>/dev/null | grep -q 'state = running'; then timed_out=0; break; fi
+    if launchctl print "system/$label" 2>/dev/null | grep -q 'state = running'; then
+        seen_running=1
+    else
+        if [ -s "$out" ]; then timed_out=0; break; fi
+        if [ "$seen_running" -eq 1 ] || [ $((SECONDS + wait_s - deadline)) -gt 10 ]; then
+            echo "The job stopped without writing a result." >&2
+            timed_out=0; break
+        fi
+    fi
     sleep 1
 done
 [ "$timed_out" -eq 0 ] || echo "Timed out after $wait_s s; stopping the job." >&2
@@ -193,11 +202,17 @@ loaded=0
 [ -s "$log" ] && { echo "--- what the job printed ---"; cat "$log"; echo "----------------------------"; }
 [ -s "$out" ] || fail "the probe wrote no result file; nothing copied"
 
+made_dir=0; [ -d "$results_dir" ] || made_dir=1
 mkdir -p "$results_dir" || fail "cannot create $results_dir"
 dest="$results_dir/$base.json"; n=2
 while [ -e "$dest" ]; do dest="$results_dir/$base-$n.json"; n=$((n + 1)); done
 cp "$out" "$dest" || fail "cannot copy the result to $dest"
 echo "Result copied to $dest"
+# Hand what we created back to the person who ran sudo (never anything that already existed).
+if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+    [ "$made_dir" -eq 0 ] || chown "$SUDO_UID:$SUDO_GID" "$results_dir"
+    chown "$SUDO_UID:$SUDO_GID" "$dest"
+fi
 
 if grep -q '"opened": *true' "$dest"; then
     echo "PASS: the sound card opened in the background context."

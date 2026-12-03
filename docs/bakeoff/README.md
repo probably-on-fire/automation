@@ -101,6 +101,19 @@ HOSTAPI=ALSA            # name as shown by `devices`; leave out --host-api to le
 DEVICE="USB Audio"      # part of the card's name
 ```
 
+The same settings in PowerShell, with one worked command (the variables are used the same way
+in the commands below, written `$BIN`, `$BACKEND` and so on; PowerShell needs the program called
+with `&`):
+
+```
+$BIN = "target\release\aired-bakeoff.exe"
+$BACKEND = "cpal"            # or portaudio
+$HOSTAPI = "WASAPI"          # name as shown by `devices`
+$DEVICE = "USB Audio"        # part of the card's name
+
+& $BIN open-time --backend $BACKEND --host-api $HOSTAPI --device $DEVICE
+```
+
 Results are written to `bakeoff-results/<computer name>/` unless you give `--results-dir`.
 Every run writes a new file; nothing is overwritten.
 
@@ -169,6 +182,9 @@ Every run writes a new file; nothing is overwritten.
      sudo scripts/probe-systemd-linux.sh --backend null --device Null
      sudo scripts/probe-systemd-linux.sh --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE"
      ```
+   These scripts start the programs in the bin folder as root or `SYSTEM`, so only run them on a
+   build you made yourself from source you trust.
+
    All three scripts also accept `--results-dir` / `-ResultsDir` and `--bin-dir` / `-BinDir`.
    If the background run does not open the card, the result is still saved and the script exits
    with an error. That is a real answer. Do not "fix" it, just send it back.

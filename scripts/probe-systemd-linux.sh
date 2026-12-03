@@ -123,10 +123,11 @@ if [ "$dry_run" -eq 1 ]; then
     exit 0
 fi
 
-cleaned=0
+cleaned=0; bgpid=""
 cleanup() {
     [ "$cleaned" -eq 0 ] || return 0
     cleaned=1
+    if [ -n "$bgpid" ]; then kill "$bgpid" >/dev/null 2>&1; fi
     systemctl stop "$unit" >/dev/null 2>&1
     systemctl reset-failed "$unit" >/dev/null 2>&1
     rm -rf "$tmp"
@@ -138,10 +139,18 @@ trap 'echo "hangup" >&2; exit 129' HUP
 
 chmod 755 "$tmp"
 echo "Running the probe as system unit $unit (up to $wait_s s)..."
-"${run_cmd[@]}"
+# Run in the background and wait, so Ctrl-C reaches our trap at once (bash would otherwise
+# hold the trap until the foreground command ends).
+"${run_cmd[@]}" &
+bgpid=$!
+wait "$bgpid"
 rc=$?
+bgpid=""
 echo "systemd-run finished with status $rc"
-if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then echo "Timed out after $wait_s s; the unit is being stopped." >&2; fi
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    echo "Timed out after $wait_s s; stopping the unit." >&2
+    systemctl stop "$unit" >/dev/null 2>&1
+fi
 
 [ -s "$log" ] && { echo "--- what the service printed ---"; cat "$log"; echo "--------------------------------"; }
 
@@ -149,11 +158,17 @@ if [ ! -s "$out" ]; then
     fail "the probe wrote no result file (status $rc); nothing copied"
 fi
 
+made_dir=0; [ -d "$results_dir" ] || made_dir=1
 mkdir -p "$results_dir" || fail "cannot create $results_dir"
 dest="$results_dir/$base.json"; n=2
 while [ -e "$dest" ]; do dest="$results_dir/$base-$n.json"; n=$((n + 1)); done
 cp "$out" "$dest" || fail "cannot copy the result to $dest"
 echo "Result copied to $dest"
+# Hand what we created back to the person who ran sudo (never anything that already existed).
+if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+    [ "$made_dir" -eq 0 ] || chown "$SUDO_UID:$SUDO_GID" "$results_dir"
+    chown "$SUDO_UID:$SUDO_GID" "$dest"
+fi
 
 if grep -q '"opened": *true' "$dest"; then
     echo "PASS: the sound card opened in the background context."

@@ -16,13 +16,23 @@ Exit code: 0 = the sound card opened; 1 = it did not open, or something failed.
 
 NOT YET RUN by its author on Windows. Check it with `-Backend null -Device Null` first.
 
-.PARAMETER Backend     cpal, portaudio or null (null = no sound card, for a self-test).
-.PARAMETER Device      Part of the sound card's name, as `aired-bakeoff devices` shows it.
-.PARAMETER HostApi     Sound system name, for example WASAPI or ASIO (default: the backend's own choice).
-.PARAMETER ResultsDir  Where the result goes (default: bakeoff-results\<computer name> in the repository).
-.PARAMETER BinDir      Folder holding aired-bakeoff.exe, aired-output.exe and aired-testsource.exe
-                       (default: target\release in the repository).
-.PARAMETER Seconds     Length of the probe run (default 20). The script waits this + 60 seconds.
+.PARAMETER Backend
+cpal, portaudio or null (null = no sound card, for a self-test).
+
+.PARAMETER Device
+Part of the sound card's name, as `aired-bakeoff devices` shows it.
+
+.PARAMETER HostApi
+Sound system name, for example WASAPI (default: the backend's own choice).
+
+.PARAMETER ResultsDir
+Where the result goes (default: bakeoff-results\<computer name> in the repository).
+
+.PARAMETER BinDir
+Folder holding aired-bakeoff.exe, aired-output.exe and aired-testsource.exe (default: target\release in the repository). These programs are run as SYSTEM: use only a build you made yourself.
+
+.PARAMETER Seconds
+Length of the probe run (default 20). The script waits this + 60 seconds.
 #>
 [CmdletBinding()]
 param(
@@ -46,15 +56,15 @@ function Get-FilePart([string]$s) {
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    Write-Error 'This script must be run as administrator (right-click PowerShell, "Run as administrator"). A SYSTEM task can only be created from an elevated session.'
+    [Console]::Error.WriteLine('This script must be run as administrator (right-click PowerShell, "Run as administrator"). A SYSTEM task can only be created from an elevated session.')
     exit 1
 }
 if ($Device -match '["\r\n]') {
-    Write-Error 'The device name must not contain a double quote or a line break.'
+    [Console]::Error.WriteLine('The device name must not contain a double quote or a line break.')
     exit 1
 }
 if ($HostApi -match '["\r\n]') {
-    Write-Error 'The host API name must not contain a double quote or a line break.'
+    [Console]::Error.WriteLine('The host API name must not contain a double quote or a line break.')
     exit 1
 }
 
@@ -67,7 +77,7 @@ $ResultsDir = [IO.Path]::GetFullPath($ResultsDir)
 foreach ($b in 'aired-bakeoff', 'aired-output', 'aired-testsource') {
     $exe = Join-Path $BinDir "$b.exe"
     if (-not (Test-Path -LiteralPath $exe)) {
-        Write-Error "$exe not found. Build first (cargo build --release --workspace) or pass -BinDir."
+        [Console]::Error.WriteLine("$exe not found. Build first (cargo build --release --workspace) or pass -BinDir.")
         exit 1
     }
 }
@@ -87,6 +97,9 @@ $taskRegistered = $false
 $exitCode = 1
 try {
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    # Only SYSTEM and administrators may touch what SYSTEM is about to execute.
+    & icacls.exe $tmp /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls could not lock down $tmp (exit code $LASTEXITCODE)" }
 
     # A tiny wrapper so the task gets AIRED_BIN_DIR and its output goes to a log. In a .cmd file a
     # literal percent sign must be doubled.
@@ -137,7 +150,7 @@ try {
         Write-Host '-----------------------------'
     }
     if (-not (Test-Path -LiteralPath $out) -or (Get-Item -LiteralPath $out).Length -eq 0) {
-        Write-Error 'The probe wrote no result file; nothing copied.'
+        [Console]::Error.WriteLine('The probe wrote no result file; nothing copied.')
         $exitCode = 1
     }
     else {
