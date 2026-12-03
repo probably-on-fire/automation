@@ -82,7 +82,7 @@ pub struct FailoverArgs {
     pub backend: String,
     #[arg(long)]
     pub host_api: Option<String>,
-    /// Case-insensitive substring of the device name.
+    /// Device name: an exact case-insensitive match wins, else the first name containing it.
     #[arg(long)]
     pub device: String,
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]

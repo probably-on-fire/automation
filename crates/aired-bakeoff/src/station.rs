@@ -29,7 +29,7 @@ pub const TAIL_ALLOWANCE_BLOCKS: u64 = 10;
 pub struct OutputSpec {
     pub backend: String,
     pub host_api: Option<String>,
-    /// Case-insensitive substring of the device name.
+    /// Device name: an exact case-insensitive match wins, else the first name containing it.
     pub device: String,
     pub period_frames: u32,
     /// 1-based channel for left; right goes to the next one.
@@ -329,17 +329,18 @@ pub fn latency_ms(detail: &Value) -> Option<f64> {
     detail.get("latency_ms").and_then(Value::as_f64)
 }
 
-/// The highest running total in the output's `xruns` events (0 if there are none). The
-/// output's count spans reopens, so the highest total is the run's total.
+/// The sum of the `delta`s in the output's `xruns` events (0 if there are none). Each output
+/// process counts from 0 (its count spans device reopens, not process restarts), so in a run
+/// whose output is restarted the highest `total` would hold only one process's share; the
+/// deltas add up across all of them. Xruns a killed output had not logged yet are not seen.
 pub fn xruns_total(events: &[Value]) -> u64 {
     events
         .iter()
         .filter(|e| e["kind"] == "xruns")
         .filter_map(|e| e["detail"].as_str())
         .filter_map(|d| serde_json::from_str::<Value>(d).ok())
-        .filter_map(|d| d["total"].as_u64())
-        .max()
-        .unwrap_or(0)
+        .filter_map(|d| d["delta"].as_u64())
+        .sum()
 }
 
 impl Station {
@@ -503,14 +504,16 @@ mod tests {
     }
 
     #[test]
-    fn xruns_are_the_highest_total() {
+    fn xruns_add_up_across_output_restarts() {
         let events = [
             ev("xruns", r#"{"delta":2,"total":2}"#),
             ev("opened", "{}"),
             ev("xruns", r#"{"delta":3,"total":5}"#),
             ev("xruns", "garbage"),
+            // A restarted output process counts from 0 again.
+            ev("xruns", r#"{"delta":1,"total":1}"#),
         ];
-        assert_eq!(xruns_total(&events), 5);
+        assert_eq!(xruns_total(&events), 6);
         assert_eq!(xruns_total(&[]), 0);
     }
 
