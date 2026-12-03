@@ -6,8 +6,11 @@ rust-version.workspace = true
 publish = false
 
 [features]
-default = ["cpal"]
+default = ["cpal", "portaudio"]
 cpal = ["dep:cpal"]
+# PortAudio v19.7.0, vendored as the git submodule third_party/portaudio and built from source
+# (static) by build.rs with CMake; bindings made by bindgen, which needs libclang.
+portaudio = ["dep:cmake", "dep:bindgen"]
 # cpal's PipeWire host (Linux only; a no-op elsewhere). Opt-in: it needs libpipewire-0.3-dev
 # headers compatible with 0.3.53 (Ubuntu 24.04 or newer; 22.04 ships 0.3.48 and fails to build).
 # Without it, PipeWire systems are still reached through their ALSA or JACK compatibility layers.
@@ -20,6 +23,10 @@ cpal = { workspace = true, optional = true }
 # JACK host on Linux only (ALSA is always built in by cpal there). PipeWire: feature `pipewire`.
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { workspace = true, optional = true, features = ["jack"] }
+
+[build-dependencies]
+cmake = { workspace = true, optional = true }
+bindgen = { workspace = true, optional = true }
 
 [lints]
 workspace = true

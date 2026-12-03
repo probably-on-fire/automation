@@ -3,6 +3,8 @@
 #[cfg(feature = "cpal")]
 mod cpal_backend;
 mod null;
+#[cfg(feature = "portaudio")]
+mod pa;
 
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -122,6 +124,9 @@ pub fn backend(kind: BackendKind, null: NullOptions) -> Result<Box<dyn Backend>,
         BackendKind::Cpal => Ok(Box::new(cpal_backend::CpalBackend::new())),
         #[cfg(not(feature = "cpal"))]
         BackendKind::Cpal => Err(SoundError::NotCompiled(kind)),
+        #[cfg(feature = "portaudio")]
+        BackendKind::PortAudio => Ok(Box::new(pa::PortAudioBackend::new()?)),
+        #[cfg(not(feature = "portaudio"))]
         BackendKind::PortAudio => Err(SoundError::NotCompiled(kind)),
     }
 }
