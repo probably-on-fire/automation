@@ -120,7 +120,44 @@ pub struct NullOptions {
     pub only_channels: Option<u16>,
 }
 
+/// Linux: alsa-lib prints its own error lines to stderr while cpal and PortAudio probe ALSA
+/// configurations (about 90 per PortAudio initialization on a machine without a card). This
+/// installs a variadic no-op C handler (`src/alsa_quiet.c`) through `snd_lib_error_set_handler`,
+/// once per process, before the first cpal or PortAudio backend touches ALSA. Errors still reach
+/// the libraries as return codes. Set `AIRED_ALSA_ERRORS=1` to keep alsa-lib's messages.
+/// JACK's own messages ("jack server is not running") come from libjack and are not affected.
+#[cfg(all(target_os = "linux", any(feature = "cpal", feature = "portaudio")))]
+fn quiet_alsa() {
+    ONCE_ALSA.call_once(|| {
+        if std::env::var_os("AIRED_ALSA_ERRORS").is_some_and(|v| !v.is_empty() && v != "0") {
+            return;
+        }
+        // SAFETY: aired_alsa_quiet only passes a static, variadic, do-nothing C function to
+        // snd_lib_error_set_handler, which stores it in alsa-lib's global handler pointer. It
+        // runs once, when the first cpal or PortAudio backend is created, before this crate has
+        // made any ALSA call (so no ALSA thread of ours can be reading the pointer meanwhile).
+        let rc = unsafe { aired_alsa_quiet() };
+        ALSA_QUIET_RESULT.store(rc, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+#[cfg(all(target_os = "linux", any(feature = "cpal", feature = "portaudio")))]
+unsafe extern "C" {
+    fn aired_alsa_quiet() -> std::ffi::c_int;
+}
+
+#[cfg(all(target_os = "linux", any(feature = "cpal", feature = "portaudio")))]
+static ONCE_ALSA: std::sync::Once = std::sync::Once::new();
+
+/// What `snd_lib_error_set_handler` returned (-1 until it was called, or when skipped).
+#[cfg(all(target_os = "linux", any(feature = "cpal", feature = "portaudio")))]
+static ALSA_QUIET_RESULT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
 pub fn backend(kind: BackendKind, null: NullOptions) -> Result<Box<dyn Backend>, SoundError> {
+    #[cfg(all(target_os = "linux", any(feature = "cpal", feature = "portaudio")))]
+    if kind != BackendKind::Null {
+        quiet_alsa();
+    }
     match kind {
         BackendKind::Null => Ok(Box::new(null::NullBackend::new(null))),
         #[cfg(feature = "cpal")]
@@ -196,6 +233,15 @@ mod tests {
             dev("ALSA", "PulseAudio Sound Server"),
             dev("JACK", "PulseAudio Sound Server"),
         ]
+    }
+
+    #[cfg(all(target_os = "linux", feature = "cpal"))]
+    #[test]
+    fn alsa_error_handler_is_installed_with_the_first_backend() {
+        let _b = backend(BackendKind::Cpal, NullOptions::default()).unwrap();
+        let rc = ALSA_QUIET_RESULT.load(std::sync::atomic::Ordering::Relaxed);
+        let skipped = std::env::var_os("AIRED_ALSA_ERRORS").is_some_and(|v| !v.is_empty() && v != "0");
+        assert_eq!(rc, if skipped { -1 } else { 0 });
     }
 
     #[test]

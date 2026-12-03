@@ -52,12 +52,20 @@ struct PaState {
     open_streams: usize,
     /// Whether this process holds PortAudio's (single) initialization.
     initialised: bool,
+    /// True from an initialization until the next `devices()`: PortAudio's device list is as
+    /// fresh as it can be, so that listing need not initialize again.
+    fresh: bool,
     /// How many times `devices()` has (re-)initialized PortAudio.
     reinits: u64,
 }
 
-static PA: Mutex<PaState> =
-    Mutex::new(PaState { holders: 0, open_streams: 0, initialised: false, reinits: 0 });
+static PA: Mutex<PaState> = Mutex::new(PaState {
+    holders: 0,
+    open_streams: 0,
+    initialised: false,
+    fresh: false,
+    reinits: 0,
+});
 
 fn pa_lock() -> MutexGuard<'static, PaState> {
     PA.lock().unwrap_or_else(|e| e.into_inner())
@@ -66,7 +74,8 @@ fn pa_lock() -> MutexGuard<'static, PaState> {
 /// What `devices()` does before listing.
 #[derive(Debug, PartialEq, Eq)]
 enum Enumerate {
-    /// A stream is open: list what PortAudio already knows.
+    /// A stream is open, or PortAudio was initialized since the last listing (as when a
+    /// backend has just been created): list what PortAudio already knows.
     Keep,
     /// Not initialized (a re-initialization failed earlier): initialize.
     Init,
@@ -74,11 +83,11 @@ enum Enumerate {
     Reinit,
 }
 
-fn enumerate_plan(open_streams: usize, initialised: bool) -> Enumerate {
-    match (initialised, open_streams) {
-        (false, _) => Enumerate::Init,
-        (true, 0) => Enumerate::Reinit,
-        (true, _) => Enumerate::Keep,
+fn enumerate_plan(open_streams: usize, initialised: bool, fresh: bool) -> Enumerate {
+    match (initialised, open_streams, fresh) {
+        (false, _, _) => Enumerate::Init,
+        (true, 0, false) => Enumerate::Reinit,
+        (true, _, _) => Enumerate::Keep,
     }
 }
 
@@ -95,10 +104,18 @@ fn ensure_initialised(st: &mut PaState) -> Result<(), SoundError> {
         return Err(SoundError::Backend(format!("Pa_Initialize: {}", error_text(err))));
     }
     st.initialised = true;
+    st.fresh = true;
     Ok(())
 }
 
 /// Terminates PortAudio if initialized and no stream is open. Call under the lock.
+///
+/// On Linux, PortAudio's ALSA host calls `snd_config_update_free_global` here, which frees
+/// alsa-lib's process-wide configuration. cpal's ALSA host must not be listing or opening a
+/// device in this process at that moment. aired-output uses one backend at a time, but cpal's
+/// device listing runs on a helper thread that is abandoned (left running) when it times out
+/// (`cpal_backend::list_host_guarded`), so a process that uses both backends, such as an output
+/// with `--backend-fallback`, could in principle overlap the two.
 fn terminate_if_idle(st: &mut PaState) {
     if st.initialised && st.open_streams == 0 {
         // SAFETY: serialised by the lock; pairs this process's one Pa_Initialize, and no stream
@@ -118,6 +135,14 @@ impl Holder {
         ensure_initialised(st)?;
         st.holders += 1;
         Ok(Holder)
+    }
+
+    /// Another holder while PortAudio is known to be initialized (a stream was just opened):
+    /// cannot fail. Call under the lock.
+    fn another(st: &mut PaState) -> Holder {
+        debug_assert!(st.initialised, "Holder::another with PortAudio not initialized");
+        st.holders += 1;
+        Holder
     }
 }
 
@@ -449,9 +474,9 @@ impl PortAudioBackend {
             unsafe { close_unstarted(stream, state) };
             return Err(SoundError::Backend(format!("{device_id}: {text}")));
         }
+        // The holder first, so the stream is never counted open without one.
+        let holder = Holder::another(&mut st);
         st.open_streams += 1;
-        // Cannot fail: PortAudio is initialized.
-        let holder = Holder::acquire(&mut st)?;
         drop(st);
         Ok(PaOutput { stream, state, _holder: holder })
     }
@@ -464,12 +489,15 @@ impl Backend for PortAudioBackend {
 
     /// Re-initializes PortAudio first when no stream of this process is open, so cards added,
     /// removed or replugged since the last listing (and a changed default) are seen; device ids
-    /// from an earlier listing may then mean other devices. Rates are probed by opening each
-    /// device (ALSA opens the PCM), so call this only when no stream is open: a busy device
-    /// reads as supporting neither rate.
+    /// from an earlier listing may then mean other devices. The first listing after PortAudio
+    /// was initialized (a new backend) uses that initialization's list instead of paying for a
+    /// second one. Rates are probed by opening each device (ALSA opens the PCM), so call this
+    /// only when no stream is open: a busy device reads as supporting neither rate.
     fn devices(&self) -> Result<Vec<DeviceInfo>, SoundError> {
         let mut st = pa_lock();
-        match enumerate_plan(st.open_streams, st.initialised) {
+        let plan = enumerate_plan(st.open_streams, st.initialised, st.fresh);
+        st.fresh = false;
+        match plan {
             Enumerate::Keep => {}
             Enumerate::Init => {
                 ensure_initialised(&mut st)?;
@@ -627,6 +655,13 @@ impl OutputStream for PaOutput {
             // SAFETY: from Box::into_raw in `open`; PortAudio has forgotten it.
             drop(unsafe { Box::from_raw(self.state) });
             st.open_streams -= 1;
+        } else {
+            eprintln!(
+                "aired-sound: PortAudio could not close a stream ({}); it stays counted as open, \
+                 so PortAudio is no longer re-initialized: devices added or replugged from now on \
+                 are not seen until this process restarts",
+                error_text(closed)
+            );
         }
         // If the close failed we cannot know that no callback still runs, so `state` is
         // leaked rather than freed under it, and the stream stays counted as open: PortAudio
@@ -705,10 +740,26 @@ mod tests {
     #[test]
     fn enumerates_afresh_only_with_no_stream_open() {
         use super::{Enumerate, enumerate_plan};
-        assert_eq!(enumerate_plan(0, true), Enumerate::Reinit);
-        assert_eq!(enumerate_plan(1, true), Enumerate::Keep);
-        assert_eq!(enumerate_plan(3, true), Enumerate::Keep);
-        assert_eq!(enumerate_plan(0, false), Enumerate::Init);
+        assert_eq!(enumerate_plan(0, true, false), Enumerate::Reinit);
+        assert_eq!(enumerate_plan(1, true, false), Enumerate::Keep);
+        assert_eq!(enumerate_plan(3, true, false), Enumerate::Keep);
+        assert_eq!(enumerate_plan(0, false, false), Enumerate::Init);
+        assert_eq!(enumerate_plan(0, false, true), Enumerate::Init);
+        // Just initialized (a new backend): its list is fresh, no second initialization.
+        assert_eq!(enumerate_plan(0, true, true), Enumerate::Keep);
+    }
+
+    /// Needs no device: a new backend's first listing does not initialize PortAudio again;
+    /// the next one (no stream open) does.
+    #[test]
+    fn first_listing_after_init_does_not_reinitialize() {
+        let _serial = serial();
+        let b = pa();
+        let n0 = super::reinit_count();
+        b.devices().unwrap();
+        assert_eq!(super::reinit_count(), n0, "the first listing re-initialized");
+        b.devices().unwrap();
+        assert_eq!(super::reinit_count(), n0 + 1, "the second listing did not re-enumerate");
     }
 
     #[test]
@@ -751,8 +802,9 @@ mod tests {
         assert!(matches!(busy, SoundError::Backend(_)), "{busy:?}");
     }
 
-    /// Needs no device: PortAudio initializes with none. Each backend holds one
-    /// Pa_Initialize; dropping one must not shut PortAudio down under the other.
+    /// Needs no device: PortAudio initializes with none. Backends share the process's one
+    /// Pa_Initialize through holders; dropping one must not shut PortAudio down under the other,
+    /// and dropping the last terminates it so the next backend initializes afresh.
     #[test]
     fn backends_initialize_and_terminate_in_pairs() {
         let _serial = serial();
@@ -916,7 +968,8 @@ mod tests {
         let n0 = super::reinit_count();
         let first = b.devices().unwrap();
         let second = b.devices().unwrap();
-        assert_eq!(super::reinit_count(), n0 + 2, "each listing with no stream open re-enumerates");
+        // The first listing uses the backend's own fresh initialization.
+        assert_eq!(super::reinit_count(), n0 + 1, "each later listing with no stream open re-enumerates");
         let ids = |d: &[DeviceInfo]| {
             d.iter().map(|d| (d.id.clone(), d.name.clone())).collect::<Vec<_>>()
         };

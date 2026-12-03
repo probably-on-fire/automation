@@ -31,6 +31,8 @@ cpal = { workspace = true, optional = true, features = ["jack"] }
 [build-dependencies]
 cmake = { workspace = true, optional = true }
 bindgen = { workspace = true, optional = true }
+# Compiles src/alsa_quiet.c (Linux, with cpal or portaudio): a variadic no-op ALSA error handler.
+cc = { workspace = true }
 
 [lints]
 workspace = true

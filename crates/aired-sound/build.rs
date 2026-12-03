@@ -11,11 +11,28 @@
 //! `AIRED_PORTAUDIO_CHECK_ONLY=1` skips the C build and only generates the bindings, so that
 //! `cargo check --target <another OS>` works on a machine with no C compiler for that target.
 //! A crate built that way type-checks but cannot be linked.
+//!
+//! On Linux with cpal or PortAudio it also compiles `src/alsa_quiet.c` (with the `cc` crate) and
+//! links libasound: a variadic no-op ALSA error handler that `aired_sound::backend` installs.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    alsa_quiet();
     #[cfg(feature = "portaudio")]
     portaudio::build();
+}
+
+/// The ALSA error-handler shim, for Linux targets with an ALSA-using backend.
+fn alsa_quiet() {
+    let linux = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
+    let alsa_backend = std::env::var_os("CARGO_FEATURE_CPAL").is_some()
+        || std::env::var_os("CARGO_FEATURE_PORTAUDIO").is_some();
+    if !(linux && alsa_backend) {
+        return;
+    }
+    println!("cargo:rerun-if-changed=src/alsa_quiet.c");
+    cc::Build::new().file("src/alsa_quiet.c").warnings(true).compile("aired_alsa_quiet");
+    println!("cargo:rustc-link-lib=asound");
 }
 
 #[cfg(feature = "portaudio")]

@@ -55,6 +55,7 @@ name = "aired-sound"
 version = "0.1.0"
 dependencies = [
  "bindgen 0.73.2",
+ "cc",
  "cmake",
  "cpal",
  "serde",
