@@ -83,6 +83,18 @@ fn engine_faults_lose_nothing_on_null_backend() {
 
     let path = result_file(results.path());
     let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    println!(
+        "tail_lost_blocks {}, unattributed {}, restarts {}, records analysed {}",
+        json["tail_lost_blocks"], json["unattributed_blocks"], json["restarts"], json["tap_records_analysed"]
+    );
+    let failures = json["injection_failures"].as_array().expect("injection_failures array");
+    assert!(failures.is_empty(), "injections failed: {failures:?}");
+    assert_eq!(json["output_running_at_end"], Value::Bool(true), "the output was not running at the end");
+    let analysed = json["tap_records_analysed"].as_u64().expect("tap_records_analysed");
+    let minutes = 0.75;
+    assert!(analysed as f64 >= 0.9 * minutes * 6000.0, "only {analysed} records analysed");
+    assert_eq!(json["tap_records"], json["tap_records_in_file"], "the tap has a corrupt record");
+    assert!(json["tail_lost_blocks"].is_u64(), "tail_lost_blocks missing");
     let reports = json["reports"].as_array().expect("reports array");
     assert!(reports.len() >= 8, "only {} faults injected: {json:#}", reports.len());
 
@@ -91,8 +103,11 @@ fn engine_faults_lose_nothing_on_null_backend() {
         let kind = r["kind"].as_str().unwrap().to_owned();
         let n = |field: &str| r[field].as_u64().unwrap_or_else(|| panic!("{field} missing in {r}"));
         let (lost, fallback, mismatched) = (n("lost_blocks"), n("fallback_blocks"), n("mismatched_blocks"));
-        let ctx = format!("{kind}: lost {lost}, fallback {fallback}, mismatched {mismatched}");
+        let out_of_order = n("out_of_order_blocks");
+        let ctx = format!("{kind}: lost {lost}, fallback {fallback}, mismatched {mismatched}, out of order {out_of_order}");
         println!("{ctx}");
+        // The output never rewinds: a block played twice or out of order is a fault anywhere.
+        assert_eq!(out_of_order, 0, "{ctx}");
         match kind.as_str() {
             "KillA" | "KillB" | "FreezeA" | "FreezeB" | "KillFallback" => {
                 assert_eq!((lost, fallback, mismatched), (0, 0, 0), "{ctx}");
@@ -114,4 +129,14 @@ fn engine_faults_lose_nothing_on_null_backend() {
         assert!(seen.contains_key(kind), "no {kind} fault injected: {seen:?}");
     }
     assert_eq!(json["unattributed_blocks"].as_u64(), Some(0), "{json:#}");
+
+    // Every kill really happened: each one shows up as a restart of that child.
+    let restarts = |name: &str| json["restarts"][name].as_u64().unwrap_or_else(|| panic!("no restarts for {name}"));
+    let ran = |k: &str| seen.get(k).copied().unwrap_or(0) as u64;
+    assert!(restarts("engine-a") >= ran("KillA") + ran("KillBoth"), "{}", json["restarts"]);
+    assert!(restarts("engine-b") >= ran("KillB") + ran("KillBoth"), "{}", json["restarts"]);
+    assert!(restarts("fallback") >= ran("KillFallback"), "{}", json["restarts"]);
+    assert!(restarts("output") >= ran("KillOutput"), "{}", json["restarts"]);
+    assert!(restarts("engine-a") >= 2 && restarts("engine-b") >= 2, "{}", json["restarts"]);
+    assert!(restarts("fallback") >= 1 && restarts("output") >= 1, "{}", json["restarts"]);
 }

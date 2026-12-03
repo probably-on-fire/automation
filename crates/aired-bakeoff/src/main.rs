@@ -11,17 +11,27 @@
 //!   host API when `--host-api` is not given, and the timestamp in UTC as `YYYYMMDDTHHMMSSZ`
 //!   (no characters Windows forbids in file names). Characters other than ASCII letters,
 //!   digits, `-` and `_` in the parts are replaced by `-`.
+//! - A fault whose injection failed (child not running, freeze refused, ...) is not a fault:
+//!   it gets no report and is listed under `injection_failures` instead.
+//! - Loss after the last tap record (an output that died and never came back) is counted as
+//!   `tail_lost_blocks`: the time from the last record to when the harness stopped the output,
+//!   in blocks, less `TAIL_ALLOWANCE_BLOCKS` (10) for blocks the output played but had not yet
+//!   written: it drains its tap queue every 50 ms (5 blocks), so 10 covers a drain plus a
+//!   late tick. It is attributed like any other loss (with the stop as the revealing moment)
+//!   and added to that fault's `lost_blocks`, or to `unattributed_blocks`.
 //! - Start-up silence (before the engines have seen the output's first playhead) is not a
 //!   fault's doing: the analysis starts at the first block played from engine A.
 //! - Ctrl-C (and SIGTERM / SIGHUP on Unix) ends the run early: every child is thawed and
 //!   killed, the partial results are written with `"interrupted": true`, and the exit code is 1.
+//!   Loss after the last tap record up to that moment is charged to the latest fault within
+//!   10 s (or left unattributed), so an interrupted run's tail may land on its last fault.
 //!   A panic still thaws and kills every child (the guard's Drop). Only a hard kill of the
 //!   harness itself (SIGKILL) can leave children behind.
 
-use aired_bakeoff::analyze::{FaultEvent, FaultKind, LossReport, analyze};
+use aired_bakeoff::analyze::{FaultEvent, FaultKind, LossReport, analyze, tail_loss};
 use aired_bakeoff::faults;
 use aired_bakeoff::procs::{read_events, spawn, wait_for};
-use aired_output::{Source, TapRecord, checksum, read_taps};
+use aired_output::{Source, TAP_RECORD_BYTES, TapRecord, checksum, read_taps};
 use aired_ring::{ControlBlock, Geometry, ctl_path, events_path, tap_path, wall_ns};
 use aired_testsource::{Signal, render_block};
 use clap::{Parser, Subcommand};
@@ -45,6 +55,8 @@ const FREEZE_ENGINE: Duration = Duration::from_secs(3);
 const FREEZE_OUTPUT: Duration = Duration::from_millis(300);
 /// Start-up limits: the output's first playhead, then the first block from engine A.
 const WARMUP: Duration = Duration::from_secs(15);
+/// Blocks the output may have played but not yet written to its tap when it is stopped.
+const TAIL_ALLOWANCE_BLOCKS: u64 = 10;
 
 const FAULT_ORDER: [FaultKind; 8] = [
     FaultKind::KillA,
@@ -344,6 +356,7 @@ struct Totals {
     lost_blocks: u64,
     fallback_blocks: u64,
     mismatched_blocks: u64,
+    out_of_order_blocks: u64,
 }
 
 fn kind_name(k: FaultKind) -> String {
@@ -409,7 +422,7 @@ fn failover(args: &FailoverArgs) -> Result<bool, String> {
     let duration = Duration::from_secs_f64(args.minutes * 60.0);
     let interval = Duration::from_secs_f64(args.interval_s);
     let mut fault_events: Vec<FaultEvent> = Vec::new();
-    let mut injection_failures: Vec<String> = Vec::new();
+    let mut injection_failures: Vec<Value> = Vec::new();
     let mut thaws: Vec<(Who, Instant)> = Vec::new();
     let mut next: u32 = 1;
     while !stopping() && t0.elapsed() < duration {
@@ -429,11 +442,13 @@ fn failover(args: &FailoverArgs) -> Result<bool, String> {
             let wall = wall_ns();
             let res = inject(&mut kids, kind, &mut thaws);
             println!("aired-bakeoff failover: {} at +{:.1} s", kind_name(kind), t0.elapsed().as_secs_f64());
-            if let Err(e) = res {
-                eprintln!("aired-bakeoff: {}: {e}", kind_name(kind));
-                injection_failures.push(format!("{}: {e}", kind_name(kind)));
+            match res {
+                Ok(()) => fault_events.push(FaultEvent { kind, wall_ns: wall }),
+                Err(e) => {
+                    eprintln!("aired-bakeoff: {} not injected: {e}", kind_name(kind));
+                    injection_failures.push(json!({ "kind": kind, "wall_ns": wall, "error": e }));
+                }
             }
-            fault_events.push(FaultEvent { kind, wall_ns: wall });
         }
         tick(&mut kids);
     }
@@ -441,11 +456,13 @@ fn failover(args: &FailoverArgs) -> Result<bool, String> {
     let output_ran_to_end = kids.running(Who::Output);
     let restarts: BTreeMap<&str, u64> = kids.slots.iter().map(|s| (s.name, s.restarts)).collect();
     // Output first, so the tap ends with program, not with an engine-less tail.
+    let stop_wall_ns = wall_ns();
     kids.stop_all();
     let ended_ns = wall_ns();
 
     // Analysis.
-    let all = taps_now();
+    let tap_bytes = std::fs::read(&tap).unwrap_or_default();
+    let all = read_taps(&tap_bytes);
     let first = all.iter().position(|r| r.source == Source::EngineA).unwrap_or(all.len());
     let taps: &[TapRecord] = &all[first..];
     let g = Geometry::program(SAMPLE_RATE);
@@ -455,7 +472,12 @@ fn failover(args: &FailoverArgs) -> Result<bool, String> {
         render_block(Signal::Program, index, g, &mut b);
         checksum(&b)
     };
-    let (reports, unattributed) = analyze(taps, &fault_events, &expected);
+    let (mut reports, mut unattributed) = analyze(taps, &fault_events, &expected);
+    let (tail_lost, tail_owner) = tail_loss(taps, &fault_events, stop_wall_ns, TAIL_ALLOWANCE_BLOCKS);
+    match tail_owner {
+        Some(i) => reports[i].lost_blocks += tail_lost,
+        None => unattributed += tail_lost,
+    }
     let mut totals: BTreeMap<String, Totals> = FAULT_ORDER.iter().map(|&k| (kind_name(k), Totals::default())).collect();
     for r in &reports {
         let t = totals.entry(kind_name(r.kind)).or_default();
@@ -463,6 +485,7 @@ fn failover(args: &FailoverArgs) -> Result<bool, String> {
         t.lost_blocks += r.lost_blocks;
         t.fallback_blocks += r.fallback_blocks;
         t.mismatched_blocks += r.mismatched_blocks;
+        t.out_of_order_blocks += r.out_of_order_blocks;
     }
     let all_events = read_events(&events);
     let mut event_counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -501,9 +524,15 @@ fn failover(args: &FailoverArgs) -> Result<bool, String> {
             "lost_blocks": t.lost_blocks,
             "fallback_blocks": t.fallback_blocks,
             "mismatched_blocks": t.mismatched_blocks,
+            "out_of_order_blocks": t.out_of_order_blocks,
         }))).collect::<serde_json::Map<_, _>>(),
         "unattributed_blocks": unattributed,
+        "tail_lost_blocks": tail_lost,
+        "tail_lost_owner": tail_owner.map(|i| json!({ "kind": fault_events[i].kind, "wall_ns": fault_events[i].wall_ns })),
+        "tail_allowance_blocks": TAIL_ALLOWANCE_BLOCKS,
+        "output_stopped_wall_ns": stop_wall_ns,
         "tap_records": all.len(),
+        "tap_records_in_file": tap_bytes.len() / TAP_RECORD_BYTES,
         "tap_records_analysed": taps.len(),
         "event_counts": event_counts,
         "restarts": restarts,
@@ -517,7 +546,14 @@ fn failover(args: &FailoverArgs) -> Result<bool, String> {
     drop(kids);
     drop(run_dir);
 
-    print_summary(&reports, &totals, unattributed);
+    print_summary(&reports, &totals, unattributed, tail_lost);
+    if all.len() != tap_bytes.len() / TAP_RECORD_BYTES {
+        println!(
+            "WARNING: the tap holds {} records but only {} parsed (corrupt record)",
+            tap_bytes.len() / TAP_RECORD_BYTES,
+            all.len()
+        );
+    }
     println!("aired-bakeoff failover: results in {}", out.display());
     Ok(!interrupted)
 }
@@ -547,18 +583,23 @@ fn inject(kids: &mut Kids, kind: FaultKind, thaws: &mut Vec<(Who, Instant)>) -> 
     }
 }
 
-fn print_summary(reports: &[LossReport], totals: &BTreeMap<String, Totals>, unattributed: u64) {
-    println!("{:<14} {:>6} {:>6} {:>9} {:>11}", "fault", "count", "lost", "fallback", "mismatched");
+fn print_summary(reports: &[LossReport], totals: &BTreeMap<String, Totals>, unattributed: u64, tail: u64) {
+    println!(
+        "{:<14} {:>6} {:>6} {:>9} {:>11} {:>13}",
+        "fault", "count", "lost", "fallback", "mismatched", "out-of-order"
+    );
     for k in FAULT_ORDER {
         let name = kind_name(k);
         let t = totals.get(&name).copied().unwrap_or_default();
         println!(
-            "{:<14} {:>6} {:>6} {:>9} {:>11}",
-            name, t.faults, t.lost_blocks, t.fallback_blocks, t.mismatched_blocks
+            "{:<14} {:>6} {:>6} {:>9} {:>11} {:>13}",
+            name, t.faults, t.lost_blocks, t.fallback_blocks, t.mismatched_blocks, t.out_of_order_blocks
         );
     }
     let worst = reports.iter().map(|r| r.lost_blocks).max().unwrap_or(0);
-    println!("unattributed blocks: {unattributed}; worst single fault: {worst} blocks lost");
+    println!(
+        "unattributed blocks: {unattributed}; lost after the last tap record: {tail}; worst single fault: {worst} blocks lost"
+    );
 }
 
 /// Keeps ASCII letters, digits, `-` and `_`; anything else becomes `-`.

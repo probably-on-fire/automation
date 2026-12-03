@@ -31,27 +31,59 @@ pub struct LossReport {
     pub lost_blocks: u64,
     pub fallback_blocks: u64,
     pub mismatched_blocks: u64,
+    /// Added to the brief's fields: records whose index is not above the previous record's.
+    pub out_of_order_blocks: u64,
 }
 
 /// How long after a fault a loss can still be blamed on it.
 pub const ATTRIBUTION_WINDOW_NS: u64 = 10_000_000_000;
 
+/// Length of one block.
+const BLOCK_NS: u64 = 10_000_000;
+
+/// Finds the fault that owns a loss revealed at a given wall time.
+struct Owners<'a> {
+    faults: &'a [FaultEvent],
+    /// Fault positions sorted by wall time; ties keep list order, so the later-listed one wins.
+    order: Vec<usize>,
+}
+
+impl Owners<'_> {
+    fn new(faults: &[FaultEvent]) -> Owners<'_> {
+        let mut order: Vec<usize> = (0..faults.len()).collect();
+        order.sort_by_key(|&i| faults[i].wall_ns);
+        Owners { faults, order }
+    }
+
+    /// The latest fault at or before `wall`, if it is at most 10 s earlier.
+    fn owner(&self, wall: u64) -> Option<usize> {
+        let n = self.order.partition_point(|&i| self.faults[i].wall_ns <= wall);
+        let i = *self.order.get(n.checked_sub(1)?)?;
+        (wall - self.faults[i].wall_ns <= ATTRIBUTION_WINDOW_NS).then_some(i)
+    }
+}
+
 /// Counts what each fault cost, from the tap records (in the order the output wrote them).
 ///
-/// - A **lost** block is an index missing between consecutive records (a gap above the highest
-///   index seen so far; a repeated or lower index is not a gap and is not counted), or a
-///   `Silence` record.
+/// - A **lost** block is an index missing between consecutive records (each record compared
+///   with the one before it, so `[100, 50, 60]` loses 51..=59), or a `Silence` record. Records
+///   the output fetched but never wrote to the tap (a killed output's undrained queue, a
+///   `tap_overflow`) show up as gaps and so count as lost: conservative.
 /// - A **fallback** block is a `Fallback` record: on air, but not with the program.
 /// - A **mismatched** block is an `EngineA`/`EngineB` record whose checksum is not
 ///   `expected(block_index)`.
+/// - An **out-of-order** block is a record whose index is not above the previous record's: a
+///   block played twice, or a clock that went backwards. The output never rewinds by design,
+///   so this is an on-air fault too.
 ///
 /// Each one belongs to the latest fault at or before the wall time of the record that reveals
 /// it (for a gap, the record after it), if that fault is at most 10 s earlier; otherwise it is
-/// unattributed. Nothing before the first record counts.
+/// unattributed. Nothing before the first record counts; loss after the last record is
+/// [`tail_loss`]'s job.
 ///
 /// Returns one report per fault, in the order of `faults`, and the number of unattributed
-/// blocks: lost + fallback + mismatched. (Unattributed mismatches are included on purpose: a
-/// wrong block with no fault to blame must not vanish from the totals.)
+/// blocks: lost + fallback + mismatched + out-of-order. (Mismatched and out-of-order blocks are
+/// included on purpose: a wrong block with no fault to blame must not vanish from the totals.)
 pub fn analyze(
     taps: &[TapRecord],
     faults: &[FaultEvent],
@@ -65,28 +97,25 @@ pub fn analyze(
             lost_blocks: 0,
             fallback_blocks: 0,
             mismatched_blocks: 0,
+            out_of_order_blocks: 0,
         })
         .collect();
-    // Fault positions sorted by wall time; ties keep list order, so the later-listed one wins.
-    let mut order: Vec<usize> = (0..faults.len()).collect();
-    order.sort_by_key(|&i| faults[i].wall_ns);
-    let owner = |wall: u64| -> Option<usize> {
-        let n = order.partition_point(|&i| faults[i].wall_ns <= wall);
-        let i = *order.get(n.checked_sub(1)?)?;
-        (wall - faults[i].wall_ns <= ATTRIBUTION_WINDOW_NS).then_some(i)
-    };
+    let owners = Owners::new(faults);
     let mut unattributed = 0u64;
-    let mut highest: Option<u64> = None;
+    let mut prev: Option<u64> = None;
     for r in taps {
         let mut lost = 0u64;
         let mut fallback = 0u64;
         let mut mismatched = 0u64;
-        if let Some(h) = highest {
-            if r.block_index > h {
-                lost += r.block_index - h - 1;
+        let mut out_of_order = 0u64;
+        if let Some(p) = prev {
+            if r.block_index > p {
+                lost += r.block_index - p - 1;
+            } else {
+                out_of_order += 1;
             }
         }
-        highest = Some(highest.map_or(r.block_index, |h| h.max(r.block_index)));
+        prev = Some(r.block_index);
         match r.source {
             Source::Silence => lost += 1,
             Source::Fallback => fallback += 1,
@@ -96,20 +125,41 @@ pub fn analyze(
                 }
             }
         }
-        if lost + fallback + mismatched == 0 {
+        let all = lost + fallback + mismatched + out_of_order;
+        if all == 0 {
             continue;
         }
-        match owner(r.wall_ns) {
+        match owners.owner(r.wall_ns) {
             Some(i) => {
                 let rep = &mut reports[i];
                 rep.lost_blocks += lost;
                 rep.fallback_blocks += fallback;
                 rep.mismatched_blocks += mismatched;
+                rep.out_of_order_blocks += out_of_order;
             }
-            None => unattributed += lost + fallback + mismatched,
+            None => unattributed += all,
         }
     }
     (reports, unattributed)
+}
+
+/// Blocks lost after the last tap record: the time from the last record to `stop_wall_ns`
+/// (when the harness stopped the output) in blocks, less `allowance_blocks` for records the
+/// output had played but not yet written when it was stopped. Returns the count and the index
+/// in `faults` of the fault that owns it, by the same rule as [`analyze`] with `stop_wall_ns`
+/// as the moment that reveals it (None: unattributed, or nothing lost). No records: nothing.
+pub fn tail_loss(
+    taps: &[TapRecord],
+    faults: &[FaultEvent],
+    stop_wall_ns: u64,
+    allowance_blocks: u64,
+) -> (u64, Option<usize>) {
+    let Some(last) = taps.last() else { return (0, None) };
+    let blocks = (stop_wall_ns.saturating_sub(last.wall_ns) / BLOCK_NS).saturating_sub(allowance_blocks);
+    if blocks == 0 {
+        return (0, None);
+    }
+    (blocks, Owners::new(faults).owner(stop_wall_ns))
 }
 
 #[cfg(test)]
@@ -136,7 +186,23 @@ mod tests {
     }
 
     fn report(kind: FaultKind, wall_ns: u64, lost: u64, fallback: u64, mismatched: u64) -> LossReport {
-        LossReport { kind, wall_ns, lost_blocks: lost, fallback_blocks: fallback, mismatched_blocks: mismatched }
+        LossReport {
+            kind,
+            wall_ns,
+            lost_blocks: lost,
+            fallback_blocks: fallback,
+            mismatched_blocks: mismatched,
+            out_of_order_blocks: 0,
+        }
+    }
+
+    /// Engine A records in the given order, one block apart on the wall clock by position.
+    fn in_order_played(indices: &[u64]) -> Vec<TapRecord> {
+        indices
+            .iter()
+            .enumerate()
+            .map(|(pos, &i)| TapRecord { wall_ns: BASE + pos as u64 * BLOCK_NS, ..rec(i, Source::EngineA) })
+            .collect()
     }
 
     #[test]
@@ -235,9 +301,46 @@ mod tests {
     }
 
     #[test]
-    fn repeated_or_backward_index_is_not_a_gap() {
-        let taps = engine_a([0, 1, 2, 2, 1, 3, 4]);
-        let (_, u) = analyze(&taps, &[], &expected);
+    fn backward_jump_is_counted_not_hidden() {
+        let taps = in_order_played(&[0, 1, 2, 100, 50, 60]);
+        let at = taps[0].wall_ns;
+        let (r, u) = analyze(&taps, &[fault(FaultKind::KillOutput, at)], &expected);
+        // 3..=99 (97) and 51..=59 (9) are gaps between consecutive records; 50 went backwards.
+        assert_eq!((r[0].lost_blocks, r[0].out_of_order_blocks), (97 + 9, 1));
         assert_eq!(u, 0);
+        // With no fault to own them, all of them are unattributed.
+        let (_, u) = analyze(&taps, &[], &expected);
+        assert_eq!(u, 97 + 9 + 1);
+    }
+
+    #[test]
+    fn repeated_index_is_counted() {
+        let taps = in_order_played(&[0, 1, 2, 2, 3, 4]);
+        let at = taps[0].wall_ns;
+        let (r, u) = analyze(&taps, &[fault(FaultKind::FreezeOutput, at)], &expected);
+        assert_eq!((r[0].lost_blocks, r[0].out_of_order_blocks), (0, 1));
+        assert_eq!(u, 0);
+        let (_, u) = analyze(&taps, &[], &expected);
+        assert_eq!(u, 1);
+    }
+
+    #[test]
+    fn tail_after_the_last_record_is_counted() {
+        let taps = engine_a(0..10);
+        let last = taps[9].wall_ns;
+        let at = taps[5].wall_ns;
+        let faults = [fault(FaultKind::KillOutput, at)];
+        // Output gone 1 s before the stop: 100 blocks, less the 10-block allowance.
+        let stop = last + 100 * BLOCK_NS;
+        assert_eq!(tail_loss(&taps, &faults, stop, 10), (90, Some(0)));
+        // Within the allowance: nothing.
+        assert_eq!(tail_loss(&taps, &faults, last + 10 * BLOCK_NS, 10), (0, None));
+        // The stop is more than 10 s after the last fault: unattributed.
+        let late = at + 10_000_000_001;
+        assert_eq!(tail_loss(&taps, &faults, late, 10).1, None);
+        assert!(tail_loss(&taps, &faults, late, 10).0 > 0);
+        // No records, or a stop before the last record: nothing.
+        assert_eq!(tail_loss(&[], &faults, stop, 10), (0, None));
+        assert_eq!(tail_loss(&taps, &faults, last - 1, 10), (0, None));
     }
 }

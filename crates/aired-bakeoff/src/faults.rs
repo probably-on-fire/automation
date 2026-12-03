@@ -15,8 +15,8 @@ pub fn kill(child: &mut Child) {
 }
 
 /// Stops every thread of process `pid` until [`thaw`]. Unix: SIGSTOP. Windows: suspends each
-/// of the process's threads found in a ToolHelp snapshot (a thread created while this runs may
-/// be missed). Refuses pid 0 (on Unix that would signal our own process group).
+/// of the process's threads found in a ToolHelp snapshot, all or none (a thread created while
+/// this runs may be missed). Refuses pid 0 (on Unix that would signal our own process group).
 pub fn freeze(pid: u32) -> io::Result<()> {
     imp::freeze(checked(pid)?)
 }
@@ -67,45 +67,80 @@ mod imp {
     };
     use windows::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME};
 
-    /// Calls `f` on a suspend/resume handle of every thread of `pid`; returns how many threads
-    /// `f` succeeded on.
-    fn each_thread(pid: u32, f: impl Fn(HANDLE) -> bool) -> io::Result<usize> {
-        // SAFETY: plain Win32 calls; the snapshot handle is closed below.
+    /// The ids of every thread of `pid` in a fresh ToolHelp snapshot.
+    fn thread_ids(pid: u32) -> io::Result<Vec<u32>> {
+        // SAFETY: plain Win32 call; the snapshot handle is closed below.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }.map_err(io::Error::other)?;
         let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-        let mut done = 0;
+        let mut ids = Vec::new();
         // SAFETY: `entry` is a valid THREADENTRY32 with dwSize set, as the API requires.
         let mut more = unsafe { Thread32First(snap, &mut entry) }.is_ok();
         while more {
             if entry.th32OwnerProcessID == pid {
-                // SAFETY: OpenThread returns an owned handle (or an error); it is closed below.
-                if let Ok(h) = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) } {
-                    if f(h) {
-                        done += 1;
-                    }
-                    // SAFETY: `h` is a handle we own and close once.
-                    let _ = unsafe { CloseHandle(h) };
-                }
+                ids.push(entry.th32ThreadID);
             }
             // SAFETY: as for Thread32First.
             more = unsafe { Thread32Next(snap, &mut entry) }.is_ok();
         }
         // SAFETY: `snap` is a handle we own and close once.
         let _ = unsafe { CloseHandle(snap) };
-        if done == 0 {
-            return Err(io::Error::new(io::ErrorKind::NotFound, format!("no thread of pid {pid} could be reached")));
+        if ids.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("no threads found for pid {pid}")));
         }
-        Ok(done)
+        Ok(ids)
     }
 
-    pub(super) fn freeze(pid: u32) -> io::Result<()> {
+    /// Runs `f` on a suspend/resume handle of thread `tid`; false if it cannot be opened or
+    /// `f` fails.
+    fn with_thread(tid: u32, f: impl Fn(HANDLE) -> bool) -> bool {
+        // SAFETY: OpenThread returns an owned handle (or an error); it is closed below.
+        let Ok(h) = (unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, tid) }) else { return false };
+        let ok = f(h);
+        // SAFETY: `h` is a handle we own and close once.
+        let _ = unsafe { CloseHandle(h) };
+        ok
+    }
+
+    fn suspend(tid: u32) -> bool {
         // SAFETY: `h` is a valid thread handle with THREAD_SUSPEND_RESUME access.
-        each_thread(pid, |h| unsafe { SuspendThread(h) } != u32::MAX).map(|_| ())
+        with_thread(tid, |h| unsafe { SuspendThread(h) } != u32::MAX)
     }
 
+    fn resume(tid: u32) -> bool {
+        // SAFETY: as for suspend.
+        with_thread(tid, |h| unsafe { ResumeThread(h) } != u32::MAX)
+    }
+
+    /// Suspends every thread in the snapshot, or none: if any one fails, the ones already
+    /// suspended are resumed and an error is returned.
+    pub(super) fn freeze(pid: u32) -> io::Result<()> {
+        let ids = thread_ids(pid)?;
+        let mut done = Vec::with_capacity(ids.len());
+        for &tid in &ids {
+            if suspend(tid) {
+                done.push(tid);
+            } else {
+                for &t in &done {
+                    resume(t);
+                }
+                return Err(io::Error::other(format!(
+                    "could not suspend thread {tid} of pid {pid} ({} of {} suspended, now resumed)",
+                    done.len(),
+                    ids.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resumes every thread it can reach; an error if any could not be resumed.
     pub(super) fn thaw(pid: u32) -> io::Result<()> {
-        // SAFETY: as for freeze.
-        each_thread(pid, |h| unsafe { ResumeThread(h) } != u32::MAX).map(|_| ())
+        let ids = thread_ids(pid)?;
+        let failed = ids.iter().filter(|&&tid| !resume(tid)).count();
+        if failed > 0 {
+            return Err(io::Error::other(format!("could not resume {failed} of {} threads of pid {pid}", ids.len())));
+        }
+        Ok(())
     }
 }
 
