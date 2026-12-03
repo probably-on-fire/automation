@@ -5,8 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+default = ["cpal"]
+cpal = ["dep:cpal"]
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
+cpal = { workspace = true, optional = true }
+
+# JACK and PipeWire hosts on Linux only (ALSA is always built in by cpal there).
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { workspace = true, optional = true, features = ["jack", "pipewire"] }
 
 [lints]
 workspace = true

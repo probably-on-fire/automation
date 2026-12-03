@@ -1,5 +1,7 @@
 //! Sound-card layer: one small `Backend` trait for cpal, PortAudio and a test-only null backend.
 
+#[cfg(feature = "cpal")]
+mod cpal_backend;
 mod null;
 
 use serde::{Deserialize, Serialize};
@@ -116,7 +118,11 @@ pub struct NullOptions {
 pub fn backend(kind: BackendKind, null: NullOptions) -> Result<Box<dyn Backend>, SoundError> {
     match kind {
         BackendKind::Null => Ok(Box::new(null::NullBackend::new(null))),
-        BackendKind::Cpal | BackendKind::PortAudio => Err(SoundError::NotCompiled(kind)),
+        #[cfg(feature = "cpal")]
+        BackendKind::Cpal => Ok(Box::new(cpal_backend::CpalBackend::new())),
+        #[cfg(not(feature = "cpal"))]
+        BackendKind::Cpal => Err(SoundError::NotCompiled(kind)),
+        BackendKind::PortAudio => Err(SoundError::NotCompiled(kind)),
     }
 }
 
