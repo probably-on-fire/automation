@@ -195,12 +195,20 @@ fn device_lost_reopens_and_stays_on_clock() {
     let gaps: Vec<_> = taps
         .windows(2)
         .filter(|w| w[1].block_index != w[0].block_index + 1)
-        .map(|w| (w[0].block_index, w[1].block_index))
+        .map(|w| (w[0], w[1]))
         .collect();
     assert_eq!(gaps.len(), 1, "expected exactly one gap, got {gaps:?}");
     let (before, after) = gaps[0];
-    assert!(after > before, "playhead went backwards: {before} -> {after}");
-    assert!((150..=300).contains(&(after - before)), "gap of {} blocks does not match the outage", after - before);
+    let (b, a) = (before.block_index, after.block_index);
+    assert!(a > b, "playhead went backwards: {b} -> {a}");
+    assert!((150..=300).contains(&(a - b)), "gap of {} blocks does not match the outage", a - b);
+    // On the wall clock: the index gap equals the time between the records either side.
+    let wall_blocks = (after.wall_ns.saturating_sub(before.wall_ns) / 10_000_000) as i64;
+    let index_blocks = (a - b) as i64;
+    assert!(
+        (index_blocks - wall_blocks).abs() <= 5,
+        "index gap {index_blocks} blocks vs wall-clock gap {wall_blocks} blocks"
+    );
 }
 
 #[test]
@@ -224,7 +232,7 @@ fn unsupported_rate_keeps_retrying_and_reports() {
 
 #[test]
 fn stale_ring_is_skipped_not_fatal() {
-    let run = start(&[], true, |rt| {
+    let mut run = start(&[], true, |rt| {
         let path = ring_path(rt, STATION, Role::EngineA).unwrap();
         drop(RingWriter::open(&path, Geometry::program(44_100)).unwrap());
     });
@@ -238,6 +246,37 @@ fn stale_ring_is_skipped_not_fatal() {
     assert!(recs.len() >= 150, "only {} records", recs.len());
     assert_consecutive(recs);
     assert_all_program_from(recs, Source::EngineB);
+    assert!(run.kids.running(run.output), "output exited");
+}
+
+#[test]
+fn stale_control_file_is_replaced_not_fatal() {
+    // Right size with garbage magic, then a wrong size.
+    for (case, bytes) in [("garbage magic", vec![0xa5u8; 64]), ("wrong size", vec![0xa5u8; 100])] {
+        let mut run = start(&[], true, |rt| {
+            let ctl = ctl_path(rt, STATION, OUTPUT).unwrap();
+            std::fs::create_dir_all(ctl.parent().unwrap()).unwrap();
+            std::fs::write(&ctl, &bytes).unwrap();
+        });
+        assert!(run.wait_for_source(Source::EngineA, Duration::from_secs(5)), "{case}: never played engine A");
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(run.kids.running(run.output), "{case}: output exited");
+        let taps = run.taps();
+        let recs = from_first(&taps, Source::EngineA);
+        assert!(recs.len() >= 150, "{case}: only {} records", recs.len());
+        assert_consecutive(recs);
+        assert_all_program_from(recs, Source::EngineA);
+        let stale = std::fs::read_dir(run.rt().join(STATION))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("output-{OUTPUT}.ctl.stale-")))
+            .count();
+        assert_eq!(stale, 1, "{case}: stale control file not moved aside");
+        let reported = run.events().iter().any(|e| {
+            e["kind"] == "open_failed" && e["detail"].as_str().is_some_and(|d| d.starts_with("control block:"))
+        });
+        assert!(reported, "{case}: no control block open_failed event; events: {:?}", run.events());
+    }
 }
 
 #[test]

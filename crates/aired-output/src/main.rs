@@ -6,9 +6,9 @@
 //! never allocates, locks, does I/O or panics; everything else (tap file, events file,
 //! heartbeat) happens on the main thread.
 
-use aired_output::{Cursor, TapRecord, checksum, select_block, start_block};
+use aired_output::{Cursor, TAP_RECORD_BYTES, TapRecord, checksum, select_block, start_block};
 use aired_ring::{
-    BlockSource, ControlBlock, Geometry, RingReader, Role, ctl_path, events_path, ring_path,
+    BlockSource, ControlBlock, Geometry, RingError, RingReader, Role, ctl_path, events_path, ring_path,
     tap_path, wall_ns,
 };
 use aired_sound::{
@@ -104,18 +104,19 @@ fn main() -> ExitCode {
     raise_priority();
     install_stop_handlers();
 
-    let control = match ControlBlock::open(&ctl) {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            eprintln!("aired-output: cannot open control file {}: {e}", ctl.display());
-            return ExitCode::FAILURE;
-        }
+    // Losing the events or tap file must not stop the audio: warn and carry on without it.
+    if let Some(dir) = events.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut events = Events::open(events);
+    let Some(control) = open_control(&ctl, &mut events) else {
+        events.log("stopped", "stop requested before the control block was open");
+        return ExitCode::SUCCESS;
     };
+    let control = Arc::new(control);
     control.set_pid(std::process::id());
     control.heartbeat();
 
-    // Losing the events or tap file must not stop the audio: warn and carry on without it.
-    let mut events = Events { file: open_append(&events, "events") };
     let geometry = Geometry::program(args.sample_rate);
     let sources = open_sources(&args, geometry, &mut events);
     let mut out = Output {
@@ -130,9 +131,7 @@ fn main() -> ExitCode {
         control,
         sources,
         events,
-        tap_file: open_append(&tap, "tap"),
-        tap_write_failed: false,
-        tap_bytes: Vec::with_capacity(TAP_CAPACITY * aired_output::TAP_RECORD_BYTES),
+        tap: TapFile::open(tap),
         taps: Vec::new(),
         xruns: Arc::new(AtomicU64::new(0)),
         overflow: Arc::new(AtomicU64::new(0)),
@@ -144,12 +143,58 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn open_append(path: &Path, what: &str) -> Option<File> {
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(f) => Some(f),
-        Err(e) => {
-            eprintln!("aired-output: cannot open {what} file {}: {e}; continuing without it", path.display());
-            None
+fn open_append(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// Opens the control block. Only this output writes its control file, so a stale one (another
+/// version, size or magic) is renamed to `<name>.stale-<wall_ns>` and a fresh one created. Any
+/// failure is logged as `open_failed` ("control block: …") and retried every second; never
+/// exits. Returns None only if stop was requested.
+fn open_control(path: &Path, events: &mut Events) -> Option<ControlBlock> {
+    let mut just_renamed = false;
+    loop {
+        if stopping() {
+            return None;
+        }
+        let err = match ControlBlock::open(path) {
+            Ok(c) => return Some(c),
+            Err(e) => e,
+        };
+        let renamed = !matches!(err, RingError::Io(_)) && !just_renamed;
+        if renamed {
+            let mut aside = path.as_os_str().to_owned();
+            aside.push(format!(".stale-{}", wall_ns()));
+            let aside = PathBuf::from(aside);
+            match std::fs::rename(path, &aside) {
+                Ok(()) => {
+                    events.log(
+                        "open_failed",
+                        &format!(
+                            "control block: {}: {err}; moved aside to {}, creating a fresh one",
+                            path.display(),
+                            aside.display()
+                        ),
+                    );
+                    just_renamed = true;
+                    continue;
+                }
+                Err(e) => events.log(
+                    "open_failed",
+                    &format!("control block: {}: {err}; cannot move it aside: {e}", path.display()),
+                ),
+            }
+        } else {
+            events.log("open_failed", &format!("control block: {}: {err}", path.display()));
+        }
+        just_renamed = false;
+        let until = Instant::now() + RETRY;
+        while !stopping() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(TICK));
         }
     }
 }
@@ -173,12 +218,66 @@ fn open_sources(args: &Args, g: Geometry, events: &mut Events) -> [Option<Arc<Ri
 }
 
 /// Appends one JSON object per line to the events file. Main thread only.
+///
+/// A failed write never stops the process: the file is cut back to the last complete line
+/// (so no half line is left behind) and reopened on the next event; events logged while the
+/// disk is failing are lost, later ones resume.
 struct Events {
+    path: PathBuf,
     file: Option<File>,
+    /// Bytes known to be complete lines.
+    good_len: u64,
+    /// A write failed: cut the file back to `good_len` before the next append.
+    dirty: bool,
+    warned: bool,
 }
 
 impl Events {
+    fn open(path: PathBuf) -> Events {
+        let mut ev = Events { path, file: None, good_len: 0, dirty: false, warned: false };
+        ev.ensure_open();
+        ev
+    }
+
+    fn warn(&mut self, what: &str, e: &std::io::Error) {
+        if !self.warned {
+            eprintln!("aired-output: events file {}: {what}: {e}; will keep retrying", self.path.display());
+            self.warned = true;
+        }
+    }
+
+    /// True when the file is open and aligned on a complete line.
+    fn ensure_open(&mut self) -> bool {
+        if self.file.is_none() {
+            match open_append(&self.path).and_then(|f| Ok((f.metadata()?.len(), f))) {
+                Ok((len, f)) => {
+                    if !self.dirty {
+                        self.good_len = len;
+                    }
+                    self.file = Some(f);
+                }
+                Err(e) => {
+                    self.warn("cannot open", &e);
+                    return false;
+                }
+            }
+        }
+        if self.dirty {
+            let Some(f) = &self.file else { return false };
+            if let Err(e) = f.set_len(self.good_len) {
+                self.warn("cannot cut back a partial line", &e);
+                self.file = None;
+                return false;
+            }
+            self.dirty = false;
+        }
+        true
+    }
+
     fn log(&mut self, kind: &str, detail: &str) {
+        if !self.ensure_open() {
+            return;
+        }
         let Some(file) = &mut self.file else { return };
         // Written by hand so the fields keep the documented order: wall_ns, kind, detail.
         let line = format!(
@@ -187,10 +286,110 @@ impl Events {
             serde_json::Value::from(kind),
             serde_json::Value::from(detail)
         );
-        if let Err(e) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
-            eprintln!("aired-output: cannot write events file: {e}; continuing without it");
-            self.file = None;
+        match file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
+            Ok(()) => {
+                self.good_len += line.len() as u64;
+                self.warned = false;
+            }
+            Err(e) => {
+                self.warn("cannot write", &e);
+                self.dirty = true;
+                self.file = None;
+            }
         }
+    }
+}
+
+/// The tap file, kept aligned on whole records.
+///
+/// Records are drained into `pending` and only dropped from it once `write_all` succeeds, at
+/// which point `good_len` (bytes known to be whole records) advances. If a write fails it may
+/// have written part of `pending`, so before the next append the file is cut back to
+/// `good_len` with `set_len`; until that cut succeeds nothing is appended. While the file
+/// cannot be written, `pending` holds up to `TAP_CAPACITY` records; anything beyond that is
+/// discarded oldest-first and counted in the tap overflow counter (reported as `tap_overflow`).
+struct TapFile {
+    path: PathBuf,
+    file: Option<File>,
+    good_len: u64,
+    dirty: bool,
+    pending: Vec<u8>,
+    warned: bool,
+}
+
+impl TapFile {
+    fn open(path: PathBuf) -> TapFile {
+        let mut t = TapFile {
+            path,
+            file: None,
+            good_len: 0,
+            dirty: true, // align a file left with a partial record by an earlier run
+            pending: Vec::with_capacity(TAP_CAPACITY * TAP_RECORD_BYTES),
+            warned: false,
+        };
+        t.ensure_open();
+        t
+    }
+
+    fn warn(&mut self, what: &str, e: &std::io::Error) {
+        if !self.warned {
+            eprintln!("aired-output: tap file {}: {what}: {e}; will keep retrying", self.path.display());
+            self.warned = true;
+        }
+    }
+
+    fn ensure_open(&mut self) -> bool {
+        if self.file.is_none() {
+            match open_append(&self.path).and_then(|f| Ok((f.metadata()?.len(), f))) {
+                Ok((len, f)) => {
+                    if self.good_len == 0 {
+                        // First open: keep the whole records already there.
+                        self.good_len = len - len % TAP_RECORD_BYTES as u64;
+                    }
+                    self.file = Some(f);
+                }
+                Err(e) => {
+                    self.warn("cannot open", &e);
+                    return false;
+                }
+            }
+        }
+        if self.dirty {
+            let Some(f) = &self.file else { return false };
+            if let Err(e) = f.set_len(self.good_len) {
+                self.warn("cannot cut back a partial record", &e);
+                return false;
+            }
+            self.dirty = false;
+        }
+        true
+    }
+
+    /// Writes everything pending; returns how many records had to be discarded.
+    fn flush_pending(&mut self) -> u64 {
+        let cap = TAP_CAPACITY * TAP_RECORD_BYTES;
+        let mut discarded = 0;
+        if self.pending.len() > cap {
+            let excess = self.pending.len() - cap;
+            self.pending.drain(..excess);
+            discarded = (excess / TAP_RECORD_BYTES) as u64;
+        }
+        if self.pending.is_empty() || !self.ensure_open() {
+            return discarded;
+        }
+        let Some(file) = &mut self.file else { return discarded };
+        match file.write_all(&self.pending).and_then(|()| file.flush()) {
+            Ok(()) => {
+                self.good_len += self.pending.len() as u64;
+                self.pending.clear();
+                self.warned = false;
+            }
+            Err(e) => {
+                self.warn("cannot write", &e);
+                self.dirty = true;
+            }
+        }
+        discarded
     }
 }
 
@@ -231,6 +430,36 @@ fn src(s: &Option<Arc<RingReader>>) -> Option<&dyn BlockSource> {
     s.as_deref().map(|r| r as &dyn BlockSource)
 }
 
+/// Main-loop ticks without the playhead moving before a stream counts as stalled (3 s).
+const STALL_TICKS: u32 = 60;
+
+/// Stall watchdog: counts consecutive main-loop ticks in which the published playhead did not
+/// change. Counting ticks rather than comparing wall-clock times means a process that was
+/// frozen or suspended does not trip it on resume: only ticks the main thread actually ran
+/// count, and on resume the audio callbacks move the playhead again.
+struct StallWatch {
+    last: Option<u64>,
+    still: u32,
+}
+
+impl StallWatch {
+    /// `playhead` is the value published when the stream started.
+    fn new(playhead: Option<u64>) -> StallWatch {
+        StallWatch { last: playhead, still: 0 }
+    }
+
+    /// One tick; true once `STALL_TICKS` consecutive ticks saw no change.
+    fn tick(&mut self, playhead: Option<u64>) -> bool {
+        if playhead != self.last {
+            self.last = playhead;
+            self.still = 0;
+            return false;
+        }
+        self.still = self.still.saturating_add(1);
+        self.still >= STALL_TICKS
+    }
+}
+
 /// Why `play` returned.
 enum Ended {
     Lost,
@@ -244,9 +473,7 @@ struct Output {
     control: Arc<ControlBlock>,
     sources: [Option<Arc<RingReader>>; 4],
     events: Events,
-    tap_file: Option<File>,
-    tap_write_failed: bool,
-    tap_bytes: Vec<u8>,
+    tap: TapFile,
     /// One tap queue per opened stream, oldest first; a queue is dropped once its producer
     /// is gone and it is drained.
     taps: Vec<rtrb::Consumer<TapRecord>>,
@@ -369,6 +596,7 @@ impl Output {
 
     /// Runs the main loop while the stream plays.
     fn play(&mut self, mut stream: Box<dyn OutputStream>, rx: &Receiver<StreamEvent>) -> Ended {
+        let mut watch = StallWatch::new(self.playhead());
         loop {
             if stopping() {
                 self.finish(Some(stream));
@@ -376,6 +604,13 @@ impl Output {
             }
             std::thread::sleep(TICK);
             self.housekeeping();
+            if watch.tick(self.playhead()) {
+                self.events.log("device_lost", "stalled: no audio callbacks for 3 s");
+                stream.stop();
+                drop(stream);
+                self.housekeeping();
+                return Ended::Lost;
+            }
             loop {
                 let lost = match rx.try_recv() {
                     Ok(StreamEvent::DeviceLost(msg)) => msg,
@@ -395,6 +630,10 @@ impl Output {
                 return Ended::Lost;
             }
         }
+    }
+
+    fn playhead(&self) -> Option<u64> {
+        self.control.snapshot().map(|s| s.playhead_block)
     }
 
     /// Waits `d` in small slices, doing housekeeping; returns early on stop.
@@ -431,8 +670,7 @@ impl Output {
     }
 
     fn drain_taps(&mut self) {
-        let bytes = &mut self.tap_bytes;
-        bytes.clear();
+        let bytes = &mut self.tap.pending;
         self.taps.retain_mut(|c| {
             // Checked before draining: once abandoned, nothing more can arrive.
             let abandoned = c.is_abandoned();
@@ -441,24 +679,20 @@ impl Output {
             }
             !(abandoned && c.is_empty())
         });
-        if bytes.is_empty() {
-            return;
-        }
-        let Some(file) = &mut self.tap_file else { return };
-        if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
-            if !self.tap_write_failed {
-                eprintln!("aired-output: cannot write tap file: {e}");
-                self.tap_write_failed = true;
-            }
+        let discarded = self.tap.flush_pending();
+        if discarded > 0 {
+            self.overflow.fetch_add(discarded, Ordering::Relaxed);
         }
     }
 
+    /// Stops and drops the stream, drains the tap one last time, then logs `stopped`.
     fn finish(&mut self, stream: Option<Box<dyn OutputStream>>) {
-        self.events.log("stopped", "stop requested");
         if let Some(mut s) = stream {
             s.stop();
+            drop(s);
         }
         self.drain_taps();
+        self.events.log("stopped", "stop requested");
     }
 }
 
@@ -544,3 +778,49 @@ fn install_stop_handlers() {
 
 #[cfg(not(any(unix, windows)))]
 fn install_stop_handlers() {}
+
+#[cfg(test)]
+mod tests {
+    use super::{STALL_TICKS, StallWatch};
+
+    #[test]
+    fn stall_watch_trips_after_consecutive_still_ticks() {
+        let mut w = StallWatch::new(Some(10));
+        for _ in 0..STALL_TICKS - 1 {
+            assert!(!w.tick(Some(10)));
+        }
+        assert!(w.tick(Some(10)));
+    }
+
+    #[test]
+    fn stall_watch_resets_on_any_movement() {
+        let mut w = StallWatch::new(Some(10));
+        for _ in 0..STALL_TICKS - 1 {
+            assert!(!w.tick(Some(10)));
+        }
+        assert!(!w.tick(Some(11)), "movement resets the count");
+        for _ in 0..STALL_TICKS - 1 {
+            assert!(!w.tick(Some(11)));
+        }
+        assert!(w.tick(Some(11)));
+    }
+
+    #[test]
+    fn stall_watch_counts_never_published_as_still() {
+        let mut w = StallWatch::new(None);
+        for _ in 0..STALL_TICKS - 1 {
+            assert!(!w.tick(None));
+        }
+        assert!(w.tick(None));
+        let mut w = StallWatch::new(None);
+        assert!(!w.tick(Some(5)), "first publish is movement");
+    }
+
+    #[test]
+    fn stall_watch_moving_playhead_never_trips() {
+        let mut w = StallWatch::new(Some(0));
+        for i in 1..10 * u64::from(STALL_TICKS) {
+            assert!(!w.tick(Some(i)));
+        }
+    }
+}
