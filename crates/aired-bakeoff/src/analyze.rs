@@ -104,43 +104,78 @@ pub fn analyze(
     let mut unattributed = 0u64;
     let mut prev: Option<u64> = None;
     for r in taps {
-        let mut lost = 0u64;
-        let mut fallback = 0u64;
-        let mut mismatched = 0u64;
-        let mut out_of_order = 0u64;
-        if let Some(p) = prev {
-            if r.block_index > p {
-                lost += r.block_index - p - 1;
-            } else {
-                out_of_order += 1;
-            }
-        }
+        let c = classify(prev, r, expected);
         prev = Some(r.block_index);
-        match r.source {
-            Source::Silence => lost += 1,
-            Source::Fallback => fallback += 1,
-            Source::EngineA | Source::EngineB => {
-                if r.checksum != expected(r.block_index) {
-                    mismatched += 1;
-                }
-            }
-        }
-        let all = lost + fallback + mismatched + out_of_order;
+        let all = c.total();
         if all == 0 {
             continue;
         }
         match owners.owner(r.wall_ns) {
             Some(i) => {
                 let rep = &mut reports[i];
-                rep.lost_blocks += lost;
-                rep.fallback_blocks += fallback;
-                rep.mismatched_blocks += mismatched;
-                rep.out_of_order_blocks += out_of_order;
+                rep.lost_blocks += c.lost_blocks;
+                rep.fallback_blocks += c.fallback_blocks;
+                rep.mismatched_blocks += c.mismatched_blocks;
+                rep.out_of_order_blocks += c.out_of_order_blocks;
             }
             None => unattributed += all,
         }
     }
     (reports, unattributed)
+}
+
+/// Lost, fallback, mismatched and out-of-order blocks, by [`analyze`]'s definitions.
+#[derive(Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub lost_blocks: u64,
+    pub fallback_blocks: u64,
+    pub mismatched_blocks: u64,
+    pub out_of_order_blocks: u64,
+}
+
+impl Counts {
+    /// Every block that was not the right program block at the right time.
+    pub fn total(&self) -> u64 {
+        self.lost_blocks + self.fallback_blocks + self.mismatched_blocks + self.out_of_order_blocks
+    }
+}
+
+/// What record `r` reveals, given the index of the record before it (None for the first).
+fn classify(prev: Option<u64>, r: &TapRecord, expected: &dyn Fn(u64) -> u64) -> Counts {
+    let mut c = Counts::default();
+    if let Some(p) = prev {
+        if r.block_index > p {
+            c.lost_blocks += r.block_index - p - 1;
+        } else {
+            c.out_of_order_blocks += 1;
+        }
+    }
+    match r.source {
+        Source::Silence => c.lost_blocks += 1,
+        Source::Fallback => c.fallback_blocks += 1,
+        Source::EngineA | Source::EngineB => {
+            if r.checksum != expected(r.block_index) {
+                c.mismatched_blocks += 1;
+            }
+        }
+    }
+    c
+}
+
+/// The same counts as [`analyze`] for a run without faults: everything, nothing attributed.
+/// Loss after the last record is [`tail_loss`]'s job.
+pub fn count(taps: &[TapRecord], expected: &dyn Fn(u64) -> u64) -> Counts {
+    let mut total = Counts::default();
+    let mut prev: Option<u64> = None;
+    for r in taps {
+        let c = classify(prev, r, expected);
+        prev = Some(r.block_index);
+        total.lost_blocks += c.lost_blocks;
+        total.fallback_blocks += c.fallback_blocks;
+        total.mismatched_blocks += c.mismatched_blocks;
+        total.out_of_order_blocks += c.out_of_order_blocks;
+    }
+    total
 }
 
 /// Blocks lost after the last tap record: the time from the last record to `stop_wall_ns`
@@ -322,6 +357,22 @@ mod tests {
         assert_eq!(u, 0);
         let (_, u) = analyze(&taps, &[], &expected);
         assert_eq!(u, 1);
+    }
+
+    #[test]
+    fn count_agrees_with_analyze() {
+        let mut taps = in_order_played(&[0, 1, 2, 100, 50, 60]);
+        taps[1].source = Source::Silence;
+        taps[2].source = Source::Fallback;
+        taps[5].checksum ^= 1;
+        let c = count(&taps, &expected);
+        assert_eq!(
+            c,
+            Counts { lost_blocks: 97 + 9 + 1, fallback_blocks: 1, mismatched_blocks: 1, out_of_order_blocks: 1 }
+        );
+        let (_, u) = analyze(&taps, &[], &expected);
+        assert_eq!(c.total(), u);
+        assert_eq!(count(&[], &expected), Counts::default());
     }
 
     #[test]

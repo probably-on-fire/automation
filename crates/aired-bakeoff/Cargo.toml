@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 aired-output = { path = "../aired-output" }
 aired-ring = { path = "../aired-ring" }
+aired-sound = { path = "../aired-sound" }
 aired-testsource = { path = "../aired-testsource" }
 clap = { workspace = true, features = ["derive"] }
 gethostname.workspace = true

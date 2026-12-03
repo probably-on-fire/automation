@@ -1,0 +1,401 @@
+//! Running a station (an output process plus stand-in engines) for a measurement, and reading
+//! back what it played: its tap records, its events, its xruns and its stream latency.
+
+use crate::analyze::{Counts, count, tail_loss};
+use crate::faults;
+use crate::procs::{read_events, spawn, wait_for};
+use aired_output::{Source, TapRecord, checksum, read_taps};
+use aired_ring::{ControlBlock, Geometry, ctl_path, events_path, tap_path};
+use aired_testsource::{Signal, render_block};
+use serde::Serialize;
+use serde_json::Value;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::time::Duration;
+
+/// The output and the engines run at their default rate.
+pub const SAMPLE_RATE: u32 = 48_000;
+/// The one output of each station.
+pub const OUTPUT: &str = "main";
+/// Start-up limits: the output's first playhead, then the first block from engine A.
+pub const WARMUP: Duration = Duration::from_secs(15);
+/// Blocks the output may have played but not yet written to its tap when it is stopped: it
+/// drains its tap queue every 50 ms (5 blocks), so 10 covers a drain plus a late tick.
+pub const TAIL_ALLOWANCE_BLOCKS: u64 = 10;
+
+/// How to start an output process.
+#[derive(Clone, Debug)]
+pub struct OutputSpec {
+    pub backend: String,
+    pub host_api: Option<String>,
+    /// Case-insensitive substring of the device name.
+    pub device: String,
+    pub period_frames: u32,
+    /// 1-based channel for left; right goes to the next one.
+    pub first_channel: u16,
+    pub exclusive: bool,
+}
+
+impl OutputSpec {
+    /// `aired-output` arguments for `station` in runtime directory `rt`.
+    pub fn args(&self, rt: &Path, station: &str) -> Vec<String> {
+        let mut a: Vec<String> = [
+            "--runtime-dir",
+            &rt.display().to_string(),
+            "--station",
+            station,
+            "--name",
+            OUTPUT,
+            "--backend",
+            &self.backend,
+            "--device",
+            &self.device,
+            "--period-frames",
+            &self.period_frames.to_string(),
+            "--first-channel",
+            &self.first_channel.to_string(),
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        if let Some(h) = &self.host_api {
+            a.extend(["--host-api".to_owned(), h.clone()]);
+        }
+        if self.exclusive {
+            a.push("--exclusive".to_owned());
+        }
+        a
+    }
+}
+
+/// `aired-testsource` arguments: `role` is a, b, fallback or live; `signal` program, fallback, ...
+pub fn engine_args(rt: &Path, station: &str, role: &str, signal: &str) -> Vec<String> {
+    ["--runtime-dir", &rt.display().to_string(), "--station", station, "--role", role, "--signal", signal]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// Child processes, killed and reaped in the order they were started when [`Procs::stop_all`]
+/// runs or the guard is dropped (also on error or panic). Start outputs first so they stop
+/// first and play no engine-less tail.
+#[derive(Default)]
+pub struct Procs {
+    kids: Vec<(String, Child)>,
+}
+
+impl Procs {
+    pub fn new() -> Procs {
+        Procs::default()
+    }
+
+    /// Starts `bin` from the binaries directory under the label `name`.
+    pub fn start(&mut self, name: &str, bin: &str, args: &[String]) -> Result<(), String> {
+        let child = spawn(bin, args).map_err(|e| format!("starting {bin} ({name}): {e}"))?;
+        self.kids.push((name.to_owned(), child));
+        Ok(())
+    }
+
+    /// Whether the child labelled `name` is still running.
+    pub fn running(&mut self, name: &str) -> bool {
+        self.kids
+            .iter_mut()
+            .find(|(n, _)| n == name)
+            .is_some_and(|(_, c)| matches!(c.try_wait(), Ok(None)))
+    }
+
+    /// Kills and reaps every child, in start order.
+    pub fn stop_all(&mut self) {
+        for (_, mut c) in self.kids.drain(..) {
+            faults::kill(&mut c);
+        }
+    }
+}
+
+impl Drop for Procs {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+/// A runtime directory, removed (with everything in it) on drop. Drop it after the [`Procs`]
+/// using it, so the children are gone and their files closed first.
+pub struct RunDir(PathBuf);
+
+impl RunDir {
+    /// Creates `<results>/run-<stamp>-<pid>`.
+    pub fn create(results: &Path, stamp: &str) -> Result<RunDir, String> {
+        let p = results.join(format!("run-{stamp}-{}", std::process::id()));
+        std::fs::create_dir_all(&p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
+        Ok(RunDir(p))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// A fresh subdirectory (for one run of several).
+    pub fn sub(&self, name: &str) -> Result<PathBuf, String> {
+        let p = self.0.join(name);
+        std::fs::create_dir_all(&p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
+        Ok(p)
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("aired-bakeoff: cannot remove {}: {e}", self.0.display());
+            }
+        }
+    }
+}
+
+/// One station's output files.
+pub struct Station {
+    pub name: String,
+    pub rt: PathBuf,
+    pub ctl: PathBuf,
+    pub tap: PathBuf,
+    pub events: PathBuf,
+}
+
+impl Station {
+    pub fn new(rt: &Path, name: &str) -> Result<Station, String> {
+        let e = |e: aired_ring::RingError| e.to_string();
+        Ok(Station {
+            name: name.to_owned(),
+            rt: rt.to_path_buf(),
+            ctl: ctl_path(rt, name, OUTPUT).map_err(e)?,
+            tap: tap_path(rt, name, OUTPUT).map_err(e)?,
+            events: events_path(rt, name, OUTPUT).map_err(e)?,
+        })
+    }
+
+    /// Whether the output has published a playhead (its stream is running).
+    pub fn published(&self) -> bool {
+        ControlBlock::open(&self.ctl).ok().and_then(|c| c.snapshot()).is_some()
+    }
+
+    pub fn taps(&self) -> Vec<TapRecord> {
+        read_taps(&std::fs::read(&self.tap).unwrap_or_default())
+    }
+
+    pub fn events(&self) -> Vec<Value> {
+        read_events(&self.events)
+    }
+
+    pub fn event_kinds(&self) -> Vec<String> {
+        self.events().iter().map(|e| e["kind"].as_str().unwrap_or("?").to_owned()).collect()
+    }
+
+    /// Starts the output (labelled `<station>-output`) and waits up to [`WARMUP`] for its
+    /// playhead; then starts the engines (`(role, signal)` pairs, labelled `<station>-<role>`)
+    /// and waits up to [`WARMUP`] for the first block from engine A. `stop` ends the waits early
+    /// (an Err).
+    pub fn start(
+        &self,
+        procs: &mut Procs,
+        spec: &OutputSpec,
+        engines: &[(&str, &str)],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        procs.start(&format!("{}-output", self.name), "aired-output", &spec.args(&self.rt, &self.name))?;
+        if !wait_for(|| stop() || self.published(), WARMUP) || stop() {
+            return Err(format!("the output never started playing; its events: {:?}", self.event_kinds()));
+        }
+        for (role, signal) in engines {
+            procs.start(&format!("{}-{role}", self.name), "aired-testsource", &engine_args(&self.rt, &self.name, role, signal))?;
+        }
+        let playing = wait_for(|| stop() || self.taps().iter().any(|r| r.source == Source::EngineA), WARMUP);
+        if !playing || stop() {
+            return Err(format!("the output never played engine A; its events: {:?}", self.event_kinds()));
+        }
+        Ok(())
+    }
+
+    /// The first `opened` event's detail, parsed.
+    pub fn opened(&self) -> Option<Value> {
+        opened_detail(&self.events())
+    }
+
+    /// Xruns the output reported.
+    pub fn xruns(&self) -> u64 {
+        xruns_total(&self.events())
+    }
+}
+
+/// The detail of the first `opened` event, parsed (it is a JSON object written as a string).
+pub fn opened_detail(events: &[Value]) -> Option<Value> {
+    events
+        .iter()
+        .find(|e| e["kind"] == "opened")
+        .and_then(|e| e["detail"].as_str())
+        .and_then(|d| serde_json::from_str::<Value>(d).ok())
+        .filter(Value::is_object)
+}
+
+/// `latency_ms` from an `opened` detail (None if the backend did not know it).
+pub fn latency_ms(detail: &Value) -> Option<f64> {
+    detail.get("latency_ms").and_then(Value::as_f64)
+}
+
+/// The highest running total in the output's `xruns` events (0 if there are none). The
+/// output's count spans reopens, so the highest total is the run's total.
+pub fn xruns_total(events: &[Value]) -> u64 {
+    events
+        .iter()
+        .filter(|e| e["kind"] == "xruns")
+        .filter_map(|e| e["detail"].as_str())
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|d| d["total"].as_u64())
+        .max()
+        .unwrap_or(0)
+}
+
+/// What a run played, from its first program block (start-up silence before the engines have
+/// seen the output's playhead is not a loss) to when the harness stopped the output.
+#[derive(Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Played {
+    /// Tap records in the file.
+    pub records: u64,
+    /// Records from the first engine A record on.
+    pub records_analysed: u64,
+    /// Whether engine A was ever played (if not, nothing is analysed and nothing counts).
+    pub program_played: bool,
+    /// Lost blocks, including `tail_lost_blocks`.
+    pub lost_blocks: u64,
+    pub fallback_blocks: u64,
+    pub mismatched_blocks: u64,
+    pub out_of_order_blocks: u64,
+    /// Loss after the last record, less [`TAIL_ALLOWANCE_BLOCKS`].
+    pub tail_lost_blocks: u64,
+}
+
+/// Counts what `taps` lost (see [`crate::analyze::analyze`] for the definitions), against the
+/// program signal, given when the output was stopped.
+pub fn played(taps: &[TapRecord], stop_wall_ns: u64) -> Played {
+    let first = taps.iter().position(|r| r.source == Source::EngineA).unwrap_or(taps.len());
+    let from = &taps[first..];
+    let g = Geometry::program(SAMPLE_RATE);
+    let buf = RefCell::new(vec![0.0f32; g.block_samples()]);
+    let expected = |index: u64| {
+        let mut b = buf.borrow_mut();
+        render_block(Signal::Program, index, g, &mut b);
+        checksum(&b)
+    };
+    let c: Counts = count(from, &expected);
+    let (tail, _) = tail_loss(from, &[], stop_wall_ns, TAIL_ALLOWANCE_BLOCKS);
+    Played {
+        records: taps.len() as u64,
+        records_analysed: from.len() as u64,
+        program_played: !from.is_empty(),
+        lost_blocks: c.lost_blocks + tail,
+        fallback_blocks: c.fallback_blocks,
+        mismatched_blocks: c.mismatched_blocks,
+        out_of_order_blocks: c.out_of_order_blocks,
+        tail_lost_blocks: tail,
+    }
+}
+
+/// Waits `d`, in slices of at most 50 ms, returning early (false) when `stop` says so.
+pub fn sleep_unless(d: Duration, stop: &dyn Fn() -> bool) -> bool {
+    let end = std::time::Instant::now() + d;
+    loop {
+        if stop() {
+            return false;
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(kind: &str, detail: &str) -> Value {
+        json!({ "wall_ns": 1, "kind": kind, "detail": detail })
+    }
+
+    #[test]
+    fn latency_comes_from_the_first_opened_detail() {
+        let events = [
+            ev("open_failed", "no such device"),
+            ev("opened", r#"{"backend":"null","latency_ms":5.333,"period_frames":256}"#),
+            ev("opened", r#"{"backend":"null","latency_ms":9.0}"#),
+        ];
+        let d = opened_detail(&events).unwrap();
+        assert_eq!(latency_ms(&d), Some(5.333));
+        // Unknown latency is null in the detail.
+        let d = opened_detail(&[ev("opened", r#"{"latency_ms":null}"#)]).unwrap();
+        assert_eq!(latency_ms(&d), None);
+        // Not opened, or a detail that is not a JSON object: nothing.
+        assert!(opened_detail(&[ev("open_failed", "x")]).is_none());
+        assert!(opened_detail(&[ev("opened", "plain text")]).is_none());
+        assert!(opened_detail(&[json!({ "kind": "opened" })]).is_none());
+    }
+
+    #[test]
+    fn xruns_are_the_highest_total() {
+        let events = [
+            ev("xruns", r#"{"delta":2,"total":2}"#),
+            ev("opened", "{}"),
+            ev("xruns", r#"{"delta":3,"total":5}"#),
+            ev("xruns", "garbage"),
+        ];
+        assert_eq!(xruns_total(&events), 5);
+        assert_eq!(xruns_total(&[]), 0);
+    }
+
+    #[test]
+    fn output_args_carry_channel_and_host_api() {
+        let spec = OutputSpec {
+            backend: "cpal".into(),
+            host_api: Some("ASIO".into()),
+            device: "focusrite".into(),
+            period_frames: 128,
+            first_channel: 3,
+            exclusive: true,
+        };
+        let a = spec.args(Path::new("/rt"), "s2");
+        let pos = |f: &str| a.iter().position(|x| x == f).unwrap();
+        assert_eq!(a[pos("--first-channel") + 1], "3");
+        assert_eq!(a[pos("--period-frames") + 1], "128");
+        assert_eq!(a[pos("--host-api") + 1], "ASIO");
+        assert_eq!(a[pos("--station") + 1], "s2");
+        assert!(a.contains(&"--exclusive".to_owned()));
+    }
+
+    #[test]
+    fn played_counts_from_the_first_program_block() {
+        let g = Geometry::program(SAMPLE_RATE);
+        let mut b = vec![0.0f32; g.block_samples()];
+        let rec = |i: u64, source: Source, b: &mut Vec<f32>| {
+            render_block(Signal::Program, i, g, b);
+            TapRecord { block_index: i, source, checksum: checksum(b), wall_ns: 1_000_000_000 + i * 10_000_000 }
+        };
+        let mut taps = vec![rec(0, Source::Silence, &mut b), rec(1, Source::Silence, &mut b)];
+        taps.extend((2..10).map(|i| rec(i, Source::EngineA, &mut b)));
+        taps.extend((12..20).map(|i| rec(i, Source::EngineA, &mut b)));
+        let stop = taps.last().unwrap().wall_ns + 5 * 10_000_000;
+        let p = played(&taps, stop);
+        assert_eq!(p.records, 18);
+        assert_eq!(p.records_analysed, 16);
+        assert!(p.program_played);
+        assert_eq!((p.lost_blocks, p.tail_lost_blocks), (2, 0));
+        // Stopped 1 s after the last record: 100 blocks less the allowance are lost too.
+        let p = played(&taps, taps.last().unwrap().wall_ns + 100 * 10_000_000);
+        assert_eq!((p.lost_blocks, p.tail_lost_blocks), (2 + 90, 90));
+        // No program at all: nothing analysed, flagged.
+        let p = played(&taps[..2], stop);
+        assert!(!p.program_played);
+        assert_eq!(p.lost_blocks, 0);
+    }
+}

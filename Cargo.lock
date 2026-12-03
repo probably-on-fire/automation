@@ -17,6 +17,7 @@ version = "0.1.0"
 dependencies = [
  "aired-output",
  "aired-ring",
+ "aired-sound",
  "aired-testsource",
  "clap",
  "gethostname",

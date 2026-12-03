@@ -1,0 +1,520 @@
+//! `failover` acts as a watchdog over two stand-in engines (A and B), a fallback source and the
+//! output process, injects one fault every `--interval-s`, and afterwards works out from the
+//! output's tap file what each fault cost.
+//!
+//! Choices made here:
+//! - The runtime directory is `<results-dir>/run-<timestamp>-<pid>` (ignored by git) and is
+//!   removed when the run ends, also on error or panic.
+//! - The result file is `failover-<backend>-<host-api>-<timestamp>.json`, with `default` as the
+//!   host API when `--host-api` is not given, and the timestamp in UTC as `YYYYMMDDTHHMMSSZ`
+//!   (no characters Windows forbids in file names). Characters other than ASCII letters,
+//!   digits, `-` and `_` in the parts are replaced by `-`.
+//! - A fault whose injection failed (child not running, freeze refused, ...) is not a fault:
+//!   it gets no report and is listed under `injection_failures` instead.
+//! - Loss after the last tap record (an output that died and never came back) is counted as
+//!   `tail_lost_blocks`: the time from the last record to when the harness stopped the output,
+//!   in blocks, less `TAIL_ALLOWANCE_BLOCKS` (10) for blocks the output played but had not yet
+//!   written: it drains its tap queue every 50 ms (5 blocks), so 10 covers a drain plus a
+//!   late tick. It is attributed like any other loss (with the stop as the revealing moment)
+//!   and added to that fault's `lost_blocks`, or to `unattributed_blocks`.
+//! - Start-up silence (before the engines have seen the output's first playhead) is not a
+//!   fault's doing: the analysis starts at the first block played from engine A.
+//! - Ctrl-C (and SIGTERM / SIGHUP on Unix) ends the run early: every child is thawed and
+//!   killed, the partial results are written with `"interrupted": true`, and the exit code is 1.
+//!   Loss after the last tap record up to that moment is charged to the latest fault within
+//!   10 s (or left unattributed), so an interrupted run's tail may land on its last fault.
+//!   A panic still thaws and kills every child (the guard's Drop). Only a hard kill of the
+//!   harness itself (SIGKILL) can leave children behind.
+
+use super::stopping;
+use aired_bakeoff::analyze::{FaultEvent, FaultKind, LossReport, analyze, tail_loss};
+use aired_bakeoff::faults;
+use aired_bakeoff::procs::{read_events, spawn, wait_for};
+use aired_bakeoff::results::{self, timestamp};
+use aired_bakeoff::station::{OutputSpec, RunDir, engine_args, SAMPLE_RATE, TAIL_ALLOWANCE_BLOCKS, WARMUP};
+use aired_output::{Source, TAP_RECORD_BYTES, TapRecord, checksum, read_taps};
+use aired_ring::{ControlBlock, Geometry, ctl_path, events_path, tap_path, wall_ns};
+use aired_testsource::{Signal, render_block};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Child;
+use std::time::{Duration, Instant};
+
+const STATION: &str = "failover";
+const OUTPUT: &str = "main";
+/// Watchdog poll period.
+const POLL: Duration = Duration::from_millis(20);
+/// How long after noticing an exit a child is restarted.
+const RESTART_AFTER: Duration = Duration::from_millis(100);
+const FREEZE_ENGINE: Duration = Duration::from_secs(3);
+const FREEZE_OUTPUT: Duration = Duration::from_millis(300);
+
+const FAULT_ORDER: [FaultKind; 8] = [
+    FaultKind::KillA,
+    FaultKind::KillB,
+    FaultKind::KillBoth,
+    FaultKind::FreezeA,
+    FaultKind::FreezeB,
+    FaultKind::FreezeOutput,
+    FaultKind::KillOutput,
+    FaultKind::KillFallback,
+];
+
+#[derive(clap::Args)]
+pub struct FailoverArgs {
+    #[arg(long, value_parser = ["cpal", "portaudio", "null"])]
+    pub backend: String,
+    #[arg(long)]
+    pub host_api: Option<String>,
+    /// Case-insensitive substring of the device name.
+    #[arg(long)]
+    pub device: String,
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
+    pub period_frames: u32,
+    #[arg(long)]
+    pub exclusive: bool,
+    /// Length of the run; fractions allowed.
+    #[arg(long, default_value_t = 12.0, value_parser = positive)]
+    pub minutes: f64,
+    /// Seconds between faults; fractions allowed.
+    #[arg(long, default_value_t = 30.0, value_parser = positive)]
+    pub interval_s: f64,
+    /// Default: bakeoff-results/<hostname>.
+    #[arg(long)]
+    pub results_dir: Option<std::path::PathBuf>,
+}
+
+pub fn positive(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if v.is_finite() && v > 0.0 && v <= 1e6 {
+        Ok(v)
+    } else {
+        Err(format!("{s} is not a positive number"))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Children
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Who {
+    A = 0,
+    B = 1,
+    Fallback = 2,
+    Output = 3,
+}
+
+struct Slot {
+    name: &'static str,
+    bin: &'static str,
+    args: Vec<String>,
+    child: Option<Child>,
+    frozen: bool,
+    /// When the watchdog noticed the child was gone (None while it runs).
+    dead_since: Option<Instant>,
+    restarts: u64,
+}
+
+/// The four children. On drop every child is thawed and killed, the output first, so a
+/// failure, a panic or an early stop never leaves a process behind.
+struct Kids {
+    slots: [Slot; 4],
+}
+
+impl Kids {
+    fn new(rt: &Path, args: &FailoverArgs) -> Kids {
+        let source = |role: &str, signal: &str| engine_args(rt, STATION, role, signal);
+        let output = OutputSpec {
+            backend: args.backend.clone(),
+            host_api: args.host_api.clone(),
+            device: args.device.clone(),
+            period_frames: args.period_frames,
+            first_channel: 1,
+            exclusive: args.exclusive,
+        }
+        .args(rt, STATION);
+        let slot = |name, bin, args| Slot {
+            name,
+            bin,
+            args,
+            child: None,
+            frozen: false,
+            dead_since: None,
+            restarts: 0,
+        };
+        Kids {
+            slots: [
+                slot("engine-a", "aired-testsource", source("a", "program")),
+                slot("engine-b", "aired-testsource", source("b", "program")),
+                slot("fallback", "aired-testsource", source("fallback", "fallback")),
+                slot("output", "aired-output", output),
+            ],
+        }
+    }
+
+    fn slot(&mut self, w: Who) -> &mut Slot {
+        &mut self.slots[w as usize]
+    }
+
+    fn start(&mut self, w: Who) -> std::io::Result<()> {
+        let s = self.slot(w);
+        let child = spawn(s.bin, &s.args)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("starting {}: {e}", s.bin)))?;
+        s.child = Some(child);
+        s.frozen = false;
+        s.dead_since = None;
+        Ok(())
+    }
+
+    /// One watchdog pass: notices children that exited and restarts each one
+    /// `RESTART_AFTER` after noticing.
+    fn poll(&mut self) {
+        let now = Instant::now();
+        for s in &mut self.slots {
+            if let Some(c) = &mut s.child {
+                // try_wait does not report a stopped (frozen) child, only one that exited.
+                if let Ok(Some(_)) = c.try_wait() {
+                    s.child = None;
+                    s.frozen = false;
+                    s.dead_since = Some(now);
+                }
+            }
+            if s.child.is_none() && s.dead_since.is_some_and(|t| now.duration_since(t) >= RESTART_AFTER) {
+                match spawn(s.bin, &s.args) {
+                    Ok(c) => {
+                        s.child = Some(c);
+                        s.dead_since = None;
+                        s.restarts += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("aired-bakeoff: cannot restart {}: {e}; retrying", s.name);
+                        s.dead_since = Some(now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Kills (thawing first if frozen) and reaps; the watchdog restarts it.
+    fn kill(&mut self, w: Who) -> Result<(), String> {
+        let s = self.slot(w);
+        let Some(c) = &mut s.child else { return Err(format!("{} is not running", s.name)) };
+        if s.frozen {
+            let _ = faults::thaw(c.id());
+            s.frozen = false;
+        }
+        faults::kill(c);
+        Ok(())
+    }
+
+    fn freeze(&mut self, w: Who) -> Result<(), String> {
+        let s = self.slot(w);
+        let Some(c) = &mut s.child else { return Err(format!("{} is not running", s.name)) };
+        if s.frozen {
+            return Err(format!("{} is already frozen", s.name));
+        }
+        if !matches!(c.try_wait(), Ok(None)) {
+            return Err(format!("{} has exited", s.name));
+        }
+        faults::freeze(c.id()).map_err(|e| format!("freezing {}: {e}", s.name))?;
+        s.frozen = true;
+        Ok(())
+    }
+
+    /// Thaws `w` if it is still the frozen child (one that died meanwhile is left alone: its
+    /// pid is not ours to signal any more).
+    fn thaw(&mut self, w: Who) {
+        let s = self.slot(w);
+        if !s.frozen {
+            return;
+        }
+        s.frozen = false;
+        if let Some(c) = &mut s.child {
+            if matches!(c.try_wait(), Ok(None)) {
+                if let Err(e) = faults::thaw(c.id()) {
+                    eprintln!("aired-bakeoff: thawing {}: {e}", s.name);
+                }
+            }
+        }
+    }
+
+    /// Thaws and kills every child, the output first (so it plays no engine-less tail).
+    fn stop_all(&mut self) {
+        for w in [Who::Output, Who::A, Who::B, Who::Fallback] {
+            let s = self.slot(w);
+            s.dead_since = None;
+            if let Some(mut c) = s.child.take() {
+                if s.frozen {
+                    let _ = faults::thaw(c.id());
+                    s.frozen = false;
+                }
+                faults::kill(&mut c);
+            }
+        }
+    }
+
+    fn running(&mut self, w: Who) -> bool {
+        self.slot(w).child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+}
+
+impl Drop for Kids {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The failover run
+
+#[derive(Default, Clone, Copy)]
+struct Totals {
+    faults: u64,
+    lost_blocks: u64,
+    fallback_blocks: u64,
+    mismatched_blocks: u64,
+    out_of_order_blocks: u64,
+}
+
+fn kind_name(k: FaultKind) -> String {
+    serde_json::to_value(k).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| format!("{k:?}"))
+}
+
+/// Sleeps one poll period, then runs the watchdog.
+fn tick(kids: &mut Kids) {
+    std::thread::sleep(POLL);
+    kids.poll();
+}
+
+/// Runs the whole failover test. Ok(true): completed; Ok(false): interrupted (results still
+/// written); Err: could not run.
+pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
+    let host = results::host();
+    let results = results::results_dir(args.results_dir.as_deref());
+    std::fs::create_dir_all(&results).map_err(|e| format!("cannot create {}: {e}", results.display()))?;
+    let started_ns = wall_ns();
+    let stamp = timestamp(started_ns);
+    let run_dir = RunDir::create(&results, &stamp)?;
+    let rt = run_dir.path().to_path_buf();
+    let mut kids = Kids::new(&rt, args);
+    let to_err = |e: aired_ring::RingError| e.to_string();
+    let ctl = ctl_path(&rt, STATION, OUTPUT).map_err(to_err)?;
+    let tap = tap_path(&rt, STATION, OUTPUT).map_err(to_err)?;
+    let events = events_path(&rt, STATION, OUTPUT).map_err(to_err)?;
+    let taps_now = || read_taps(&std::fs::read(&tap).unwrap_or_default());
+    let event_kinds = || {
+        read_events(&events).iter().map(|e| e["kind"].as_str().unwrap_or("?").to_owned()).collect::<Vec<_>>()
+    };
+
+    // Start-up: the output first, so the engines find its playhead on their first look.
+    kids.start(Who::Output).map_err(|e| e.to_string())?;
+    let published = wait_for(
+        || {
+            kids.poll();
+            stopping() || ControlBlock::open(&ctl).ok().and_then(|c| c.snapshot()).is_some()
+        },
+        WARMUP,
+    );
+    if !published {
+        return Err(format!("the output never started playing; its events: {:?}", event_kinds()));
+    }
+    for w in [Who::A, Who::B, Who::Fallback] {
+        kids.start(w).map_err(|e| e.to_string())?;
+    }
+    let playing = wait_for(
+        || {
+            kids.poll();
+            stopping() || taps_now().iter().any(|r| r.source == Source::EngineA)
+        },
+        WARMUP,
+    );
+    if !playing {
+        return Err(format!("the output never played engine A; its events: {:?}", event_kinds()));
+    }
+    println!("aired-bakeoff failover: playing; {} min, a fault every {} s", args.minutes, args.interval_s);
+
+    // The run: watchdog every 20 ms, a fault every interval, thaws when due.
+    let t0 = Instant::now();
+    let duration = Duration::from_secs_f64(args.minutes * 60.0);
+    let interval = Duration::from_secs_f64(args.interval_s);
+    let mut fault_events: Vec<FaultEvent> = Vec::new();
+    let mut injection_failures: Vec<Value> = Vec::new();
+    let mut thaws: Vec<(Who, Instant)> = Vec::new();
+    let mut next: u32 = 1;
+    while !stopping() && t0.elapsed() < duration {
+        let now = Instant::now();
+        thaws.retain(|&(w, at)| {
+            if now >= at {
+                kids.thaw(w);
+                false
+            } else {
+                true
+            }
+        });
+        let due = interval.checked_mul(next).unwrap_or(Duration::MAX);
+        if due < duration && t0.elapsed() >= due {
+            let kind = FAULT_ORDER[(next as usize - 1) % FAULT_ORDER.len()];
+            next = next.saturating_add(1);
+            let wall = wall_ns();
+            let res = inject(&mut kids, kind, &mut thaws);
+            println!("aired-bakeoff failover: {} at +{:.1} s", kind_name(kind), t0.elapsed().as_secs_f64());
+            match res {
+                Ok(()) => fault_events.push(FaultEvent { kind, wall_ns: wall }),
+                Err(e) => {
+                    eprintln!("aired-bakeoff: {} not injected: {e}", kind_name(kind));
+                    injection_failures.push(json!({ "kind": kind, "wall_ns": wall, "error": e }));
+                }
+            }
+        }
+        tick(&mut kids);
+    }
+    let interrupted = stopping();
+    let output_ran_to_end = kids.running(Who::Output);
+    let restarts: BTreeMap<&str, u64> = kids.slots.iter().map(|s| (s.name, s.restarts)).collect();
+    // Output first, so the tap ends with program, not with an engine-less tail.
+    let stop_wall_ns = wall_ns();
+    kids.stop_all();
+    let ended_ns = wall_ns();
+
+    // Analysis.
+    let tap_bytes = std::fs::read(&tap).unwrap_or_default();
+    let all = read_taps(&tap_bytes);
+    let first = all.iter().position(|r| r.source == Source::EngineA).unwrap_or(all.len());
+    let taps: &[TapRecord] = &all[first..];
+    let g = Geometry::program(SAMPLE_RATE);
+    let buf = RefCell::new(vec![0.0f32; g.block_samples()]);
+    let expected = |index: u64| {
+        let mut b = buf.borrow_mut();
+        render_block(Signal::Program, index, g, &mut b);
+        checksum(&b)
+    };
+    let (mut reports, mut unattributed) = analyze(taps, &fault_events, &expected);
+    let (tail_lost, tail_owner) = tail_loss(taps, &fault_events, stop_wall_ns, TAIL_ALLOWANCE_BLOCKS);
+    match tail_owner {
+        Some(i) => reports[i].lost_blocks += tail_lost,
+        None => unattributed += tail_lost,
+    }
+    let mut totals: BTreeMap<String, Totals> = FAULT_ORDER.iter().map(|&k| (kind_name(k), Totals::default())).collect();
+    for r in &reports {
+        let t = totals.entry(kind_name(r.kind)).or_default();
+        t.faults += 1;
+        t.lost_blocks += r.lost_blocks;
+        t.fallback_blocks += r.fallback_blocks;
+        t.mismatched_blocks += r.mismatched_blocks;
+        t.out_of_order_blocks += r.out_of_order_blocks;
+    }
+    let all_events = read_events(&events);
+    let mut event_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for e in &all_events {
+        *event_counts.entry(e["kind"].as_str().unwrap_or("?").to_owned()).or_default() += 1;
+    }
+    let opened = all_events
+        .iter()
+        .find(|e| e["kind"] == "opened")
+        .and_then(|e| e["detail"].as_str())
+        .and_then(|d| serde_json::from_str::<Value>(d).ok());
+
+    let result = json!({
+        "test": "failover",
+        "host": host,
+        "started_wall_ns": started_ns,
+        "ended_wall_ns": ended_ns,
+        "interrupted": interrupted,
+        "device": args.device,
+        "device_opened": opened,
+        "settings": {
+            "backend": args.backend,
+            "host_api": args.host_api,
+            "period_frames": args.period_frames,
+            "exclusive": args.exclusive,
+            "sample_rate": SAMPLE_RATE,
+            "minutes": args.minutes,
+            "interval_s": args.interval_s,
+            "freeze_engine_ms": FREEZE_ENGINE.as_millis() as u64,
+            "freeze_output_ms": FREEZE_OUTPUT.as_millis() as u64,
+            "restart_after_ms": RESTART_AFTER.as_millis() as u64,
+        },
+        "reports": reports,
+        "totals": totals.iter().map(|(k, t)| (k.clone(), json!({
+            "faults": t.faults,
+            "lost_blocks": t.lost_blocks,
+            "fallback_blocks": t.fallback_blocks,
+            "mismatched_blocks": t.mismatched_blocks,
+            "out_of_order_blocks": t.out_of_order_blocks,
+        }))).collect::<serde_json::Map<_, _>>(),
+        "unattributed_blocks": unattributed,
+        "tail_lost_blocks": tail_lost,
+        "tail_lost_owner": tail_owner.map(|i| json!({ "kind": fault_events[i].kind, "wall_ns": fault_events[i].wall_ns })),
+        "tail_allowance_blocks": TAIL_ALLOWANCE_BLOCKS,
+        "output_stopped_wall_ns": stop_wall_ns,
+        "tap_records": all.len(),
+        "tap_records_in_file": tap_bytes.len() / TAP_RECORD_BYTES,
+        "tap_records_analysed": taps.len(),
+        "event_counts": event_counts,
+        "restarts": restarts,
+        "injection_failures": injection_failures,
+        "output_running_at_end": output_ran_to_end,
+    });
+    let name = results::file_name("failover", &args.backend, args.host_api.as_deref(), &stamp);
+    let out = results::write(&results, &name, &result)?;
+    drop(kids);
+    drop(run_dir);
+
+    print_summary(&reports, &totals, unattributed, tail_lost);
+    if all.len() != tap_bytes.len() / TAP_RECORD_BYTES {
+        println!(
+            "WARNING: the tap holds {} records but only {} parsed (corrupt record)",
+            tap_bytes.len() / TAP_RECORD_BYTES,
+            all.len()
+        );
+    }
+    println!("aired-bakeoff failover: results in {}", out.display());
+    Ok(!interrupted)
+}
+
+fn inject(kids: &mut Kids, kind: FaultKind, thaws: &mut Vec<(Who, Instant)>) -> Result<(), String> {
+    let now = Instant::now();
+    match kind {
+        FaultKind::KillA => kids.kill(Who::A),
+        FaultKind::KillB => kids.kill(Who::B),
+        FaultKind::KillBoth => {
+            let a = kids.kill(Who::A);
+            let b = kids.kill(Who::B);
+            a.and(b)
+        }
+        FaultKind::KillOutput => kids.kill(Who::Output),
+        FaultKind::KillFallback => kids.kill(Who::Fallback),
+        FaultKind::FreezeA | FaultKind::FreezeB | FaultKind::FreezeOutput => {
+            let (w, d) = match kind {
+                FaultKind::FreezeA => (Who::A, FREEZE_ENGINE),
+                FaultKind::FreezeB => (Who::B, FREEZE_ENGINE),
+                _ => (Who::Output, FREEZE_OUTPUT),
+            };
+            kids.freeze(w)?;
+            thaws.push((w, now + d));
+            Ok(())
+        }
+    }
+}
+
+fn print_summary(reports: &[LossReport], totals: &BTreeMap<String, Totals>, unattributed: u64, tail: u64) {
+    println!(
+        "{:<14} {:>6} {:>6} {:>9} {:>11} {:>13}",
+        "fault", "count", "lost", "fallback", "mismatched", "out-of-order"
+    );
+    for k in FAULT_ORDER {
+        let name = kind_name(k);
+        let t = totals.get(&name).copied().unwrap_or_default();
+        println!(
+            "{:<14} {:>6} {:>6} {:>9} {:>11} {:>13}",
+            name, t.faults, t.lost_blocks, t.fallback_blocks, t.mismatched_blocks, t.out_of_order_blocks
+        );
+    }
+    let worst = reports.iter().map(|r| r.lost_blocks).max().unwrap_or(0);
+    println!(
+        "unattributed blocks: {unattributed}; lost after the last tap record: {tail}; worst single fault: {worst} blocks lost"
+    );
+}
+
