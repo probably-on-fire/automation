@@ -4,7 +4,7 @@
 //! mapping, never through plain loads or stores, because other processes touch the same bytes.
 
 use crate::RingError;
-use memmap2::MmapMut;
+use memmap2::{MmapMut, MmapOptions};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -52,23 +52,37 @@ impl MapFile {
             .create(true)
             .truncate(false)
             .open(path)?;
-        let found = file.metadata()?.len();
-        if found == 0 {
-            file.set_len(size)?;
-        } else if found != size {
-            return Err(RingError::SizeMismatch { expected: size, found });
-        }
         let len = usize::try_from(size).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "mapping too large")
         })?;
-
-        // SAFETY: the file is open read-write and is `size` bytes long (we never shrink it).
-        // Other processes may modify it concurrently, so the mapping is never exposed as a
-        // byte slice; all access goes through atomics (see `u32_at`/`u64_at`).
-        let mut map = unsafe { MmapMut::map_mut(&file)? };
-        if map.len() != len {
-            return Err(RingError::SizeMismatch { expected: size, found: map.len() as u64 });
+        // Size only an empty file, then check again: if another process sized it differently
+        // at the same moment, whichever size stuck is reported as a mismatch to the other side.
+        //
+        // Remaining window: two first openers with different geometries can both read length 0
+        // and both call `set_len`; if the second `set_len` runs after the first opener has
+        // mapped, that mapping is resized under it (a shrink is SIGBUS on Unix when touched).
+        // Closing that completely needs an atomic "size only if empty" the standard library
+        // does not offer. It needs two openers of one fresh file with different geometries
+        // within microseconds, which only a version or configuration mismatch can produce.
+        let check_len = |file: &File| -> Result<(), RingError> {
+            let found = file.metadata()?.len();
+            if found != size {
+                return Err(RingError::SizeMismatch { expected: size, found });
+            }
+            Ok(())
+        };
+        if file.metadata()?.len() == 0 {
+            file.set_len(size)?;
         }
+        check_len(&file)?;
+
+        // SAFETY: the file is open read-write and was just checked to be `size` bytes long, and
+        // the mapping covers exactly `size` bytes. This code never shrinks a non-empty file.
+        // Other processes may modify the contents concurrently, so the mapping is never exposed
+        // as a byte slice; all access goes through atomics (see `u32_at`/`u64_at`).
+        let mut map = unsafe { MmapOptions::new().len(len).map_mut(&file)? };
+        // Re-check after mapping, in case another opener resized the file in between.
+        check_len(&file)?;
         let base = map.as_mut_ptr();
         let mf = MapFile { _map: map, _file: file, base, len };
         mf.handshake(magic, init)?;

@@ -61,6 +61,9 @@ impl ControlBlock {
     }
 
     /// The last published playhead, or None if nothing has been published yet.
+    ///
+    /// None can also mean the publisher was busy (or died mid-publish) for every retry; callers
+    /// should treat None as "no new information", not as "the output has stopped".
     pub fn snapshot(&self) -> Option<PlayheadSnapshot> {
         let seq = self.map.u64_at(OFF_SEQ);
         for _ in 0..SNAPSHOT_TRIES {
@@ -108,6 +111,10 @@ impl PlayheadWatcher {
 
     /// The snapshot with the highest `playhead_block`, or None if no output has published.
     /// Re-lists the station directory at most every 500 ms; mappings stay open between calls.
+    ///
+    /// A re-listing does file I/O and, if it finds a control file another process is still
+    /// initialising, can block for up to about 1 s (the init handshake's takeover wait). Do not
+    /// call this from a timing-critical thread such as an audio callback.
     pub fn max_playhead(&mut self) -> Option<PlayheadSnapshot> {
         if self.last_list.is_none_or(|t| t.elapsed() >= RELIST_EVERY) {
             self.relist();
@@ -181,5 +188,23 @@ mod tests {
         // Mappings stay open: later publishes are seen without re-listing.
         a.publish(150, 3_000);
         assert_eq!(watcher.max_playhead().map(|s| s.playhead_block), Some(150));
+    }
+
+    #[test]
+    fn wrong_version_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ctl_path(dir.path(), "s1", "main").unwrap();
+        let c = ControlBlock::open(&path).unwrap();
+        c.map.u32_at(OFF_VERSION).store(2, Ordering::Relaxed);
+        assert!(matches!(ControlBlock::open(&path), Err(RingError::VersionMismatch { found: 2 })));
+    }
+
+    #[test]
+    fn garbage_magic_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ctl_path(dir.path(), "s1", "main").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [0xa5u8; SIZE as usize]).unwrap();
+        assert!(matches!(ControlBlock::open(&path), Err(RingError::BadMagic)));
     }
 }

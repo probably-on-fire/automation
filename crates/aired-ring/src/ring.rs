@@ -115,7 +115,9 @@ impl RingWriter {
         for slot in 0..u64::from(g.slots) {
             ring.stamp(slot).store(0, Ordering::Relaxed);
         }
-        // Make the cleared stamps visible before anything this writer does next.
+        // Keeps the clears ordered before this writer's later stores. It does not make them
+        // visible to readers at any particular moment; a reader may still see an old stamp until
+        // the clear reaches it, which only means it can read an old intact block, never a torn one.
         fence(Ordering::Release);
         ring.map.u32_at(OFF_WRITER_PID).store(std::process::id(), Ordering::Relaxed);
         let w = RingWriter { ring };
@@ -290,5 +292,45 @@ mod tests {
             ring_path(dir.path(), "WWKZ FM", Role::EngineA),
             Err(RingError::BadStationId(_))
         ));
+    }
+
+    #[test]
+    fn equal_size_different_geometry_fails() {
+        let (_dir, path, g) = setup();
+        let _w = RingWriter::open(&path, g).unwrap();
+        let other = Geometry { sample_rate: 48_001, ..g };
+        assert_eq!(sizes(other).unwrap().1, sizes(g).unwrap().1);
+        match RingReader::open(&path, other) {
+            Err(RingError::GeometryMismatch { expected, found }) => {
+                assert_eq!((expected, found), (other, g));
+            }
+            Err(e) => panic!("unexpected error {e:?}"),
+            Ok(_) => panic!("open with a different geometry succeeded"),
+        }
+    }
+
+    #[test]
+    fn wrong_version_fails() {
+        let (_dir, path, g) = setup();
+        let w = RingWriter::open(&path, g).unwrap();
+        w.ring.map.u32_at(OFF_VERSION).store(2, Ordering::Relaxed);
+        assert!(matches!(
+            RingReader::open(&path, g),
+            Err(RingError::VersionMismatch { found: 2 })
+        ));
+        assert!(matches!(
+            RingWriter::open(&path, g),
+            Err(RingError::VersionMismatch { found: 2 })
+        ));
+    }
+
+    #[test]
+    fn garbage_magic_fails() {
+        let (_dir, path, g) = setup();
+        let size = sizes(g).unwrap().1 as usize;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0xa5u8; size]).unwrap();
+        assert!(matches!(RingReader::open(&path, g), Err(RingError::BadMagic)));
+        assert!(matches!(RingWriter::open(&path, g), Err(RingError::BadMagic)));
     }
 }

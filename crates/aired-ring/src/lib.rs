@@ -110,14 +110,30 @@ impl From<std::io::Error> for RingError {
     }
 }
 
-fn valid_station_id(station: &str) -> bool {
-    (1..=32).contains(&station.len())
-        && station.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+/// Station ids and output names both match `^[a-z0-9-]{1,32}$`.
+fn valid_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// `<runtime>/<station>/output-<output>.<ext>`, after checking both the station id and the
+/// output name (a bad output name is also reported as `BadStationId`, carrying that name).
+fn output_path(
+    runtime: &Path,
+    station: &str,
+    output: &str,
+    ext: &str,
+) -> Result<PathBuf, RingError> {
+    let dir = station_dir(runtime, station)?;
+    if !valid_id(output) {
+        return Err(RingError::BadStationId(output.to_owned()));
+    }
+    Ok(dir.join(format!("output-{output}.{ext}")))
 }
 
 /// `<runtime>/<station>`, after checking the station id matches `^[a-z0-9-]{1,32}$`.
 pub fn station_dir(runtime: &Path, station: &str) -> Result<PathBuf, RingError> {
-    if !valid_station_id(station) {
+    if !valid_id(station) {
         return Err(RingError::BadStationId(station.to_owned()));
     }
     Ok(runtime.join(station))
@@ -128,19 +144,19 @@ pub fn ring_path(runtime: &Path, station: &str, role: Role) -> Result<PathBuf, R
     Ok(station_dir(runtime, station)?.join(format!("{}.ring", role.file_stem())))
 }
 
-/// `<runtime>/<station>/output-<output>.ctl`
+/// `<runtime>/<station>/output-<output>.ctl`; the output name follows the station id rule.
 pub fn ctl_path(runtime: &Path, station: &str, output: &str) -> Result<PathBuf, RingError> {
-    Ok(station_dir(runtime, station)?.join(format!("output-{output}.ctl")))
+    output_path(runtime, station, output, "ctl")
 }
 
 /// `<runtime>/<station>/output-<output>.tap`
 pub fn tap_path(runtime: &Path, station: &str, output: &str) -> Result<PathBuf, RingError> {
-    Ok(station_dir(runtime, station)?.join(format!("output-{output}.tap")))
+    output_path(runtime, station, output, "tap")
 }
 
 /// `<runtime>/<station>/output-<output>.events.jsonl`
 pub fn events_path(runtime: &Path, station: &str, output: &str) -> Result<PathBuf, RingError> {
-    Ok(station_dir(runtime, station)?.join(format!("output-{output}.events.jsonl")))
+    output_path(runtime, station, output, "events.jsonl")
 }
 
 /// Nanoseconds since the Unix epoch (0 if the clock reads before 1970).
@@ -163,10 +179,21 @@ mod tests {
     #[test]
     fn station_ids() {
         for ok in ["s1", "wwkz-fm", "a", &"x".repeat(32)] {
-            assert!(valid_station_id(ok), "{ok}");
+            assert!(valid_id(ok), "{ok}");
         }
         for bad in ["", "WWKZ", "wwkz fm", "../x", "a/b", "é", &"x".repeat(33)] {
-            assert!(!valid_station_id(bad), "{bad}");
+            assert!(!valid_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn bad_output_name_rejected() {
+        let rt = Path::new("/run/aired");
+        for bad in ["../x", "a/b"] {
+            for r in [ctl_path(rt, "s1", bad), tap_path(rt, "s1", bad), events_path(rt, "s1", bad)] {
+                assert!(matches!(r, Err(RingError::BadStationId(ref n)) if n == bad), "{bad}");
+            }
+        }
+        assert_eq!(ctl_path(rt, "s1", "main").unwrap(), rt.join("s1").join("output-main.ctl"));
     }
 }
