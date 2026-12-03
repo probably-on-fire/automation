@@ -147,12 +147,72 @@ fn open_append(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
+/// Cuts `path` back to `want` bytes and returns the length kept. If the file is now shorter
+/// than `want` (or `want` is None: nothing known yet) — deleted, replaced or fresh — it is cut
+/// to its own length rounded down to whole `unit`s instead, never extended.
+///
+/// Goes through a separate plain write handle: on Windows a handle opened with only
+/// `append(true)` lacks FILE_WRITE_DATA and `set_len` on it always fails.
+fn cut_back(path: &Path, want: Option<u64>, unit: u64) -> std::io::Result<u64> {
+    let f = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    let len = f.metadata()?.len();
+    let keep = match want {
+        Some(w) if w <= len => w,
+        _ => len - len % unit.max(1),
+    };
+    if keep != len {
+        f.set_len(keep)?;
+    }
+    Ok(keep)
+}
+
+/// True if the file is non-empty and its last byte is not a newline.
+fn ends_mid_line(path: &Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path)?;
+    if f.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::End(-1))?;
+    let mut b = [0u8; 1];
+    f.read_exact(&mut b)?;
+    Ok(b[0] != b'\n')
+}
+
+/// Stale control files kept beside the live one; older ones are deleted.
+const STALE_CONTROL_KEEP: usize = 3;
+/// A control file is moved aside at most this often.
+const STALE_CONTROL_EVERY: Duration = Duration::from_secs(60);
+
+/// Deletes the oldest `<ctl>.stale-<wall_ns>` files so that at most `keep` remain.
+fn prune_stale(path: &Path, keep: usize) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!("{name}.stale-");
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut stale: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name();
+            let stamp = n.to_str()?.strip_prefix(&prefix)?.parse::<u64>().ok()?;
+            Some((stamp, e.path()))
+        })
+        .collect();
+    stale.sort();
+    let excess = stale.len().saturating_sub(keep);
+    for (_, p) in stale.into_iter().take(excess) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// Opens the control block. Only this output writes its control file, so a stale one (another
-/// version, size or magic) is renamed to `<name>.stale-<wall_ns>` and a fresh one created. Any
-/// failure is logged as `open_failed` ("control block: …") and retried every second; never
-/// exits. Returns None only if stop was requested.
+/// version, size or magic) is renamed to `<name>.stale-<wall_ns>` (at most once a minute,
+/// keeping the newest `STALE_CONTROL_KEEP`) and a fresh one created. Every failure is logged
+/// as `open_failed` ("control block: …") and retried every second; never exits. Returns None
+/// only if stop was requested.
 fn open_control(path: &Path, events: &mut Events) -> Option<ControlBlock> {
-    let mut just_renamed = false;
+    let mut last_rename: Option<Instant> = None;
     loop {
         if stopping() {
             return None;
@@ -161,8 +221,11 @@ fn open_control(path: &Path, events: &mut Events) -> Option<ControlBlock> {
             Ok(c) => return Some(c),
             Err(e) => e,
         };
-        let renamed = !matches!(err, RingError::Io(_)) && !just_renamed;
-        if renamed {
+        let may_rename = !matches!(err, RingError::Io(_))
+            && last_rename.is_none_or(|t| t.elapsed() >= STALE_CONTROL_EVERY);
+        if may_rename {
+            last_rename = Some(Instant::now());
+            prune_stale(path, STALE_CONTROL_KEEP - 1);
             let mut aside = path.as_os_str().to_owned();
             aside.push(format!(".stale-{}", wall_ns()));
             let aside = PathBuf::from(aside);
@@ -176,7 +239,6 @@ fn open_control(path: &Path, events: &mut Events) -> Option<ControlBlock> {
                             aside.display()
                         ),
                     );
-                    just_renamed = true;
                     continue;
                 }
                 Err(e) => events.log(
@@ -187,7 +249,6 @@ fn open_control(path: &Path, events: &mut Events) -> Option<ControlBlock> {
         } else {
             events.log("open_failed", &format!("control block: {}: {err}", path.display()));
         }
-        just_renamed = false;
         let until = Instant::now() + RETRY;
         while !stopping() {
             let left = until.saturating_duration_since(Instant::now());
@@ -219,14 +280,15 @@ fn open_sources(args: &Args, g: Geometry, events: &mut Events) -> [Option<Arc<Ri
 
 /// Appends one JSON object per line to the events file. Main thread only.
 ///
-/// A failed write never stops the process: the file is cut back to the last complete line
-/// (so no half line is left behind) and reopened on the next event; events logged while the
-/// disk is failing are lost, later ones resume.
+/// A failed write never stops the process: the handle is dropped, and on the next event the
+/// file is cut back to the last complete line (via `cut_back`) and reopened; events logged
+/// while the disk is failing are lost, later ones resume. A file that ends mid-line when
+/// opened (an earlier crash) gets a newline first, so the JSONL stays parseable.
 struct Events {
     path: PathBuf,
     file: Option<File>,
-    /// Bytes known to be complete lines.
-    good_len: u64,
+    /// Bytes known to be complete lines (None until the file has been opened once).
+    good_len: Option<u64>,
     /// A write failed: cut the file back to `good_len` before the next append.
     dirty: bool,
     warned: bool,
@@ -234,7 +296,7 @@ struct Events {
 
 impl Events {
     fn open(path: PathBuf) -> Events {
-        let mut ev = Events { path, file: None, good_len: 0, dirty: false, warned: false };
+        let mut ev = Events { path, file: None, good_len: None, dirty: false, warned: false };
         ev.ensure_open();
         ev
     }
@@ -246,32 +308,41 @@ impl Events {
         }
     }
 
-    /// True when the file is open and aligned on a complete line.
+    /// True when the file is open and ends on a complete line.
     fn ensure_open(&mut self) -> bool {
-        if self.file.is_none() {
-            match open_append(&self.path).and_then(|f| Ok((f.metadata()?.len(), f))) {
-                Ok((len, f)) => {
-                    if !self.dirty {
-                        self.good_len = len;
-                    }
-                    self.file = Some(f);
+        if self.dirty {
+            match cut_back(&self.path, self.good_len, 1) {
+                Ok(len) => {
+                    self.good_len = Some(len);
+                    self.dirty = false;
                 }
                 Err(e) => {
-                    self.warn("cannot open", &e);
+                    self.warn("cannot cut back a partial line", &e);
                     return false;
                 }
             }
         }
-        if self.dirty {
-            let Some(f) = &self.file else { return false };
-            if let Err(e) = f.set_len(self.good_len) {
-                self.warn("cannot cut back a partial line", &e);
-                self.file = None;
-                return false;
-            }
-            self.dirty = false;
+        if self.file.is_some() {
+            return true;
         }
-        true
+        let opened = open_append(&self.path).and_then(|mut f| {
+            if ends_mid_line(&self.path)? {
+                f.write_all(b"\n")?;
+            }
+            let len = f.metadata()?.len();
+            Ok((f, len))
+        });
+        match opened {
+            Ok((f, len)) => {
+                self.file = Some(f);
+                self.good_len = Some(len);
+                true
+            }
+            Err(e) => {
+                self.warn("cannot open", &e);
+                false
+            }
+        }
     }
 
     fn log(&mut self, kind: &str, detail: &str) {
@@ -288,7 +359,7 @@ impl Events {
         );
         match file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
             Ok(()) => {
-                self.good_len += line.len() as u64;
+                self.good_len = self.good_len.map(|g| g + line.len() as u64);
                 self.warned = false;
             }
             Err(e) => {
@@ -304,14 +375,17 @@ impl Events {
 ///
 /// Records are drained into `pending` and only dropped from it once `write_all` succeeds, at
 /// which point `good_len` (bytes known to be whole records) advances. If a write fails it may
-/// have written part of `pending`, so before the next append the file is cut back to
-/// `good_len` with `set_len`; until that cut succeeds nothing is appended. While the file
-/// cannot be written, `pending` holds up to `TAP_CAPACITY` records; anything beyond that is
-/// discarded oldest-first and counted in the tap overflow counter (reported as `tap_overflow`).
+/// have written part of `pending`, so the handle is dropped and, before the next append, the
+/// file is cut back to `good_len` (via `cut_back`, through its own write handle) and reopened;
+/// until that succeeds nothing is appended. The first open also cuts off a partial record left
+/// by an earlier run. While the file cannot be written, `pending` holds up to `TAP_CAPACITY`
+/// records; anything beyond that is discarded oldest-first and counted in the tap overflow
+/// counter (reported as `tap_overflow`).
 struct TapFile {
     path: PathBuf,
     file: Option<File>,
-    good_len: u64,
+    /// Bytes known to be whole records (None until the first cut).
+    good_len: Option<u64>,
     dirty: bool,
     pending: Vec<u8>,
     warned: bool,
@@ -322,7 +396,7 @@ impl TapFile {
         let mut t = TapFile {
             path,
             file: None,
-            good_len: 0,
+            good_len: None,
             dirty: true, // align a file left with a partial record by an earlier run
             pending: Vec::with_capacity(TAP_CAPACITY * TAP_RECORD_BYTES),
             warned: false,
@@ -339,28 +413,26 @@ impl TapFile {
     }
 
     fn ensure_open(&mut self) -> bool {
-        if self.file.is_none() {
-            match open_append(&self.path).and_then(|f| Ok((f.metadata()?.len(), f))) {
-                Ok((len, f)) => {
-                    if self.good_len == 0 {
-                        // First open: keep the whole records already there.
-                        self.good_len = len - len % TAP_RECORD_BYTES as u64;
-                    }
-                    self.file = Some(f);
+        if self.dirty {
+            match cut_back(&self.path, self.good_len, TAP_RECORD_BYTES as u64) {
+                Ok(len) => {
+                    self.good_len = Some(len);
+                    self.dirty = false;
                 }
+                Err(e) => {
+                    self.warn("cannot cut back a partial record", &e);
+                    return false;
+                }
+            }
+        }
+        if self.file.is_none() {
+            match open_append(&self.path) {
+                Ok(f) => self.file = Some(f),
                 Err(e) => {
                     self.warn("cannot open", &e);
                     return false;
                 }
             }
-        }
-        if self.dirty {
-            let Some(f) = &self.file else { return false };
-            if let Err(e) = f.set_len(self.good_len) {
-                self.warn("cannot cut back a partial record", &e);
-                return false;
-            }
-            self.dirty = false;
         }
         true
     }
@@ -380,13 +452,14 @@ impl TapFile {
         let Some(file) = &mut self.file else { return discarded };
         match file.write_all(&self.pending).and_then(|()| file.flush()) {
             Ok(()) => {
-                self.good_len += self.pending.len() as u64;
+                self.good_len = self.good_len.map(|g| g + self.pending.len() as u64);
                 self.pending.clear();
                 self.warned = false;
             }
             Err(e) => {
                 self.warn("cannot write", &e);
                 self.dirty = true;
+                self.file = None;
             }
         }
         discarded
@@ -781,7 +854,132 @@ fn install_stop_handlers() {}
 
 #[cfg(test)]
 mod tests {
-    use super::{STALL_TICKS, StallWatch};
+    use super::{
+        Events, STALE_CONTROL_KEEP, STALL_TICKS, StallWatch, TAP_RECORD_BYTES, TapFile,
+        prune_stale,
+    };
+    use aired_output::{Source, TapRecord, read_taps};
+
+    /// A private temp directory removed on drop (aired-output has no tempfile dev-dependency).
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> TempDir {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "aired-output-test-{}-{}-{}",
+                std::process::id(),
+                aired_ring::wall_ns(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rec(i: u64) -> TapRecord {
+        TapRecord { block_index: i, source: Source::EngineA, checksum: i * 7, wall_ns: i * 11 }
+    }
+
+    #[test]
+    fn tap_file_cuts_partial_record_then_appends() {
+        let dir = TempDir::new();
+        let path = dir.path().join("output-main.tap");
+        // 2.5 records: two whole ones and half of a third.
+        let mut bytes = Vec::new();
+        for i in 0..3 {
+            bytes.extend_from_slice(&rec(i).to_bytes());
+        }
+        bytes.truncate(TAP_RECORD_BYTES * 5 / 2);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut tap = TapFile::open(path.clone());
+        tap.pending.extend_from_slice(&rec(9).to_bytes());
+        assert_eq!(tap.flush_pending(), 0);
+        let back = std::fs::read(&path).unwrap();
+        assert_eq!(back.len(), 3 * TAP_RECORD_BYTES);
+        assert_eq!(read_taps(&back), vec![rec(0), rec(1), rec(9)]);
+    }
+
+    #[test]
+    fn tap_file_recovers_after_failed_write() {
+        let dir = TempDir::new();
+        let path = dir.path().join("output-main.tap");
+        let mut tap = TapFile::open(path.clone());
+        tap.pending.extend_from_slice(&rec(1).to_bytes());
+        tap.flush_pending();
+        // Simulate a write that failed half-way: half a record on disk, handle dropped.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, &rec(2).to_bytes()[..10]).unwrap();
+        drop(f);
+        tap.dirty = true;
+        tap.file = None;
+        tap.pending.extend_from_slice(&rec(2).to_bytes());
+        tap.flush_pending();
+        assert_eq!(read_taps(&std::fs::read(&path).unwrap()), vec![rec(1), rec(2)]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 2 * TAP_RECORD_BYTES as u64);
+    }
+
+    #[test]
+    fn events_file_with_partial_line_gets_newline() {
+        let dir = TempDir::new();
+        let path = dir.path().join("output-main.events.jsonl");
+        std::fs::write(&path, "{\"wall_ns\":1,\"kind\":\"opened\",\"det").unwrap();
+        let mut ev = Events::open(path.clone());
+        ev.log("stopped", "x");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let last = text.lines().last().unwrap();
+        let v: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert_eq!(v["kind"], "stopped");
+    }
+
+    #[test]
+    fn events_file_cut_back_after_failed_write() {
+        let dir = TempDir::new();
+        let path = dir.path().join("output-main.events.jsonl");
+        let mut ev = Events::open(path.clone());
+        ev.log("opened", "a");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, b"{\"wall_ns\":2,\"ki").unwrap();
+        drop(f);
+        ev.dirty = true;
+        ev.file = None;
+        ev.log("stopped", "b");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let kinds: Vec<String> = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["kind"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kinds, ["opened", "stopped"]);
+    }
+
+    #[test]
+    fn prune_stale_keeps_newest() {
+        let dir = TempDir::new();
+        let ctl = dir.path().join("output-main.ctl");
+        for stamp in [5, 1, 9, 3] {
+            std::fs::write(dir.path().join(format!("output-main.ctl.stale-{stamp}")), b"x").unwrap();
+        }
+        std::fs::write(dir.path().join("output-other.ctl.stale-0"), b"x").unwrap();
+        prune_stale(&ctl, STALE_CONTROL_KEEP - 1);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["output-main.ctl.stale-5", "output-main.ctl.stale-9", "output-other.ctl.stale-0"]);
+    }
 
     #[test]
     fn stall_watch_trips_after_consecutive_still_ticks() {
