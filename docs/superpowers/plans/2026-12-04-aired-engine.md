@@ -49,8 +49,11 @@ Claude's calls, for Chris to overrule when he reads this plan:
 1. **OGG/Opus is not in this plan.** Symphonia 0.5 has no Opus decoder. The permissive route is
    the C library libopus (BSD), which means another vendored C build. Left out until Chris says
    he wants it. OGG/Vorbis is in.
-2. **A file must be in the library 60 seconds before its scheduled time** to play; later than
-   that, a stand-in plays. This is what lets two engines agree without talking to each other.
+2. **A file must be in the library 60 seconds before the hard event that starts its segment**
+   (usually the top of the hour) to play; later than that, a stand-in plays. This is what lets
+   two engines agree without talking to each other. (Amended during the build: the first text
+   said 60 seconds before the item's own time, which lies in the future when a segment is
+   planned, so the answer could still change.)
 3. **An item is skipped as "bad" only after two crashes while it was playing** (both engines, or
    one engine twice), not one as the spec says. With one, killing a single healthy engine would
    make the engines disagree and put a jump on air.
@@ -465,8 +468,12 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   1. **Segment.** Starts at the last `Hard` item with `start_block ≤ block` in the loaded logs;
      if there is none, at the first item of the earliest loaded log, treated as hard. Ends at the
      next `Hard` item after `block`, or at the natural end of the last item if there is none.
-  2. **Rows.** Each item's row is `index.lookup(audio, item.time − 60 s)`. No row, a rejected
-     row, or a file on disk whose size or mtime no longer matches the row → the item is missing.
+  2. **Rows.** Every item in a segment is looked up as of one instant, the segment's anchor
+     time − 60 s: `index.lookup(audio, anchor − 60 s)`; fill uses `index.category(.., anchor −
+     60 s)`. No row, a rejected row, or a file on disk whose size or mtime no longer matches the
+     row → the item is missing. The file check goes through an injectable closure so tests need
+     no real files. A caller must not build a segment before anchor − 30 s (the renderer in
+     Task 8 enforces this), so every lookup is at least 30 s in the past and its answer final.
   3. **Missing.** A missing item is replaced by one stand-in from the fill category (rule 6's
      chooser); with an empty fill category it is dropped.
   4. **Chaining.** The segment's first item starts at its own time. Each next item starts when
