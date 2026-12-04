@@ -98,23 +98,32 @@ fn err(e: impl std::fmt::Display) -> String {
 
 fn print_report(r: &ScanReport) {
     println!(
-        "added {}, updated {}, unchanged {}, removed {}, rejected {}",
+        "added {}, updated {}, unchanged {}, removed {}, rejected {}, errors {}",
         r.added,
         r.updated,
         r.unchanged,
         r.removed,
-        r.rejected.len()
+        r.rejected.len(),
+        r.errors.len()
     );
     for (path, why) in &r.rejected {
         println!("rejected\t{path}\t{why}");
     }
+    for e in &r.errors {
+        println!("error\t{e}");
+    }
 }
 
+/// Exit 0 even when files were rejected; non-zero when something kept the scan from
+/// recording a file (an unreadable folder, an index error).
 fn cmd_scan(dir: &Path, effective_ns: Option<u64>) -> Result<(), String> {
     let mut ix = Index::open_rw(dir).map_err(err)?;
-    let now = effective_ns.unwrap_or_else(wall_clock_ns);
-    print_report(&scan_until(dir, &mut ix, now, &mut aired_media::analyze, &|| false));
-    Ok(())
+    let r = scan_until(dir, &mut ix, effective_ns, &mut aired_media::analyze, &|| false);
+    print_report(&r);
+    match r.errors.len() {
+        0 => Ok(()),
+        n => Err(format!("{n} error(s) during the scan; see above")),
+    }
 }
 
 /// Set by Ctrl-C / SIGTERM.
@@ -131,8 +140,9 @@ fn cmd_watch(dir: &Path, interval_seconds: u64) -> Result<(), String> {
     let mut first = true;
     while !stopping() {
         let started = Instant::now();
-        let r = scan_until(dir, &mut ix, wall_clock_ns(), &mut aired_media::analyze, &stopping);
-        if first || r.added + r.updated + r.removed > 0 || !r.rejected.is_empty() {
+        let r = scan_until(dir, &mut ix, None, &mut aired_media::analyze, &stopping);
+        let news = r.added + r.updated + r.removed > 0;
+        if first || news || !r.rejected.is_empty() || !r.errors.is_empty() {
             print_report(&r);
         }
         first = false;
@@ -176,13 +186,50 @@ fn cmd_list(dir: &Path, rejected_only: bool) -> Result<(), String> {
 
 // ---- prepare-fallback ----
 
+const NOT_RELATIVE: &str =
+    "must be a relative path with forward slashes (no leading /, \\ or drive letter)";
+
+/// Not absolute, no backslash, no drive letter.
+fn plain_relative(s: &str) -> bool {
+    let b = s.as_bytes();
+    !(s.starts_with('/') || s.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'))
+}
+
+/// Why `s` cannot be a path or category relative to `audio/`, if it cannot: the same rule a
+/// log's audio paths follow.
+fn outside_audio(s: &str) -> Option<&'static str> {
+    if s.is_empty() {
+        Some("is empty")
+    } else if !plain_relative(s) {
+        Some(NOT_RELATIVE)
+    } else if s.split('/').any(|seg| seg == "..") {
+        Some("must not contain `..`")
+    } else {
+        None
+    }
+}
+
 fn cmd_prepare_fallback(dir: &Path, target_lufs: f64, items: &[String]) -> Result<(), String> {
+    let fallback = dir.join("fallback");
+    let fresh = dir.join(".fallback-new");
+    let old = dir.join(".fallback-old");
+    // An earlier run that stopped between its two renames left the last good set aside: put
+    // it back before anything else, so it is never lost.
+    if !fallback.exists() && old.exists() {
+        fs::rename(&old, &fallback).map_err(|e| format!("cannot restore {}: {e}", old.display()))?;
+        eprintln!("aired-library: restored the fallback set an earlier run left aside");
+    }
+
+    for item in items {
+        if let Some(why) = outside_audio(item) {
+            return Err(format!("argument {item:?} {why}"));
+        }
+    }
     let ix = Index::open_ro(dir).map_err(err)?;
     let now = wall_clock_ns();
     let mut chosen = Vec::new();
     for item in items {
-        let path = item.replace('\\', "/");
-        match ix.lookup(&path, now).map_err(err)? {
+        match ix.lookup(item, now).map_err(err)? {
             Some(row) if !row.is_removed() => match row.status {
                 Status::Ok => chosen.push(row),
                 Status::Rejected(why) => return Err(format!("{item}: rejected: {why}")),
@@ -200,38 +247,44 @@ fn cmd_prepare_fallback(dir: &Path, target_lufs: f64, items: &[String]) -> Resul
         return Err(format!("{} files; at most 9999 fit the fallback folder", chosen.len()));
     }
 
-    let fallback = dir.join("fallback");
-    let fresh = dir.join(".fallback-new");
-    let old = dir.join(".fallback-old");
-    for leftover in [&fresh, &old] {
-        if leftover.exists() {
-            fs::remove_dir_all(leftover).map_err(|e| format!("{}: {e}", leftover.display()))?;
-        }
+    if fresh.exists() {
+        fs::remove_dir_all(&fresh).map_err(|e| format!("{}: {e}", fresh.display()))?;
     }
     fs::create_dir(&fresh).map_err(|e| format!("{}: {e}", fresh.display()))?;
-    let written = write_fallback_set(dir, &fresh, &chosen, target_lufs);
-    if let Err(e) = written {
+    let swapped = write_fallback_set(dir, &fresh, &chosen, target_lufs)
+        .and_then(|()| swap_in(&fresh, &fallback, &old));
+    if let Err(e) = swapped {
         let _ = fs::remove_dir_all(&fresh);
         return Err(e);
     }
+    println!("wrote {} files to {}", chosen.len(), fallback.display());
+    Ok(())
+}
 
-    // A reader sees the old set, then (briefly) none, then the new set: never a partial one.
+/// Puts the finished set `fresh` in place of `fallback`. A reader sees the old set, then
+/// (briefly) none, then the new set: never a partial one. The old set is deleted only once
+/// the new one is in place; if the process dies between the renames, the next run puts the
+/// old set back.
+fn swap_in(fresh: &Path, fallback: &Path, old: &Path) -> Result<(), String> {
     let had_old = fallback.exists();
     if had_old {
-        fs::rename(&fallback, &old).map_err(|e| format!("cannot move the old set aside: {e}"))?;
+        // Left over from a run that swapped but could not delete it; `fallback` is good.
+        if old.exists() {
+            fs::remove_dir_all(old).map_err(|e| format!("{}: {e}", old.display()))?;
+        }
+        fs::rename(fallback, old).map_err(|e| format!("cannot move the old set aside: {e}"))?;
     }
-    if let Err(e) = fs::rename(&fresh, &fallback) {
+    if let Err(e) = fs::rename(fresh, fallback) {
         if had_old {
-            let _ = fs::rename(&old, &fallback);
+            let _ = fs::rename(old, fallback);
         }
         return Err(format!("cannot put the new set in place: {e}"));
     }
     if had_old {
-        if let Err(e) = fs::remove_dir_all(&old) {
+        if let Err(e) = fs::remove_dir_all(old) {
             eprintln!("aired-library: warning: cannot remove {}: {e}", old.display());
         }
     }
-    println!("wrote {} files to {}", chosen.len(), fallback.display());
     Ok(())
 }
 
@@ -239,6 +292,16 @@ fn write_fallback_set(dir: &Path, out: &Path, rows: &[Row], target_lufs: f64) ->
     for (n, row) in rows.iter().enumerate() {
         let a = row.analysis.as_ref().ok_or_else(|| format!("{}: no analysis", row.path))?;
         let source = dir.join("audio").join(&row.path);
+        // The gain belongs to the scanned file; refuse a file changed since then.
+        let meta = fs::metadata(&source).map_err(|e| format!("{}: {e}", row.path))?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        if meta.len() != row.size || mtime_ns != row.mtime_ns {
+            return Err(format!("{}: changed since it was scanned; run scan first", row.path));
+        }
         let mut samples =
             aired_media::decode_all(&source).map_err(|e| format!("{}: {e}", row.path))?;
         let gain = aired_media::play_gain(a.loudness_lufs, a.peak, target_lufs);
@@ -294,7 +357,9 @@ fn csv_records(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
     let (mut record, mut field) = (Vec::new(), String::new());
     let (mut line, mut start_line) = (1, 1);
     let mut quoted = false;
-    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    // CRLF and lone CR line endings both become LF.
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match (quoted, c) {
             (true, '"') if chars.peek() == Some(&'"') => {
@@ -308,9 +373,11 @@ fn csv_records(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
                 }
                 field.push(c);
             }
-            (false, '"') if field.is_empty() => quoted = true,
+            (false, '"') if field.trim().is_empty() => {
+                field.clear();
+                quoted = true;
+            }
             (false, ',') => record.push(std::mem::take(&mut field)),
-            (false, '\r') => {}
             (false, '\n') => {
                 record.push(std::mem::take(&mut field));
                 if record.iter().any(|f| !f.trim().is_empty()) {
@@ -373,17 +440,24 @@ fn relative_utf8(full: &Path, base: &Path) -> Option<String> {
     parts.filter(|p| !p.is_empty()).map(|p| p.join("/"))
 }
 
-/// The audio path an entry names: a file reached from the playlist's folder (or an absolute
-/// path) that lies under `audio/`, else the entry itself taken relative to `audio/`.
-fn resolve(entry: &str, playlist_dir: &Path, audio: Option<&Path>) -> String {
-    let slashed = entry.replace('\\', "/");
-    if let Some(audio) = audio {
-        let candidate = playlist_dir.join(&slashed);
-        if let Some(rel) = candidate.canonicalize().ok().and_then(|c| relative_utf8(&c, audio)) {
-            return rel;
+/// The audio path an entry names: a relative path with forward slashes that, taken from the
+/// playlist's folder, lands under `audio/`; otherwise the entry itself taken relative to
+/// `audio/`. An absolute entry, a backslash, a drive letter, or a `..` that leaves `audio/` is
+/// refused, so nothing outside `audio/` can be named.
+fn resolve(entry: &str, playlist_dir: &Path, audio: Option<&Path>) -> Result<String, &'static str> {
+    if !plain_relative(entry) {
+        return Err(NOT_RELATIVE);
+    }
+    if let (Some(audio), Ok(found)) = (audio, playlist_dir.join(entry).canonicalize()) {
+        if let Some(rel) = relative_utf8(&found, audio) {
+            return Ok(rel);
         }
     }
-    slashed.trim_start_matches("./").to_string()
+    let rel = entry.split('/').filter(|seg| *seg != ".").collect::<Vec<_>>().join("/");
+    if rel.split('/').any(|seg| seg == "..") {
+        return Err("is outside audio/");
+    }
+    outside_audio(&rel).map_or(Ok(rel), Err)
 }
 
 fn cmd_import(
@@ -424,8 +498,9 @@ fn cmd_import(
     let mut logs: BTreeMap<Date, Vec<Item>> = BTreeMap::new();
     let mut frames_before = 0u64;
     for (n, entry) in entries.iter().enumerate() {
-        let path = resolve(&entry.path, &playlist_dir, audio.as_deref());
         let at = format!("line {}: {}", entry.line, entry.path);
+        let path = resolve(&entry.path, &playlist_dir, audio.as_deref())
+            .map_err(|why| format!("{at}: {why}"))?;
         let row = ix.lookup(&path, now).map_err(err)?;
         let analysis = match row {
             Some(Row { status: Status::Ok, analysis: Some(a), .. }) => a,

@@ -14,7 +14,7 @@ fn new_file_is_added() {
     let (_tmp, dir) = common::station();
     common::write_tone(&dir, "songs/a.wav", 1_000);
     let mut ix = Index::open_rw(&dir).unwrap();
-    let report = scan_once(&dir, &mut ix, NOW);
+    let report = scan_once(&dir, &mut ix, Some(NOW));
     assert_eq!((report.added, report.updated, report.removed, report.unchanged), (1, 0, 0, 0));
     assert!(report.rejected.is_empty(), "{:?}", report.rejected);
 
@@ -34,11 +34,11 @@ fn changed_file_gets_version_2() {
     let (_tmp, dir) = common::station();
     let path = common::write_tone(&dir, "songs/a.wav", 1_000);
     let mut ix = Index::open_rw(&dir).unwrap();
-    scan_once(&dir, &mut ix, NOW);
+    scan_once(&dir, &mut ix, Some(NOW));
 
     common::write_tone(&dir, "songs/a.wav", 2_000);
     common::backdate(&path, 30);
-    let report = scan_once(&dir, &mut ix, NOW + 10);
+    let report = scan_once(&dir, &mut ix, Some(NOW + 10));
     assert_eq!((report.added, report.updated, report.unchanged), (0, 1, 0));
 
     let v1 = ix.lookup("songs/a.wav", NOW + 9).unwrap().unwrap();
@@ -49,7 +49,7 @@ fn changed_file_gets_version_2() {
 
     // A scan whose clock is not later than the newest row still moves forward.
     fs::remove_file(&path).unwrap();
-    scan_once(&dir, &mut ix, NOW);
+    scan_once(&dir, &mut ix, Some(NOW));
     let v3 = ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap();
     assert_eq!((v3.version, v3.effective_ns), (3, NOW + 11));
 }
@@ -66,8 +66,8 @@ fn unchanged_file_is_not_reanalysed() {
         count += 1;
         aired_media::analyze(p)
     };
-    scan_once_with(&dir, &mut ix, NOW, &mut counting);
-    let report = scan_once_with(&dir, &mut ix, NOW + 1, &mut counting);
+    scan_once_with(&dir, &mut ix, Some(NOW), &mut counting);
+    let report = scan_once_with(&dir, &mut ix, Some(NOW + 1), &mut counting);
     assert_eq!(count, 2, "only the first scan analyses; a rejected file is not retried");
     assert_eq!((report.added, report.updated, report.unchanged), (0, 0, 2));
     assert!(report.rejected.is_empty());
@@ -82,7 +82,7 @@ fn bad_file_is_rejected_with_reason() {
     fs::copy(common::committed("truncated.mp3"), &bad).unwrap();
     common::backdate(&bad, 60);
     let mut ix = Index::open_rw(&dir).unwrap();
-    let report = scan_once(&dir, &mut ix, NOW);
+    let report = scan_once(&dir, &mut ix, Some(NOW));
     assert_eq!(report.added, 1);
     assert_eq!(report.rejected.len(), 1);
     assert_eq!(report.rejected[0].0, "songs/bad.mp3");
@@ -107,11 +107,11 @@ fn panicking_analysis_is_rejected_not_fatal() {
         }
         aired_media::analyze(p)
     };
-    let report = scan_once_with(&dir, &mut ix, NOW, &mut boom);
+    let report = scan_once_with(&dir, &mut ix, Some(NOW), &mut boom);
     assert_eq!(report.added, 2);
-    let a = ix.lookup("songs/a.wav", NOW).unwrap().unwrap();
+    let a = ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap();
     assert!(matches!(&a.status, Status::Rejected(w) if w.contains("analyser blew up")), "{a:?}");
-    assert_eq!(ix.lookup("songs/b.wav", NOW).unwrap().unwrap().status, Status::Ok);
+    assert_eq!(ix.lookup("songs/b.wav", u64::MAX).unwrap().unwrap().status, Status::Ok);
 }
 
 #[test]
@@ -119,21 +119,21 @@ fn deleted_file_gets_removed_row() {
     let (_tmp, dir) = common::station();
     let path = common::write_tone(&dir, "songs/a.wav", 1_000);
     let mut ix = Index::open_rw(&dir).unwrap();
-    scan_once(&dir, &mut ix, NOW);
+    scan_once(&dir, &mut ix, Some(NOW));
     fs::remove_file(&path).unwrap();
 
-    let report = scan_once(&dir, &mut ix, NOW + 5);
+    let report = scan_once(&dir, &mut ix, Some(NOW + 5));
     assert_eq!(report.removed, 1);
     let row = ix.lookup("songs/a.wav", NOW + 5).unwrap().unwrap();
     assert_eq!((row.version, row.status), (2, Status::Rejected("removed".into())));
     assert_eq!(ix.lookup("songs/a.wav", NOW + 4).unwrap().unwrap().version, 1);
 
-    let again = scan_once(&dir, &mut ix, NOW + 6);
+    let again = scan_once(&dir, &mut ix, Some(NOW + 6));
     assert_eq!(again.removed, 0, "a removed file is not removed twice");
 
     // Back again: a fresh version.
     common::write_tone(&dir, "songs/a.wav", 1_000);
-    let back = scan_once(&dir, &mut ix, NOW + 7);
+    let back = scan_once(&dir, &mut ix, Some(NOW + 7));
     assert_eq!(back.added, 1);
     let row = ix.lookup("songs/a.wav", NOW + 7).unwrap().unwrap();
     assert_eq!((row.version, row.status), (3, Status::Ok));
@@ -145,18 +145,18 @@ fn file_still_arriving_is_left() {
     let path = common::write_tone(&dir, "songs/a.wav", 1_000);
     common::backdate(&path, 0);
     let mut ix = Index::open_rw(&dir).unwrap();
-    let report = scan_once(&dir, &mut ix, NOW);
+    let report = scan_once(&dir, &mut ix, Some(NOW));
     assert_eq!((report.added, report.unchanged), (0, 0));
     assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap(), None);
 
     common::backdate(&path, 6);
-    let report = scan_once(&dir, &mut ix, NOW + 1);
+    let report = scan_once(&dir, &mut ix, Some(NOW + 1));
     assert_eq!(report.added, 1);
 
     // A file being rewritten in place is left too, and is not reported removed.
     common::write_tone(&dir, "songs/a.wav", 2_000);
     common::backdate(&path, 1);
-    let report = scan_once(&dir, &mut ix, NOW + 2);
+    let report = scan_once(&dir, &mut ix, Some(NOW + 2));
     assert_eq!((report.updated, report.removed), (0, 0));
     assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().version, 1);
 }
@@ -168,12 +168,12 @@ fn category_is_first_folder() {
     common::write_tone(&dir, "songs/deep/er/b.wav", 500);
     common::write_tone(&dir, "top.wav", 500);
     let mut ix = Index::open_rw(&dir).unwrap();
-    scan_once(&dir, &mut ix, NOW);
-    let cat = |p: &str| ix.lookup(p, NOW).unwrap().unwrap().category;
+    scan_once(&dir, &mut ix, Some(NOW));
+    let cat = |p: &str| ix.lookup(p, u64::MAX).unwrap().unwrap().category;
     assert_eq!(cat("songs/a.wav"), "songs");
     assert_eq!(cat("songs/deep/er/b.wav"), "songs");
     assert_eq!(cat("top.wav"), "");
-    let paths: Vec<_> = ix.category("songs", NOW).unwrap().into_iter().map(|r| r.path).collect();
+    let paths: Vec<_> = ix.category("songs", u64::MAX).unwrap().into_iter().map(|r| r.path).collect();
     assert_eq!(paths, ["songs/a.wav", "songs/deep/er/b.wav"]);
 }
 
@@ -189,7 +189,7 @@ fn ignores_hidden_and_non_audio_files() {
     std::os::unix::fs::symlink(dir.join("audio/songs/A.WAV"), dir.join("audio/songs/link.wav"))
         .unwrap();
     let mut ix = Index::open_rw(&dir).unwrap();
-    let report = scan_once(&dir, &mut ix, NOW);
+    let report = scan_once(&dir, &mut ix, Some(NOW));
     assert_eq!(report.added, 1, "{report:?}");
     assert!(report.rejected.is_empty(), "{:?}", report.rejected);
     assert!(ix.lookup("songs/A.WAV", NOW).unwrap().is_some());
@@ -206,7 +206,7 @@ fn non_utf8_name_is_reported_without_row() {
     fs::copy(&good, &odd).unwrap();
     common::backdate(&odd, 60);
     let mut ix = Index::open_rw(&dir).unwrap();
-    let report = scan_once(&dir, &mut ix, NOW);
+    let report = scan_once(&dir, &mut ix, Some(NOW));
     assert_eq!(report.added, 1);
     assert_eq!(report.rejected.len(), 1, "{:?}", report.rejected);
     assert!(report.rejected[0].0.starts_with("songs/caf"), "{:?}", report.rejected);
@@ -218,10 +218,47 @@ fn missing_audio_folder_removes_nothing() {
     let (_tmp, dir) = common::station();
     common::write_tone(&dir, "songs/a.wav", 500);
     let mut ix = Index::open_rw(&dir).unwrap();
-    scan_once(&dir, &mut ix, NOW);
+    scan_once(&dir, &mut ix, Some(NOW));
     fs::rename(dir.join("audio"), dir.join("elsewhere")).unwrap();
-    let report = scan_once(&dir, &mut ix, NOW + 1);
+    let report = scan_once(&dir, &mut ix, Some(NOW + 1));
     assert_eq!(report.removed, 0);
-    assert_eq!(report.rejected.len(), 1, "{:?}", report.rejected);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.rejected.is_empty(), "{:?}", report.rejected);
     assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().status, Status::Ok);
+}
+
+#[test]
+fn rows_are_stamped_when_committed_not_when_the_scan_began() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    common::write_tone(&dir, "songs/b.wav", 300);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let c = Arc::clone(&clock);
+    ix.set_clock(move || c.load(Ordering::SeqCst));
+    // Each analysis "takes" a million nanoseconds of the index's clock.
+    let mut slow = |p: &Path| {
+        clock.fetch_add(1_000_000, Ordering::SeqCst);
+        aired_media::analyze(p)
+    };
+    let report = scan_once_with(&dir, &mut ix, None, &mut slow);
+    assert_eq!(report.added, 2);
+    let eff = |p: &str| ix.lookup(p, u64::MAX).unwrap().unwrap().effective_ns;
+    assert_eq!(eff("songs/a.wav"), 1_001_000);
+    assert_eq!(eff("songs/b.wav"), 2_001_000);
+}
+
+#[test]
+fn index_errors_are_not_rejections() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    drop(Index::open_rw(&dir).unwrap());
+    let mut ro = Index::open_ro(&dir).unwrap();
+    let report = scan_once(&dir, &mut ro, None);
+    assert_eq!(report.added, 0);
+    assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.errors[0].starts_with("songs/a.wav: "), "{:?}", report.errors);
 }

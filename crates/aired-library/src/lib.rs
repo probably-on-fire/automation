@@ -8,8 +8,7 @@
 mod index;
 mod scan;
 
-pub use index::{INDEX_FILE, Index, IndexError, REMOVED, Row, Status};
+pub use index::{INDEX_FILE, Index, IndexError, REMOVED, Row, Status, wall_clock_ns};
 pub use scan::{
     AUDIO_EXTENSIONS, SETTLE_NS, ScanReport, category_of, scan_once, scan_once_with, scan_until,
-    wall_clock_ns,
 };

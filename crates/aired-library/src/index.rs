@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aired_media::{Analysis, CueSource, Tags};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -118,8 +118,41 @@ impl From<rusqlite::Error> for IndexError {
 }
 
 /// An open index. Engines open it read-only; only the library process writes.
+///
+/// `effective_ns` rises strictly across the whole table, in commit order: every row is stamped
+/// inside its write transaction with `max(clock, newest effective_ns in the table + 1)`, so a
+/// clock that steps backwards can never place a row before one already committed. A row is
+/// visible to readers from its COMMIT, a moment after the time it is stamped with; a reader
+/// that wants an answer that never changes must look up as-of times at least a few seconds in
+/// the past (the engines use a 60 s margin).
 pub struct Index {
     conn: Connection,
+    clock: Box<dyn Fn() -> u64 + Send>,
+}
+
+/// The wall clock in Unix nanoseconds (0 before 1970, saturating far in the future).
+pub fn wall_clock_ns() -> u64 {
+    system_time_ns(SystemTime::now())
+}
+
+pub(crate) fn system_time_ns(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// The newest (version, effective_ns) of `path`, and the newest effective_ns in the table.
+fn high_water(
+    tx: &rusqlite::Transaction<'_>,
+    path: &str,
+) -> Result<(Option<(i64, i64)>, Option<i64>), IndexError> {
+    let newest = tx
+        .query_row(
+            "SELECT version, effective_ns FROM files WHERE path = ?1 ORDER BY version DESC LIMIT 1",
+            [path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let table: Option<i64> = tx.query_row("SELECT MAX(effective_ns) FROM files", [], |r| r.get(0))?;
+    Ok((newest, table))
 }
 
 fn index_path(station_dir: &Path) -> PathBuf {
@@ -193,7 +226,7 @@ impl Index {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(IndexError::Schema(format!("cannot use WAL mode (got {mode})")));
         }
-        let mut ix = Index { conn };
+        let mut ix = Index { conn, clock: Box::new(wall_clock_ns) };
         let tx = ix.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
@@ -210,7 +243,7 @@ impl Index {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(index_path(station_dir), flags)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        let ix = Index { conn };
+        let ix = Index { conn, clock: Box::new(wall_clock_ns) };
         ix.check_version()?;
         Ok(ix)
     }
@@ -261,94 +294,133 @@ impl Index {
         Ok(rows)
     }
 
-    /// Appends `row`. It must be the next version of its path (1 for a new path) with an
-    /// effective time later than that path's newest row; an ok row carries an analysis and a
-    /// rejected row none. Nothing is ever updated or deleted.
+    /// Replaces the wall clock that [`Index::commit`] and [`Index::mark_removed`] stamp rows
+    /// with (tests use it to make the clock step backwards or jump during a scan).
+    pub fn set_clock(&mut self, clock: impl Fn() -> u64 + Send + 'static) {
+        self.clock = Box::new(clock);
+    }
+
+    /// Appends `row` exactly as given, for a caller that has chosen its version and time. It
+    /// must be the next version of its path (1 for a new path) and its effective time must be
+    /// later than every row already in the table; an ok row carries an analysis and a rejected
+    /// row none. Nothing is ever updated or deleted. The library process uses [`Index::commit`].
     pub fn append(&mut self, row: &Row) -> Result<(), IndexError> {
-        let refuse = |why: String| Err(IndexError::NotAppendable(format!("{}: {why}", row.path)));
-        let analysis = match (&row.status, &row.analysis) {
-            (Status::Ok, Some(a)) => Some(a),
-            (Status::Rejected(_), None) => None,
-            _ => return refuse("an ok row needs an analysis and a rejected row has none".into()),
-        };
-        if analysis.is_some_and(|a| !a.loudness_lufs.is_finite() || !a.peak.is_finite()) {
-            return refuse("loudness and peak must be finite".into());
-        }
+        let analysis = checked_analysis(row)?;
         let version = to_sql("version", row.version)?;
         let effective = to_sql("effective_ns", row.effective_ns)?;
-
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let newest: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT version, effective_ns FROM files WHERE path = ?1 \
-                 ORDER BY version DESC LIMIT 1",
-                [&row.path],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (next, after) = newest.map_or((1, -1), |(v, e)| (v + 1, e));
+        let (newest, table) = high_water(&tx, &row.path)?;
+        let next = newest.map_or(1, |(v, _)| v + 1);
         if version != next {
-            return refuse(format!("version {} given, the next is {next}", row.version));
+            return refuse(row, format!("version {} given, the next is {next}", row.version));
         }
-        if effective <= after {
-            return refuse(format!("effective_ns {} is not after {after}", row.effective_ns));
+        if let Some(t) = table.filter(|&t| effective <= t) {
+            return refuse(row, format!("effective_ns {} is not after the newest row ({t})", row.effective_ns));
         }
-
-        let (status, reason) = match &row.status {
-            Status::Ok => ("ok", None),
-            Status::Rejected(r) => ("rejected", Some(r.as_str())),
-        };
-        let a = analysis;
-        let opt = |what: &str, v: Option<u64>| v.map(|v| to_sql(what, v)).transpose();
-        tx.execute(
-            &format!(
-                "INSERT INTO files ({COLUMNS}) VALUES \
-                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
-            ),
-            params![
-                row.path,
-                version,
-                effective,
-                status,
-                reason,
-                to_sql("size", row.size)?,
-                to_sql("mtime_ns", row.mtime_ns)?,
-                row.category,
-                opt("frames", a.map(|a| a.frames))?,
-                opt("cue_in", a.map(|a| a.cue_in))?,
-                opt("segue_at", a.map(|a| a.segue_at))?,
-                opt("cue_out", a.map(|a| a.cue_out))?,
-                opt("intro_end", a.and_then(|a| a.intro_end))?,
-                a.map(|a| match a.cue_source {
-                    CueSource::Cart => "cart",
-                    CueSource::Detected => "detected",
-                }),
-                a.map(|a| a.loudness_lufs),
-                // Widening f32 to f64 is exact, so the value reads back bit for bit.
-                a.map(|a| f64::from(a.peak)),
-                a.and_then(|a| a.tags.title.as_deref()),
-                a.and_then(|a| a.tags.artist.as_deref()),
-            ],
-        )?;
+        insert(&tx, row, analysis, version, effective)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Appends a `Rejected("removed")` row for `path`, effective at `now_ns` or, if that is not
-    /// later than the path's newest row, one nanosecond after it.
-    pub fn mark_removed(&mut self, path: &str, now_ns: u64) -> Result<(), IndexError> {
+    /// Appends `row` as the next version of its path, stamped inside the write transaction
+    /// with `effective_ns = max(at, newest effective_ns in the table + 1)`, where `at` is the
+    /// clock read after the write lock is taken, or the caller's override (the hidden
+    /// `--effective-ns` option and tests; an override not later than the table's newest row is
+    /// raised the same way). `row.version` and `row.effective_ns` are ignored. Returns the row
+    /// as committed.
+    pub fn commit(&mut self, row: &Row, at: Option<u64>) -> Result<Row, IndexError> {
+        let analysis = checked_analysis(row)?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (newest, table) = high_water(&tx, &row.path)?;
+        let version = newest.map_or(1, |(v, _)| v + 1);
+        let at = at.unwrap_or_else(|| (self.clock)());
+        let floor = table.map_or(0, |t| t.saturating_add(1));
+        let effective = i64::try_from(at).unwrap_or(i64::MAX).max(floor);
+        if effective == i64::MAX {
+            return refuse(row, "effective_ns has reached the largest storable time".into());
+        }
+        insert(&tx, row, analysis, version, effective)?;
+        tx.commit()?;
+        Ok(Row { version: version as u64, effective_ns: effective as u64, ..row.clone() })
+    }
+
+    /// Appends a `Rejected("removed")` row for `path`, stamped as [`Index::commit`] does.
+    pub fn mark_removed(&mut self, path: &str, at: Option<u64>) -> Result<(), IndexError> {
         let Some(newest) = self.lookup(path, u64::MAX)? else {
             return Err(IndexError::NotAppendable(format!("{path}: not in the index")));
         };
-        self.append(&Row {
+        let row = Row {
             path: path.to_string(),
-            version: newest.version + 1,
-            effective_ns: now_ns.max(newest.effective_ns + 1),
+            version: 0,
+            effective_ns: 0,
             status: Status::Rejected(REMOVED.to_string()),
             size: 0,
             mtime_ns: 0,
             category: newest.category,
             analysis: None,
-        })
+        };
+        self.commit(&row, at).map(|_| ())
     }
+}
+
+fn refuse<T>(row: &Row, why: String) -> Result<T, IndexError> {
+    Err(IndexError::NotAppendable(format!("{}: {why}", row.path)))
+}
+
+/// The row's analysis, if it is a well-formed row to store.
+fn checked_analysis(row: &Row) -> Result<Option<&Analysis>, IndexError> {
+    let analysis = match (&row.status, &row.analysis) {
+        (Status::Ok, Some(a)) => Some(a),
+        (Status::Rejected(_), None) => None,
+        _ => return refuse(row, "an ok row needs an analysis and a rejected row has none".into()),
+    };
+    if analysis.is_some_and(|a| !a.loudness_lufs.is_finite() || !a.peak.is_finite()) {
+        return refuse(row, "loudness and peak must be finite".into());
+    }
+    Ok(analysis)
+}
+
+fn insert(
+    tx: &rusqlite::Transaction<'_>,
+    row: &Row,
+    a: Option<&Analysis>,
+    version: i64,
+    effective: i64,
+) -> Result<(), IndexError> {
+    let (status, reason) = match &row.status {
+        Status::Ok => ("ok", None),
+        Status::Rejected(r) => ("rejected", Some(r.as_str())),
+    };
+    let opt = |what: &str, v: Option<u64>| v.map(|v| to_sql(what, v)).transpose();
+    tx.execute(
+        &format!(
+            "INSERT INTO files ({COLUMNS}) VALUES \
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+        ),
+        params![
+            row.path,
+            version,
+            effective,
+            status,
+            reason,
+            to_sql("size", row.size)?,
+            to_sql("mtime_ns", row.mtime_ns)?,
+            row.category,
+            opt("frames", a.map(|a| a.frames))?,
+            opt("cue_in", a.map(|a| a.cue_in))?,
+            opt("segue_at", a.map(|a| a.segue_at))?,
+            opt("cue_out", a.map(|a| a.cue_out))?,
+            opt("intro_end", a.and_then(|a| a.intro_end))?,
+            a.map(|a| match a.cue_source {
+                CueSource::Cart => "cart",
+                CueSource::Detected => "detected",
+            }),
+            a.map(|a| a.loudness_lufs),
+            // Widening f32 to f64 is exact, so the value reads back bit for bit.
+            a.map(|a| f64::from(a.peak)),
+            a.and_then(|a| a.tags.title.as_deref()),
+            a.and_then(|a| a.tags.artist.as_deref()),
+        ],
+    )?;
+    Ok(())
 }

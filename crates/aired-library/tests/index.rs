@@ -79,6 +79,9 @@ fn append_never_changes_old_rows() {
     let v1 = ok_row("songs/a.wav", 1, 100, 96_000);
     ix.append(&v1).unwrap();
 
+    // Effective times rise across the whole table, not only per path.
+    assert!(ix.append(&ok_row("songs/b.wav", 1, 100, 48_000)).is_err());
+
     // The same (path, version) again, a version that skips one, and a version whose
     // effective time is not later than the one before are all refused.
     assert!(ix.append(&ok_row("songs/a.wav", 1, 150, 48_000)).is_err());
@@ -87,7 +90,7 @@ fn append_never_changes_old_rows() {
     assert!(ix.append(&ok_row("songs/b.wav", 2, 100, 48_000)).is_err());
 
     ix.append(&ok_row("songs/a.wav", 2, 101, 48_000)).unwrap();
-    ix.mark_removed("songs/a.wav", 50).unwrap();
+    ix.mark_removed("songs/a.wav", Some(50)).unwrap();
     let removed = ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap();
     assert_eq!(removed.version, 3);
     assert_eq!(removed.effective_ns, 102, "effective time must rise even when now is earlier");
@@ -129,7 +132,8 @@ fn read_only_open_cannot_write() {
 
     let mut ro = Index::open_ro(&dir).unwrap();
     assert!(ro.append(&ok_row("songs/b.wav", 1, 100, 96_000)).is_err());
-    assert!(ro.mark_removed("songs/a.wav", 200).is_err());
+    assert!(ro.mark_removed("songs/a.wav", Some(200)).is_err());
+    assert!(ro.commit(&ok_row("songs/d.wav", 0, 0, 96_000), None).is_err());
     assert!(ro.lookup("songs/a.wav", 100).unwrap().is_some());
     assert_eq!(rw.lookup("songs/b.wav", u64::MAX).unwrap(), None);
 
@@ -143,19 +147,100 @@ fn category_lists_only_ok_rows_as_of() {
     let (_tmp, dir) = common::station();
     let mut ix = Index::open_rw(&dir).unwrap();
     ix.append(&ok_row("fill/b.wav", 1, 100, 96_000)).unwrap();
-    ix.append(&ok_row("fill/a.wav", 1, 100, 96_000)).unwrap();
-    ix.append(&rejected_row("fill/bad.wav", 1, 100, "rejected: silent")).unwrap();
+    ix.append(&ok_row("fill/a.wav", 1, 101, 96_000)).unwrap();
+    ix.append(&rejected_row("fill/bad.wav", 1, 102, "rejected: silent")).unwrap();
+    ix.append(&ok_row("fill/sub/c.wav", 1, 103, 96_000)).unwrap();
+    ix.append(&ok_row("songs/x.wav", 1, 104, 96_000)).unwrap();
+    ix.mark_removed("fill/b.wav", Some(300)).unwrap();
     ix.append(&ok_row("fill/late.wav", 1, 500, 96_000)).unwrap();
-    ix.append(&ok_row("fill/sub/c.wav", 1, 100, 96_000)).unwrap();
-    ix.append(&ok_row("songs/x.wav", 1, 100, 96_000)).unwrap();
-    ix.mark_removed("fill/b.wav", 300).unwrap();
 
     let paths = |as_of| -> Vec<String> {
         ix.category("fill", as_of).unwrap().into_iter().map(|r| r.path).collect()
     };
     assert_eq!(paths(99), Vec::<String>::new());
-    assert_eq!(paths(100), ["fill/a.wav", "fill/b.wav", "fill/sub/c.wav"]);
+    assert_eq!(paths(100), ["fill/b.wav"]);
+    assert_eq!(paths(103), ["fill/a.wav", "fill/b.wav", "fill/sub/c.wav"]);
     assert_eq!(paths(300), ["fill/a.wav", "fill/sub/c.wav"]);
     assert_eq!(paths(500), ["fill/a.wav", "fill/late.wav", "fill/sub/c.wav"]);
-    assert!(ix.category("fill", 100).unwrap().iter().all(|r| r.status == Status::Ok));
+    assert!(ix.category("fill", 103).unwrap().iter().all(|r| r.status == Status::Ok));
+}
+
+#[test]
+fn commit_assigns_version_and_time() {
+    let (_tmp, dir) = common::station();
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let before = aired_library::wall_clock_ns();
+    let v1 = ix.commit(&ok_row("songs/a.wav", 99, 99, 96_000), None).unwrap();
+    let after = aired_library::wall_clock_ns();
+    assert_eq!(v1.version, 1);
+    assert!((before..=after).contains(&v1.effective_ns), "{} not in {before}..={after}", v1.effective_ns);
+    let v2 = ix.commit(&ok_row("songs/a.wav", 0, 0, 48_000), Some(5)).unwrap();
+    assert_eq!((v2.version, v2.effective_ns), (2, v1.effective_ns + 1), "an early override is raised");
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap(), Some(v2));
+}
+
+#[test]
+fn clock_going_back_never_rewrites_the_past() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_tmp, dir) = common::station();
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let c = Arc::clone(&clock);
+    ix.set_clock(move || c.load(Ordering::SeqCst));
+
+    let a = ix.commit(&ok_row("songs/a.wav", 0, 0, 96_000), None).unwrap();
+    assert_eq!(a.effective_ns, 1_000_000);
+    // An engine has now looked up songs/b.wav as of 1_000_000 and found nothing.
+    assert_eq!(ix.lookup("songs/b.wav", 1_000_000).unwrap(), None);
+    clock.store(400_000, Ordering::SeqCst);
+    let b = ix.commit(&ok_row("songs/b.wav", 0, 0, 96_000), None).unwrap();
+    assert_eq!(b.effective_ns, 1_000_001);
+    assert_eq!(ix.lookup("songs/b.wav", 1_000_000).unwrap(), None, "the past did not change");
+    ix.mark_removed("songs/a.wav", None).unwrap();
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().effective_ns, 1_000_002);
+    let c2 = ix.commit(&ok_row("songs/c.wav", 0, 0, 96_000), Some(7)).unwrap();
+    assert_eq!(c2.effective_ns, 1_000_003, "an override below the table's newest row is raised");
+    assert!(ix.append(&ok_row("songs/d.wav", 1, 900_000, 96_000)).is_err());
+}
+
+#[test]
+fn two_writers_keep_effective_times_strictly_rising() {
+    let (_tmp, dir) = common::station();
+    let mut w1 = Index::open_rw(&dir).unwrap();
+    let mut w2 = Index::open_rw(&dir).unwrap();
+    // Both clocks read the same instant, so only the table-wide rule keeps them apart.
+    w1.set_clock(|| 5_000);
+    w2.set_clock(|| 5_000);
+    let mut stamped = Vec::new();
+    for i in 0..20 {
+        let w = if i % 2 == 0 { &mut w1 } else { &mut w2 };
+        let path = format!("songs/{}.wav", i % 3);
+        stamped.push(w.commit(&ok_row(&path, 0, 0, 96_000), None).unwrap().effective_ns);
+    }
+    assert!(stamped.windows(2).all(|p| p[0] < p[1]), "{stamped:?}");
+    assert_eq!(stamped[0], 5_000);
+
+    // Two threads writing at once: every commit succeeds (the busy timeout waits for the
+    // other's lock) and no two rows share an effective time.
+    let handles: Vec<_> = (0..2)
+        .map(|t| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let mut w = Index::open_rw(&dir).unwrap();
+                (0..25)
+                    .map(|i| {
+                        let path = format!("t{t}/{i}.wav");
+                        w.commit(&ok_row(&path, 0, 0, 96_000), None).unwrap().effective_ns
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut all: Vec<u64> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    all.extend(&stamped);
+    let n = all.len();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), n, "effective times are unique table-wide");
 }

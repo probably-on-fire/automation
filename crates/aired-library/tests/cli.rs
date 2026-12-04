@@ -82,10 +82,10 @@ fn scan_prints_report_and_exits_zero_with_rejects() {
 fn import_m3u_writes_valid_log() {
     let (_tmp, dir) = scanned_station();
     fs::create_dir_all(dir.join("playlists")).unwrap();
-    // Line 3 is relative to the playlist, lines 1 and 4 to audio/.
+    // Line 3 is relative to the playlist, lines 2 and 6 to audio/.
     fs::write(
         dir.join("playlists/day.m3u"),
-        "#EXTM3U\r\nsongs/a.wav\r\n../audio/songs/b.wav\r\n\r\n#EXTINF:1,x\r\nsongs\\c.wav\r\n",
+        "#EXTM3U\r\nsongs/a.wav\r\n../audio/songs/b.wav\r\n\r\n#EXTINF:1,x\r\n./songs/c.wav\r\n",
     )
     .unwrap();
     let start = "2026-12-05T10:00:00-05:00";
@@ -115,7 +115,7 @@ fn import_csv_reads_title_and_kind() {
     fs::write(
         &csv,
         "Path,Title,artist,kind,notes\n\
-         songs/a.wav,\"Hello, \"\"World\"\"\",Someone,voice_track,x\n\
+         songs/a.wav, \"Hello, \"\"World\"\"\",Someone,voice_track,x\r\
          songs/b.wav,,,,\n",
     )
     .unwrap();
@@ -276,4 +276,87 @@ fn watch_stops_cleanly_on_sigterm() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn import_refuses_paths_outside_audio() {
+    let (_tmp, dir) = scanned_station();
+    // Real audio outside audio/, so a lookup by accident would find a file.
+    for outside in ["elsewhere/x.wav", "playlists/x.wav"] {
+        let p = dir.join(outside);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::copy(dir.join("audio/songs/a.wav"), &p).unwrap();
+    }
+    let inside_abs = dir.join("audio/songs/a.wav").canonicalize().unwrap();
+    let relative = "must be a relative path";
+    let entries = [
+        (inside_abs.to_str().unwrap().to_string(), relative),
+        ("/songs/a.wav".to_string(), relative),
+        ("C:/songs/a.wav".to_string(), relative),
+        ("c:songs/a.wav".to_string(), relative),
+        ("songs\\a.wav".to_string(), relative),
+        ("../elsewhere/x.wav".to_string(), "is outside audio/"),
+        ("songs/../../library.sqlite".to_string(), "is outside audio/"),
+        ("../../outside.wav".to_string(), "is outside audio/"),
+        // Exists next to the playlist but not in audio/: taken as audio/x.wav, which is not there.
+        ("x.wav".to_string(), "not in the library"),
+    ];
+    for (entry, why) in &entries {
+        fs::write(dir.join("playlists/p.m3u"), format!("# first\n{entry}\n")).unwrap();
+        let out = run(&dir, &["import-playlist", "playlists/p.m3u", "--start", "2026-12-05T10:00:00Z"]);
+        let err = failed(&out);
+        assert!(err.contains(&format!("line 2: {entry}: {why}")), "{entry}: {err}");
+        assert!(!dir.join("logs").exists(), "{entry}: a log was written");
+    }
+    let csv = dir.join("playlists/p.csv");
+    fs::write(&csv, "path\nsongs/a.wav\n../elsewhere/x.wav\n").unwrap();
+    let err = failed(&run(&dir, &["import-playlist", "playlists/p.csv", "--start", "2026-12-05T10:00:00Z"]));
+    assert!(err.contains("line 3: ../elsewhere/x.wav") && err.contains("outside audio/"), "{err}");
+    assert!(!dir.join("logs").exists());
+}
+
+#[test]
+fn prepare_fallback_refuses_paths_outside_audio() {
+    let (_tmp, dir) = scanned_station();
+    let abs = dir.join("audio/songs/a.wav");
+    for arg in [abs.to_str().unwrap(), "/songs/a.wav", "C:/songs/a.wav", "songs\\a.wav", "..", "../audio/songs/a.wav", "songs/../songs/a.wav", ""] {
+        let err = failed(&run(&dir, &["prepare-fallback", "songs/b.wav", arg]));
+        assert!(err.contains(&format!("argument {arg:?}")), "{arg}: {err}");
+        assert!(!dir.join("fallback").exists() && !dir.join(".fallback-new").exists(), "{arg}");
+    }
+}
+
+#[test]
+fn prepare_fallback_recovers_after_crash_between_renames() {
+    let (_tmp, dir) = scanned_station();
+    ok(&run(&dir, &["prepare-fallback", "songs/a.wav"]));
+    let good = fs::read(dir.join("fallback/0001.wav")).unwrap();
+    // The state a crash between "fallback -> .fallback-old" and ".fallback-new -> fallback"
+    // leaves behind.
+    fs::rename(dir.join("fallback"), dir.join(".fallback-old")).unwrap();
+    fs::create_dir(dir.join(".fallback-new")).unwrap();
+    fs::write(dir.join(".fallback-new/0001.wav"), b"half").unwrap();
+
+    // Even a run that then fails puts the last good set back first.
+    failed(&run(&dir, &["prepare-fallback", "nothing-here"]));
+    assert_eq!(fs::read(dir.join("fallback/0001.wav")).unwrap(), good);
+    assert!(!dir.join(".fallback-old").exists());
+
+    ok(&run(&dir, &["prepare-fallback", "songs/b.wav", "songs/c.wav"]));
+    assert_eq!(names(&dir.join("fallback")), ["0001.wav", "0002.wav"]);
+    assert!(!dir.join(".fallback-new").exists() && !dir.join(".fallback-old").exists());
+}
+
+#[test]
+fn prepare_fallback_failure_keeps_previous_set() {
+    let (_tmp, dir) = scanned_station();
+    ok(&run(&dir, &["prepare-fallback", "songs/a.wav"]));
+    let good = fs::read(dir.join("fallback/0001.wav")).unwrap();
+    // songs/c.wav is in the index but gone from disk: the second file fails mid-run.
+    fs::remove_file(dir.join("audio/songs/c.wav")).unwrap();
+    let err = failed(&run(&dir, &["prepare-fallback", "songs/b.wav", "songs/c.wav"]));
+    assert!(err.contains("songs/c.wav"), "{err}");
+    assert_eq!(names(&dir.join("fallback")), ["0001.wav"]);
+    assert_eq!(fs::read(dir.join("fallback/0001.wav")).unwrap(), good);
+    assert!(!dir.join(".fallback-new").exists() && !dir.join(".fallback-old").exists());
 }

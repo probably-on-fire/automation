@@ -6,11 +6,10 @@ use std::ffi::OsString;
 use std::fs::{self, DirEntry, Metadata};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aired_media::{Analysis, MediaError};
 
-use crate::index::{Index, Row, Status};
+use crate::index::{Index, Row, Status, system_time_ns, wall_clock_ns};
 
 /// File extensions (compared without regard to case) the scanner treats as audio.
 pub const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "mp3", "flac", "m4a", "aac", "ogg"];
@@ -26,38 +25,34 @@ pub struct ScanReport {
     pub added: u32,
     /// Files appended as a new version because their size or modification time changed.
     pub updated: u32,
-    /// (path, reason) for each file appended as rejected in this scan, and for each file or
-    /// folder that could not be read or named (those get no row).
+    /// (path, reason) for each file appended as rejected in this scan, and for each audio file
+    /// or folder whose name is not valid UTF-8 (those get no row).
     pub rejected: Vec<(String, String)>,
     /// Files that disappeared and got a "removed" row.
     pub removed: u32,
     /// Files whose newest row still matches their size and modification time.
     pub unchanged: u32,
+    /// Problems that are not the file's fault and wrote no row: a folder or entry that could
+    /// not be read, or the index refusing or failing a write. The files are tried again next
+    /// scan.
+    pub errors: Vec<String>,
 }
 
-/// The wall clock in Unix nanoseconds (0 before 1970, saturating far in the future).
-pub fn wall_clock_ns() -> u64 {
-    system_time_ns(SystemTime::now())
-}
-
-fn system_time_ns(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-}
-
-/// One scan of `<station_dir>/audio` with [`aired_media::analyze`]. Rows appended get
-/// `effective_ns = now_ns`, or one nanosecond after the path's newest row if that is later.
-pub fn scan_once(station_dir: &Path, index: &mut Index, now_ns: u64) -> ScanReport {
-    scan_once_with(station_dir, index, now_ns, &mut aired_media::analyze)
+/// One scan of `<station_dir>/audio` with [`aired_media::analyze`]. Each row is stamped when it
+/// is committed (see [`Index::commit`]); `at` overrides the clock (the hidden `--effective-ns`
+/// option and tests) and is raised the same way when not later than the table's newest row.
+pub fn scan_once(station_dir: &Path, index: &mut Index, at: Option<u64>) -> ScanReport {
+    scan_once_with(station_dir, index, at, &mut aired_media::analyze)
 }
 
 /// [`scan_once`] with the caller's analyser in place of [`aired_media::analyze`].
 pub fn scan_once_with(
     station_dir: &Path,
     index: &mut Index,
-    now_ns: u64,
+    at: Option<u64>,
     analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
 ) -> ScanReport {
-    scan_until(station_dir, index, now_ns, analyze, &|| false)
+    scan_until(station_dir, index, at, analyze, &|| false)
 }
 
 /// [`scan_once_with`] that checks `stop` before each file it would analyse and, once it is
@@ -65,29 +60,33 @@ pub fn scan_once_with(
 pub fn scan_until(
     station_dir: &Path,
     index: &mut Index,
-    now_ns: u64,
+    at: Option<u64>,
     analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
     stop: &dyn Fn() -> bool,
 ) -> ScanReport {
     let mut walk = Walk::default();
     walk.dir(&station_dir.join("audio"), "");
-    let mut report = ScanReport { rejected: walk.problems, ..ScanReport::default() };
+    let mut report = ScanReport {
+        rejected: std::mem::take(&mut walk.bad_names),
+        errors: std::mem::take(&mut walk.errors),
+        ..ScanReport::default()
+    };
 
     let newest: BTreeMap<String, Row> = match index.rows(u64::MAX) {
         Ok(rows) => rows.into_iter().map(|r| (r.path.clone(), r)).collect(),
         Err(e) => {
-            report.rejected.push((AUDIO_ROOT.into(), e.to_string()));
+            report.errors.push(e.to_string());
             return report;
         }
     };
 
+    // Only for the "still arriving" test; rows are stamped by the index when committed.
     let wall = wall_clock_ns();
     for file in walk.files {
         if wall.abs_diff(file.mtime_ns) < SETTLE_NS {
             continue;
         }
-        let prev = newest.get(&file.rel);
-        let live = prev.filter(|r| !r.is_removed());
+        let live = newest.get(&file.rel).filter(|r| !r.is_removed());
         if live.is_some_and(|r| r.size == file.size && r.mtime_ns == file.mtime_ns) {
             report.unchanged += 1;
             continue;
@@ -95,6 +94,7 @@ pub fn scan_until(
         if stop() {
             break;
         }
+        // Analysed outside any transaction; the row is stamped when it is committed.
         let (status, analysis) = match analyse_safely(analyze, &file.full) {
             Ok(a) => (Status::Ok, Some(a)),
             Err(why) => (Status::Rejected(why), None),
@@ -102,15 +102,15 @@ pub fn scan_until(
         let row = Row {
             category: category_of(&file.rel).to_string(),
             path: file.rel,
-            version: prev.map_or(1, |r| r.version + 1),
-            effective_ns: prev.map_or(now_ns, |r| now_ns.max(r.effective_ns + 1)),
+            version: 0,
+            effective_ns: 0,
             status,
             size: file.size,
             mtime_ns: file.mtime_ns,
             analysis,
         };
-        match index.append(&row) {
-            Ok(()) => {
+        match index.commit(&row, at) {
+            Ok(_) => {
                 if live.is_some() {
                     report.updated += 1;
                 } else {
@@ -120,7 +120,7 @@ pub fn scan_until(
                     report.rejected.push((row.path, why));
                 }
             }
-            Err(e) => report.rejected.push((row.path, e.to_string())),
+            Err(e) => report.errors.push(format!("{}: {e}", row.path)),
         }
     }
 
@@ -131,9 +131,9 @@ pub fn scan_until(
         if row.is_removed() || walk.seen.contains(path) || walk.unread.iter().any(covered) {
             continue;
         }
-        match index.mark_removed(path, now_ns) {
+        match index.mark_removed(path, at) {
             Ok(()) => report.removed += 1,
-            Err(e) => report.rejected.push((path.clone(), e.to_string())),
+            Err(e) => report.errors.push(format!("{path}: {e}")),
         }
     }
     report
@@ -178,7 +178,9 @@ struct Walk {
     /// Relative paths (folders or files) whose contents could not be fully read: nothing at
     /// or under them is marked removed. `""` is the whole audio folder.
     unread: Vec<String>,
-    problems: Vec<(String, String)>,
+    /// Audio files and folders whose names are not valid UTF-8.
+    bad_names: Vec<(String, String)>,
+    errors: Vec<String>,
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -209,8 +211,8 @@ fn hidden_attribute(_meta: &Metadata) -> bool {
 }
 
 impl Walk {
-    fn problem(&mut self, rel: &str, why: String) {
-        self.problems.push((shown(rel).to_string(), why));
+    fn error(&mut self, rel: &str, why: String) {
+        self.errors.push(format!("{}: {why}", shown(rel)));
     }
 
     /// Reads folder `full` (`rel` relative to `audio/`, `""` for `audio/` itself).
@@ -218,7 +220,7 @@ impl Walk {
         let reader = match fs::read_dir(full) {
             Ok(r) => r,
             Err(e) => {
-                self.problem(rel, format!("cannot read folder: {e}"));
+                self.error(rel, format!("cannot read folder: {e}"));
                 self.unread.push(rel.to_string());
                 return;
             }
@@ -228,7 +230,7 @@ impl Walk {
             match entry {
                 Ok(e) => entries.push((e.file_name(), e)),
                 Err(e) => {
-                    self.problem(rel, format!("cannot read a folder entry: {e}"));
+                    self.error(rel, format!("cannot read a folder entry: {e}"));
                     self.unread.push(rel.to_string());
                 }
             }
@@ -252,7 +254,7 @@ impl Walk {
                 if utf8.is_some() {
                     self.unread.push(rel.clone());
                 }
-                self.problem(&rel, format!("cannot read: {e}"));
+                self.error(&rel, format!("cannot read: {e}"));
                 return;
             }
         };
@@ -264,7 +266,7 @@ impl Walk {
             return;
         }
         if utf8.is_none() {
-            self.problem(&rel, "name is not valid UTF-8; rename it".into());
+            self.bad_names.push((rel, "name is not valid UTF-8; rename it".into()));
             return;
         }
         if is_dir {
