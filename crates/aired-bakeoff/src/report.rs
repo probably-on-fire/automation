@@ -105,9 +105,15 @@ pub fn render(results: &[ResultFile], warnings: &[String]) -> String {
         results.len()
     );
     md += "\nHow to read the columns: **Lost blocks** are 10 ms blocks of program that never reached \
-           the card; **Stalled blocks** are 10 ms of wall-clock time in which the output fetched \
-           nothing (frozen, not called back, or opening a device), so lost + stalled is the time \
-           off air; **Max gap ms** is the longest wait between two callbacks that fetched a block. \
+           the card; **Stalled blocks** are how far the output fell behind real time, in 10 ms \
+           blocks, counted cumulatively (frozen, not called back, opening a device, or running \
+           steadily slow); **Off air ms** is the wall-clock time with nothing on air, each moment \
+           counted once: the stalled time plus the air time the lost blocks took. It is not lost + \
+           stalled, which counts a freeze and the catch-up burst after it twice; blocks skipped or \
+           fetched to catch up are lost program but no air time. **Max gap ms** is the longest \
+           wait between two callbacks that fetched a block; **Blocks/s** is blocks played per \
+           second of wall clock, 100 at real time (well below: slow or stopped; above: a device \
+           running faster than real time). A dash means the result file predates the figure. \
            **Xruns** are whatever the backend reports: cpal reports none for WASAPI output and \
            PortAudio's WASAPI host never flags an output underflow, so 0 xruns on WASAPI means \
            nothing (the stalled column still sees a device that stops calling back). **Latency** is \
@@ -203,7 +209,9 @@ fn header(test: &str) -> Vec<&'static str> {
             "Xruns",
             "Lost blocks",
             "Stalled blocks",
+            "Off air ms",
             "Max gap ms",
+            "Blocks/s",
             "Fallback blocks",
             "Latency ms (backend's own)",
         ],
@@ -214,9 +222,13 @@ fn header(test: &str) -> Vec<&'static str> {
             "s1 xruns",
             "s1 lost",
             "s1 stalled",
+            "s1 off air ms",
+            "s1 blocks/s",
             "s2 xruns",
             "s2 lost",
             "s2 stalled",
+            "s2 off air ms",
+            "s2 blocks/s",
         ],
         "unplug" => vec![
             "Device lost seen",
@@ -225,18 +237,31 @@ fn header(test: &str) -> Vec<&'static str> {
             "Seconds to audio",
             "Lost blocks",
             "Stalled blocks",
+            "Off air ms",
+            "Blocks/s",
         ],
-        "probe" => vec!["Run as", "Opened", "First audio ms", "Xruns", "Lost blocks", "Stalled blocks"],
+        "probe" => vec![
+            "Run as",
+            "Opened",
+            "First audio ms",
+            "Xruns",
+            "Lost blocks",
+            "Stalled blocks",
+            "Off air ms",
+            "Blocks/s",
+        ],
         "failover" => vec![
             "Faults",
             "Lost blocks",
             "Stalled blocks",
+            "Off air ms",
             "Fallback blocks",
             "Mismatched",
             "Out of order",
             "Unattributed",
-            "Worst fault (lost + stalled)",
+            "Worst fault off air ms",
             "Max gap ms",
+            "Blocks/s",
             "Xruns",
         ],
         _ => Vec::new(),
@@ -345,7 +370,7 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
         "dropouts" => {
             let rs = list("rows");
             if rs.is_empty() {
-                let mut row = make(v, vec!["–".to_owned(), seconds, "–".to_owned()], vec![], vec!["–".to_owned(); 7], true);
+                let mut row = make(v, vec!["–".to_owned(), seconds, "–".to_owned()], vec![], vec!["–".to_owned(); 9], true);
                 fill_note(&mut row, "no rows measured");
                 return vec![row];
             }
@@ -362,7 +387,9 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                             fig(x, "xruns"),
                             fig(x, "lost_blocks"),
                             fig(x, "stalled_blocks"),
+                            fig(x, "off_air_ms"),
                             fig(x, "max_callback_gap_ms"),
+                            fig(x, "played_blocks_per_second"),
                             fig(x, "fallback_blocks"),
                             fig(x, "latency_ms"),
                         ],
@@ -400,9 +427,13 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                     s(0, "xruns"),
                     s(0, "lost_blocks"),
                     s(0, "stalled_blocks"),
+                    s(0, "off_air_ms"),
+                    s(0, "played_blocks_per_second"),
                     s(1, "xruns"),
                     s(1, "lost_blocks"),
                     s(1, "stalled_blocks"),
+                    s(1, "off_air_ms"),
+                    s(1, "played_blocks_per_second"),
                 ],
                 false,
             );
@@ -429,6 +460,8 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                 text(&v["seconds_to_audio"]),
                 text(&v["lost_blocks"]),
                 text(&v["stalled_blocks"]),
+                text(&v["off_air_ms"]),
+                text(&v["played_blocks_per_second"]),
             ],
             false,
         )],
@@ -444,6 +477,8 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                     fig(v, "xruns"),
                     fig(v, "lost_blocks"),
                     fig(v, "stalled_blocks"),
+                    fig(v, "off_air_ms"),
+                    fig(v, "played_blocks_per_second"),
                 ],
                 false,
             )]
@@ -463,10 +498,14 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                 }
             }
             let reports = list("reports");
-            let worst = reports
-                .iter()
-                .filter_map(|r| Some(r["lost_blocks"].as_u64()? + r["stalled_blocks"].as_u64().unwrap_or(0)))
-                .max();
+            // Off air per fault; None for files written before it was measured (lost + stalled
+            // is not a substitute: it counts a freeze and its catch-up burst twice).
+            let off_air: Vec<f64> = reports.iter().filter_map(|r| r["off_air_ms"].as_f64()).collect();
+            let (off_air_total, worst) = if off_air.is_empty() {
+                (Value::Null, Value::Null)
+            } else {
+                (serde_json::json!(off_air.iter().sum::<f64>()), serde_json::json!(off_air.iter().copied().fold(0.0, f64::max)))
+            };
             let num = |n: Option<u64>| n.map_or_else(|| "–".to_owned(), |n| n.to_string());
             vec![make(
                 v,
@@ -476,12 +515,14 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                     reports.len().to_string(),
                     num(sums[0]),
                     num(sums[1]),
+                    text(&off_air_total),
                     num(sums[2]),
                     num(sums[3]),
                     num(sums[4]),
                     text(&v["unattributed_blocks"]),
-                    num(worst),
+                    text(&worst),
                     text(&v["max_callback_gap_ms"]),
+                    text(&v["played_blocks_per_second"]),
                     text(&v["xruns"]),
                 ],
                 false,
@@ -763,7 +804,7 @@ mod tests {
     fn rows_that_never_opened_show_no_figures() {
         let md = render(&[dropouts("a.json", 1, false, json!([row(64, 0, false, false)]))], &[]);
         let rows = table(&md, "dropouts");
-        assert!(rows[0].contains("| 64 | 120 | none | no | – | – | – | – | – | – | no | no such device |"), "{md}");
+        assert!(rows[0].contains("| 64 | 120 | none | no | – | – | – | – | – | – | – | – | no | no such device |"), "{md}");
     }
 
     #[test]
@@ -886,9 +927,10 @@ mod tests {
         assert!(md.contains("| pc1 | cpal | WASAPI | Speakers \\| Realtek | yes | 128 | 10 | 10 | 12 | 15.46 | 30.1 | no |  |"), "{md}");
         assert!(md.contains("1 older or interrupted row(s) not shown."), "{md}");
         assert!(md.contains("| pc1 | cpal | ASIO | Focusrite | 8 | 48000 | yes | yes |"), "{md}");
-        assert!(md.contains("| pc1 | null | default | Null Output | no | 256 | 60 | 8 | yes | 0 | 0 | – | 1 | 2 | – | no |  |"), "{md}");
-        // An older failover file without stalled figures: dashes, not zeros.
-        assert!(md.contains("| pc1 | null | default | null (not opened) | no | 256 | 2 | 41 | – | 2 | 0 | 0 | 0 | 40 | – | – | no |  |"), "{md}");
+        assert!(md.contains("| pc1 | null | default | Null Output | no | 256 | 60 | 8 | yes | 0 | 0 | – | – | – | 1 | 2 | – | – | – | no |  |"), "{md}");
+        // An older failover file without stalled or off-air figures: dashes, not zeros, and
+        // no worst fault made up from lost + stalled.
+        assert!(md.contains("| pc1 | null | default | null (not opened) | no | 256 | 2 | 41 | – | – | 2 | 0 | 0 | 0 | – | – | – | – | no |  |"), "{md}");
         let fo = res("fo2.json", json!({"test":"failover","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false},"device":"null",
             "device_opened":{"device":"Null Output"},
             "totals":{"FreezeOutput":{"lost_blocks":3,"stalled_blocks":30,"fallback_blocks":2,"mismatched_blocks":0,"out_of_order_blocks":0},
@@ -896,7 +938,17 @@ mod tests {
             "reports":[{"lost_blocks":3,"stalled_blocks":30},{"lost_blocks":17,"stalled_blocks":4}],
             "unattributed_blocks":0,"max_callback_gap_ms":309.4,"xruns":0,"interrupted":false}));
         let md2 = render(&[fo], &[]);
-        assert!(md2.contains("| Null Output | no | 256 | 2 | 20 | 34 | 2 | 0 | 0 | 0 | 33 | 309.4 | 0 | no |  |"), "{md2}");
+        assert!(md2.contains("| Null Output | no | 256 | 2 | 20 | 34 | – | 2 | 0 | 0 | 0 | – | 309.4 | – | 0 | no |  |"), "{md2}");
+        // A current one: off air summed and the worst fault's, and blocks played per second.
+        let fo = res("fo3.json", json!({"test":"failover","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false},"device":"null",
+            "device_opened":{"device":"Null Output"},
+            "totals":{"FreezeOutput":{"lost_blocks":20,"stalled_blocks":27,"off_air_ms":310.0,"fallback_blocks":0,"mismatched_blocks":0,"out_of_order_blocks":0},
+                      "KillOutput":{"lost_blocks":15,"stalled_blocks":0,"off_air_ms":150.5,"fallback_blocks":0,"mismatched_blocks":0,"out_of_order_blocks":0}},
+            "reports":[{"lost_blocks":20,"stalled_blocks":27,"off_air_ms":310.0},{"lost_blocks":15,"stalled_blocks":0,"off_air_ms":150.5}],
+            "unattributed_blocks":0,"max_callback_gap_ms":312.0,"played_blocks_per_second":99.95,"xruns":0,"interrupted":false}));
+        let md3 = render(&[fo], &[]);
+        assert!(md3.contains("| Null Output | no | 256 | 2 | 35 | 27 | 460.5 | 0 | 0 | 0 | 0 | 310 | 312 | 99.95 | 0 | no |  |"), "{md3}");
+        assert!(md3.contains("| Off air ms |") && md3.contains("| Blocks/s |"), "{md3}");
         assert!(md.contains("## Skipped files"), "{md}");
         // Tables appear in the fixed order.
         let at = |s: &str| md.find(s).unwrap();

@@ -19,10 +19,13 @@
 //!   and added to that fault's `lost_blocks`, or to `unattributed_blocks`.
 //! - Start-up silence (before the engines have seen the output's first playhead) is not a
 //!   fault's doing: the analysis starts at the first block played from engine A.
-//! - Stalls (wall-clock time in which the output fetched nothing, e.g. while frozen, or while a
-//!   restarted output opens its device) are counted as `stalled_blocks` per fault, judged
-//!   against `stall_slack_ns(period_frames)`; lost + stalled is the time off air. Each fault also
-//!   gets `max_callback_gap_ms`, and the run `timing` (longest gap, blocks played per second).
+//! - Stalls (time the output fell behind real time, counted cumulatively: while frozen, while a
+//!   restarted output opens its device, or a little at every step) are counted as
+//!   `stalled_blocks` per fault, forgiving `stall_slack_ns(period_frames)`. `off_air_ms` is the
+//!   time with nothing on air, each moment once (stalled time plus the air time lost blocks
+//!   took, tail included); lost + stalled is not, as it counts a freeze and the catch-up burst
+//!   after it twice. Each fault also gets `max_callback_gap_ms`, and the run `timing` (longest
+//!   gap, blocks played per second).
 //! - The "kill output" figure is made of: the harness noticing the exit (up to one 20 ms poll),
 //!   its fixed 100 ms restart delay, the new process starting and opening the device, and up to
 //!   50 ms of blocks the killed output had played but not yet written to its tap (they count as
@@ -291,6 +294,7 @@ struct Totals {
     mismatched_blocks: u64,
     out_of_order_blocks: u64,
     stalled_blocks: u64,
+    off_air_ms: f64,
     max_callback_gap_ms: f64,
 }
 
@@ -411,7 +415,10 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
     let run_timing = timing(taps);
     let (tail_lost, tail_owner) = tail_loss(taps, &fault_events, stop_wall_ns, TAIL_ALLOWANCE_BLOCKS);
     match tail_owner {
-        Some(i) => reports[i].lost_blocks += tail_lost,
+        Some(i) => {
+            reports[i].lost_blocks += tail_lost;
+            reports[i].off_air_ms += tail_lost as f64 * 10.0;
+        }
         None => unattributed += tail_lost,
     }
     let mut totals: BTreeMap<String, Totals> = FAULT_ORDER.iter().map(|&k| (kind_name(k), Totals::default())).collect();
@@ -423,6 +430,7 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         t.mismatched_blocks += r.mismatched_blocks;
         t.out_of_order_blocks += r.out_of_order_blocks;
         t.stalled_blocks += r.stalled_blocks;
+        t.off_air_ms += r.off_air_ms;
         t.max_callback_gap_ms = t.max_callback_gap_ms.max(r.max_callback_gap_ms);
     }
     let all_events = read_events(&events);
@@ -467,6 +475,7 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
             "mismatched_blocks": t.mismatched_blocks,
             "out_of_order_blocks": t.out_of_order_blocks,
             "stalled_blocks": t.stalled_blocks,
+            "off_air_ms": t.off_air_ms,
             "max_callback_gap_ms": t.max_callback_gap_ms,
         }))).collect::<serde_json::Map<_, _>>(),
         "unattributed_blocks": unattributed,
@@ -533,28 +542,29 @@ fn inject(kids: &mut Kids, kind: FaultKind, thaws: &mut Vec<(Who, Instant)>) -> 
 
 fn print_summary(reports: &[LossReport], totals: &BTreeMap<String, Totals>, unattributed: u64, tail: u64) {
     println!(
-        "{:<14} {:>6} {:>6} {:>8} {:>9} {:>11} {:>13} {:>11}",
-        "fault", "count", "lost", "stalled", "fallback", "mismatched", "out-of-order", "max gap ms"
+        "{:<14} {:>6} {:>6} {:>8} {:>11} {:>9} {:>11} {:>13} {:>11}",
+        "fault", "count", "lost", "stalled", "off air ms", "fallback", "mismatched", "out-of-order", "max gap ms"
     );
     for k in FAULT_ORDER {
         let name = kind_name(k);
         let t = totals.get(&name).copied().unwrap_or_default();
         println!(
-            "{:<14} {:>6} {:>6} {:>8} {:>9} {:>11} {:>13} {:>11.1}",
+            "{:<14} {:>6} {:>6} {:>8} {:>11.1} {:>9} {:>11} {:>13} {:>11.1}",
             name,
             t.faults,
             t.lost_blocks,
             t.stalled_blocks,
+            t.off_air_ms,
             t.fallback_blocks,
             t.mismatched_blocks,
             t.out_of_order_blocks,
             t.max_callback_gap_ms
         );
     }
-    let worst = reports.iter().map(|r| r.lost_blocks + r.stalled_blocks).max().unwrap_or(0);
+    let worst = reports.iter().map(|r| r.off_air_ms).fold(0.0, f64::max);
     println!(
         "unattributed blocks: {unattributed}; lost after the last tap record: {tail}; \
-         worst single fault: {worst} blocks lost or stalled"
+         worst single fault: {worst:.1} ms off air"
     );
 }
 

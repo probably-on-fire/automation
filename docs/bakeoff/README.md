@@ -226,14 +226,21 @@ The result is then saved with `"interrupted": true`.
   means nothing; look at stalled blocks and listen.
 - **Lost blocks:** the number of 10 ms pieces of program audio that never reached the card in
   order. This is what listeners would hear as a gap. Zero is the goal.
-- **Stalled blocks:** 10 ms pieces of time in which the output fetched no audio at all, because
-  it was frozen, the card stopped asking for audio, or a restarted output was still opening the
-  card. The output carries on with the next piece afterwards, so this time shows up here and not
-  under lost blocks. Lost + stalled is the time off air. Zero is the goal.
+- **Stalled blocks:** how far, in 10 ms pieces, the output fell behind real time: because it
+  was frozen, the card stopped asking for audio, a restarted output was still opening the card,
+  or the output ran a little slow at every step. It is added up over the run, so a steadily slow
+  output shows here too. The output carries on with the next piece after a pause, so this time
+  shows up here and not under lost blocks. Zero is the goal.
+- **Off air (ms):** the time in which nothing was on air (neither program nor fallback), each
+  moment counted once: the stalled time plus the time the lost pieces would have filled. It is
+  not lost + stalled added up, because after a freeze an output may fetch the pieces it missed
+  in one quick burst; those count as lost program, but they are the same moment as the freeze,
+  not extra time off air. Zero is the goal.
 - **Max gap ms:** the longest wait between two moments the output fetched audio. About one
   buffer is normal; hundreds of milliseconds is a stall.
-- **Blocks per second** (`played_blocks_per_second` in the files): 100 is real time. Clearly
-  more means the "card" has no real clock and runs too fast; clearly less means it ran slow.
+- **Blocks per second** (the **Blocks/s** column; `played_blocks_per_second` in the files): 100
+  is real time. Clearly more means the "card" has no real clock and runs too fast; clearly less
+  means it ran slow.
 - **Fallback blocks:** pieces the output had to take from the fallback player because both engines
   were late or dead. A few during `failover` are expected, because that test breaks things on purpose.
 - **Latency (ms):** as each backend itself defines it, so **not comparable between cpal and

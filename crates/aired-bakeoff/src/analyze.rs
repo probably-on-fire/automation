@@ -33,9 +33,13 @@ pub struct LossReport {
     pub mismatched_blocks: u64,
     /// Added to the brief's fields: records whose index is not above the previous record's.
     pub out_of_order_blocks: u64,
-    /// Blocks of wall-clock time in which the output was not fetching blocks at all (see
-    /// [`analyze`]). Not part of `lost_blocks`: the two add up to the time off air.
+    /// How far the output fell behind real time, counted cumulatively, in 10 ms blocks (see
+    /// [`analyze`]). Not part of `lost_blocks`.
     pub stalled_blocks: u64,
+    /// Wall-clock time with nothing on air, in ms: stalled time plus the air time the lost
+    /// blocks took, each moment once (see [`analyze`]). Not lost + stalled, which counts a
+    /// freeze and the catch-up burst after it twice.
+    pub off_air_ms: f64,
     /// The longest wall-clock gap between two consecutive tap records this fault owns, in ms.
     pub max_callback_gap_ms: f64,
 }
@@ -81,19 +85,34 @@ impl Owners<'_> {
 /// - A **lost** block is an index missing between consecutive records (each record compared
 ///   with the one before it, so `[100, 50, 60]` loses 51..=59), or a `Silence` record. Records
 ///   the output fetched but never wrote to the tap (a killed output's undrained queue, a
-///   `tap_overflow`) show up as gaps and so count as lost: conservative.
+///   `tap_overflow`) show up as gaps and so count as lost: conservative. A lost block is
+///   program that never played; it is not always time off air (see below).
 /// - A **fallback** block is a `Fallback` record: on air, but not with the program.
 /// - A **mismatched** block is an `EngineA`/`EngineB` record whose checksum is not
 ///   `expected(block_index)`.
 /// - An **out-of-order** block is a record whose index is not above the previous record's: a
 ///   block played twice, or a clock that went backwards. The output never rewinds by design,
 ///   so this is an on-air fault too.
-/// - **Stalled** blocks are wall-clock time in which the output fetched nothing: the output
-///   never skips an index after a pause (it resumes at the next one), so a frozen output, a
-///   device that stops calling back, or the open time of a restarted output leaves no index
-///   gap. For consecutive records, `late = Δwall − Δindex × 10 ms` (Δindex taken as 1 when the
-///   index did not go up); a `late` above `slack_ns` (see [`stall_slack_ns`]) counts as
-///   `late / 10 ms` stalled blocks, rounded. Lost and stalled blocks add up to the time off air.
+/// - **Stalled** time is how far the output fell behind real time, counted cumulatively by
+///   the air queue below: a frozen output, a device that stops calling back, the open time of
+///   a restarted output, and also an output that runs steadily slow by a little at every step.
+///   The output never skips an index after a pause (it resumes at the next one), so a stall
+///   leaves no index gap. `stalled_blocks` is that time in 10 ms blocks, rounded.
+/// - **Off air** is wall-clock time in which no program and no fallback was on air: the stalled
+///   time plus the air time the lost blocks took. Each moment counts once, so it is not
+///   lost + stalled: a frozen output that then fetches the blocks it missed in a burst (some
+///   of them silence because the engines' rings had moved on) is off air for the freeze, and
+///   the burst's silent blocks add only the little air time they could have taken.
+///
+/// The **air queue** follows how much audio the output had fetched ahead of the wall clock. It
+/// starts at `slack_ns` (see [`stall_slack_ns`]) before the first record; every record adds
+/// 10 ms and the wall clock drains it. Between two records the blocks of an index gap are
+/// queued first (as dead air) and the time between the records drains the queue; time the
+/// queue cannot cover is stalled. The queue holds at most `slack_ns` + 10 ms after a record:
+/// what does not fit takes no air time (an index gap's blocks first, as the output skipped
+/// them; then the record, fetched to catch up). So lateness within the slack is forgiven,
+/// early blocks (a bursty callback, a catch-up) refill the forgiveness up to the slack and no
+/// further, and lateness that keeps adding up is counted however small each step is.
 ///
 /// Each one belongs to the latest fault at or before the wall time of the record that reveals
 /// it (for a gap, the record after it), if that fault is at most 10 s earlier; otherwise it is
@@ -120,78 +139,140 @@ pub fn analyze(
             mismatched_blocks: 0,
             out_of_order_blocks: 0,
             stalled_blocks: 0,
+            off_air_ms: 0.0,
             max_callback_gap_ms: 0.0,
         })
         .collect();
+    // Stalled and off-air ns per fault, then unattributed; rounded to blocks / ms at the end.
+    let mut times = vec![(0u64, 0u64); faults.len()];
     let owners = Owners::new(faults);
-    let mut unattributed = 0u64;
+    let mut unattributed = Counts::default();
+    let mut queue = AirQueue::new(slack_ns);
     let mut prev: Option<&TapRecord> = None;
     for r in taps {
-        let c = classify(prev, r, expected, slack_ns);
+        let c = classify(prev, r, expected, &mut queue);
         let gap_ms = prev.map_or(0.0, |p| r.wall_ns.saturating_sub(p.wall_ns) as f64 / 1e6);
         prev = Some(r);
-        let owner = owners.owner(r.wall_ns);
-        if let Some(i) = owner {
-            let rep = &mut reports[i];
-            rep.max_callback_gap_ms = rep.max_callback_gap_ms.max(gap_ms);
-        }
-        let all = c.total();
-        if all == 0 {
-            continue;
-        }
-        match owner {
+        match owners.owner(r.wall_ns) {
             Some(i) => {
                 let rep = &mut reports[i];
+                rep.max_callback_gap_ms = rep.max_callback_gap_ms.max(gap_ms);
                 rep.lost_blocks += c.lost_blocks;
                 rep.fallback_blocks += c.fallback_blocks;
                 rep.mismatched_blocks += c.mismatched_blocks;
                 rep.out_of_order_blocks += c.out_of_order_blocks;
-                rep.stalled_blocks += c.stalled_blocks;
+                times[i].0 += c.stalled_ns;
+                times[i].1 += c.off_air_ns;
             }
-            None => unattributed += all,
+            None => unattributed.add(&c),
         }
     }
-    (reports, unattributed)
+    for (rep, (stalled_ns, off_air_ns)) in reports.iter_mut().zip(times) {
+        rep.stalled_blocks = ns_to_blocks(stalled_ns);
+        rep.off_air_ms = off_air_ns as f64 / 1e6;
+    }
+    (reports, unattributed.total())
 }
 
-/// Lost, fallback, mismatched, out-of-order and stalled blocks, by [`analyze`]'s definitions.
+/// Nanoseconds as 10 ms blocks, rounded to the nearest.
+fn ns_to_blocks(ns: u64) -> u64 {
+    ns.saturating_add(BLOCK_NS / 2) / BLOCK_NS
+}
+
+/// Lost, fallback, mismatched and out-of-order blocks, stalled and off-air time, by
+/// [`analyze`]'s definitions.
 #[derive(Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub lost_blocks: u64,
     pub fallback_blocks: u64,
     pub mismatched_blocks: u64,
     pub out_of_order_blocks: u64,
-    pub stalled_blocks: u64,
+    /// Time behind real time, in ns.
+    pub stalled_ns: u64,
+    /// Time off air, in ns (stalled time plus the air time lost blocks took; not lost + stalled).
+    pub off_air_ns: u64,
 }
 
 impl Counts {
-    /// Every block that was not the right program block at the right time.
+    /// Stalled time in 10 ms blocks, rounded.
+    pub fn stalled_blocks(&self) -> u64 {
+        ns_to_blocks(self.stalled_ns)
+    }
+
+    /// Every block that was not the right program block at the right time: lost + fallback +
+    /// mismatched + out-of-order + stalled blocks.
     pub fn total(&self) -> u64 {
         self.lost_blocks
             + self.fallback_blocks
             + self.mismatched_blocks
             + self.out_of_order_blocks
-            + self.stalled_blocks
+            + self.stalled_blocks()
+    }
+
+    fn add(&mut self, c: &Counts) {
+        self.lost_blocks += c.lost_blocks;
+        self.fallback_blocks += c.fallback_blocks;
+        self.mismatched_blocks += c.mismatched_blocks;
+        self.out_of_order_blocks += c.out_of_order_blocks;
+        self.stalled_ns += c.stalled_ns;
+        self.off_air_ns += c.off_air_ns;
     }
 }
 
-/// Stalled blocks between record `p` and the next record `r` (see [`analyze`]).
-fn stalled(p: &TapRecord, r: &TapRecord, slack_ns: u64) -> u64 {
-    let advance = if r.block_index > p.block_index { r.block_index - p.block_index } else { 1 };
-    let late = r.wall_ns.saturating_sub(p.wall_ns).saturating_sub(advance.saturating_mul(BLOCK_NS));
-    if late > slack_ns { late.saturating_add(BLOCK_NS / 2) / BLOCK_NS } else { 0 }
+/// The air queue of [`analyze`]: audio fetched ahead of the wall clock, in ns.
+struct AirQueue {
+    queued_ns: u64,
+    /// The most the queue holds after a record: the slack plus one block.
+    cap_ns: u64,
 }
 
-/// What record `r` reveals, given the record before it (None for the first).
-fn classify(prev: Option<&TapRecord>, r: &TapRecord, expected: &dyn Fn(u64) -> u64, slack_ns: u64) -> Counts {
+impl AirQueue {
+    fn new(slack_ns: u64) -> AirQueue {
+        AirQueue { queued_ns: slack_ns, cap_ns: slack_ns.saturating_add(BLOCK_NS) }
+    }
+
+    /// Moves on to record `r` (`prev` is the record before it): `skipped` index-gap blocks
+    /// first, then the wall time since `prev`, then `r` itself (`r_silent`: a silence record).
+    /// Returns the stalled and the off-air ns this step reveals.
+    fn step(&mut self, prev: Option<&TapRecord>, r: &TapRecord, skipped: u64, r_silent: bool) -> (u64, u64) {
+        let gap_ns = skipped.saturating_mul(BLOCK_NS);
+        let mut stalled = 0;
+        if let Some(p) = prev {
+            let dt = r.wall_ns.saturating_sub(p.wall_ns);
+            let have = self.queued_ns.saturating_add(gap_ns);
+            if have < dt {
+                stalled = dt - have;
+                self.queued_ns = 0;
+            } else {
+                self.queued_ns = have - dt;
+            }
+        }
+        let with_r = self.queued_ns.saturating_add(BLOCK_NS);
+        // What does not fit takes no air time: the gap's blocks first (the output skipped
+        // them, they were never fetched), then `r` (fetched to catch up).
+        let over = with_r.saturating_sub(self.cap_ns);
+        self.queued_ns = with_r - over;
+        let gap_over = over.min(gap_ns);
+        let r_over = (over - gap_over).min(BLOCK_NS);
+        let mut dead = gap_ns - gap_over;
+        if r_silent {
+            dead += BLOCK_NS - r_over;
+        }
+        (stalled, stalled.saturating_add(dead))
+    }
+}
+
+/// What record `r` reveals, given the record before it (None for the first); moves `queue` on.
+fn classify(prev: Option<&TapRecord>, r: &TapRecord, expected: &dyn Fn(u64) -> u64, queue: &mut AirQueue) -> Counts {
     let mut c = Counts::default();
+    let mut skipped = 0;
     if let Some(p) = prev {
         if r.block_index > p.block_index {
-            c.lost_blocks += r.block_index - p.block_index - 1;
+            skipped = r.block_index - p.block_index - 1;
+            c.lost_blocks += skipped;
         } else {
             c.out_of_order_blocks += 1;
         }
-        c.stalled_blocks += stalled(p, r, slack_ns);
     }
     match r.source {
         Source::Silence => c.lost_blocks += 1,
@@ -202,6 +283,9 @@ fn classify(prev: Option<&TapRecord>, r: &TapRecord, expected: &dyn Fn(u64) -> u
             }
         }
     }
+    let (stalled, off_air) = queue.step(prev, r, skipped, r.source == Source::Silence);
+    c.stalled_ns = stalled;
+    c.off_air_ns = off_air;
     c
 }
 
@@ -209,15 +293,11 @@ fn classify(prev: Option<&TapRecord>, r: &TapRecord, expected: &dyn Fn(u64) -> u
 /// Loss after the last record is [`tail_loss`]'s job.
 pub fn count(taps: &[TapRecord], expected: &dyn Fn(u64) -> u64, slack_ns: u64) -> Counts {
     let mut total = Counts::default();
+    let mut queue = AirQueue::new(slack_ns);
     let mut prev: Option<&TapRecord> = None;
     for r in taps {
-        let c = classify(prev, r, expected, slack_ns);
+        total.add(&classify(prev, r, expected, &mut queue));
         prev = Some(r);
-        total.lost_blocks += c.lost_blocks;
-        total.fallback_blocks += c.fallback_blocks;
-        total.mismatched_blocks += c.mismatched_blocks;
-        total.out_of_order_blocks += c.out_of_order_blocks;
-        total.stalled_blocks += c.stalled_blocks;
     }
     total
 }
@@ -450,7 +530,10 @@ mod tests {
                 fallback_blocks: 1,
                 mismatched_blocks: 1,
                 out_of_order_blocks: 1,
-                stalled_blocks: 0
+                stalled_ns: 0,
+                // Only the silent block took air time: the jumps forward skipped program while
+                // the queue was full, so they are lost but not off air.
+                off_air_ns: 10_000_000,
             }
         );
         let (_, u) = analyze(&taps, &[], &expected);
@@ -485,8 +568,12 @@ mod tests {
         assert_eq!(stall_slack_ns(480, 0), 2 * 480_000_000_000 + 20_000_000);
     }
 
+    /// Slack + one block: the most the air queue holds after a record.
+    const CAP: u64 = SLACK + BLOCK_NS;
+
     /// The review's first case: the output is not called for 300 ms, then carries on at the
-    /// next index. No index gap, so nothing is lost, but about 30 blocks are stalled.
+    /// next index. No index gap, so nothing is lost, but the 310 ms gap less the queue's
+    /// 40.7 ms (slack + one block) is stalled, and off air.
     #[test]
     fn wall_gap_without_index_gap_is_stalled() {
         let mut taps = engine_a(0..40);
@@ -496,18 +583,21 @@ mod tests {
         let at = taps[10].wall_ns;
         let (r, u) = analyze(&taps, &[fault(FaultKind::FreezeOutput, at)], &expected);
         assert_eq!(r[0].lost_blocks, 0);
-        assert!((29..=31).contains(&r[0].stalled_blocks), "{:?}", r[0]);
+        assert_eq!(r[0].stalled_blocks, 27, "{:?}", r[0]);
+        assert!((r[0].off_air_ms - (310_000_000 - CAP) as f64 / 1e6).abs() < 1e-6, "{:?}", r[0]);
         assert!((r[0].max_callback_gap_ms - 310.0).abs() < 1e-6, "{:?}", r[0]);
         assert_eq!(u, 0);
         let c = count(&taps, &expected);
-        assert_eq!((c.lost_blocks, c.stalled_blocks), (0, r[0].stalled_blocks));
+        assert_eq!((c.lost_blocks, c.stalled_blocks()), (0, r[0].stalled_blocks));
+        assert_eq!(c.off_air_ns, 310_000_000 - CAP);
         // With no fault to own it, the stall is unattributed.
         let (_, u) = analyze(&taps, &[], &expected);
         assert_eq!(u, r[0].stalled_blocks);
     }
 
     /// The review's second case: after a kill the index jumps by 21 (20 lost blocks, 200 ms)
-    /// but 450 ms pass on the wall clock: the other 240 ms are stalled.
+    /// but 450 ms pass on the wall clock: the other 250 ms less the queue's 40.7 ms are
+    /// stalled. Off air is both, each moment once: 450 ms less the queue.
     #[test]
     fn kill_gap_counts_lost_and_stalled() {
         let mut taps = engine_a((0..=10).chain(31..=60));
@@ -518,7 +608,8 @@ mod tests {
         let at = taps[5].wall_ns;
         let (r, u) = analyze(&taps, &[fault(FaultKind::KillOutput, at)], &expected);
         assert_eq!(r[0].lost_blocks, 20);
-        assert!((23..=26).contains(&r[0].stalled_blocks), "{:?}", r[0]);
+        assert_eq!(r[0].stalled_blocks, 21, "{:?}", r[0]);
+        assert!((r[0].off_air_ms - (450_000_000 - CAP) as f64 / 1e6).abs() < 1e-6, "{:?}", r[0]);
         assert!((r[0].max_callback_gap_ms - 450.0).abs() < 1e-6, "{:?}", r[0]);
         assert_eq!(u, 0);
     }
@@ -555,11 +646,78 @@ mod tests {
         for r in &mut taps[5..] {
             r.wall_ns += 30_000_000;
         }
-        assert_eq!(count(&taps, &expected).stalled_blocks, 0);
+        assert_eq!(count(&taps, &expected).stalled_ns, 0);
+        // The 30 ms used up the slack and nothing came early to refill it: 41 ms more is
+        // 71 ms behind in all, 40.3 ms beyond the slack.
         for r in &mut taps[8..] {
             r.wall_ns += 41_000_000;
         }
-        assert_eq!(count(&taps, &expected).stalled_blocks, 4);
+        let c = count(&taps, &expected);
+        assert_eq!((c.stalled_ns, c.stalled_blocks()), (71_000_000 - SLACK, 4));
+        assert_eq!(c.off_air_ns, c.stalled_ns);
+    }
+
+    /// One block every 25 ms: 40 % of real time. Each step is 15 ms late, under the 30.7 ms
+    /// slack, so a step-by-step judgement sees nothing; the queue sees the lateness add up.
+    #[test]
+    fn steadily_slow_output_is_behind() {
+        let taps: Vec<TapRecord> =
+            (0..200).map(|i| TapRecord { wall_ns: BASE + i * 25_000_000, ..rec(i, Source::EngineA) }).collect();
+        let c = count(&taps, &expected);
+        // 199 steps of 15 ms, less the slack forgiven once.
+        assert_eq!(c.stalled_ns, 199 * 15_000_000 - SLACK);
+        assert_eq!(c.stalled_blocks(), 295);
+        assert_eq!(c.off_air_ns, c.stalled_ns);
+        assert_eq!(c.lost_blocks, 0);
+        assert!((timing(&taps).played_blocks_per_second.unwrap() - 40.0).abs() < 1e-9);
+        // A fault owns it all, as with any other stall.
+        let (r, u) = analyze(&taps, &[fault(FaultKind::FreezeOutput, BASE)], &expected);
+        assert_eq!((r[0].stalled_blocks, u), (295, 0));
+    }
+
+    /// Exact real time with ordinary jitter (each record 0 to 20 ms late, at random, never
+    /// stamped before the record ahead of it, as one callback thread writes them): nothing
+    /// behind, nothing off air.
+    #[test]
+    fn real_time_with_jitter_is_not_behind() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut last = 0;
+        let taps: Vec<TapRecord> = (0..20_000u64)
+            .map(|i| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let jitter = (seed >> 33) % 20_000_001;
+                last = (BASE + i * BLOCK_NS + jitter).max(last);
+                TapRecord { wall_ns: last, ..rec(i, Source::EngineA) }
+            })
+            .collect();
+        assert!(taps.windows(2).any(|w| w[1].wall_ns - w[0].wall_ns > BLOCK_NS + SLACK / 2));
+        assert_eq!(count(&taps, &expected), Counts::default());
+        assert!((timing(&taps).played_blocks_per_second.unwrap() - 100.0).abs() < 0.01);
+    }
+
+    /// What the null backend does on a 0.3 s output freeze: no callbacks for 310 ms, then a
+    /// burst that fetches the 31 blocks it missed at once, the first 20 silent (the engines'
+    /// rings had moved on), then real time again. 20 lost + 27 stalled would read 0.47 s; the
+    /// time off air is the 310 ms, counted once.
+    #[test]
+    fn freeze_then_catch_up_burst_is_off_air_once() {
+        let mut taps = engine_a(0..20);
+        let resume = taps[19].wall_ns + 310_000_000;
+        for (k, i) in (20..=50u64).enumerate() {
+            let source = if i < 40 { Source::Silence } else { Source::EngineA };
+            taps.push(TapRecord { wall_ns: resume + k as u64 * 1_000, ..rec(i, source) });
+        }
+        taps.extend((51..100u64).map(|i| TapRecord { wall_ns: resume + (i - 50) * BLOCK_NS, ..rec(i, Source::EngineA) }));
+        let at = taps[10].wall_ns;
+        let (r, u) = analyze(&taps, &[fault(FaultKind::FreezeOutput, at)], &expected);
+        assert_eq!(u, 0);
+        assert_eq!(r[0].lost_blocks, 20, "{:?}", r[0]);
+        assert_eq!(r[0].stalled_blocks, 27, "{:?}", r[0]);
+        // 269.3 ms stalled, then the queue (40.7 ms) refills with silence: 310 ms off air,
+        // plus the few µs the burst itself took.
+        assert!((r[0].off_air_ms - 310.0).abs() < 0.1, "{:?}", r[0]);
+        let c = count(&taps, &expected);
+        assert_eq!(c.off_air_ns as f64 / 1e6, r[0].off_air_ms);
     }
 
     #[test]

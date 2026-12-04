@@ -1,5 +1,6 @@
-//! The failover run on the null backend: engine faults lose nothing, output faults lose at most
-//! a second each, and a frozen output shows up as stalled time. Takes about 50 s.
+//! The failover run on the null backend: engine faults lose nothing, output faults are off air
+//! for at most a second each, and a frozen output shows up as stalled and off-air time, counted
+//! once. Takes about 50 s.
 //!
 //! Needs the other binaries built first: `cargo build --workspace`.
 
@@ -105,10 +106,11 @@ fn engine_faults_lose_nothing_on_null_backend() {
         let (lost, fallback, mismatched) = (n("lost_blocks"), n("fallback_blocks"), n("mismatched_blocks"));
         let out_of_order = n("out_of_order_blocks");
         let stalled = n("stalled_blocks");
+        let off_air = r["off_air_ms"].as_f64().unwrap_or_else(|| panic!("off_air_ms missing in {r}"));
         let gap = r["max_callback_gap_ms"].as_f64().unwrap_or_else(|| panic!("max_callback_gap_ms missing in {r}"));
         let ctx = format!(
-            "{kind}: lost {lost}, stalled {stalled}, fallback {fallback}, mismatched {mismatched}, \
-             out of order {out_of_order}, max gap {gap:.1} ms"
+            "{kind}: lost {lost}, stalled {stalled}, off air {off_air:.1} ms, fallback {fallback}, \
+             mismatched {mismatched}, out of order {out_of_order}, max gap {gap:.1} ms"
         );
         println!("{ctx}");
         // The output never rewinds: a block played twice or out of order is a fault anywhere.
@@ -116,6 +118,7 @@ fn engine_faults_lose_nothing_on_null_backend() {
         match kind.as_str() {
             "KillA" | "KillB" | "FreezeA" | "FreezeB" | "KillFallback" => {
                 assert_eq!((lost, fallback, mismatched, stalled), (0, 0, 0, 0), "{ctx}");
+                assert_eq!(off_air, 0.0, "{ctx}");
             }
             "KillBoth" => {
                 assert_eq!(lost, 0, "{ctx}");
@@ -123,15 +126,26 @@ fn engine_faults_lose_nothing_on_null_backend() {
                 assert_eq!(mismatched, 0, "{ctx}");
             }
             "FreezeOutput" => {
-                // Frozen 300 ms: no index gap, about 30 blocks of wall-clock stall.
-                assert!(lost <= 10, "{ctx}");
-                assert!((20..=45).contains(&stalled), "{ctx}");
+                // Frozen 300 ms: no callbacks for the freeze (the gap), then the null device
+                // fetches the blocks it missed in one burst. The burst can hold no more blocks
+                // than the gap covers, and those the engines had not rendered yet (they render
+                // 10 ahead of a playhead that stood still) are silent, so lost is bounded by the
+                // gap, not by how fast the build is; a few more allow for the engines catching
+                // up after the burst.
                 assert!(gap >= 280.0, "{ctx}");
+                assert!(lost as f64 * 10.0 <= gap + 100.0, "{ctx}");
+                // Stalled: the gap less the forgiven slack and one block (40.7 ms at 256 frames).
+                assert!(stalled as f64 * 10.0 >= gap - 41.0 - 5.0, "{ctx}");
+                // Off air is the freeze once, not lost + stalled: at least the stall, at most
+                // the gap plus a little for the catch-up (and any lateness after it).
+                assert!(off_air >= gap - 41.0, "{ctx}");
+                assert!(off_air <= gap + 100.0, "{ctx}");
                 assert_eq!(mismatched, 0, "{ctx}");
             }
             "KillOutput" => {
-                assert!(lost + stalled <= 100, "{ctx}");
-                assert!(lost + stalled >= 10, "{ctx}");
+                // At least the harness's fixed 100 ms restart delay less the 40.7 ms queue; at
+                // most a second.
+                assert!((50.0..=1000.0).contains(&off_air), "{ctx}");
                 assert_eq!(mismatched, 0, "{ctx}");
             }
             other => panic!("unknown fault kind {other}"),

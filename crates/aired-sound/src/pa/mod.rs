@@ -52,8 +52,10 @@ struct PaState {
     open_streams: usize,
     /// Whether this process holds PortAudio's (single) initialization.
     initialised: bool,
-    /// True from an initialization until the next `devices()`: PortAudio's device list is as
-    /// fresh as it can be, so that listing need not initialize again.
+    /// True from a backend's own initialization (`Holder::acquire`) until the next
+    /// `devices()`: PortAudio's device list is as fresh as it can be, so that one listing need
+    /// not initialize again. Never set by the (re-)initialization inside `devices()`, so every
+    /// later listing re-reads the devices.
     fresh: bool,
     /// How many times `devices()` has (re-)initialized PortAudio.
     reinits: u64,
@@ -74,8 +76,8 @@ fn pa_lock() -> MutexGuard<'static, PaState> {
 /// What `devices()` does before listing.
 #[derive(Debug, PartialEq, Eq)]
 enum Enumerate {
-    /// A stream is open, or PortAudio was initialized since the last listing (as when a
-    /// backend has just been created): list what PortAudio already knows.
+    /// A stream is open, or this is the first listing since a backend's own initialization
+    /// (`fresh`): list what PortAudio already knows.
     Keep,
     /// Not initialized (a re-initialization failed earlier): initialize.
     Init,
@@ -104,7 +106,6 @@ fn ensure_initialised(st: &mut PaState) -> Result<(), SoundError> {
         return Err(SoundError::Backend(format!("Pa_Initialize: {}", error_text(err))));
     }
     st.initialised = true;
-    st.fresh = true;
     Ok(())
 }
 
@@ -132,7 +133,13 @@ struct Holder;
 impl Holder {
     /// A new holder; initializes PortAudio if needed. Call under the lock.
     fn acquire(st: &mut PaState) -> Result<Holder, SoundError> {
+        let was = st.initialised;
         ensure_initialised(st)?;
+        if !was {
+            // Only this initialization lets the next listing skip the re-read: the one a
+            // backend pays for when it is created.
+            st.fresh = true;
+        }
         st.holders += 1;
         Ok(Holder)
     }
@@ -750,7 +757,8 @@ mod tests {
     }
 
     /// Needs no device: a new backend's first listing does not initialize PortAudio again;
-    /// the next one (no stream open) does.
+    /// every later one (no stream open) does, the third as well as the second (the
+    /// re-initialization inside a listing must not let the next listing skip its re-read).
     #[test]
     fn first_listing_after_init_does_not_reinitialize() {
         let _serial = serial();
@@ -758,8 +766,10 @@ mod tests {
         let n0 = super::reinit_count();
         b.devices().unwrap();
         assert_eq!(super::reinit_count(), n0, "the first listing re-initialized");
-        b.devices().unwrap();
-        assert_eq!(super::reinit_count(), n0 + 1, "the second listing did not re-enumerate");
+        for k in 1..=4u64 {
+            b.devices().unwrap();
+            assert_eq!(super::reinit_count(), n0 + k, "listing {} did not re-enumerate", k + 1);
+        }
     }
 
     #[test]

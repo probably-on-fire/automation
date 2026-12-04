@@ -390,7 +390,7 @@ pub fn device_warning(events: &[Value]) -> Option<String> {
 /// What the numbers in a result mean; written into its `settings.notes`.
 pub const NOTES: [&str; 10] = [
     "lost_blocks are counted from the first block played from engine A to when the harness stopped the output; they include tail_lost_blocks (after the last tap record, less 10 blocks)",
-    "stalled_blocks are wall-clock time in which the output fetched no block (it resumes at the next index after a pause, so this leaves no index gap): for consecutive tap records, wall time beyond the index spacing, counted when above two periods plus 20 ms; lost_blocks + stalled_blocks is the time off air. max_callback_gap_ms is the longest wall-clock gap between consecutive records; played_blocks_per_second is 100 at real time",
+    "stalled_blocks are how far the output fell behind real time, counted cumulatively (a pause leaves no index gap, as the output resumes at the next index; a steadily slow output counts too): the harness follows how much audio the output fetched ahead of the wall clock, forgiving up to two periods plus 20 ms. off_air_ms is wall-clock time with nothing on air: the stalled time plus the air time lost blocks took, each moment once. It is not lost + stalled, which counts a freeze and the catch-up burst after it twice; blocks the output skipped or fetched to catch up are lost program but take no air time. max_callback_gap_ms is the longest wall-clock gap between consecutive records; played_blocks_per_second is 100 at real time",
     "xruns exclude the start-up window; xruns_at_start are those reported before the measuring began. xruns are whatever the backend reports: cpal reports none on WASAPI output and PortAudio's WASAPI host never flags an output underflow, so 0 xruns on WASAPI means nothing; stalled_blocks still see a device that stops calling back",
     "latency_ms is as each backend defines it and is not comparable between backends: cpal reports one callback's frames, PortAudio the output latency the host API claims, null one period",
     "audio thread priority differs by build, not by library: cpal is built without its `realtime` feature, so its callback threads run at normal priority on every host; PortAudio's WASAPI host raises its own thread through MMCSS, and its ALSA host does not (rtSched off). Loaded rows on Windows are therefore tilted against cpal",
@@ -418,8 +418,10 @@ pub struct Played {
     pub out_of_order_blocks: u64,
     /// Loss after the last record, less [`TAIL_ALLOWANCE_BLOCKS`].
     pub tail_lost_blocks: u64,
-    /// Wall-clock time in which the output fetched nothing (not part of `lost_blocks`).
+    /// How far the output fell behind real time, in blocks (not part of `lost_blocks`).
     pub stalled_blocks: u64,
+    /// Time with nothing on air, in ms, tail included (see [`crate::analyze::analyze`]).
+    pub off_air_ms: f64,
     pub max_callback_gap_ms: Option<f64>,
     pub played_blocks_per_second: Option<f64>,
 }
@@ -448,7 +450,8 @@ pub fn played(taps: &[TapRecord], stop_wall_ns: u64, slack_ns: u64) -> Played {
         mismatched_blocks: c.mismatched_blocks,
         out_of_order_blocks: c.out_of_order_blocks,
         tail_lost_blocks: tail,
-        stalled_blocks: c.stalled_blocks,
+        stalled_blocks: c.stalled_blocks(),
+        off_air_ms: (c.off_air_ns + tail * 10_000_000) as f64 / 1e6,
         max_callback_gap_ms: t.max_callback_gap_ms,
         played_blocks_per_second: t.played_blocks_per_second,
     }
@@ -562,13 +565,16 @@ mod tests {
         let p = played(&taps[..2], stop, slack);
         assert!(!p.program_played);
         assert_eq!(p.lost_blocks, 0);
-        // The output paused 500 ms between blocks 15 and 16: no index gap, 50 stalled blocks.
+        // The output paused 500 ms between blocks 15 and 16: no index gap; the pause less the
+        // slack and one block (40.7 ms) is stalled.
         let mut paused = taps.clone();
         for r in paused.iter_mut().filter(|r| r.block_index >= 16) {
             r.wall_ns += 500_000_000;
         }
         let p = played(&paused, paused.last().unwrap().wall_ns, slack);
-        assert_eq!((p.lost_blocks, p.stalled_blocks), (2, 50));
+        assert_eq!((p.lost_blocks, p.stalled_blocks), (2, 47));
+        // Off air: the stall, plus the 2 lost blocks' 20 ms (taken in real time).
+        assert!((p.off_air_ms - (510.0 - 40.666_666 + 20.0)).abs() < 1e-3, "{p:?}");
     }
 
     #[test]
