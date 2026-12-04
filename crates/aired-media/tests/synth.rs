@@ -52,13 +52,15 @@ fn tone_is_deterministic_and_position_unique() {
     for f in a.chunks_exact(2) {
         assert_eq!(f[0], f[1]);
     }
-    // The sawtooth marker makes the same sine phase half a second apart differ (it repeats each second).
+    // The marker's period is 1.0007 s, so positions whole seconds apart differ too.
     let long = tone(
         RATE,
         1,
-        Shape { lead_silence_ms: 0, body_ms: 3000, fade_out_ms: 0, tail_silence_ms: 0, ..shape(0) },
+        Shape { lead_silence_ms: 0, body_ms: 61_000, fade_out_ms: 0, tail_silence_ms: 0, ..shape(0) },
     );
-    assert_ne!(long[100], long[100 + RATE as usize / 2]);
+    for offset in [RATE as usize / 2, RATE as usize, 2 * RATE as usize, 60 * RATE as usize] {
+        assert_ne!(long[100], long[100 + offset], "offset {offset}");
+    }
 }
 
 #[test]
