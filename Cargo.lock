@@ -98,6 +98,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aired-render"
+version = "0.1.0"
+dependencies = [
+ "aired-library",
+ "aired-log",
+ "aired-media",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+]
+
+[[package]]
 name = "aired-ring"
 version = "0.1.0"
 dependencies = [

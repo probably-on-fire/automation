@@ -1,0 +1,794 @@
+//! The timeline of one segment: which item plays from which file frame, at which program frame
+//! and gain.
+//!
+//! A segment runs from a hard item (its *anchor*) to the next hard item (its *closing* item) or,
+//! when none follows, to the natural end of the last loaded log. [`segment_for_env`] is a pure
+//! function of its arguments: the same logs, index answers, file checks, skips and settings
+//! give the identical [`Timeline`] whichever block of the segment it is asked for, whenever and
+//! however often. Nothing here reads a clock.
+//!
+//! Units: a *program frame* is Unix time × 48 000. Block `k` starts at program frame `k × 480`.
+//!
+//! How a segment is built, in order:
+//!
+//! 1. Every item is resolved once, against the index as of the anchor's time − 60 s. An item
+//!    with no row, a rejected row, or a file on disk that no longer matches its row is
+//!    *missing*; the fill category is read as of the same instant.
+//! 2. The chain is walked item by item ([`Segment::simulate`]). The first item starts at its own
+//!    scheduled frame; each next item starts where the one before reaches its segue point
+//!    (`segue_at` for [`Segue::Cue`], `cue_out` for [`Segue::Cut`]). Commands take no time and
+//!    are neither placed nor dropped. A missing item gets one stand-in from the fill chooser,
+//!    or is dropped (`Missing`) when the fill category is empty. A soft item reached more than
+//!    the tolerance early gets fill before it (step 4's loop, aimed at its time); it never
+//!    starts before its time. Reached more than the tolerance late, the items after the one
+//!    playing at its time are dropped (`SoftOverrun`) and it starts when that item reaches its
+//!    segue point.
+//! 3. Landing on the closing item at frame H ([`Segment::land`]): while the chain ends more
+//!    than the tolerance after H, the latest droppable item is dropped and the chain re-walked.
+//!    A drop that does not move the chain's end earlier (the item lies before a soft item that
+//!    waits for its time, say) is undone and the next one tried.
+//! 4. Fill: while the chain ends more than the tolerance before H, the fill file whose advance
+//!    best fits the gap is appended (the longest that fits; equal lengths go to the first in
+//!    the chooser's rotation). When none fits, the shortest is appended and the loop stops.
+//! 5. Everything still sounding at H is cut there with the hard fade (outcome `Cut`); an item
+//!    that would only start at or after H is dropped (`HardOverrun`).
+//! 6. Skips, in order of their block: a skip ends its item with a 20 ms fade at the skip's
+//!    frame, the rest re-chains from there, and steps 3–5 run again for the items after it.
+//!    What came before the skipped item (including which items were dropped to land) is kept
+//!    exactly as it was, because it has already played.
+//!
+//! The fill chooser: the fill category's ok rows whose file checks out and whose advance is
+//! more than zero, in path order. Its cursor starts at `seed mod count`, where `seed` is
+//! FNV-1a 64 over the anchor's log date as `YYYY-MM-DD` followed by the 8 little-endian bytes
+//! of (closing item's start block, or the anchor's when there is none) / 360 000. Every pick
+//! scans the files in rotation from the cursor, skipping the previous pick when there is more
+//! than one file; a stand-in takes the first file of the scan, a fill takes the best fit as
+//! above; then the cursor moves to the file after the one picked. Picks are made in timeline
+//! order, and each walk of the chain starts a fresh chooser, so a re-walk picks alike.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use aired_library::{Index, IndexError, Row, Status};
+use aired_log::{Item, Kind, Log, Segue, Timing};
+use aired_media::play_gain;
+use time::Date;
+
+use crate::skips::Skip;
+
+/// 10 ms of 48 kHz audio.
+pub const FRAMES_PER_BLOCK: u64 = 480;
+const FRAMES_PER_SECOND: u128 = 48_000;
+const FRAMES_PER_MS: u64 = 48;
+/// A segment's rows are looked up as of its anchor's time minus this.
+const AS_OF_MARGIN_NS: i128 = 60_000_000_000;
+/// The fade that ends a skipped item.
+const SKIP_FADE_FRAMES: u64 = 20 * FRAMES_PER_MS;
+/// Fill added to one segment stops here, whatever is left of the gap.
+const MAX_FILL_ITEMS: usize = 10_000;
+const BLOCKS_PER_HOUR: u64 = 360_000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    /// The loudness every file is evened out to.
+    pub target_lufs: f64,
+    /// The fade that cuts whatever is still sounding at a hard item.
+    pub hard_fade_ms: u32,
+    /// How early or late a timed item may be reached before fill is added or items dropped.
+    pub tolerance_ms: u32,
+    /// The category stand-ins and fill come from.
+    pub fill_category: String,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            target_lufs: -18.0,
+            hard_fade_ms: 50,
+            tolerance_ms: 2_000,
+            fill_category: "fill".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    AsScheduled,
+    /// Ended early: by a hard item (or a soft one, for the fill that could not fit before it),
+    /// or by a skip. A cut fill item or stand-in is also `Cut`; its id still says what it was.
+    Cut,
+    Fill,
+    StandIn { for_item: String },
+}
+
+/// One file played.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placed {
+    /// The log item id; a stand-in keeps the id of the item it replaces; fill items get
+    /// `<id of the item they follow>+fill1`, `+fill2`, ...
+    pub item_id: String,
+    /// The log date of that item.
+    pub log_date: Date,
+    pub path: String,
+    pub version: u64,
+    pub size: u64,
+    pub mtime_ns: u64,
+    /// The program frame where file frame `file_from` (always the file's cue-in) plays.
+    pub start_frame: u64,
+    /// File frames played: `[file_from, file_to)`.
+    pub file_from: u64,
+    pub file_to: u64,
+    pub gain: f32,
+    /// Program frame the fade starts at, and its length in frames.
+    pub fade_out: Option<(u64, u32)>,
+    pub outcome: Outcome,
+}
+
+impl Placed {
+    /// The program frame just after its last frame.
+    fn end_frame(&self) -> u64 {
+        self.start_frame + (self.file_to - self.file_from)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DropReason {
+    /// Marked droppable and dropped to land on the closing hard item.
+    Droppable,
+    /// Between the item playing at a soft item's time and that soft item, which was late.
+    SoftOverrun,
+    /// Would only have started at or after the closing hard item (nothing droppable was left).
+    HardOverrun,
+    /// Missing, and the fill category had nothing to stand in.
+    Missing,
+    /// Skipped before it started.
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dropped {
+    pub item_id: String,
+    pub reason: DropReason,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Timeline {
+    /// In the order they start (fill and stand-ins included). Frames no item covers are gaps.
+    pub placed: Vec<Placed>,
+    pub dropped: Vec<Dropped>,
+    /// The anchor's scheduled frame.
+    pub from_frame: u64,
+    /// The closing item's scheduled frame; without one, the latest end of a placed item (the
+    /// anchor's frame if nothing is placed).
+    pub to_frame: u64,
+}
+
+#[derive(Debug)]
+pub enum RenderError {
+    /// The index could not answer; nothing is guessed.
+    Index(IndexError),
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RenderError::Index(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RenderError::Index(e) => Some(e),
+        }
+    }
+}
+
+impl From<IndexError> for RenderError {
+    fn from(e: IndexError) -> RenderError {
+        RenderError::Index(e)
+    }
+}
+
+/// What the timeline reads besides the logs: the index, and whether the file on disk is still
+/// the one a row describes.
+pub struct Env<'a> {
+    pub index: &'a Index,
+    pub file_matches: &'a dyn Fn(&Row) -> bool,
+}
+
+/// [`segment_for_env`] with the station's real files: a row's file is
+/// `<station_dir>/audio/<row.path>`, and it matches when its size and modification time are
+/// the row's.
+pub fn segment_for(
+    block: u64,
+    logs: &[Log],
+    index: &Index,
+    skips: &[Skip],
+    settings: &Settings,
+    station_dir: &Path,
+) -> Result<Option<Timeline>, RenderError> {
+    let audio = station_dir.join("audio");
+    let file_matches = |row: &Row| match std::fs::symlink_metadata(audio.join(&row.path)) {
+        Ok(meta) => {
+            meta.is_file()
+                && meta.len() == row.size
+                && meta.modified().map_or(0, unix_ns) == row.mtime_ns
+        }
+        Err(_) => false,
+    };
+    segment_for_env(block, logs, &Env { index, file_matches: &file_matches }, skips, settings)
+}
+
+/// As the library scanner stamps `mtime_ns`.
+fn unix_ns(t: std::time::SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// The timeline segment that covers `block`: from the last hard item at or before it to the
+/// next hard item (or the end of the last loaded log). `logs` holds yesterday's, today's and
+/// tomorrow's logs where they exist; they are taken in date order. When no hard item starts at
+/// or before `block`, the first item of the earliest log is the anchor. None when no log covers
+/// `block`: no items, `block` before the first item, or past the natural end of the last one.
+pub fn segment_for_env(
+    block: u64,
+    logs: &[Log],
+    env: &Env<'_>,
+    skips: &[Skip],
+    settings: &Settings,
+) -> Result<Option<Timeline>, RenderError> {
+    let mut ordered: Vec<&Log> = logs.iter().collect();
+    ordered.sort_by_key(|l| l.date);
+    let flat: Vec<(Date, &Item)> =
+        ordered.iter().flat_map(|l| l.items.iter().map(move |i| (l.date, i))).collect();
+    let Some(&(_, first)) = flat.first() else {
+        return Ok(None);
+    };
+    let is_hard = |i: &Item| i.timing == Timing::Hard;
+    let anchor = match flat.iter().rposition(|(_, i)| is_hard(i) && i.start_block() <= block) {
+        Some(a) => a,
+        None if first.start_block() <= block => 0,
+        None => return Ok(None),
+    };
+    let closing = flat[anchor + 1..].iter().position(|(_, i)| is_hard(i)).map(|j| anchor + 1 + j);
+    let items = &flat[anchor..closing.unwrap_or(flat.len())];
+    let seg = Segment::resolve(items, closing.map(|j| flat[j].1), env, settings)?;
+    let tl = seg.build(skips);
+    if closing.is_none() && block.saturating_mul(FRAMES_PER_BLOCK) >= tl.to_frame {
+        return Ok(None);
+    }
+    Ok(Some(tl))
+}
+
+/// The program frame of an item's scheduled time (frames before 1970 are 0).
+fn item_frame(item: &Item) -> u64 {
+    let ns = u128::try_from(item.time.unix_timestamp_nanos()).unwrap_or(0);
+    u64::try_from(ns * FRAMES_PER_SECOND / 1_000_000_000).unwrap_or(u64::MAX)
+}
+
+fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// A playable file as the timeline uses it.
+#[derive(Debug, Clone)]
+struct Clip {
+    path: String,
+    version: u64,
+    size: u64,
+    mtime_ns: u64,
+    cue_in: u64,
+    /// `cue_out − cue_in`: how long it sounds.
+    len: u64,
+    /// `segue_at − cue_in`: when the next item starts under a cue segue.
+    cue_advance: u64,
+    gain: f32,
+}
+
+impl Clip {
+    /// An ok row with an analysis; cue points out of order are clamped so `cue_in ≤ segue_at
+    /// ≤ cue_out`.
+    fn from_row(row: &Row, target_lufs: f64) -> Option<Clip> {
+        let a = row.analysis.as_ref().filter(|_| row.status == Status::Ok)?;
+        let cue_out = a.cue_out.max(a.cue_in);
+        let segue_at = a.segue_at.clamp(a.cue_in, cue_out);
+        Some(Clip {
+            path: row.path.clone(),
+            version: row.version,
+            size: row.size,
+            mtime_ns: row.mtime_ns,
+            cue_in: a.cue_in,
+            len: cue_out - a.cue_in,
+            cue_advance: segue_at - a.cue_in,
+            gain: play_gain(a.loudness_lufs, a.peak, target_lufs),
+        })
+    }
+
+    fn advance(&self, segue: Segue) -> u64 {
+        match segue {
+            Segue::Cue => self.cue_advance,
+            Segue::Cut => self.len,
+        }
+    }
+}
+
+enum Play {
+    Command,
+    File(Clip),
+    Missing,
+}
+
+/// One log item of the segment, resolved.
+struct Entry<'a> {
+    item: &'a Item,
+    log_date: Date,
+    /// Odd, rising in log order (`2i + 1`); the even key before an entry is the fill placed
+    /// ahead of it, and `2 × len` is the fill at the end.
+    key: u64,
+    frame: u64,
+    play: Play,
+}
+
+/// Picks stand-ins and fill; see the module docs.
+#[derive(Debug, Clone)]
+struct Chooser {
+    count: usize,
+    cursor: usize,
+    last: Option<usize>,
+}
+
+impl Chooser {
+    fn rotation(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.count)
+            .map(|k| (self.cursor + k) % self.count)
+            .filter(|&i| self.count == 1 || self.last != Some(i))
+    }
+
+    fn take(&mut self, i: usize) -> usize {
+        self.last = Some(i);
+        self.cursor = (i + 1) % self.count;
+        i
+    }
+
+    fn next(&mut self) -> Option<usize> {
+        let i = self.rotation().next()?;
+        Some(self.take(i))
+    }
+
+    /// The longest fill whose advance is at most `gap`; the first in rotation among equals.
+    fn best_fit(&mut self, pool: &[Clip], gap: u64) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for i in self.rotation() {
+            let adv = pool[i].cue_advance;
+            if adv <= gap && best.is_none_or(|b| adv > pool[b].cue_advance) {
+                best = Some(i);
+            }
+        }
+        best.map(|i| self.take(i))
+    }
+
+    /// The shortest fill; the first in rotation among equals.
+    fn shortest(&mut self, pool: &[Clip]) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for i in self.rotation() {
+            if best.is_none_or(|b| pool[i].cue_advance < pool[b].cue_advance) {
+                best = Some(i);
+            }
+        }
+        best.map(|i| self.take(i))
+    }
+}
+
+/// A skip that changed this timeline, with its program frame.
+#[derive(Debug, Clone)]
+struct ActiveSkip {
+    log_date: Date,
+    item_id: String,
+    at: u64,
+}
+
+/// Everything decided about a segment beyond what its log says.
+#[derive(Debug, Clone, Default)]
+struct Decisions {
+    /// Keys of entries dropped to land.
+    drops: BTreeSet<u64>,
+    skips: Vec<ActiveSkip>,
+    /// Landing never drops an entry at or before this key (it has played).
+    freeze_key: u64,
+    /// A soft overrun never drops an item that starts at or before this frame.
+    freeze_frame: u64,
+}
+
+impl Decisions {
+    /// The earliest active skip for this placed id, and its index.
+    fn skip_for(&self, log_date: Date, item_id: &str) -> Option<(usize, u64)> {
+        self.skips
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.log_date == log_date && s.item_id == item_id)
+            .map(|(i, s)| (i, s.at))
+            .min_by_key(|&(i, at)| (at, i))
+    }
+}
+
+/// What applying a skip did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Effect {
+    /// Its item was not placed, or had already ended.
+    Nothing,
+    /// It cut the tail of an item whose successor had already started.
+    Tail,
+    /// It ended (or removed) the item at this key and moved what follows.
+    Chain(u64),
+}
+
+#[derive(Debug)]
+struct Slot {
+    placed: Placed,
+    /// Where the next item starts.
+    next: u64,
+}
+
+/// One walk of the chain.
+struct State {
+    /// Where the next item starts.
+    c: u64,
+    chooser: Chooser,
+    slots: Vec<Slot>,
+    dropped: Vec<Dropped>,
+    fills: usize,
+    /// The log item fill follows, and how many fill items follow it so far.
+    prev: (String, Date),
+    fill_n: u32,
+    effects: Vec<Effect>,
+}
+
+struct Segment<'a> {
+    entries: Vec<Entry<'a>>,
+    pool: Vec<Clip>,
+    seed_cursor: usize,
+    /// The closing hard item's frame.
+    closing: Option<u64>,
+    from_frame: u64,
+    tolerance: u64,
+    hard_fade: u64,
+}
+
+impl<'a> Segment<'a> {
+    fn resolve(
+        items: &[(Date, &'a Item)],
+        closing: Option<&Item>,
+        env: &Env<'_>,
+        settings: &Settings,
+    ) -> Result<Segment<'a>, RenderError> {
+        let (anchor_date, anchor) = items[0];
+        let as_of =
+            u64::try_from(anchor.time.unix_timestamp_nanos() - AS_OF_MARGIN_NS).unwrap_or(0);
+        let target = settings.target_lufs;
+        let usable = |row: Row| {
+            let on_disk = (env.file_matches)(&row);
+            Clip::from_row(&row, target).filter(|_| on_disk)
+        };
+        let mut entries = Vec::with_capacity(items.len());
+        for (i, &(log_date, item)) in items.iter().enumerate() {
+            let play = if item.kind == Kind::Command {
+                Play::Command
+            } else {
+                match &item.audio {
+                    Some(path) => {
+                        let row = env.index.lookup(path, as_of)?;
+                        row.and_then(usable).map_or(Play::Missing, Play::File)
+                    }
+                    None => Play::Missing,
+                }
+            };
+            let key = 2 * i as u64 + 1;
+            entries.push(Entry { item, log_date, key, frame: item_frame(item), play });
+        }
+        let pool: Vec<Clip> = env
+            .index
+            .category(&settings.fill_category, as_of)?
+            .into_iter()
+            .filter_map(usable)
+            .filter(|c| c.cue_advance > 0)
+            .collect();
+        let hour = closing.unwrap_or(anchor).start_block() / BLOCKS_PER_HOUR;
+        let (y, m, d) = (anchor_date.year(), u8::from(anchor_date.month()), anchor_date.day());
+        let date = format!("{y:04}-{m:02}-{d:02}");
+        let seed = fnv1a(date.bytes().chain(hour.to_le_bytes()));
+        let seed_cursor = if pool.is_empty() { 0 } else { (seed % pool.len() as u64) as usize };
+        Ok(Segment {
+            from_frame: entries[0].frame,
+            entries,
+            pool,
+            seed_cursor,
+            closing: closing.map(item_frame),
+            tolerance: u64::from(settings.tolerance_ms) * FRAMES_PER_MS,
+            hard_fade: u64::from(settings.hard_fade_ms) * FRAMES_PER_MS,
+        })
+    }
+
+    /// The whole timeline: land, then apply skips one by one in block order.
+    fn build(&self, skips: &[Skip]) -> Timeline {
+        let mut dec = self.land(Decisions::default());
+        for skip in self.relevant_skips(skips) {
+            let mut trial = dec.clone();
+            trial.skips.push(skip.clone());
+            let walked = self.run(&trial);
+            match walked.effects.last().copied().unwrap_or(Effect::Nothing) {
+                Effect::Nothing => {}
+                Effect::Tail => dec = trial,
+                Effect::Chain(key) => {
+                    trial.drops.retain(|&k| k < key);
+                    trial.freeze_key = trial.freeze_key.max(key);
+                    trial.freeze_frame = trial.freeze_frame.max(skip.at);
+                    dec = self.land(trial);
+                }
+            }
+        }
+        let st = self.run(&dec);
+        let placed: Vec<Placed> = st.slots.into_iter().map(|s| s.placed).collect();
+        let natural_end = || placed.iter().map(Placed::end_frame).max().unwrap_or(self.from_frame);
+        let to_frame = self.closing.unwrap_or_else(natural_end);
+        Timeline { placed, dropped: st.dropped, from_frame: self.from_frame, to_frame }
+    }
+
+    /// Skips that could touch this segment, in the order they are applied: by frame, then
+    /// date and id. A skip names a placed id, so its id before any `+` must be an entry's.
+    fn relevant_skips(&self, skips: &[Skip]) -> Vec<ActiveSkip> {
+        let mut found: Vec<ActiveSkip> = skips
+            .iter()
+            .filter(|s| {
+                let base = s.item_id.split('+').next().unwrap_or("");
+                self.entries.iter().any(|e| e.log_date == s.log_date && e.item.id == base)
+            })
+            .map(|s| ActiveSkip {
+                log_date: s.log_date,
+                item_id: s.item_id.clone(),
+                at: s.from_block.saturating_mul(FRAMES_PER_BLOCK),
+            })
+            .filter(|s| s.at >= self.from_frame && self.closing.is_none_or(|h| s.at < h))
+            .collect();
+        found.sort_by(|a, b| (a.at, a.log_date, &a.item_id).cmp(&(b.at, b.log_date, &b.item_id)));
+        found.dedup_by(|a, b| a.at == b.at && a.log_date == b.log_date && a.item_id == b.item_id);
+        found
+    }
+
+    /// Rule 6's drop half: while the chain ends more than the tolerance after the closing item,
+    /// drop the latest droppable entry after `dec.freeze_key` (never the anchor), keeping a
+    /// drop only if it moves the chain's end earlier.
+    fn land(&self, mut dec: Decisions) -> Decisions {
+        let Some(h) = self.closing else {
+            return dec;
+        };
+        let mut end = self.simulate(&dec).c;
+        let floor = dec.freeze_key.max(self.entries[0].key);
+        for e in self.entries.iter().rev() {
+            if end <= h + self.tolerance {
+                break;
+            }
+            let candidate = e.key > floor
+                && e.item.droppable
+                && !matches!(e.play, Play::Command)
+                && !dec.drops.contains(&e.key);
+            if !candidate {
+                continue;
+            }
+            let mut trial = dec.clone();
+            trial.drops.insert(e.key);
+            let trial_end = self.simulate(&trial).c;
+            if trial_end < end {
+                dec = trial;
+                end = trial_end;
+            }
+        }
+        dec
+    }
+
+    /// The chain plus rule 6's fill and cut at the closing item.
+    fn run(&self, dec: &Decisions) -> State {
+        let mut st = self.simulate(dec);
+        let Some(h) = self.closing else {
+            return st;
+        };
+        self.fill_to(&mut st, dec, h, 2 * self.entries.len() as u64, false);
+        let slots = std::mem::take(&mut st.slots);
+        for mut slot in slots {
+            if slot.placed.start_frame >= h {
+                let reason = DropReason::HardOverrun;
+                st.dropped.push(Dropped { item_id: slot.placed.item_id, reason });
+                continue;
+            }
+            if slot.placed.end_frame() > h {
+                self.cut_at(&mut slot.placed, h);
+            }
+            st.slots.push(slot);
+        }
+        st
+    }
+
+    /// Walks the entries once, from the anchor's frame.
+    fn simulate(&self, dec: &Decisions) -> State {
+        let first = &self.entries[0];
+        let mut st = State {
+            c: self.from_frame,
+            chooser: Chooser { count: self.pool.len(), cursor: self.seed_cursor, last: None },
+            slots: Vec::new(),
+            dropped: Vec::new(),
+            fills: 0,
+            prev: (first.item.id.clone(), first.log_date),
+            fill_n: 0,
+            effects: vec![Effect::Nothing; dec.skips.len()],
+        };
+        for (i, e) in self.entries.iter().enumerate() {
+            let id = &e.item.id;
+            if dec.drops.contains(&e.key) {
+                st.dropped.push(Dropped { item_id: id.clone(), reason: DropReason::Droppable });
+                continue;
+            }
+            let clip = match &e.play {
+                Play::Command => {
+                    follow(&mut st, id, e.log_date);
+                    continue;
+                }
+                Play::Missing if self.pool.is_empty() => {
+                    st.dropped.push(Dropped { item_id: id.clone(), reason: DropReason::Missing });
+                    continue;
+                }
+                Play::File(clip) => Some(clip),
+                Play::Missing => None,
+            };
+            if i > 0 && e.item.timing == Timing::Soft {
+                self.arrive_soft(&mut st, dec, e);
+            }
+            let (clip, outcome) = match clip {
+                Some(clip) => (clip, Outcome::AsScheduled),
+                None => {
+                    let pick = st.chooser.next().expect("the fill pool is not empty");
+                    (&self.pool[pick], Outcome::StandIn { for_item: id.clone() })
+                }
+            };
+            let (segue, date) = (e.item.segue, e.log_date);
+            let slot = self.place(&mut st, dec, clip, segue, id.clone(), date, e.key, outcome);
+            if slot.is_some() {
+                follow(&mut st, id, e.log_date);
+            }
+        }
+        st
+    }
+
+    /// Rule 5: fill ahead of a soft item reached early; drops ahead of one reached late.
+    fn arrive_soft(&self, st: &mut State, dec: &Decisions, e: &Entry<'_>) {
+        let t = e.frame;
+        if st.c + self.tolerance < t {
+            self.fill_to(st, dec, t, e.key - 1, true);
+        }
+        if st.c <= t {
+            st.c = t;
+            return;
+        }
+        if st.c <= t + self.tolerance {
+            return;
+        }
+        // Late: keep up to the item playing at its time (never anything before a skip point).
+        let mark = t.max(dec.freeze_frame);
+        let keep = st.slots.iter().rposition(|s| s.placed.start_frame <= mark).map_or(0, |i| i + 1);
+        for slot in st.slots.split_off(keep) {
+            let reason = DropReason::SoftOverrun;
+            st.dropped.push(Dropped { item_id: slot.placed.item_id, reason });
+        }
+        st.c = st.slots.last().map_or(t, |s| s.next).max(t);
+    }
+
+    /// Rule 6's fill half, aimed at frame `target`. When nothing fits, the shortest fill is
+    /// added and the loop stops; ahead of a soft item (`soft`), that last fill is cut at the
+    /// soft item's time here (at a hard item, [`Segment::run`] cuts everything sounding).
+    fn fill_to(&self, st: &mut State, dec: &Decisions, target: u64, key: u64, soft: bool) {
+        while st.c + self.tolerance < target && st.fills < MAX_FILL_ITEMS {
+            let gap = target - st.c;
+            let (pick, fits) = match st.chooser.best_fit(&self.pool, gap) {
+                Some(i) => (i, true),
+                None => match st.chooser.shortest(&self.pool) {
+                    Some(i) => (i, false),
+                    None => return,
+                },
+            };
+            st.fills += 1;
+            st.fill_n += 1;
+            let id = format!("{}+fill{}", st.prev.0, st.fill_n);
+            let date = st.prev.1;
+            let clip = &self.pool[pick];
+            let slot = self.place(st, dec, clip, Segue::Cue, id, date, key, Outcome::Fill);
+            if !fits {
+                if let Some(i) = slot.filter(|_| soft) {
+                    let s = &mut st.slots[i];
+                    if s.placed.end_frame() > target {
+                        self.cut_at(&mut s.placed, target);
+                    }
+                    s.next = s.next.min(target);
+                    st.c = st.c.min(target);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Places `clip` at the chain's current frame, applying any active skip for it. Returns
+    /// the slot index, or None when a skip removed it before it started.
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        &self,
+        st: &mut State,
+        dec: &Decisions,
+        clip: &Clip,
+        segue: Segue,
+        item_id: String,
+        log_date: Date,
+        key: u64,
+        outcome: Outcome,
+    ) -> Option<usize> {
+        let start = st.c;
+        let mut next = start + clip.advance(segue);
+        let mut placed = Placed {
+            log_date,
+            path: clip.path.clone(),
+            version: clip.version,
+            size: clip.size,
+            mtime_ns: clip.mtime_ns,
+            start_frame: start,
+            file_from: clip.cue_in,
+            file_to: clip.cue_in + clip.len,
+            gain: clip.gain,
+            fade_out: None,
+            outcome,
+            item_id,
+        };
+        if let Some((si, at)) = dec.skip_for(log_date, &placed.item_id) {
+            if at <= start {
+                st.effects[si] = Effect::Chain(key);
+                st.dropped.push(Dropped { item_id: placed.item_id, reason: DropReason::Skipped });
+                return None;
+            }
+            if at < placed.end_frame() {
+                let to = placed.file_from + (at - start) + SKIP_FADE_FRAMES;
+                placed.file_to = placed.file_to.min(to);
+                placed.fade_out = Some((at, SKIP_FADE_FRAMES as u32));
+                placed.outcome = Outcome::Cut;
+                if at < next {
+                    next = at;
+                    st.effects[si] = Effect::Chain(key);
+                } else {
+                    st.effects[si] = Effect::Tail;
+                }
+            }
+        }
+        st.c = next;
+        st.slots.push(Slot { placed, next });
+        Some(st.slots.len() - 1)
+    }
+
+    /// Ends `placed` at frame `at` with the hard fade.
+    fn cut_at(&self, placed: &mut Placed, at: u64) {
+        let to = placed.file_from + at.saturating_sub(placed.start_frame);
+        placed.file_to = placed.file_to.min(to);
+        let fade = u32::try_from(self.hard_fade).unwrap_or(u32::MAX);
+        placed.fade_out = Some((at.saturating_sub(self.hard_fade), fade));
+        placed.outcome = Outcome::Cut;
+    }
+}
+
+/// Fill placed from here on follows log item `id`.
+fn follow(st: &mut State, id: &str, log_date: Date) {
+    if st.prev.0 != id || st.prev.1 != log_date {
+        st.prev = (id.to_string(), log_date);
+        st.fill_n = 0;
+    }
+}
