@@ -1,0 +1,69 @@
+//! Rules a parsed log must satisfy.
+
+use std::collections::HashSet;
+
+use crate::format::{Item, Kind, Log, LogError, Timing};
+
+fn valid_station(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_id(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn escapes(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with('/')
+        || path.contains('\\')
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || path.split('/').any(|seg| seg == "..")
+}
+
+fn check_audio(item: &Item) -> Result<(), LogError> {
+    let id = &item.id;
+    match (item.kind == Kind::Command, item.audio.as_deref()) {
+        (true, Some(_)) => Err(LogError::CommandHasAudio(id.clone())),
+        (true, None) => Ok(()),
+        (false, None | Some("")) => Err(LogError::AudioMissing(id.clone())),
+        (false, Some(p)) if escapes(p) => Err(LogError::AudioPathEscapes(id.clone())),
+        (false, Some(_)) => Ok(()),
+    }
+}
+
+pub(crate) fn validate(log: &Log) -> Result<(), LogError> {
+    if !valid_station(&log.station) {
+        return Err(LogError::BadStation(log.station.clone()));
+    }
+    if log.items.is_empty() {
+        return Err(LogError::Empty);
+    }
+    let mut seen = HashSet::new();
+    let mut prev = None;
+    let mut last_hard = None;
+    for item in &log.items {
+        if !valid_id(&item.id) {
+            return Err(LogError::BadId(item.id.clone()));
+        }
+        if !seen.insert(item.id.as_str()) {
+            return Err(LogError::DuplicateId(item.id.clone()));
+        }
+        check_audio(item)?;
+        if item.hour.is_some_and(|h| h > 24) {
+            return Err(LogError::BadHour(item.id.clone()));
+        }
+        if prev.is_some_and(|p| item.time < p) {
+            return Err(LogError::OutOfOrder(item.id.clone()));
+        }
+        prev = Some(item.time);
+        if item.timing == Timing::Hard {
+            if last_hard == Some(item.time) {
+                return Err(LogError::HardTimesCollide(item.id.clone()));
+            }
+            last_hard = Some(item.time);
+        }
+    }
+    Ok(())
+}

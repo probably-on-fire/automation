@@ -22,6 +22,8 @@ cmake = "0.1"
 bindgen = "0.73"
 # Owner-approved (fix wave): compiles the tiny ALSA error-handler shim in aired-sound.
 cc = "1"
+# Owner-approved: dates and instants in aired-log.
+time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
 
 # Later crates pick these up one by one; until then they are declared but unused.
 [workspace.lints.cargo]
