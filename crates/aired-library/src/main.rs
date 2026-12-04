@@ -186,10 +186,9 @@ fn cmd_list(dir: &Path, rejected_only: bool) -> Result<(), String> {
 
 // ---- prepare-fallback ----
 
-const NOT_RELATIVE: &str =
-    "must be a relative path with forward slashes (no leading /, \\ or drive letter)";
+const NOT_RELATIVE: &str = "must be a relative path (no leading / or \\, no drive letter)";
 
-/// Not absolute, no backslash, no drive letter.
+/// Not absolute, no backslash (callers turn separators into `/` first), no drive letter.
 fn plain_relative(s: &str) -> bool {
     let b = s.as_bytes();
     !(s.starts_with('/') || s.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'))
@@ -220,15 +219,19 @@ fn cmd_prepare_fallback(dir: &Path, target_lufs: f64, items: &[String]) -> Resul
         eprintln!("aired-library: restored the fallback set an earlier run left aside");
     }
 
+    // Backslashes are read as separators (Windows habit), then the same checks apply.
+    let mut normalised = Vec::with_capacity(items.len());
     for item in items {
-        if let Some(why) = outside_audio(item) {
+        let path = item.replace('\\', "/");
+        if let Some(why) = outside_audio(&path) {
             return Err(format!("argument {item:?} {why}"));
         }
+        normalised.push(path);
     }
     let ix = Index::open_ro(dir).map_err(err)?;
     let now = wall_clock_ns();
     let mut chosen = Vec::new();
-    for item in items {
+    for item in &normalised {
         match ix.lookup(item, now).map_err(err)? {
             Some(row) if !row.is_removed() => match row.status {
                 Status::Ok => chosen.push(row),
@@ -440,11 +443,14 @@ fn relative_utf8(full: &Path, base: &Path) -> Option<String> {
     parts.filter(|p| !p.is_empty()).map(|p| p.join("/"))
 }
 
-/// The audio path an entry names: a relative path with forward slashes that, taken from the
-/// playlist's folder, lands under `audio/`; otherwise the entry itself taken relative to
-/// `audio/`. An absolute entry, a backslash, a drive letter, or a `..` that leaves `audio/` is
-/// refused, so nothing outside `audio/` can be named.
+/// The audio path an entry names (backslashes read as `/`): a relative path that, taken from
+/// the playlist's folder, lands under `audio/`; otherwise the entry itself taken relative to
+/// `audio/`. An absolute entry (including `\\server\share`), a drive letter, or a `..` that
+/// leaves `audio/` is refused, so nothing outside `audio/` can be named. The result always
+/// uses forward slashes.
 fn resolve(entry: &str, playlist_dir: &Path, audio: Option<&Path>) -> Result<String, &'static str> {
+    // Playlists made on Windows use backslashes: read them as separators, then check.
+    let entry = &entry.replace('\\', "/");
     if !plain_relative(entry) {
         return Err(NOT_RELATIVE);
     }
