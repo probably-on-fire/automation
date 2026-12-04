@@ -28,6 +28,8 @@ time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
 symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm"] }
 # Owner-approved: resampling to 48 kHz (aired-media). The FFT resampler is not used.
 rubato = { version = "5.1.0", default-features = false }
+# Owner-approved: EBU R128 / ITU-R BS.1770 loudness (aired-media).
+ebur128 = "0.1.11"
 
 # Later crates pick these up one by one; until then they are declared but unused.
 [workspace.lints.cargo]

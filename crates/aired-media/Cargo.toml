@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 symphonia.workspace = true
 rubato.workspace = true
+ebur128.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

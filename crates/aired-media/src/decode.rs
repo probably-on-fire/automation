@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{self, CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::{self, CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3, CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
@@ -100,6 +100,8 @@ struct Source {
     track_id: u32,
     rate: u32,
     channels: u16,
+    /// Source frames the container says the stream holds, when that count is exact.
+    declared_frames: Option<u64>,
 }
 
 impl Source {
@@ -125,7 +127,12 @@ impl Source {
             .filter(|&c| c > 0)
             .ok_or_else(|| MediaError::Unsupported("unknown channel layout".into()))?;
         let track_id = track.id;
-        Ok(Source { format, codec, track_id, rate, channels })
+        // An MPEG audio stream without a LAME tag may carry a length Symphonia estimated from
+        // the bitrate; only the LAME tag's count (which comes with the encoder delay) is exact.
+        let mpeg_audio = matches!(params.codec, CODEC_TYPE_MP1 | CODEC_TYPE_MP2 | CODEC_TYPE_MP3);
+        let in_frames = params.time_base.is_none_or(|tb| tb.numer == 1 && tb.denom == rate);
+        let declared_frames = params.n_frames.filter(|_| in_frames && (!mpeg_audio || params.delay.is_some()));
+        Ok(Source { format, codec, track_id, rate, channels, declared_frames })
     }
 }
 
@@ -150,6 +157,10 @@ pub struct Decoder {
     /// Packets decoded, and packets dropped as damaged.
     good_packets: u64,
     damaged_packets: u64,
+    /// Source frames kept so far (after the encoder delay and padding are dropped), and how
+    /// many the container says there are, when it says exactly.
+    source_frames: u64,
+    declared_source_frames: Option<u64>,
 }
 
 impl Decoder {
@@ -161,6 +172,10 @@ impl Decoder {
             Some(ChunkResampler::new(source.rate).map_err(MediaError::Unsupported)?)
         };
         let window = edit_window(path, source.rate, source.track_id as usize);
+        let declared_source_frames = match window {
+            Some(w) => w.frames.or(source.declared_frames.map(|n| n.saturating_sub(w.skip))),
+            None => source.declared_frames,
+        };
         Ok(Decoder {
             path: path.to_path_buf(),
             source,
@@ -174,6 +189,8 @@ impl Decoder {
             ended: false,
             good_packets: 0,
             damaged_packets: 0,
+            source_frames: 0,
+            declared_source_frames,
         })
     }
 
@@ -277,6 +294,7 @@ impl Decoder {
             let right = if channels == 1 { frame[0] } else { frame[1] };
             self.stereo.extend_from_slice(&[frame[0], right]);
         }
+        self.source_frames += (self.stereo.len() / 2) as u64;
         if let Some(k) = &mut self.keep_source {
             *k -= (self.stereo.len() / 2) as u64;
         }
@@ -286,6 +304,22 @@ impl Decoder {
                 self.ready.extend_from_slice(&self.stereo);
                 Ok(())
             }
+        }
+    }
+
+    /// Once `read` has returned 0: why the frames read are not the whole file, if they are
+    /// not — damaged packets were dropped, or the stream stopped short of the length the
+    /// container declares (a truncated file). Reading does not fail for either.
+    pub(crate) fn incomplete(&self) -> Option<String> {
+        if self.damaged_packets > 0 {
+            return Some(format!("{} damaged packets", self.damaged_packets));
+        }
+        match self.declared_source_frames {
+            Some(declared) if self.source_frames < declared => Some(format!(
+                "the file ends early (truncated): {} of {declared} frames",
+                self.source_frames
+            )),
+            _ => None,
         }
     }
 
