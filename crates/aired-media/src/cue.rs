@@ -31,6 +31,10 @@ pub(crate) struct CueDetector {
     threshold: f32,
     frames: u64,
     first_sound: Option<u64>,
+    /// Sum of frame energies from the first sound frame on, and its value just after the
+    /// last sound frame so far (so it covers the sound span).
+    energy_from_first_sound: f64,
+    span_energy: f64,
     tail: EnergyTail,
 }
 
@@ -40,6 +44,8 @@ impl CueDetector {
             threshold: 10f32.powf(SILENCE_DBFS / 20.0),
             frames: 0,
             first_sound: None,
+            energy_from_first_sound: 0.0,
+            span_energy: 0.0,
             tail: EnergyTail::new(SEGUE_REACH_FRAMES),
         }
     }
@@ -53,7 +59,14 @@ impl CueDetector {
                 self.first_sound = Some(self.frames);
             }
             let (l, r) = (f64::from(l), f64::from(r));
-            self.tail.push(l * l + r * r, sound);
+            let energy = l * l + r * r;
+            if self.first_sound.is_some() {
+                self.energy_from_first_sound += energy;
+                if sound {
+                    self.span_energy = self.energy_from_first_sound;
+                }
+            }
+            self.tail.push(energy, sound);
             self.frames += 1;
         }
     }
@@ -63,13 +76,21 @@ impl CueDetector {
         self.first_sound.map(|cue_in| SoundSpan { cue_in, cue_out: self.tail.end })
     }
 
+    /// The level of the sound span in dB: 10·log10 of the sum of the two channels' mean
+    /// squares over `cue_in..cue_out` (the scale of the segue windows). `span` must come from
+    /// [`span`](Self::span).
+    pub fn span_level_db(&self, span: SoundSpan) -> f64 {
+        10.0 * (self.span_energy / (span.cue_out - span.cue_in) as f64).log10()
+    }
+
     /// The detected segue for `span` (from [`span`](Self::span)) given the file's integrated
     /// loudness: the start of the final run of quiet windows, or `cue_out` when the last
     /// window is not quiet. Always in `cue_in + 1 ..= cue_out`.
     pub fn segue_at(&self, span: SoundSpan, loudness_lufs: f64) -> u64 {
-        // LUFS (K-weighted) and the windows' plain RMS in dBFS are treated as one scale here:
-        // a 1 kHz sine reads the same on both, and this only has to find "clearly quieter
-        // than the body of the file".
+        // A window's level is the sum of the two channels' mean squares, in dB: the BS.1770
+        // convention, so a 1 kHz sine on both channels reads the same as its LUFS value. Apart
+        // from that, LUFS (K-weighted) and this unweighted level are treated as one scale: this
+        // only has to find "clearly quieter than the body of the file".
         let quiet_below_db = loudness_lufs - f64::from(SEGUE_BELOW_LOUDNESS_DB);
         segue_in(&self.tail.region(), span, SEGUE_WINDOW_FRAMES, quiet_below_db)
     }
@@ -86,8 +107,8 @@ fn segue_in(region: &[f64], span: SoundSpan, window: usize, quiet_below_db: f64)
         }
         // Summed front to back every time, so the result never varies.
         let energy: f64 = w.iter().sum();
-        let rms_db = 10.0 * (energy / (2 * window) as f64).log10();
-        if !(rms_db < quiet_below_db) {
+        let level_db = 10.0 * (energy / window as f64).log10();
+        if !(level_db < quiet_below_db) {
             break;
         }
         segue = start;
@@ -208,16 +229,16 @@ mod tests {
 
     #[test]
     fn segue_is_start_of_final_quiet_run() {
-        // Window of 2 frames, energy per frame; quiet = under -10 dB (energy/4 < 0.1).
+        // Window of 2 frames, energy per frame; quiet = under -9 dB (mean energy < 0.126).
         // Windows (back from the end): [0,0] quiet, [0.1,0.1] quiet, [4,4] loud.
         let region = [4.0, 4.0, 0.1, 0.1, 0.0, 0.0];
-        assert_eq!(segue_in(&region, span(0, 100), 2, -10.0), 96);
+        assert_eq!(segue_in(&region, span(0, 100), 2, -9.0), 96);
         // The last window loud: no run, the segue is cue_out.
-        assert_eq!(segue_in(&[0.0, 0.0, 4.0, 4.0], span(0, 100), 2, -10.0), 100);
+        assert_eq!(segue_in(&[0.0, 0.0, 4.0, 4.0], span(0, 100), 2, -9.0), 100);
         // A run reaching back to cue_in stops one window short of it.
-        assert_eq!(segue_in(&[0.0; 6], span(94, 100), 2, -10.0), 96);
+        assert_eq!(segue_in(&[0.0; 6], span(94, 100), 2, -9.0), 96);
         // Fewer frames than a window: nothing to measure.
-        assert_eq!(segue_in(&[0.0], span(0, 1), 2, -10.0), 1);
+        assert_eq!(segue_in(&[0.0], span(0, 1), 2, -9.0), 1);
         // An undefined loudness (-inf) makes nothing quiet.
         assert_eq!(segue_in(&[0.0; 6], span(0, 100), 2, f64::NEG_INFINITY), 100);
     }
@@ -228,5 +249,8 @@ mod tests {
         assert_eq!(d.span(), None);
         d.push(&[0.0, 0.0, 0.0, 0.0005, 0.0, -0.001, 0.5, 0.0, 0.0, 0.0]);
         assert_eq!(d.span(), Some(span(2, 4)));
+        // Mean over the span of L² + R²: (0.001² + 0.5²) / 2.
+        let want = 10.0 * ((1e-6f64 + 0.25) / 2.0).log10();
+        assert!((d.span_level_db(span(2, 4)) - want).abs() < 1e-6);
     }
 }

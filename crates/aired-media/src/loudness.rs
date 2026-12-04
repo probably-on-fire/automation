@@ -16,25 +16,30 @@ impl LoudnessMeter {
 
     /// Takes interleaved stereo frames.
     pub fn push(&mut self, stereo: &[f32]) -> Result<(), MediaError> {
-        self.0.add_frames_f32(stereo).map_err(|e| MediaError::Decode(format!("loudness meter: {e}")))
+        self.0.add_frames_f32(stereo).map_err(|e| MediaError::Rejected(format!("loudness meter: {e}")))
     }
 
-    /// Integrated loudness in LUFS; `-inf` when no 400 ms block passes the -70 LUFS gate
-    /// (for example under 400 ms of sound).
-    pub fn integrated(&self) -> f64 {
-        self.0.loudness_global().unwrap_or(f64::NEG_INFINITY)
+    /// Integrated loudness in LUFS; `None` when it is not a finite number, as when no 400 ms
+    /// block passes the -70 LUFS gate (for example under 400 ms of sound).
+    pub fn integrated(&self) -> Option<f64> {
+        self.0.loudness_global().ok().filter(|l| l.is_finite())
     }
 }
 
 /// The linear gain that brings a file measured at `loudness_lufs` to `target_lufs`, lowered
-/// as far as needed so `peak × gain ≤ 1.0`: it never clips and never compresses. A file whose
-/// loudness is undefined (`-inf`) gets the largest gain that does not clip.
+/// as far as needed so `peak × gain ≤ 1.0`: it never clips and never compresses.
+///
+/// Defined for every input. A peak that is not a positive normal number gives 1.0. A loudness
+/// or target that is not finite, or a wanted gain that overflows, gives 1.0, lowered to
+/// `1/peak` if that is less.
 pub fn play_gain(loudness_lufs: f64, peak: f32, target_lufs: f64) -> f32 {
-    let wanted = 10f64.powf((target_lufs - loudness_lufs) / 20.0);
-    if !(peak > 0.0 && peak.is_finite()) {
-        return if wanted.is_finite() { wanted as f32 } else { 1.0 };
+    if !(peak.is_normal() && peak > 0.0) {
+        return 1.0;
     }
-    let mut gain = wanted.min(1.0 / f64::from(peak)) as f32;
+    let wanted = 10f64.powf((target_lufs - loudness_lufs) / 20.0);
+    let wanted = if loudness_lufs.is_finite() && target_lufs.is_finite() && wanted.is_finite() { wanted } else { 1.0 };
+    // f32::MAX keeps a tiny normal peak's 1/peak finite.
+    let mut gain = wanted.min(1.0 / f64::from(peak)).min(f64::from(f32::MAX)) as f32;
     // Rounding to f32 can leave peak × gain a hair over 1.0; step down until it is not.
     while peak * gain > 1.0 {
         gain = gain.next_down();

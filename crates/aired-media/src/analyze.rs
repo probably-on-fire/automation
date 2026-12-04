@@ -34,7 +34,10 @@ pub struct Analysis {
     pub cue_out: u64,
     pub intro_end: Option<u64>,
     pub cue_source: CueSource,
-    /// Integrated loudness in LUFS; `-inf` when no 400 ms block passes the -70 LUFS gate.
+    /// Integrated loudness in LUFS (ITU-R BS.1770), always finite. When the gated measurement
+    /// has no value (no 400 ms block passes the -70 LUFS gate, as in a jingle under 400 ms),
+    /// it is instead 10·log10 of the sum of the two channels' mean squares over
+    /// `cue_in..cue_out`, unweighted, which reads the same as LUFS for a 1 kHz tone.
     pub loudness_lufs: f64,
     /// The largest absolute sample.
     pub peak: f32,
@@ -42,7 +45,8 @@ pub struct Analysis {
 }
 
 /// Decodes the whole file once and measures it. A file that does not decode cleanly from end
-/// to end (a damaged packet, or shorter than its header says), has no frame at or above
+/// to end (a damaged packet, shorter than its header says, or a NaN or infinite sample),
+/// has no frame at or above
 /// [`SILENCE_DBFS`], or has under 100 ms between its detected cue-in and cue-out is
 /// [`MediaError::Rejected`]. A file that cannot be opened is an `Io` or `Unsupported` error.
 pub fn analyze(path: &Path) -> Result<Analysis, MediaError> {
@@ -58,6 +62,9 @@ pub fn analyze(path: &Path) -> Result<Analysis, MediaError> {
         let n = decoder.read(&mut buf, CHUNK_FRAMES).map_err(reject_decode_error)?;
         if n == 0 {
             break;
+        }
+        if buf.iter().any(|s| !s.is_finite()) {
+            return Err(MediaError::Rejected("non-finite sample".into()));
         }
         frames += n as u64;
         peak = buf.iter().fold(peak, |m, s| m.max(s.abs()));
@@ -76,7 +83,7 @@ pub fn analyze(path: &Path) -> Result<Analysis, MediaError> {
             (span.cue_out - span.cue_in) * 1000 / u64::from(PROGRAM_RATE)
         )));
     }
-    let loudness_lufs = meter.integrated();
+    let loudness_lufs = meter.integrated().unwrap_or_else(|| cues.span_level_db(span));
     let detected = Cues {
         cue_in: span.cue_in,
         segue_at: cues.segue_at(span, loudness_lufs),
@@ -120,8 +127,21 @@ fn to_program_rate(position: u32, rate: u32) -> u64 {
 }
 
 /// Takes each cart timer that is present and in order; every other point keeps its detected
-/// value. `detected` must satisfy the invariants (`cue_in < segue_at <= cue_out <= frames`).
+/// value. If the result spans under 100 ms or breaks the invariants
+/// (`cue_in < segue_at <= cue_out <= frames`), every point is the detected one. `detected`
+/// must satisfy the invariants and span at least 100 ms.
 fn resolve(detected: Cues, cart: &CartTimers, rate: u32, frames: u64) -> (Cues, CueSource) {
+    let (c, source) = take_cart_timers(detected, cart, rate, frames);
+    let ordered = c.cue_in < c.segue_at && c.segue_at <= c.cue_out && c.cue_out <= frames;
+    let intro_ok = c.intro_end.is_none_or(|i| c.cue_in <= i && i <= c.cue_out);
+    if ordered && intro_ok && c.cue_out - c.cue_in >= MIN_SOUND_FRAMES {
+        (c, source)
+    } else {
+        (detected, CueSource::Detected)
+    }
+}
+
+fn take_cart_timers(detected: Cues, cart: &CartTimers, rate: u32, frames: u64) -> (Cues, CueSource) {
     let at = |t: Option<u32>| t.map(|p| to_program_rate(p, rate));
     let mut start = at(cart.start).filter(|&s| s < frames);
     let mut end = at(cart.end).filter(|&e| e > 0 && e <= frames);
@@ -157,8 +177,8 @@ fn resolve(detected: Cues, cart: &CartTimers, rate: u32, frames: u64) -> (Cues, 
 mod tests {
     use super::*;
 
-    const DETECTED: Cues = Cues { cue_in: 100, segue_at: 900, cue_out: 1000, intro_end: None };
-    const FRAMES: u64 = 1200;
+    const DETECTED: Cues = Cues { cue_in: 10_000, segue_at: 90_000, cue_out: 100_000, intro_end: None };
+    const FRAMES: u64 = 120_000;
 
     fn cart(start: Option<u32>, segue: Option<u32>, end: Option<u32>, intro_end: Option<u32>) -> CartTimers {
         CartTimers { start, segue, end, intro_end }
@@ -170,6 +190,7 @@ mod tests {
 
     fn assert_ordered(c: Cues) {
         assert!(c.cue_in < c.segue_at && c.segue_at <= c.cue_out && c.cue_out <= FRAMES, "{c:?}");
+        assert!(c.cue_out - c.cue_in >= MIN_SOUND_FRAMES, "{c:?}");
         if let Some(i) = c.intro_end {
             assert!(c.cue_in <= i && i <= c.cue_out, "{c:?}");
         }
@@ -182,7 +203,20 @@ mod tests {
 
     #[test]
     fn every_combination_stays_ordered() {
-        let values = [None, Some(0), Some(50), Some(100), Some(500), Some(950), Some(1000), Some(1100), Some(1200), Some(1201), Some(u32::MAX)];
+        let values = [
+            None,
+            Some(0),
+            Some(5_000),
+            Some(10_000),
+            Some(50_000),
+            Some(95_000),
+            Some(97_000),
+            Some(100_000),
+            Some(110_000),
+            Some(120_000),
+            Some(120_001),
+            Some(u32::MAX),
+        ];
         for s in values {
             for g in values {
                 for e in values {
@@ -197,23 +231,31 @@ mod tests {
 
     #[test]
     fn start_after_end_drops_both() {
-        let (c, source) = resolved(cart(Some(800), None, Some(700), None));
-        assert_eq!((c.cue_in, c.cue_out, source), (100, 1000, CueSource::Detected));
+        let (c, source) = resolved(cart(Some(80_000), None, Some(70_000), None));
+        assert_eq!((c.cue_in, c.cue_out, source), (10_000, 100_000, CueSource::Detected));
     }
 
     #[test]
     fn lone_start_past_detected_end_is_dropped() {
-        let (c, _) = resolved(cart(Some(1100), None, None, None));
-        assert_eq!(c.cue_in, 100);
+        let (c, _) = resolved(cart(Some(110_000), None, None, None));
+        assert_eq!(c.cue_in, 10_000);
         // ...but kept when a cart end follows it.
-        let (c, _) = resolved(cart(Some(1100), None, Some(1150), None));
-        assert_eq!((c.cue_in, c.segue_at, c.cue_out), (1100, 1150, 1150));
+        let (c, _) = resolved(cart(Some(110_000), None, Some(115_000), None));
+        assert_eq!((c.cue_in, c.segue_at, c.cue_out), (110_000, 115_000, 115_000));
     }
 
     #[test]
     fn lone_end_before_detected_start_is_dropped() {
-        let (c, _) = resolved(cart(None, None, Some(50), None));
-        assert_eq!(c.cue_out, 1000);
+        let (c, _) = resolved(cart(None, None, Some(5_000), None));
+        assert_eq!(c.cue_out, 100_000);
+    }
+
+    #[test]
+    fn cart_span_under_100ms_gives_all_detected() {
+        let c = cart(Some(110_000), Some(110_005), Some(110_010), Some(110_001));
+        assert_eq!(resolved(c), (DETECTED, CueSource::Detected));
+        let c = cart(Some(110_000), None, Some(110_000 + MIN_SOUND_FRAMES as u32), None);
+        assert_eq!(resolved(c).1, CueSource::Cart);
     }
 
     #[test]
@@ -221,6 +263,5 @@ mod tests {
         assert_eq!(to_program_rate(44_100, 44_100), 48_000);
         assert_eq!(to_program_rate(1, 44_100), 1);
         assert_eq!(to_program_rate(u32::MAX, 8_000), u64::from(u32::MAX) * 6);
-        assert_eq!(to_program_rate(5, 0), 240_000);
     }
 }

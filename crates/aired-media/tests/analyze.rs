@@ -34,6 +34,7 @@ fn assert_invariants(a: &Analysis) {
     assert!(a.cue_in < a.segue_at, "cue_in {} < segue_at {}", a.cue_in, a.segue_at);
     assert!(a.segue_at <= a.cue_out, "segue_at {} <= cue_out {}", a.segue_at, a.cue_out);
     assert!(a.cue_out <= a.frames, "cue_out {} <= frames {}", a.cue_out, a.frames);
+    assert!(a.loudness_lufs.is_finite(), "loudness {}", a.loudness_lufs);
     if let Some(intro) = a.intro_end {
         assert!(a.cue_in <= intro && intro <= a.cue_out, "intro_end {intro} outside cue_in..=cue_out");
     }
@@ -150,12 +151,97 @@ fn bad_cart_timer_falls_back_for_that_point_only() {
     let timers = [(*b"AUDe", 190_000)];
     let a = analyze(&cart_wav(dir.path(), "early.wav", RATE, &samples, &timers)).unwrap();
     assert_invariants(&a);
-    assert_eq!((a.segue_at, a.cue_out), (190_000, 190_000));
+    // ...and the missing start falls back to the detected start.
+    assert_eq!((a.cue_in, a.segue_at, a.cue_out), (detected.cue_in, 190_000, 190_000));
+}
 
-    // A missing start falls back to the detected start.
-    let timers = [(*b"AUDe", 190_000)];
-    let a = analyze(&cart_wav(dir.path(), "nostart.wav", RATE, &samples, &timers)).unwrap();
-    assert_eq!((a.cue_in, a.cue_out), (detected.cue_in, 190_000));
+#[test]
+fn cart_span_under_100ms_falls_back_to_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples = tone(RATE, 2, shape(500, 3000, 1000, 500));
+    let detected = analyze(&wav(dir.path(), "plain.wav", RATE, &samples)).unwrap();
+    let frames = detected.frames as u32;
+    // In order, but 10 frames long and wholly in the trailing silence.
+    let timers = [(*b"AUDs", frames - 10), (*b"AUDe", frames)];
+    let a = analyze(&cart_wav(dir.path(), "short.wav", RATE, &samples, &timers)).unwrap();
+    assert_eq!(a, detected);
+    // 4799 frames is still too short; 4800 is enough.
+    let timers = [(*b"AUDs", 100_000), (*b"AUDe", 104_799)];
+    let a = analyze(&cart_wav(dir.path(), "4799.wav", RATE, &samples, &timers)).unwrap();
+    assert_eq!(a, detected);
+    let timers = [(*b"AUDs", 100_000), (*b"AUDe", 104_800)];
+    let a = analyze(&cart_wav(dir.path(), "4800.wav", RATE, &samples, &timers)).unwrap();
+    assert_eq!((a.cue_in, a.cue_out, a.cue_source), (100_000, 104_800, CueSource::Cart));
+}
+
+#[test]
+fn segue_threshold_is_15_db_below_loudness() {
+    // A 6 s body, then 3 s held 14 dB (not quiet enough) or 16 dB (quiet) below it. The body
+    // sets the integrated loudness; the relative gate leaves the tail out of it.
+    let dir = tempfile::tempdir().unwrap();
+    let tail_start = 6000 * MS;
+    for (below_db, quiet) in [(14.0, false), (16.0, true)] {
+        let mut samples = tone(RATE, 2, shape(0, 6000, 0, 0));
+        samples.extend(tone(RATE, 2, Shape { level_dbfs: -6.0 - below_db, ..shape(0, 3000, 0, 0) }));
+        let a = analyze(&wav(dir.path(), &format!("tail{below_db}.wav"), RATE, &samples)).unwrap();
+        assert_invariants(&a);
+        if quiet {
+            assert!(a.segue_at >= tail_start && a.segue_at < tail_start + 2400, "{below_db} dB: segue_at {}", a.segue_at);
+        } else {
+            assert_eq!(a.segue_at, a.cue_out, "{below_db} dB");
+        }
+    }
+}
+
+#[test]
+fn short_jingle_has_finite_loudness() {
+    // 200 ms is under one 400 ms gating block: the loudness falls back to the mean square.
+    let dir = tempfile::tempdir().unwrap();
+    let jingle = analyze(&wav(dir.path(), "jingle.wav", RATE, &tone(RATE, 2, shape(0, 200, 0, 0)))).unwrap();
+    let long = analyze(&wav(dir.path(), "long.wav", RATE, &tone(RATE, 2, shape(0, 5000, 0, 0)))).unwrap();
+    assert_invariants(&jingle);
+    assert!((jingle.loudness_lufs - long.loudness_lufs).abs() <= 1.0, "{} vs {}", jingle.loudness_lufs, long.loudness_lufs);
+    let (gj, gl) = (play_gain(jingle.loudness_lufs, jingle.peak, -18.0), play_gain(long.loudness_lufs, long.peak, -18.0));
+    assert!(gj < 0.5 / jingle.peak, "gain {gj} is near 1/peak");
+    assert!((20.0 * (gj / gl).log10()).abs() <= 1.0, "gains {gj} vs {gl}");
+}
+
+/// A 32-bit float stereo WAV, written by hand.
+fn float_wav(path: &Path, samples: &[f32]) {
+    let data_len = (samples.len() * 4) as u32;
+    let mut f = b"RIFF".to_vec();
+    f.extend_from_slice(&(36 + data_len).to_le_bytes());
+    f.extend_from_slice(b"WAVEfmt ");
+    f.extend_from_slice(&16u32.to_le_bytes());
+    f.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+    f.extend_from_slice(&2u16.to_le_bytes());
+    f.extend_from_slice(&RATE.to_le_bytes());
+    f.extend_from_slice(&(RATE * 8).to_le_bytes());
+    f.extend_from_slice(&8u16.to_le_bytes());
+    f.extend_from_slice(&32u16.to_le_bytes());
+    f.extend_from_slice(b"data");
+    f.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        f.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, f).unwrap();
+}
+
+#[test]
+fn non_finite_sample_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = tone(RATE, 2, shape(0, 1000, 0, 0));
+    let ok = dir.path().join("ok.wav");
+    float_wav(&ok, &good);
+    analyze(&ok).unwrap();
+    for (name, bad) in [("nan", f32::NAN), ("inf", f32::INFINITY), ("-inf", f32::NEG_INFINITY)] {
+        let mut samples = good.clone();
+        samples[24_001] = bad;
+        let path = dir.path().join(format!("{name}.wav"));
+        float_wav(&path, &samples);
+        let reason = rejected(analyze(&path));
+        assert!(reason.contains("non-finite sample"), "{name}: {reason}");
+    }
 }
 
 #[test]
@@ -196,6 +282,24 @@ fn play_gain_never_clips() {
     // Turning down is never limited.
     let down = play_gain(-12.0, 0.99, -18.0);
     assert!((down - 10f32.powf(-6.0 / 20.0)).abs() < 1e-6, "gain {down}");
+}
+
+#[test]
+fn play_gain_is_total() {
+    // Unusable peak: unity.
+    for peak in [0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-40] {
+        assert_eq!(play_gain(-30.0, peak, -18.0), 1.0, "peak {peak}");
+    }
+    // Unusable loudness or target: unity, but never over 1/peak.
+    for loudness in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(play_gain(loudness, 0.5, -18.0), 1.0, "loudness {loudness}");
+        let g = play_gain(loudness, 2.0, -18.0);
+        assert!(g <= 0.5 && g * 2.0 <= 1.0, "loudness {loudness}: gain {g}");
+    }
+    assert_eq!(play_gain(-20.0, 0.5, f64::NAN), 1.0);
+    // A huge wanted gain is still capped by the peak.
+    let g = play_gain(-1000.0, 0.25, -18.0);
+    assert!(g <= 4.0 && g * 0.25 <= 1.0 && g > 3.99, "gain {g}");
 }
 
 #[test]
