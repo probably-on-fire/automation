@@ -1,0 +1,28 @@
+[package]
+name = "aired-library"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+aired-log = { path = "../aired-log" }
+aired-media = { path = "../aired-media" }
+clap = { workspace = true, features = ["derive"] }
+rusqlite.workspace = true
+time.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Console"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

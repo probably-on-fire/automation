@@ -1,0 +1,279 @@
+//! The `aired-library` program, run as a separate process.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use aired_library::Index;
+use aired_log::{Kind, Timing};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use time::macros::date;
+
+/// Runs the program from inside the station directory, so relative playlist paths resolve there.
+fn run(station: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_aired-library"))
+        .current_dir(station)
+        .arg("--station-dir")
+        .arg(station)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ok(out: &Output) -> String {
+    assert!(
+        out.status.success(),
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn failed(out: &Output) -> String {
+    assert!(!out.status.success(), "expected failure; stdout: {}", String::from_utf8_lossy(&out.stdout));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Station with three songs scanned in, back-dated so a lookup "as of now" finds them.
+fn scanned_station() -> (tempfile::TempDir, PathBuf) {
+    let (tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 1_000);
+    common::write_tone(&dir, "songs/b.wav", 1_500);
+    common::write_tone(&dir, "songs/c.wav", 700);
+    ok(&run(&dir, &["scan", "--effective-ns", "1000"]));
+    (tmp, dir)
+}
+
+/// segue_at − cue_in of the newest row, in nanoseconds (rounded down).
+fn play_ns(dir: &Path, path: &str) -> i128 {
+    let ix = Index::open_ro(dir).unwrap();
+    let a = ix.lookup(path, u64::MAX).unwrap().unwrap().analysis.unwrap();
+    i128::from(a.segue_at - a.cue_in) * 1_000_000_000 / 48_000
+}
+
+fn read_log(dir: &Path, d: time::Date) -> aired_log::Log {
+    aired_log::parse(&fs::read_to_string(aired_log::log_path(dir, d)).unwrap()).unwrap()
+}
+
+#[test]
+fn scan_prints_report_and_exits_zero_with_rejects() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 500);
+    let bad = dir.join("audio/songs/bad.mp3");
+    fs::copy(common::committed("truncated.mp3"), &bad).unwrap();
+    common::backdate(&bad, 60);
+    let out = ok(&run(&dir, &["scan"]));
+    assert!(out.contains("added 2"), "{out}");
+    assert!(out.contains("songs/bad.mp3"), "{out}");
+
+    let list = ok(&run(&dir, &["list"]));
+    assert_eq!(list.lines().count(), 2, "{list}");
+    let rejected = ok(&run(&dir, &["list", "--rejected"]));
+    assert_eq!(rejected.lines().count(), 1, "{rejected}");
+    assert!(rejected.starts_with("songs/bad.mp3"), "{rejected}");
+}
+
+#[test]
+fn import_m3u_writes_valid_log() {
+    let (_tmp, dir) = scanned_station();
+    fs::create_dir_all(dir.join("playlists")).unwrap();
+    // Line 3 is relative to the playlist, lines 1 and 4 to audio/.
+    fs::write(
+        dir.join("playlists/day.m3u"),
+        "#EXTM3U\r\nsongs/a.wav\r\n../audio/songs/b.wav\r\n\r\n#EXTINF:1,x\r\nsongs\\c.wav\r\n",
+    )
+    .unwrap();
+    let start = "2026-12-05T10:00:00-05:00";
+    ok(&run(&dir, &["import-playlist", "playlists/day.m3u", "--start", start]));
+
+    let log = read_log(&dir, date!(2026 - 12 - 05));
+    assert_eq!(log.station, "test-station");
+    let audio: Vec<_> = log.items.iter().map(|i| i.audio.clone().unwrap()).collect();
+    assert_eq!(audio, ["songs/a.wav", "songs/b.wav", "songs/c.wav"]);
+    let t0 = OffsetDateTime::parse(start, &Rfc3339).unwrap();
+    assert_eq!(log.items[0].time, t0);
+    assert_eq!(log.items[0].timing, Timing::Hard);
+    for i in 1..3 {
+        assert_eq!(log.items[i].timing, Timing::None);
+        assert_eq!(log.items[i].time.offset(), t0.offset());
+        let step = (log.items[i].time - log.items[i - 1].time).whole_nanoseconds();
+        let want = play_ns(&dir, &audio[i - 1]);
+        assert!((step - want).abs() <= 1, "item {i}: step {step} ns, want {want} ns");
+    }
+    assert!(log.items.iter().all(|i| i.kind == Kind::Song));
+}
+
+#[test]
+fn import_csv_reads_title_and_kind() {
+    let (_tmp, dir) = scanned_station();
+    let csv = dir.join("list.csv");
+    fs::write(
+        &csv,
+        "Path,Title,artist,kind,notes\n\
+         songs/a.wav,\"Hello, \"\"World\"\"\",Someone,voice_track,x\n\
+         songs/b.wav,,,,\n",
+    )
+    .unwrap();
+    ok(&run(&dir, &["import-playlist", csv.to_str().unwrap(), "--start", "2026-12-05T10:00:00Z", "--station", "wxyz-fm"]));
+    let log = read_log(&dir, date!(2026 - 12 - 05));
+    assert_eq!(log.station, "wxyz-fm");
+    assert_eq!(log.items.len(), 2);
+    assert_eq!(log.items[0].title.as_deref(), Some("Hello, \"World\""));
+    assert_eq!(log.items[0].artist.as_deref(), Some("Someone"));
+    assert_eq!(log.items[0].kind, Kind::VoiceTrack);
+    assert_eq!(log.items[1].kind, Kind::Song);
+    assert_eq!(log.items[1].artist, None);
+}
+
+#[test]
+fn import_unknown_path_names_the_line() {
+    let (_tmp, dir) = scanned_station();
+    let m3u = dir.join("p.m3u");
+    fs::write(&m3u, "songs/a.wav\n# comment\nsongs/nope.wav\n").unwrap();
+    let err = failed(&run(&dir, &["import-playlist", m3u.to_str().unwrap(), "--start", "2026-12-05T10:00:00Z"]));
+    assert!(err.contains("line 3"), "{err}");
+    assert!(err.contains("songs/nope.wav"), "{err}");
+    assert!(!dir.join("logs/2026-12-05.json").exists());
+
+    let csv = dir.join("p.csv");
+    fs::write(&csv, "title,path\nA,songs/a.wav\nB,songs/missing.wav\n").unwrap();
+    let err = failed(&run(&dir, &["import-playlist", csv.to_str().unwrap(), "--start", "2026-12-05T10:00:00Z"]));
+    assert!(err.contains("line 3") && err.contains("songs/missing.wav"), "{err}");
+}
+
+#[test]
+fn import_spanning_midnight_writes_two_logs() {
+    let (_tmp, dir) = scanned_station();
+    let m3u = dir.join("p.m3u");
+    fs::write(&m3u, "songs/a.wav\nsongs/b.wav\nsongs/c.wav\n").unwrap();
+    // a plays about 1.2 s, so b starts after local midnight in -05:00 (05:00 UTC).
+    let args = ["import-playlist", m3u.to_str().unwrap(), "--start", "2026-12-05T23:59:59-05:00"];
+    ok(&run(&dir, &args));
+    let day1 = read_log(&dir, date!(2026 - 12 - 05));
+    let day2 = read_log(&dir, date!(2026 - 12 - 06));
+    assert_eq!(day1.items.len(), 1);
+    assert_eq!(day2.items.len(), 2);
+    assert_eq!(day2.items[0].audio.as_deref(), Some("songs/b.wav"));
+    assert_ne!(day1.items[0].id, day2.items[0].id);
+
+    // Never overwritten without --replace, and nothing is half-written.
+    let before = fs::read(aired_log::log_path(&dir, date!(2026 - 12 - 06))).unwrap();
+    fs::remove_file(aired_log::log_path(&dir, date!(2026 - 12 - 05))).unwrap();
+    let err = failed(&run(&dir, &args));
+    assert!(err.contains("2026-12-06"), "{err}");
+    assert!(!aired_log::log_path(&dir, date!(2026 - 12 - 05)).exists());
+    let mut replace = args.to_vec();
+    replace.push("--replace");
+    ok(&run(&dir, &replace));
+    assert_eq!(fs::read(aired_log::log_path(&dir, date!(2026 - 12 - 06))).unwrap(), before);
+}
+
+/// (channels, rate, bits, samples) of a PCM WAV.
+fn wav_info(path: &Path) -> (u16, u32, u16, Vec<i16>) {
+    let b = fs::read(path).unwrap();
+    assert_eq!(&b[..4], b"RIFF");
+    assert_eq!(&b[8..12], b"WAVE");
+    let (mut at, mut fmt, mut data) = (12, None, None);
+    while at + 8 <= b.len() {
+        let len = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap()) as usize;
+        let body = &b[at + 8..at + 8 + len];
+        match &b[at..at + 4] {
+            b"fmt " => fmt = Some(body.to_vec()),
+            b"data" => data = Some(body.to_vec()),
+            _ => {}
+        }
+        at += 8 + len + (len & 1);
+    }
+    let fmt = fmt.unwrap();
+    assert_eq!(u16::from_le_bytes([fmt[0], fmt[1]]), 1, "PCM");
+    let samples = data.unwrap().chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+    (
+        u16::from_le_bytes([fmt[2], fmt[3]]),
+        u32::from_le_bytes(fmt[4..8].try_into().unwrap()),
+        u16::from_le_bytes([fmt[14], fmt[15]]),
+        samples,
+    )
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<_> =
+        fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn prepare_fallback_writes_pcm16_48k() {
+    let (_tmp, dir) = common::station();
+    common::write_tone_as(&dir, "songs/a.wav", 1_000, 44_100, 1);
+    common::write_tone(&dir, "ids/z.wav", 400);
+    common::write_tone(&dir, "ids/m.wav", 300);
+    ok(&run(&dir, &["scan", "--effective-ns", "1000"]));
+
+    ok(&run(&dir, &["prepare-fallback", "--target-lufs", "-20", "songs/a.wav", "ids"]));
+    let fb = dir.join("fallback");
+    assert_eq!(names(&fb), ["0001.wav", "0002.wav", "0003.wav"]);
+    let ix = Index::open_ro(&dir).unwrap();
+    for (file, src) in [("0001.wav", "songs/a.wav"), ("0002.wav", "ids/m.wav"), ("0003.wav", "ids/z.wav")] {
+        let (ch, rate, bits, samples) = wav_info(&fb.join(file));
+        assert_eq!((ch, rate, bits), (2, 48_000, 16), "{file}");
+        let a = ix.lookup(src, u64::MAX).unwrap().unwrap().analysis.unwrap();
+        assert_eq!(samples.len() as u64, a.frames * 2, "{file}");
+        let gain = aired_media::play_gain(a.loudness_lufs, a.peak, -20.0);
+        assert!(gain < 1.0, "{file}: the test wants a gain that lowers the level");
+        let peak = samples.iter().map(|s| f32::from(s.unsigned_abs())).fold(0.0, f32::max) / 32767.0;
+        assert!((peak - a.peak * gain).abs() < 2.0 / 32767.0, "{file}: peak {peak} vs {}", a.peak * gain);
+    }
+
+    // A second run replaces the whole set, leaving no temporary folders behind.
+    ok(&run(&dir, &["prepare-fallback", "ids/z.wav"]));
+    assert_eq!(names(&fb), ["0001.wav"]);
+    let mut top = names(&dir);
+    top.retain(|n| n != "library.sqlite-wal" && n != "library.sqlite-shm");
+    assert_eq!(top, ["audio", "fallback", "library.sqlite"]);
+
+    let err = failed(&run(&dir, &["prepare-fallback", "nothing-here"]));
+    assert!(err.contains("nothing-here"), "{err}");
+    assert_eq!(names(&fb), ["0001.wav"], "a failed run leaves the old set alone");
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_stops_cleanly_on_sigterm() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aired-library"))
+        .arg("--station-dir")
+        .arg(&dir)
+        .args(["watch", "--interval-seconds", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Index::open_ro(&dir).ok().and_then(|ix| ix.lookup("songs/a.wav", u64::MAX).unwrap()).is_none() {
+        assert!(Instant::now() < deadline, "watch never scanned");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pid = i32::try_from(child.id()).unwrap();
+    // SAFETY: sends SIGTERM to the child this test started.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("watch did not stop on SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+}

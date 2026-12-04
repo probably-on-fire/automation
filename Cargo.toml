@@ -30,6 +30,9 @@ symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "a
 rubato = { version = "5.1.0", default-features = false }
 # Owner-approved: EBU R128 / ITU-R BS.1770 loudness (aired-media).
 ebur128 = "0.1.11"
+# Owner-approved: the library index (aired-library). SQLite is compiled in, so nothing is
+# needed on the host.
+rusqlite = { version = "0.32.1", features = ["bundled"] }
 
 # Later crates pick these up one by one; until then they are declared but unused.
 [workspace.lints.cargo]
