@@ -244,8 +244,9 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   pub fn tone(rate: u32, channels: u16, shape: Shape) -> Vec<f32>;  // deterministic
   ```
   `tone` writes a sine at `freq_hz` with a per-file marker: sample *n* is also amplitude-modulated
-  by a 1 Hz sawtooth of depth 10 %, so any two different positions in a file differ and a
-  misplaced block is detectable.
+  by a sawtooth of period 1.0007 s and depth 10 %, so two positions in a file coincide only
+  every 10 007 s and a misplaced block is detectable. (Amended during the build: the first
+  text said 1 Hz, which repeats every second.)
 
 - [ ] **Step 1:** Tests: `tone_has_requested_shape` (silence where asked, peak within 0.1 dB of
   `level_dbfs`, linear fade), `wav_header_is_valid_pcm16` (byte-exact header for a 1-frame mono
