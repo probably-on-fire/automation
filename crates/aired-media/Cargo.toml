@@ -6,6 +6,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+symphonia.workspace = true
+rubato.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
