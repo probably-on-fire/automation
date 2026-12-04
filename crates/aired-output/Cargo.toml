@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+aired-proc = { path = "../aired-proc" }
 aired-ring = { path = "../aired-ring" }
 aired-sound = { path = "../aired-sound" }
 clap = { workspace = true, features = ["derive"] }

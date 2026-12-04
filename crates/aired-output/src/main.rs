@@ -110,7 +110,7 @@ fn main() -> ExitCode {
         }
     };
 
-    raise_priority();
+    let priority = aired_proc::raise_priority();
     install_stop_handlers();
 
     // Losing the events or tap file must not stop the audio: warn and carry on without it.
@@ -118,6 +118,7 @@ fn main() -> ExitCode {
         let _ = std::fs::create_dir_all(dir);
     }
     let mut events = Events::open(events);
+    events.log("priority", &priority.describe());
     let Some(control) = open_control(&ctl, &mut events) else {
         events.log("stopped", "stop requested before the control block was open");
         return ExitCode::SUCCESS;
@@ -926,24 +927,6 @@ fn backend_for<'a>(
     };
     Ok(cache[i].1.as_ref())
 }
-
-#[cfg(unix)]
-fn raise_priority() {
-    // SAFETY: setpriority takes plain integers and touches no memory of ours. Without
-    // privilege it fails with EPERM; that is expected and ignored on purpose.
-    let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) };
-}
-
-#[cfg(windows)]
-fn raise_priority() {
-    use windows::Win32::System::Threading::{GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
-    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing; SetPriorityClass
-    // only changes this process's scheduling class. Failure is ignored.
-    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
-}
-
-#[cfg(not(any(unix, windows)))]
-fn raise_priority() {}
 
 #[cfg(unix)]
 fn install_stop_handlers() {

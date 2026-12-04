@@ -13,7 +13,7 @@
 //!   it gets no report and is listed under `injection_failures` instead.
 //! - Loss after the last tap record (an output that died and never came back) is counted as
 //!   `tail_lost_blocks`: the time from the last record to when the harness stopped the output,
-//!   in blocks, less `TAIL_ALLOWANCE_BLOCKS` (10) for blocks the output played but had not yet
+//!   in blocks, less `TAIL_ALLOWANCE_BLOCKS` (30) for blocks the output played but had not yet
 //!   written: it drains its tap queue every 50 ms (5 blocks), so 10 covers a drain plus a
 //!   late tick. It is attributed like any other loss (with the stop as the revealing moment)
 //!   and added to that fault's `lost_blocks`, or to `unattributed_blocks`.

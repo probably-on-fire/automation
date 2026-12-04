@@ -7,6 +7,10 @@ results come out as small text files (JSON) that you send back.
 
 ## What has and has not been checked
 
+**Note on look-ahead:** the stand-in engines now render 300 ms ahead of the output. Results
+recorded before the commit "Engine groundwork: raised priority, 300 ms look-ahead, spec
+amendment" used 100 ms and are not directly comparable.
+
 Please read this first. It tells you how much to trust the tools.
 
 - The bake-off program itself has so far only been run on a machine with **no sound card**,
@@ -257,8 +261,8 @@ The result is then saved with `"interrupted": true`.
   PortAudio raises its own audio thread on Windows WASAPI (through MMCSS), but not on Linux ALSA.
   Under the CPU-load runs on Windows this tilts the comparison against cpal; that is our build,
   not the library.
-- **Keep periods at or below 1024 frames at 48 kHz.** The stand-in engines prepare 100 ms of
-  audio ahead. A card that asks for more than that in one go gets silence for the rest, and it
+- **Keep periods at or below 1024 frames at 48 kHz.** The stand-in engines prepare 300 ms of
+  audio ahead (results from before the 2026-12-04 engine groundwork commit used 100 ms). A card that asks for more than that in one go gets silence for the rest, and it
   is counted as lost blocks. If the events show cpal fell back to the "host's default buffer
   size", distrust that row's lost blocks.
 - **The engines and the output talk through files on disk** (memory-mapped, in the results

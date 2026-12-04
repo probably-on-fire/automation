@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// Upper limit for `--lookahead-blocks` (500 ms).
+const MAX_LOOKAHEAD_BLOCKS: u64 = 50;
+
 #[derive(Clone, Copy, ValueEnum)]
 enum RoleArg {
     A,
@@ -26,7 +29,7 @@ struct Args {
     signal: Signal,
     #[arg(long, default_value_t = 48_000)]
     sample_rate: u32,
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 30)]
     lookahead_blocks: u64,
 }
 
@@ -44,10 +47,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let g = Geometry::program(args.sample_rate);
-    if args.lookahead_blocks == 0 || args.lookahead_blocks >= u64::from(g.slots) {
-        eprintln!("aired-testsource: --lookahead-blocks must be between 1 and {}", g.slots - 1);
+    let max_lookahead = MAX_LOOKAHEAD_BLOCKS.min(u64::from(g.slots) - 1);
+    if args.lookahead_blocks == 0 || args.lookahead_blocks > max_lookahead {
+        eprintln!("aired-testsource: --lookahead-blocks must be between 1 and {max_lookahead}");
         return ExitCode::from(2);
     }
+    eprintln!("aired-testsource: priority {}", aired_proc::raise_priority().describe());
     let path = match ring_path(&args.runtime_dir, &args.station, role) {
         Ok(p) => p,
         Err(e) => {

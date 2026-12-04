@@ -69,6 +69,18 @@ the board's controls (4) exist.
 - **Several stations on one machine.**
 - **Sound-card layer: test both cpal and PortAudio** (see Approaches).
 
+## Amendments (2026-12-04)
+
+Decisions by Chris on 2026-12-04, made while planning the engine (they override anything above
+that says otherwise):
+
+- **Look-ahead is 300 ms, adjustable.** This replaces "100 ms or less". Commands are heard up to
+  0.3 s later; hot buttons (project 4) go through the live path.
+- **Test content is generated**, plus **a simple playlist importer (M3U and CSV)** so any folder
+  of music can be played as a log. No importer for another automation system's logs yet.
+- **Permissive dependencies only** (MIT, Apache-2.0, BSD, MPL-2.0, public domain). Open or closed
+  source stays undecided.
+
 ## Goals
 
 - A station installs and sets up Aired without an engineer.
@@ -281,7 +293,7 @@ required:
   about logs and does no networking.
 - Commands (play, skip, and later hot buttons) take effect at the first block not yet handed to
   the output, so they are heard after at most the look-ahead. **(my call)** The look-ahead is
-  100 ms or less, so a button press is heard within about a tenth of a second. The bake-off
+  100 ms or less **(superseded: see Amendments (2026-12-04); it is now 300 ms)**, so a button press is heard within about a tenth of a second. The bake-off
   measures whether engines reliably stay that far ahead on a low-end PC under load. If they
   cannot, project 4 starts hot buttons through the live path instead.
 
@@ -431,7 +443,7 @@ hear, and must survive the system clock being stepped forwards or backwards.
   - every hard event on time;
   - no silence beyond the station's threshold that the fallback did not cover;
   - a record of what aired that matches what actually played;
-  - commands heard within the look-ahead (100 ms or less).
+  - commands heard within the look-ahead (100 ms or less; superseded by Amendments (2026-12-04): 300 ms).
 - An LLM connected through the MCP server can answer what is playing and what aired; its on-air
   commands are refused unless switched on and confirmed by a person; every command is in the audit
   log.

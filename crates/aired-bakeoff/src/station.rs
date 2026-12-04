@@ -20,9 +20,12 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const OUTPUT: &str = "main";
 /// Start-up limits: the output's first playhead, then the first block from engine A.
 pub const WARMUP: Duration = Duration::from_secs(15);
-/// Blocks the output may have played but not yet written to its tap when it is stopped: it
-/// drains its tap queue every 50 ms (5 blocks), so 10 covers a drain plus a late tick.
-pub const TAIL_ALLOWANCE_BLOCKS: u64 = 10;
+/// How far ahead of the output's playhead the stand-in engines render, in blocks (300 ms).
+pub const LOOKAHEAD_BLOCKS: u64 = 30;
+/// Blocks the output may have played but not yet written to its tap when it is stopped. The
+/// tap queue drains every 50 ms (5 blocks); this is the look-ahead, which also bounds how far
+/// the engines' last records can trail the stop.
+pub const TAIL_ALLOWANCE_BLOCKS: u64 = 30;
 
 /// How to start an output process.
 #[derive(Clone, Debug)]
@@ -71,7 +74,19 @@ impl OutputSpec {
 
 /// `aired-testsource` arguments: `role` is a, b, fallback or live; `signal` program, fallback, ...
 pub fn engine_args(rt: &Path, station: &str, role: &str, signal: &str) -> Vec<String> {
-    ["--runtime-dir", &rt.display().to_string(), "--station", station, "--role", role, "--signal", signal]
+    let ahead = LOOKAHEAD_BLOCKS.to_string();
+    [
+        "--runtime-dir",
+        &rt.display().to_string(),
+        "--station",
+        station,
+        "--role",
+        role,
+        "--signal",
+        signal,
+        "--lookahead-blocks",
+        &ahead,
+    ]
         .iter()
         .map(|s| (*s).to_owned())
         .collect()
@@ -389,12 +404,12 @@ pub fn device_warning(events: &[Value]) -> Option<String> {
 
 /// What the numbers in a result mean; written into its `settings.notes`.
 pub const NOTES: [&str; 10] = [
-    "lost_blocks are counted from the first block played from engine A to when the harness stopped the output; they include tail_lost_blocks (after the last tap record, less 10 blocks)",
+    "lost_blocks are counted from the first block played from engine A to when the harness stopped the output; they include tail_lost_blocks (after the last tap record, less 30 blocks)",
     "stalled_blocks are how far the output fell behind real time, counted cumulatively (a pause leaves no index gap, as the output resumes at the next index; a steadily slow output counts too): the harness follows how much audio the output fetched ahead of the wall clock, forgiving up to two periods plus 20 ms. off_air_ms is wall-clock time with nothing on air: the stalled time plus the air time lost blocks took, each moment once. It is not lost + stalled, which counts a freeze and the catch-up burst after it twice; blocks the output skipped or fetched to catch up are lost program but take no air time. max_callback_gap_ms is the longest wall-clock gap between consecutive records; played_blocks_per_second is 100 at real time",
     "xruns exclude the start-up window; xruns_at_start are those reported before the measuring began. xruns are whatever the backend reports: cpal reports none on WASAPI output and PortAudio's WASAPI host never flags an output underflow, so 0 xruns on WASAPI means nothing; stalled_blocks still see a device that stops calling back",
     "latency_ms is as each backend defines it and is not comparable between backends: cpal reports one callback's frames, PortAudio the output latency the host API claims, null one period",
     "audio thread priority differs by build, not by library: cpal is built without its `realtime` feature, so its callback threads run at normal priority on every host; PortAudio's WASAPI host raises its own thread through MMCSS, and its ALSA host does not (rtSched off). Loaded rows on Windows are therefore tilted against cpal",
-    "engines render 10 blocks (100 ms) ahead; a device callback asking for more than that gets silence for the rest, booked as lost blocks. Keep periods at or below 1024 frames at 48 kHz, and distrust lost counts when the events show cpal fell back to the host's default buffer size",
+    "engines render 30 blocks (300 ms) ahead; a device callback asking for more than that gets silence for the rest, booked as lost blocks. Keep periods at or below 1024 frames at 48 kHz, and distrust lost counts when the events show cpal fell back to the host's default buffer size",
     "rings are memory-mapped files in the runtime directory under the results directory (a real disk), not locked in memory; the disk load writes to the same disk, so disk-load rows measure this IPC placement as well as the sound layer",
     "tap wall times are taken in the audio callback when the block is fetched, i.e. before it reaches the speaker by up to latency_ms",
     "the disk load's read-back mostly hits the page cache; its writes and flushes reach the disk. load_disk_mb is the size of its file, not the traffic: it rewrites and rereads that file as fast as it can (load_disk_mb_moved says how much moved)",
@@ -560,7 +575,9 @@ mod tests {
         assert_eq!(p.max_callback_gap_ms, Some(30.0));
         // Stopped 1 s after the last record: 100 blocks less the allowance are lost too.
         let p = played(&taps, taps.last().unwrap().wall_ns + 100 * 10_000_000, slack);
-        assert_eq!((p.lost_blocks, p.tail_lost_blocks), (2 + 90, 90));
+        let tail = 100 - TAIL_ALLOWANCE_BLOCKS;
+        assert_eq!(tail, 70);
+        assert_eq!((p.lost_blocks, p.tail_lost_blocks), (2 + tail, tail));
         // No program at all: nothing analysed, flagged.
         let p = played(&taps[..2], stop, slack);
         assert!(!p.program_played);
