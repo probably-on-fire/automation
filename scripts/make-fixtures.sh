@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the decoder test fixtures in tests/fixtures/audio/ from our own 2 s test tone
+# Regenerates the decoder test fixtures in tests/fixtures/audio/ from our own 2 s test tone (250 ms silence, then the tone)
 # (examples/fixture_tone.rs in aired-media). Needs ffmpeg with libmp3lame, flac, aac,
 # libvorbis and pcm_u8. Tests never call ffmpeg; they read the committed outputs.
 #
@@ -15,11 +15,10 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$out"
 
 cd "$root"
-cargo build -q -p aired-media --example fixture_tone
-tone="$root/target/debug/examples/fixture_tone"
-"$tone" "$work/44k-stereo.wav" 44100 2
-"$tone" "$work/48k-stereo.wav" 48000 2
-"$tone" "$work/44k-mono.wav" 44100 1
+tone() { cargo run -q -p aired-media --example fixture_tone -- "$@"; }
+tone "$work/44k-stereo.wav" 44100 2
+tone "$work/48k-stereo.wav" 48000 2
+tone "$work/44k-mono.wav" 44100 1
 
 ff=(ffmpeg -hide_banner -loglevel error -y -bitexact)
 tags=(-metadata "title=Aired Test Tone" -metadata "artist=Aired")

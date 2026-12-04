@@ -2,12 +2,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use aired_media::{Decoder, MediaError, PROGRAM_RATE, Shape, decode_all, read_tags, tone, write_wav_i16};
+use aired_media::{
+    Decoder, MediaError, PROGRAM_RATE, Shape, decode_all, read_tags, tone, write_wav_i16, write_wav_with_cart,
+};
 
 /// The tone in every fixture; must match `examples/fixture_tone.rs`.
 const SHAPE: Shape = Shape {
-    lead_silence_ms: 0,
-    body_ms: 1990,
+    lead_silence_ms: 250,
+    body_ms: 1740,
     fade_out_ms: 10,
     tail_silence_ms: 0,
     freq_hz: 1000.0,
@@ -237,4 +239,102 @@ fn reads_title_and_artist() {
         assert_eq!(tags.artist.as_deref(), Some("Aired"), "{name}");
     }
     assert_eq!(read_tags(&committed("tone-8bit.wav")), Default::default());
+}
+
+/// First frame where either channel's magnitude exceeds `threshold`.
+fn onset(samples: &[f32], channels: usize, threshold: f32) -> usize {
+    samples
+        .chunks_exact(channels)
+        .position(|f| f.iter().any(|x| x.abs() > threshold))
+        .expect("no onset")
+}
+
+/// Encoder delay and resampler delay are trimmed so the tone starts on the right 48 kHz frame.
+/// The reference is the same tone generated at 48 kHz. The threshold is -20 dBFS (14 dB under
+/// the tone's peak), which sits above lossy pre-echo and resampler ringing; a missed trim
+/// would be off by hundreds of frames (codec delays are 528 to 2112 frames, rubato's about
+/// 128). Tolerance: 1 frame where the path is PCM (lossless, or a sinc resampler that
+/// interpolates the onset's first sample), 1 ms where a lossy codec smears the attack.
+#[test]
+fn onset_lands_on_the_right_frame() {
+    let fx = Fixtures::new();
+    let want = onset(&tone(PROGRAM_RATE, 1, SHAPE), 1, 0.1);
+    assert_eq!(want, 12_002, "reference tone changed");
+    for (name, tolerance) in [
+        ("tone-48k-stereo.flac", 1),
+        ("tone-44k-mono.wav", 1),
+        ("tone-96k-stereo.wav", 1),
+        ("tone-8bit.wav", 1),
+        ("tone-44k-stereo.mp3", 48),
+        ("tone-44k-stereo.m4a", 48),
+        ("tone-48k-stereo.ogg", 48),
+    ] {
+        let got = onset(&decode(fx.path(name)), 2, 0.1);
+        assert!(got.abs_diff(want) <= tolerance, "{name}: onset at frame {got}, want {want} ± {tolerance}");
+    }
+}
+
+#[test]
+fn broadcast_wav_with_cart_chunk_decodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples = tone(44_100, 2, SHAPE);
+    let plain = dir.path().join("plain.wav");
+    let cart = dir.path().join("cart.wav");
+    write_wav_i16(&plain, 44_100, 2, &samples).unwrap();
+    write_wav_with_cart(&cart, 44_100, 2, &samples, &[(*b"SEGs", 80_000), (*b"INTe", 4410)]).unwrap();
+    let (a, b) = (decode(plain), decode(cart));
+    assert!(!a.is_empty());
+    assert!(a == b, "the cart chunk changed the decoded audio");
+}
+
+/// Ogg CRC-32 (polynomial 0x04C11DB7, not reflected, initial value 0).
+fn ogg_crc(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+/// One Ogg page holding one packet of under 255 bytes.
+fn ogg_page(header_type: u8, granule: u64, sequence: u32, packet: &[u8]) -> Vec<u8> {
+    let mut page = b"OggS\0".to_vec();
+    page.push(header_type);
+    page.extend_from_slice(&granule.to_le_bytes());
+    page.extend_from_slice(&0x4149_5244u32.to_le_bytes()); // serial
+    page.extend_from_slice(&sequence.to_le_bytes());
+    page.extend_from_slice(&[0; 4]); // CRC, filled below
+    page.push(1);
+    page.push(u8::try_from(packet.len()).unwrap());
+    page.extend_from_slice(packet);
+    let crc = ogg_crc(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+#[test]
+fn ogg_opus_under_an_ogg_name_is_unsupported() {
+    let mut head = b"OpusHead".to_vec();
+    head.extend_from_slice(&[1, 2]); // version, channels
+    head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&[0, 0, 0]); // output gain, mapping family
+    let mut tags = b"OpusTags".to_vec();
+    tags.extend_from_slice(&5u32.to_le_bytes());
+    tags.extend_from_slice(b"aired");
+    tags.extend_from_slice(&0u32.to_le_bytes());
+    let bytes = [
+        ogg_page(0x02, 0, 0, &head),
+        ogg_page(0x00, 0, 1, &tags),
+        ogg_page(0x04, 960, 2, &[0xFC, 0xFF, 0xFE]),
+    ]
+    .concat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tone.ogg");
+    std::fs::write(&path, bytes).unwrap();
+    let result = within_10s(move || decode_all(&path));
+    assert!(matches!(result, Err(MediaError::Unsupported(_))), "got {result:?}");
 }

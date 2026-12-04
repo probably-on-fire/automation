@@ -8,8 +8,8 @@ use std::path::Path;
 use aired_media::{Shape, tone, write_wav_i16};
 
 const SHAPE: Shape = Shape {
-    lead_silence_ms: 0,
-    body_ms: 1990,
+    lead_silence_ms: 250,
+    body_ms: 1740,
     fade_out_ms: 10,
     tail_silence_ms: 0,
     freq_hz: 1000.0,

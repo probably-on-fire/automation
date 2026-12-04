@@ -147,6 +147,9 @@ pub struct Decoder {
     ready: Vec<f32>,
     ready_pos: usize,
     ended: bool,
+    /// Packets decoded, and packets dropped as damaged.
+    good_packets: u64,
+    damaged_packets: u64,
 }
 
 impl Decoder {
@@ -157,7 +160,7 @@ impl Decoder {
         } else {
             Some(ChunkResampler::new(source.rate).map_err(MediaError::Unsupported)?)
         };
-        let window = edit_window(path, source.rate);
+        let window = edit_window(path, source.rate, source.track_id as usize);
         Ok(Decoder {
             path: path.to_path_buf(),
             source,
@@ -169,6 +172,8 @@ impl Decoder {
             ready: Vec::new(),
             ready_pos: 0,
             ended: false,
+            good_packets: 0,
+            damaged_packets: 0,
         })
     }
 
@@ -180,7 +185,8 @@ impl Decoder {
         self.source.channels
     }
 
-    /// Appends up to `max_frames` stereo frames at 48 kHz to `out`. Ok(0) = end of file.
+    /// Appends up to `max_frames` stereo frames at 48 kHz to `out`. Ok(0) = end of file
+    /// (so `max_frames` should be at least 1).
     pub fn read(&mut self, out: &mut Vec<f32>, max_frames: usize) -> Result<usize, MediaError> {
         let n = self.fill(max_frames)?;
         out.extend_from_slice(&self.ready[self.ready_pos..self.ready_pos + n * 2]);
@@ -240,9 +246,13 @@ impl Decoder {
             Ok(d) => d,
             // A damaged packet is dropped; which packets are damaged never changes, so the
             // output stays the same on every decode.
-            Err(SymError::DecodeError(_)) => return Ok(()),
+            Err(SymError::DecodeError(_)) => {
+                self.damaged_packets += 1;
+                return Ok(());
+            }
             Err(e) => return Err(from_symphonia(e)),
         };
+        self.good_packets += 1;
         let spec = *decoded.spec();
         if spec.rate != self.source.rate {
             return Err(MediaError::Decode("the sample rate changes mid-file".into()));
@@ -281,6 +291,9 @@ impl Decoder {
 
     fn finish(&mut self) -> Result<(), MediaError> {
         self.ended = true;
+        if self.good_packets == 0 && self.damaged_packets > 0 {
+            return Err(MediaError::Decode(format!("all {} packets are damaged", self.damaged_packets)));
+        }
         match &mut self.resampler {
             Some(r) => r.finish(&mut self.ready).map_err(MediaError::Decode),
             None => Ok(()),
