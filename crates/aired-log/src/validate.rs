@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use time::{Duration, Time};
+
 use crate::format::{Item, Kind, Log, LogError, Timing};
 
 fn valid_station(s: &str) -> bool {
@@ -40,6 +42,10 @@ pub(crate) fn validate(log: &Log) -> Result<(), LogError> {
     if log.items.is_empty() {
         return Err(LogError::Empty);
     }
+    // A local day lies within a day of its UTC day; anything further off is a typo (a wrong
+    // day or month) that would silently merge into another day's timeline.
+    let midnight = log.date.with_time(Time::MIDNIGHT).assume_utc();
+    let window = (midnight - Duration::days(1))..(midnight + Duration::days(2));
     let mut seen = HashSet::new();
     let mut prev = None;
     let mut last_hard = None;
@@ -53,6 +59,9 @@ pub(crate) fn validate(log: &Log) -> Result<(), LogError> {
         check_audio(item)?;
         if item.hour.is_some_and(|h| h > 24) {
             return Err(LogError::BadHour(item.id.clone()));
+        }
+        if !window.contains(&item.time) {
+            return Err(LogError::TimeOutsideDate(item.id.clone()));
         }
         if prev.is_some_and(|p| item.time < p) {
             return Err(LogError::OutOfOrder(item.id.clone()));

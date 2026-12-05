@@ -100,6 +100,8 @@ pub enum LogError {
     AudioPathEscapes(String),
     CommandHasAudio(String),
     BadHour(String),
+    /// An item's time is outside [log date - 1 day, log date + 2 days) UTC.
+    TimeOutsideDate(String),
     Empty,
 }
 
@@ -122,6 +124,10 @@ impl fmt::Display for LogError {
             }
             LogError::CommandHasAudio(i) => write!(f, "command item {i:?} must not have audio"),
             LogError::BadHour(i) => write!(f, "item {i:?}: hour must be 0..=24"),
+            LogError::TimeOutsideDate(i) => write!(
+                f,
+                "item {i:?}: time is too far from the log's date (allowed: from the day before to the day after, UTC)"
+            ),
             LogError::Empty => write!(f, "log has no items"),
         }
     }

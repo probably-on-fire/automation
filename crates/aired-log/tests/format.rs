@@ -200,3 +200,27 @@ fn log_path_shape() {
         Path::new("/st").join("logs").join("2026-12-05.json")
     );
 }
+
+#[test]
+fn item_times_must_lie_near_the_log_date() {
+    // The log's date is 2026-12-05: allowed are 2026-12-04T00:00Z up to (not including)
+    // 2026-12-07T00:00Z, whatever offset a time is written with.
+    let allowed =
+        ["2026-12-04T00:00:00Z", "2026-12-03T23:00:00-01:00", "2026-12-06T23:59:59.999999999Z", "2026-12-06T18:00:00-05:00"];
+    for ok in allowed {
+        parse(&log(&[item("a", "song", ok, "")])).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    let refused = [
+        "2026-12-03T23:59:59.999999999Z",
+        "2026-12-07T00:00:00Z",
+        "2026-12-06T19:00:00-05:00",
+        "2026-12-14T10:00:00Z",
+        "2025-12-05T10:00:00Z",
+    ];
+    for bad in refused {
+        match parse(&log(&[item("a", "song", "2026-12-05T10:00:00Z", ""), item("b", "song", bad, "")])) {
+            Err(LogError::TimeOutsideDate(id)) if id == "b" => {}
+            other => panic!("{bad}: expected TimeOutsideDate, got {other:?}"),
+        }
+    }
+}
