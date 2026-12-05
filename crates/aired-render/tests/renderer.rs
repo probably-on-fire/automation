@@ -170,7 +170,7 @@ fn timeline(st: &Station, f: u64, settings: &Settings) -> Option<Timeline> {
         .filter_map(|d| fs::read_to_string(log_path(&st.dir, *d)).ok())
         .filter_map(|j| aired_log::parse(&j).ok())
         .collect();
-    let skips = read_skips(&st.dir.join("state"));
+    let skips = read_skips(&st.dir.join("state")).unwrap();
     segment_containing(f, &logs, &ix, &skips, settings).unwrap()
 }
 
@@ -815,6 +815,46 @@ fn skip_appended_while_running_is_applied() {
     assert_eq!(r.sounding(skip_block), a_b);
     // A's 20 ms fade is over two blocks later; B started at the skip.
     assert_eq!(r.sounding(skip_block + 2), vec![(DAY, "B".to_string())]);
+}
+
+/// A skip list that cannot be read (here: a folder where the file should be; on Windows, a
+/// scanner holding the file) keeps the list already read, reports once, and is read again
+/// once it can be.
+#[test]
+fn unreadable_skip_list_keeps_the_previous_one() {
+    let st = Station::new();
+    st.tone("music/a.wav", 20_000, 440.0);
+    st.tone("music/b.wav", 10_000, 660.0);
+    st.scan();
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0)), none("B", "music/b.wav", at(10, 0, 0))]);
+    let b0 = block(at(10, 0, 0));
+    let state = st.dir.join("state");
+    let skip_block = b0 + 600;
+    append_skip(&state, &Skip { log_date: DAY, item_id: "A".into(), from_block: skip_block }).unwrap();
+    let mut r = st.renderer();
+    render(&mut r, b0).unwrap();
+    assert_eq!(r.sounding(skip_block + 2), vec![(DAY, "B".to_string())]);
+    // The file turns unreadable (its length, as `stat` sees it, changes too).
+    let file = state.join(aired_render::SKIPS_FILE);
+    let saved = fs::read(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    for k in b0 + 1..b0 + 300 {
+        render(&mut r, k).unwrap();
+    }
+    assert_eq!(r.sounding(skip_block + 2), vec![(DAY, "B".to_string())], "the skip was lost");
+    let unreadable =
+        r.take_events().into_iter().filter(|e| matches!(e, RenderEvent::SkipsUnreadable { .. })).count();
+    assert_eq!(unreadable, 1, "once per outage");
+    // Readable again: read anew, and a later outage is reported again.
+    fs::remove_dir(&file).unwrap();
+    fs::write(&file, &saved).unwrap();
+    render(&mut r, b0 + 300).unwrap();
+    assert_eq!(r.sounding(skip_block + 2), vec![(DAY, "B".to_string())]);
+    assert_eq!(aired_render::read_skips(&state).unwrap().len(), 1);
+    // A missing file is an empty list, not an error.
+    fs::remove_file(&file).unwrap();
+    assert!(aired_render::read_skips(&state).unwrap().is_empty());
 }
 
 /// Runs `r` the way an engine does, from playhead `p0` to `until`, the playhead moving `step`

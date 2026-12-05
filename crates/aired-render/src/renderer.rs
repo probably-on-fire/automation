@@ -107,6 +107,9 @@ pub enum RenderEvent {
     FileMismatch { block: u64, log_date: Date, item_id: String, path: String },
     /// The log file for `log_date` could not be read; it counts as absent.
     LogUnreadable { block: u64, log_date: Date, reason: String },
+    /// The skip list could not be read: the previous list stays in force and the read is tried
+    /// again at the next refresh. Once per outage.
+    SkipsUnreadable { block: u64, reason: String },
 }
 
 /// Which placed item a voice plays.
@@ -162,6 +165,8 @@ pub struct Renderer {
     logs: LogSet,
     skips: Vec<Skip>,
     skips_len: Option<u64>,
+    /// The last read of the skip list failed (reported once per outage).
+    skips_failing: bool,
     /// Built segments, most recently used last. Their `placed` is sorted in mix order.
     segments: Vec<Arc<Timeline>>,
     /// Frames at or after this one belong to no segment (past the end of the last one).
@@ -194,6 +199,7 @@ impl Renderer {
             logs: LogSet::default(),
             skips: Vec::new(),
             skips_len: None,
+            skips_failing: false,
             segments: Vec::new(),
             none_from: None,
             voices: HashMap::new(),
@@ -412,9 +418,22 @@ impl Renderer {
         let state_dir = self.station_dir.join("state");
         let len = fs::metadata(state_dir.join(SKIPS_FILE)).ok().map(|m| m.len());
         if len != self.skips_len {
-            self.skips_len = len;
-            self.skips = read_skips(&state_dir);
-            self.forget_segments();
+            // A failed read keeps the list (and its length) as it was, so the next refresh
+            // tries again: a list read as empty would let the engines disagree.
+            match read_skips(&state_dir) {
+                Ok(skips) => {
+                    self.skips_len = len;
+                    self.skips = skips;
+                    self.skips_failing = false;
+                    self.forget_segments();
+                }
+                Err(e) => {
+                    if !self.skips_failing {
+                        self.skips_failing = true;
+                        self.events.push(RenderEvent::SkipsUnreadable { block, reason: e.to_string() });
+                    }
+                }
+            }
         }
     }
 

@@ -32,18 +32,21 @@ struct RawSkip {
     from_block: u64,
 }
 
-/// Every skip in `<state_dir>/skips.jsonl`, in file order. A missing or unreadable file is an
-/// empty list; a line that is not a valid skip is ignored, and so is a last line without its
-/// newline (a writer may be in the middle of it).
-pub fn read_skips(state_dir: &Path) -> Vec<Skip> {
-    let Ok(bytes) = fs::read(state_dir.join(SKIPS_FILE)) else {
-        return Vec::new();
+/// Every skip in `<state_dir>/skips.jsonl`, in file order. A missing file is an empty list; a
+/// file that cannot be read is an error (the caller keeps the list it had). A line that is not a
+/// valid skip is ignored, and so is a last line without its newline (a writer may be in the
+/// middle of it).
+pub fn read_skips(state_dir: &Path) -> io::Result<Vec<Skip>> {
+    let bytes = match fs::read(state_dir.join(SKIPS_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     let complete = match bytes.iter().rposition(|&b| b == b'\n') {
         Some(end) => &bytes[..end],
-        None => return Vec::new(),
+        None => return Ok(Vec::new()),
     };
-    complete.split(|&b| b == b'\n').filter_map(parse_line).collect()
+    Ok(complete.split(|&b| b == b'\n').filter_map(parse_line).collect())
 }
 
 fn parse_line(line: &[u8]) -> Option<Skip> {

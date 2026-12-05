@@ -800,7 +800,7 @@ fn dst_25_hour_day_segments_are_continuous() {
 #[test]
 fn skips_file_round_trips_and_ignores_bad_lines() {
     let tmp = tempfile::tempdir().unwrap();
-    assert!(read_skips(tmp.path()).is_empty());
+    assert!(read_skips(tmp.path()).unwrap().is_empty());
     let a = Skip { log_date: DAY, item_id: "B".into(), from_block: 178_000_000_000 };
     let b = Skip { log_date: date!(2026 - 06 - 02), item_id: "C+fill2".into(), from_block: 5 };
     append_skip(tmp.path(), &a).unwrap();
@@ -811,9 +811,9 @@ fn skips_file_round_trips_and_ignores_bad_lines() {
     // A writer that died mid-line: the half line is ignored, and the next append still counts.
     f.write_all(b"{\"log_date\":\"2026-06-01\",\"item_id\":\"Y\",\"fr").unwrap();
     drop(f);
-    assert_eq!(read_skips(tmp.path()), vec![a.clone()]);
+    assert_eq!(read_skips(tmp.path()).unwrap(), vec![a.clone()]);
     append_skip(tmp.path(), &b).unwrap();
-    assert_eq!(read_skips(tmp.path()), vec![a, b]);
+    assert_eq!(read_skips(tmp.path()).unwrap(), vec![a, b]);
 }
 
 #[test]

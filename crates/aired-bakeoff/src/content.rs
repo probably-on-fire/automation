@@ -466,7 +466,7 @@ impl StateMark {
         let state = station_dir.join("state");
         StateMark {
             crash_records: procs::read_events(state.join("crashes.jsonl")).len(),
-            skips: aired_render::read_skips(&state).len(),
+            skips: aired_render::read_skips(&state).unwrap_or_default().len(),
         }
     }
 }
@@ -508,7 +508,7 @@ pub fn engine_report(
         .map(|c| c["item_id"].clone())
         .collect();
     let mut skips: Vec<Value> = Vec::new();
-    for s in aired_render::read_skips(&state).into_iter().skip(since.skips) {
+    for s in aired_render::read_skips(&state).unwrap_or_default().into_iter().skip(since.skips) {
         if !skips.iter().any(|k| k["item_id"] == s.item_id.as_str()) {
             skips.push(json!({ "item_id": s.item_id, "from_block": s.from_block }));
         }
