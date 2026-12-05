@@ -23,7 +23,8 @@ use memmap2::Mmap;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Samples (both channels) in one 10 ms block at 48 kHz.
@@ -430,8 +431,63 @@ fn announce(events: &Events, lp: &Loop, reported: &mut HashSet<(String, String)>
     }
 }
 
+/// Where the output's playhead comes from. `PlayheadWatcher::max_playhead` can block for about a
+/// second while another process sets up a control file, so it is only ever called from the
+/// watcher thread; the trait lets a test supply a slow one.
+pub trait PlayheadSource: Send {
+    /// The furthest playhead block over all outputs; None means no new information.
+    fn playhead_block(&mut self) -> Option<u64>;
+}
+
+/// The real source: made on first use and re-tried until it can be (never fails the thread).
+struct RealSource {
+    runtime_dir: PathBuf,
+    station: String,
+    watcher: Option<PlayheadWatcher>,
+}
+
+impl PlayheadSource for RealSource {
+    fn playhead_block(&mut self) -> Option<u64> {
+        if self.watcher.is_none() {
+            self.watcher = PlayheadWatcher::new(&self.runtime_dir, &self.station).ok();
+            if self.watcher.is_none() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        self.watcher.as_mut()?.max_playhead().map(|s| s.playhead_block)
+    }
+}
+
+/// The latest playhead, as published by the watcher thread.
+#[derive(Default)]
+struct SharedPlayhead {
+    block: AtomicU64,
+    have: AtomicBool,
+}
+
+fn spawn_watcher(mut source: Box<dyn PlayheadSource>, shared: Arc<SharedPlayhead>, done: Arc<AtomicBool>) -> bool {
+    std::thread::Builder::new()
+        .name("aired-fallback-playhead".into())
+        .spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                if let Some(b) = source.playhead_block() {
+                    shared.block.store(b, Ordering::Relaxed);
+                    shared.have.store(true, Ordering::Release);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+        .is_ok()
+}
+
 /// Runs until `stop` is set. Never returns early on runtime errors.
 pub fn run(cfg: &Config, stop: &AtomicBool) {
+    let source = RealSource { runtime_dir: cfg.runtime_dir.clone(), station: cfg.station.clone(), watcher: None };
+    run_with_source(cfg, stop, Box::new(source));
+}
+
+/// [`run`] with the playhead source supplied.
+pub fn run_with_source(cfg: &Config, stop: &AtomicBool, source: Box<dyn PlayheadSource>) {
     let g = Geometry::program(48_000);
     let events = Events::new(&cfg.audio_dir, EVENTS_CAP_BYTES);
     let mut reported = HashSet::new();
@@ -440,19 +496,24 @@ pub fn run(cfg: &Config, stop: &AtomicBool) {
     let mut last_scan = Instant::now();
     let mut gate = StabilityGate::default();
 
+    let shared = Arc::new(SharedPlayhead::default());
+    let done = Arc::new(AtomicBool::new(false));
+    if !spawn_watcher(source, Arc::clone(&shared), Arc::clone(&done)) {
+        // Without the thread there is no playhead; the ring still gets its heartbeat.
+        events.emit("watcher_unavailable", "\"detail\":\"cannot start the playhead thread\"");
+    }
+
     let mut writer: Option<RingWriter> = None;
-    let mut watcher: Option<PlayheadWatcher> = None;
     let mut buf = vec![0.0f32; g.block_samples()];
-    let mut playhead: Option<u64> = None;
     let mut next_unrendered = 0u64;
     let mut trouble_at: Option<Instant> = None;
 
     while !stop.load(Ordering::SeqCst) {
-        if writer.is_none() || watcher.is_none() {
+        if writer.is_none() {
             // Retry (at most once a second) whatever could not be opened; report once per outage.
             if trouble_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 match open_ring(cfg, g) {
-                    Ok((w, p)) => (writer, watcher, trouble_at) = (Some(w), Some(p), None),
+                    Ok(w) => (writer, trouble_at) = (Some(w), None),
                     Err(e) => {
                         if trouble_at.is_none() {
                             events.emit("ring_unavailable", &format!("\"error\":{}", json_str(&e)));
@@ -468,12 +529,9 @@ pub fn run(cfg: &Config, stop: &AtomicBool) {
             lp = Loop::open_gated(&cfg.audio_dir, &mut gate, now);
             announce(&events, &lp, &mut reported, lp.total_blocks() > 0);
         }
-        if let (Some(w), Some(p)) = (writer.as_mut(), watcher.as_mut()) {
+        if let Some(w) = writer.as_mut() {
             w.heartbeat();
-            // None means no new information: keep the last playhead.
-            if let Some(s) = p.max_playhead() {
-                playhead = Some(s.playhead_block);
-            }
+            let playhead = shared.have.load(Ordering::Acquire).then(|| shared.block.load(Ordering::Relaxed));
             if let Some(ph) = playhead.filter(|_| lp.total_blocks() > 0) {
                 if next_unrendered > ph.saturating_add(u64::from(g.slots)) {
                     // The playhead is further behind than the ring remembers (the output
@@ -493,16 +551,15 @@ pub fn run(cfg: &Config, stop: &AtomicBool) {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    done.store(true, Ordering::Relaxed);
 }
 
-fn open_ring(cfg: &Config, g: Geometry) -> Result<(RingWriter, PlayheadWatcher), String> {
+fn open_ring(cfg: &Config, g: Geometry) -> Result<RingWriter, String> {
     let path = ring_path(&cfg.runtime_dir, &cfg.station, Role::Fallback).map_err(|e| e.to_string())?;
-    let watcher = PlayheadWatcher::new(&cfg.runtime_dir, &cfg.station).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    let writer = RingWriter::open(&path, g).map_err(|e| format!("cannot open ring {}: {e}", path.display()))?;
-    Ok((writer, watcher))
+    RingWriter::open(&path, g).map_err(|e| format!("cannot open ring {}: {e}", path.display()))
 }
 
 #[cfg(test)]

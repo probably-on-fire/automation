@@ -459,3 +459,69 @@ fn process_reports_stall_and_resets_when_playhead_is_behind_the_ring() {
     }
     assert!(wait_for(10, || events_text(&r).contains("\"playhead_reset\"").then_some(())).is_some());
 }
+
+// --- fix round 1b --------------------------------------------------------------------------------
+
+/// A playhead source whose every read takes 800 ms, like a watcher waiting on a control file.
+struct SlowSource {
+    reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl aired_fallback::PlayheadSource for SlowSource {
+    fn playhead_block(&mut self) -> Option<u64> {
+        std::thread::sleep(Duration::from_millis(800));
+        let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(1_000 + n * 10)
+    }
+}
+
+/// The writer heartbeat (ms since the epoch) as stored in the ring file header (offset 32).
+fn ring_heartbeat_ms(path: &Path) -> u64 {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    bytes.get(32..40).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+#[test]
+fn keeps_writing_ahead_when_playhead_reads_are_slow() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let r = rig();
+    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
+    let expect = Loop::open(&r.audio);
+    let cfg = aired_fallback::Config {
+        runtime_dir: r.runtime.clone(),
+        station: "wtst".into(),
+        audio_dir: r.audio.clone(),
+        lookahead_blocks: 30,
+        rescan: Duration::from_secs(30),
+    };
+    let stop = AtomicBool::new(false);
+    let reads = std::sync::Arc::new(AtomicU64::new(0));
+    std::thread::scope(|s| {
+        s.spawn(|| aired_fallback::run_with_source(&cfg, &stop, Box::new(SlowSource { reads: reads.clone() })));
+        // The first (slow) read lands after ~800 ms; blocks follow promptly after it.
+        let got = wait_for(5, || read_ring(&r, 1_029)).expect("ring was not filled ahead of the playhead");
+        assert_eq!(got, block_of(&expect, 1_029));
+        // While the next reads are still pending, the heartbeat keeps moving (every ~2 ms).
+        let ring = ring_path(&r.runtime, "wtst", Role::Fallback).unwrap();
+        let t0 = Instant::now();
+        let mut stalls = 0;
+        let mut last = ring_heartbeat_ms(&ring);
+        let mut moved = 0;
+        while t0.elapsed() < Duration::from_millis(2_000) {
+            std::thread::sleep(Duration::from_millis(50));
+            let hb = ring_heartbeat_ms(&ring);
+            if hb > last {
+                moved += 1;
+            } else {
+                stalls += 1;
+            }
+            last = hb;
+        }
+        assert!(moved >= 30 && stalls <= 4, "heartbeat moved {moved} times, stalled {stalls}");
+        // Later playheads (1010, 1020, ...) were picked up without the loop ever waiting.
+        assert!(reads.load(Ordering::Relaxed) >= 2);
+        let later = wait_for(5, || read_ring(&r, 1_039)).expect("later playhead not followed");
+        assert_eq!(later, block_of(&expect, 1_039));
+        stop.store(true, Ordering::SeqCst);
+    });
+}
