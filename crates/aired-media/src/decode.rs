@@ -3,6 +3,11 @@
 //! Output frame *n* is the same whatever read sizes were asked for and wherever reading
 //! started: decoding always runs from the file's first frame (no container seeking), and
 //! resampling works in fixed chunks counted from that frame.
+//!
+//! Symphonia reads every container and decodes every codec but two: Opus packets (from its Ogg
+//! reader) go to libopus ([`crate::opus`]), and MPEG audio inside a WAV file is found by
+//! [`crate::wav_mpeg`] and read by Symphonia's MPEG audio reader from the `data` chunk's bytes.
+//! See `docs/engine/formats.md` for the list of formats and what is trimmed from each.
 
 use std::fmt;
 use std::fs::File;
@@ -10,15 +15,22 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{self, CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3, CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::{
+    self, CODEC_TYPE_ADPCM_IMA_WAV, CODEC_TYPE_ADPCM_MS, CODEC_TYPE_ALAC, CODEC_TYPE_MP1, CODEC_TYPE_MP2,
+    CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_MULAW, CodecParameters,
+    DecoderOptions,
+};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
 use symphonia::core::probe::{Hint, ProbeResult};
+use symphonia::default::formats::MpaReader;
 
 use crate::mp4_edit::edit_window;
+use crate::opus::{OpusCodec, parse_head};
 use crate::resample::ChunkResampler;
+use crate::wav_mpeg::{self, WAVE_FORMAT_MPEGLAYER3, WavChunks, Window};
 
 /// The program sample rate, in Hz.
 pub const PROGRAM_RATE: u32 = 48_000;
@@ -28,6 +40,15 @@ pub(crate) const SOURCE_RATES: std::ops::RangeInclusive<u32> = 8_000..=384_000;
 
 /// Frames handed over per internal step when a whole file is read or skipped.
 const STEP_FRAMES: usize = 4096;
+/// The delay of the MPEG audio synthesis filterbank, in samples: layer I and II output lags the
+/// input by 481 samples (512 − 32 + 1), layer III by 529 (its hybrid filterbank adds 48).
+/// Symphonia trims an MP3's delay itself only from its LAME tag; a stream with no such tag (any
+/// layer I or II stream, MPEG audio in a WAV file) has this much dropped here.
+const MPEG_L12_DECODER_DELAY: u64 = 481;
+const MPEG_L3_DECODER_DELAY: u64 = 529;
+/// The largest ALAC frame length taken: Apple's encoder writes 4096; Symphonia allocates a
+/// buffer of this many samples per channel from the file's own field.
+const MAX_ALAC_FRAME_LENGTH: u32 = 1 << 16;
 
 #[derive(Debug)]
 pub enum MediaError {
@@ -83,9 +104,6 @@ pub struct Tags {
 
 fn probe(path: &Path) -> Result<ProbeResult, MediaError> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if ext.eq_ignore_ascii_case("opus") {
-        return Err(MediaError::Unsupported("Ogg/Opus is not supported".into()));
-    }
     crate::preflight::check(path)?;
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -97,20 +115,123 @@ fn probe(path: &Path) -> Result<ProbeResult, MediaError> {
         .map_err(from_symphonia)
 }
 
+/// What decodes the track's packets.
+enum Codec {
+    Symphonia(Box<dyn codecs::Decoder>),
+    Opus(OpusCodec),
+}
+
 /// The demuxer and codec for the file's audio track, positioned at its first packet.
 struct Source {
     format: Box<dyn FormatReader>,
-    codec: Box<dyn codecs::Decoder>,
+    codec: Codec,
     track_id: u32,
     rate: u32,
     channels: u16,
-    /// Source frames the container says the stream holds, when that count is exact.
+    /// Source frames the container says the stream holds, when that count is exact (after
+    /// `skip` is dropped).
     declared_frames: Option<u64>,
+    /// Source frames to drop from the start, which the container reader does not drop itself:
+    /// an Opus stream's pre-skip, an MPEG audio decoder's delay, a CAF file's priming.
+    skip: u64,
+    /// Source frames to keep after `skip`, when the file says (a WAV `fact` chunk, a CAF
+    /// packet table, an AIFF sound chunk's size).
+    keep: Option<u64>,
+    /// Why the file is known to be cut short, or its end cannot be known (an Ogg stream
+    /// without its last page, a WAV data chunk that says more than the file holds).
+    cut: Option<String>,
 }
 
 impl Source {
     fn open(path: &Path) -> Result<Source, MediaError> {
+        if let Some(wav) = wav_mpeg::find(path)? {
+            return Source::open_wav_mpeg(path, wav);
+        }
         let format = probe(path)?.format;
+        let mut source = Source::from_format(format)?;
+        let params = source.params().clone();
+        let codec = params.codec;
+        match codec {
+            // A layer I or II file carries no gapless tag: its decoder delay is dropped here.
+            CODEC_TYPE_MP1 | CODEC_TYPE_MP2
+                if params.delay.is_none() && edit_window(path, source.rate, source.track_id as usize).is_none() =>
+            {
+                source.skip = MPEG_L12_DECODER_DELAY;
+            }
+            // Symphonia counts an ADPCM WAV file in whole blocks; the fact chunk says how many
+            // samples are real.
+            CODEC_TYPE_ADPCM_MS | CODEC_TYPE_ADPCM_IMA_WAV => {
+                if let Some(fact) = wav_mpeg::read(path).ok().flatten().and_then(|w| w.fact) {
+                    source.keep = Some(u64::from(fact));
+                    source.declared_frames = source.keep;
+                }
+            }
+            _ => {}
+        }
+        if let Some(bytes) = crate::aiff::sound_bytes(path) {
+            // Symphonia reads the sound chunk's 8-byte header as samples' room (see aiff.rs).
+            let bits = params.bits_per_coded_sample.or(params.bits_per_sample);
+            let bytes_per_sample = match (codec, bits) {
+                (CODEC_TYPE_PCM_ALAW | CODEC_TYPE_PCM_MULAW, _) => Some(1),
+                (_, Some(b)) if b > 0 => Some(u64::from(b.div_ceil(8))),
+                _ => None,
+            };
+            if let Some(size) = bytes_per_sample {
+                let frames = bytes / (size * u64::from(source.channels));
+                source.keep = Some(frames);
+                source.declared_frames = Some(frames);
+            }
+        }
+        if let Some(table) = crate::caf::packet_table(path) {
+            // Symphonia counts the packet table's valid frames but plays the priming too.
+            source.skip = table.priming;
+            source.keep = Some(table.valid_frames);
+            // A table with neither priming nor remainder may count whole packets, the last one
+            // short (ffmpeg writes ALAC so): its count is a limit, not a promise.
+            source.declared_frames = (table.priming > 0 || table.remainder > 0).then_some(table.valid_frames);
+        }
+        Ok(source)
+    }
+
+    /// MPEG audio in a WAV file: the `data` chunk read as an MPEG audio stream, which must be
+    /// what the `fmt` chunk says (layer, rate, channels).
+    fn open_wav_mpeg(path: &Path, wav: WavChunks) -> Result<Source, MediaError> {
+        let window = Window::open(path, wav.data)?;
+        let mss = MediaSourceStream::new(Box::new(window), Default::default());
+        let options = FormatOptions { enable_gapless: true, ..Default::default() };
+        let format: Box<dyn FormatReader> = Box::new(MpaReader::try_new(mss, &options).map_err(|e| match e {
+            SymError::IoError(e) if e.kind() != io::ErrorKind::UnexpectedEof => MediaError::Io(e),
+            other => MediaError::Rejected(format!("the WAV file's data chunk is not MPEG audio: {other}")),
+        })?);
+        let mut source = Source::from_format(format)?;
+        let params = source.params();
+        let layer3 = params.codec == CODEC_TYPE_MP3;
+        if layer3 != (wav.tag == WAVE_FORMAT_MPEGLAYER3) || !matches!(params.codec, CODEC_TYPE_MP1 | CODEC_TYPE_MP2 | CODEC_TYPE_MP3) {
+            return Err(MediaError::Rejected("the data chunk holds another MPEG layer than the fmt chunk names".into()));
+        }
+        if source.rate != wav.rate || source.channels != wav.channels {
+            return Err(MediaError::Rejected(format!(
+                "the fmt chunk says {} Hz, {} channels; the MPEG stream is {} Hz, {} channels",
+                wav.rate, wav.channels, source.rate, source.channels
+            )));
+        }
+        // A LAME tag inside the data (some converters keep one) makes Symphonia trim itself.
+        if params.delay.is_none() {
+            source.skip = if layer3 { MPEG_L3_DECODER_DELAY } else { MPEG_L12_DECODER_DELAY };
+        }
+        // The fact chunk is a length, but not an exact promise: an encoder writes the samples it
+        // was given, a remuxer or broadcast tool often whole frames (the decoder's delay and
+        // the encoder's padding included). So it limits what is kept, and whether the file is
+        // whole is judged by its data chunk instead.
+        source.keep = wav.fact.map(u64::from);
+        source.declared_frames = None;
+        if let Some((says, holds)) = wav.data_cut {
+            source.cut = Some(format!("the data chunk says {says} bytes, the file holds {holds} (truncated)"));
+        }
+        Ok(source)
+    }
+
+    fn from_format(format: Box<dyn FormatReader>) -> Result<Source, MediaError> {
         let track = format
             .tracks()
             .iter()
@@ -123,6 +244,33 @@ impl Source {
         if !SOURCE_RATES.contains(&rate) {
             return Err(MediaError::Unsupported(format!("sample rate {rate} Hz is outside 8000..=384000 Hz")));
         }
+        let track_id = track.id;
+        let in_frames = params.time_base.is_none_or(|tb| tb.numer == 1 && tb.denom == rate);
+        if params.codec == CODEC_TYPE_OPUS {
+            let head = parse_head(params.extra_data.as_deref().unwrap_or_default())?;
+            let codec = OpusCodec::new(&head)?;
+            let skip = u64::from(head.pre_skip);
+            // The last page's granule position counts the pre-skip too (RFC 7845 §4).
+            let declared_frames = params.n_frames.filter(|_| in_frames).map(|n| n.saturating_sub(skip));
+            return Ok(Source {
+                format,
+                codec: Codec::Opus(codec),
+                track_id,
+                rate,
+                channels: head.channels,
+                cut: declared_frames
+                    .is_none()
+                    .then(|| "the stream has no last page, so its end is unknown (truncated)".to_string()),
+                declared_frames,
+                skip,
+                keep: None,
+            });
+        }
+        let mut params = params.clone();
+        if params.codec == CODEC_TYPE_ALAC {
+            params.extra_data = Some(alac_config(&params)?);
+        }
+        let params = &params;
         let codec = symphonia::default::get_codecs().make(params, &DecoderOptions::default()).map_err(from_symphonia)?;
         // MP4 leaves the channel count to the codec's own configuration (AAC), which the
         // codec reports through the spec of its (still empty) output buffer.
@@ -135,14 +283,51 @@ impl Source {
             .ok()
             .filter(|&c| c > 0)
             .ok_or_else(|| MediaError::Unsupported("unknown channel layout".into()))?;
-        let track_id = track.id;
         // An MPEG audio stream without a LAME tag may carry a length Symphonia estimated from
         // the bitrate; only the LAME tag's count (which comes with the encoder delay) is exact.
         let mpeg_audio = matches!(params.codec, CODEC_TYPE_MP1 | CODEC_TYPE_MP2 | CODEC_TYPE_MP3);
-        let in_frames = params.time_base.is_none_or(|tb| tb.numer == 1 && tb.denom == rate);
         let declared_frames = params.n_frames.filter(|_| in_frames && (!mpeg_audio || params.delay.is_some()));
-        Ok(Source { format, codec, track_id, rate, channels, declared_frames })
+        Ok(Source {
+            format,
+            codec: Codec::Symphonia(codec),
+            track_id,
+            rate,
+            channels,
+            declared_frames,
+            skip: 0,
+            keep: None,
+            cut: None,
+        })
     }
+
+    fn params(&self) -> &CodecParameters {
+        &self.format.tracks().iter().find(|t| t.id == self.track_id).expect("the track is the reader's").codec_params
+    }
+}
+
+/// The ALAC configuration Symphonia's decoder takes (24 bytes, or 48 with a channel layout)
+/// from a file's magic cookie. A CAF file's cookie may come wrapped in `frma` and `alac` atoms
+/// (as ffmpeg and older Apple tools write it, and Apple's decoder accepts): they are unwrapped.
+///
+/// Symphonia allocates a buffer of the configuration's frame length per channel before checking
+/// it; a hostile file could ask for gigabytes. Apple's encoder writes 4096.
+fn alac_config(params: &CodecParameters) -> Result<Box<[u8]>, MediaError> {
+    let mut cookie = params.extra_data.as_deref().unwrap_or_default();
+    for atom in [b"frma", b"alac"] {
+        if cookie.len() >= 12 && &cookie[4..8] == atom {
+            cookie = &cookie[12..];
+        }
+    }
+    let cookie = match cookie.len() {
+        24 | 48 => cookie,
+        n if n > 24 => &cookie[..24],
+        _ => return Err(MediaError::Unsupported("ALAC without its configuration".into())),
+    };
+    let frame_length = u32::from_be_bytes([cookie[0], cookie[1], cookie[2], cookie[3]]);
+    if !(1..=MAX_ALAC_FRAME_LENGTH).contains(&frame_length) {
+        return Err(MediaError::Rejected(format!("ALAC frame length {frame_length} is outside 1..={MAX_ALAC_FRAME_LENGTH}")));
+    }
+    Ok(cookie.into())
 }
 
 /// Reads one file as 48 kHz stereo frames.
@@ -170,6 +355,8 @@ pub struct Decoder {
     /// Packets decoded, and packets dropped as damaged.
     good_packets: u64,
     damaged_packets: u64,
+    /// Why the file is known to be cut short (see `Source::cut`).
+    cut: Option<String>,
     /// Source frames kept so far (after the encoder delay and padding are dropped), and how
     /// many the container says there are, when it says exactly.
     source_frames: u64,
@@ -186,15 +373,28 @@ impl Decoder {
         };
         let window = edit_window(path, source.rate, source.track_id as usize);
         let declared_source_frames = match window {
-            Some(w) => w.frames.or(source.declared_frames.map(|n| n.saturating_sub(w.skip))),
+            // An edit's length is in the movie's timescale (often milliseconds), so it can round
+            // past what the track holds; what the track holds is the most that can come out.
+            Some(w) => {
+                let held = source.declared_frames.map(|n| n.saturating_sub(w.skip));
+                match (w.frames, held) {
+                    (Some(f), Some(h)) => Some(f.min(h)),
+                    (f, h) => f.or(h),
+                }
+            }
             None => source.declared_frames,
+        };
+        let (skip_source, keep_source) = match window {
+            Some(w) => (w.skip, w.frames),
+            None => (source.skip, source.keep),
         };
         Ok(Decoder {
             path: path.to_path_buf(),
+            cut: source.cut.clone(),
             source,
             resampler,
-            skip_source: window.map_or(0, |w| w.skip),
-            keep_source: window.and_then(|w| w.frames),
+            skip_source,
+            keep_source,
             sample_buf: None,
             stereo: Vec::new(),
             ready: Vec::new(),
@@ -292,37 +492,57 @@ impl Decoder {
         if packet.track_id() != self.source.track_id {
             return Ok(());
         }
-        let decoded = match self.source.codec.decode(&packet) {
-            Ok(d) => d,
-            // A damaged packet is dropped; which packets are damaged never changes, so the
-            // output stays the same on every decode.
-            Err(SymError::DecodeError(_)) => {
-                self.damaged_packets += 1;
-                return Ok(());
+        let (samples, channels): (&[f32], usize) = match &mut self.source.codec {
+            Codec::Symphonia(codec) => {
+                let decoded = match codec.decode(&packet) {
+                    Ok(d) => d,
+                    // A damaged packet is dropped; which packets are damaged never changes, so
+                    // the output stays the same on every decode.
+                    Err(SymError::DecodeError(_)) => {
+                        self.damaged_packets += 1;
+                        return Ok(());
+                    }
+                    // Any other codec failure is the file's content (a codec reading past the
+                    // end of a corrupt packet reports an I/O error, but nothing was read from
+                    // disk): a decode error, never a transient I/O one.
+                    Err(SymError::Unsupported(s)) => return Err(MediaError::Unsupported(s.to_string())),
+                    Err(e) => return Err(MediaError::Decode(e.to_string())),
+                };
+                self.good_packets += 1;
+                let spec = *decoded.spec();
+                if spec.rate != self.source.rate {
+                    return Err(MediaError::Decode("the sample rate changes mid-file".into()));
+                }
+                let channels = spec.channels.count();
+                if channels == 0 {
+                    return Err(MediaError::Decode("a packet has no channels".into()));
+                }
+                let capacity = decoded.capacity();
+                if self.sample_buf.as_ref().is_none_or(|b| b.capacity() < capacity * channels) {
+                    self.sample_buf = Some(SampleBuffer::new(capacity as u64, spec));
+                }
+                let buf = self.sample_buf.as_mut().expect("sample buffer was just made");
+                buf.copy_interleaved_ref(decoded);
+                (buf.samples(), channels)
             }
-            // Any other codec failure is the file's content (a codec reading past the end of a
-            // corrupt packet reports an I/O error, but nothing was read from disk): a decode
-            // error, never a transient I/O one.
-            Err(SymError::Unsupported(s)) => return Err(MediaError::Unsupported(s.to_string())),
-            Err(e) => return Err(MediaError::Decode(e.to_string())),
+            Codec::Opus(codec) => {
+                let channels = codec.channels();
+                let Ok(pcm) = codec.decode(packet.buf()) else {
+                    // As for Symphonia's codecs: a packet the decoder rejects is dropped.
+                    self.damaged_packets += 1;
+                    return Ok(());
+                };
+                self.good_packets += 1;
+                // The Ogg reader marks what lies outside the stream (past its last granule
+                // position) for the codec to drop; libopus does not, so it is dropped here.
+                let total = pcm.len() / channels;
+                let start = usize::try_from(packet.trim_start()).unwrap_or(usize::MAX).min(total);
+                let end = total.saturating_sub(usize::try_from(packet.trim_end()).unwrap_or(usize::MAX)).max(start);
+                (&pcm[start * channels..end * channels], channels)
+            }
         };
-        self.good_packets += 1;
-        let spec = *decoded.spec();
-        if spec.rate != self.source.rate {
-            return Err(MediaError::Decode("the sample rate changes mid-file".into()));
-        }
-        let channels = spec.channels.count();
-        if channels == 0 {
-            return Err(MediaError::Decode("a packet has no channels".into()));
-        }
-        let capacity = decoded.capacity();
-        if self.sample_buf.as_ref().is_none_or(|b| b.capacity() < capacity * channels) {
-            self.sample_buf = Some(SampleBuffer::new(capacity as u64, spec));
-        }
-        let buf = self.sample_buf.as_mut().expect("sample buffer was just made");
-        buf.copy_interleaved_ref(decoded);
 
-        let frames = buf.samples().chunks_exact(channels);
+        let frames = samples.chunks_exact(channels);
         let skip = usize::try_from(self.skip_source).unwrap_or(usize::MAX).min(frames.len());
         self.skip_source -= skip as u64;
         let keep = self.keep_source.map_or(usize::MAX, |k| usize::try_from(k).unwrap_or(usize::MAX));
@@ -348,6 +568,9 @@ impl Decoder {
     /// not — damaged packets were dropped, or the stream stopped short of the length the
     /// container declares (a truncated file). Reading does not fail for either.
     pub(crate) fn incomplete(&self) -> Option<String> {
+        if let Some(why) = &self.cut {
+            return Some(why.clone());
+        }
         if self.damaged_packets > 0 {
             return Some(format!("{} damaged packets", self.damaged_packets));
         }

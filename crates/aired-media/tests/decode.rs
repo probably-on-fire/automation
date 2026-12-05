@@ -216,15 +216,6 @@ fn truncated_file_errors_not_panics() {
 }
 
 #[test]
-fn opus_is_reported_unsupported() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tone.opus");
-    std::fs::copy(committed("tone-48k-stereo.ogg"), &path).unwrap();
-    let result = within_10s(move || decode_all(&path));
-    assert!(matches!(result, Err(MediaError::Unsupported(_))), "got {result:?}");
-}
-
-#[test]
 fn missing_file_is_an_io_error() {
     let dir = tempfile::tempdir().unwrap();
     let result = decode_all(&dir.path().join("nope.mp3"));
@@ -315,13 +306,16 @@ fn ogg_page(header_type: u8, granule: u64, sequence: u32, packet: &[u8]) -> Vec<
     page
 }
 
+/// An Ogg Opus stream whose identification header names channel mapping family 1 (surround):
+/// refused as unsupported, never played as something else.
 #[test]
-fn ogg_opus_under_an_ogg_name_is_unsupported() {
+fn surround_opus_is_unsupported() {
     let mut head = b"OpusHead".to_vec();
-    head.extend_from_slice(&[1, 2]); // version, channels
+    head.extend_from_slice(&[1, 6]); // version, channels
     head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
     head.extend_from_slice(&48_000u32.to_le_bytes());
-    head.extend_from_slice(&[0, 0, 0]); // output gain, mapping family
+    head.extend_from_slice(&[0, 0, 1]); // output gain, mapping family 1
+    head.extend_from_slice(&[4, 2, 0, 4, 1, 2, 3, 5]); // streams, coupled, channel mapping
     let mut tags = b"OpusTags".to_vec();
     tags.extend_from_slice(&5u32.to_le_bytes());
     tags.extend_from_slice(b"aired");
@@ -333,10 +327,12 @@ fn ogg_opus_under_an_ogg_name_is_unsupported() {
     ]
     .concat();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tone.ogg");
-    std::fs::write(&path, bytes).unwrap();
-    let result = within_10s(move || decode_all(&path));
-    assert!(matches!(result, Err(MediaError::Unsupported(_))), "got {result:?}");
+    for name in ["surround.opus", "surround.ogg"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let result = within_10s(move || decode_all(&path));
+        assert!(matches!(&result, Err(MediaError::Unsupported(why)) if why.contains("mapping family 1")), "{name}: {result:?}");
+    }
 }
 
 /// Frames handed out before the first error, reading `size` frames at a time.

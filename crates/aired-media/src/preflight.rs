@@ -25,8 +25,8 @@ const MAX_MOOV: u64 = 64 << 20;
 const CONTAINERS: [&[u8; 4]; 4] = [b"trak", b"mdia", b"minf", b"stbl"];
 
 /// `Ok(())` when the file may be handed to Symphonia; `Rejected` when its structure would make
-/// Symphonia allocate more than the file could hold. Files that are neither MP4 (`ftyp` box
-/// first) nor RIFF/WAVE pass untouched.
+/// Symphonia allocate more than the file could hold. Files that are not MP4 (`ftyp` box
+/// first), RIFF/WAVE or CAF ([`crate::caf::check`]) pass untouched.
 pub(crate) fn check(path: &Path) -> Result<(), MediaError> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -42,6 +42,8 @@ fn check_stream<R: Read + Seek>(r: &mut R, len: u64) -> Result<(), MediaError> {
         check_mp4(r, len)
     } else if &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
         check_riff(r, len)
+    } else if &head[..4] == b"caff" {
+        crate::caf::check(r, len)
     } else {
         Ok(())
     }

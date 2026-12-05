@@ -9,6 +9,8 @@ publish = false
 symphonia.workspace = true
 rubato.workspace = true
 ebur128.workspace = true
+opus.workspace = true
+audiopus_sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

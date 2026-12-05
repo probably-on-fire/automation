@@ -1,0 +1,11 @@
+# Build settings for the whole workspace.
+
+[env]
+# audiopus_sys (Opus decoding in aired-media): never link a system libopus found through
+# pkg-config; always build and statically link the libopus source it vendors, so every machine
+# runs the same decoder and nothing needs installing.
+LIBOPUS_NO_PKG = "1"
+LIBOPUS_STATIC = "1"
+# The libopus that audiopus_sys vendors declares cmake_minimum_required(3.1), which CMake 4
+# refuses unless told the oldest policy level to assume (CMake reads this from the environment).
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

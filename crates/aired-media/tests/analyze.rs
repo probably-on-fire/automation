@@ -447,7 +447,8 @@ fn no_committed_fixture_is_newly_rejected() {
             assert_invariants(&a);
         }
     }
-    assert!(seen >= 6, "{seen} fixtures");
+    // 8 fixtures before 2026-12-05; 11 more formats added then (MPEG-in-WAV, MP2, AIFF, ALAC, ADPCM, Opus).
+    assert!(seen >= 19, "{seen} fixtures");
 }
 
 /// Pins what happens today to a WAV whose `data` size says more than the file holds (a file

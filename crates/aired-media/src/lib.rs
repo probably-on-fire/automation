@@ -3,15 +3,19 @@
 //! and tone generator), and the one-pass analysis of a file: cue points (from its cart chunk
 //! or detected), integrated loudness and peak.
 
+mod aiff;
 mod analyze;
+mod caf;
 mod cart;
 mod cue;
 mod decode;
 mod loudness;
 mod mp4_edit;
+mod opus;
 mod preflight;
 mod resample;
 mod synth;
+mod wav_mpeg;
 mod wav_write;
 
 pub use analyze::{Analysis, CueSource, analyze};

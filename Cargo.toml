@@ -24,7 +24,13 @@ cc = "1"
 # Owner-approved: dates and instants in aired-log.
 time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
 # Owner-approved: decoding (aired-media). Only the formats Aired plays are compiled in.
-symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm"] }
+symphonia = { version = "0.5.5", default-features = false, features = ["mp1", "mp2", "mp3", "aac", "alac", "adpcm", "isomp4", "caf", "flac", "vorbis", "ogg", "wav", "aiff", "pcm"] }
+# Owner-approved (Task 13, 2026-12-05): Opus decoding. `opus` is a thin safe wrapper over
+# libopus; `audiopus_sys` vendors libopus 1.3.1 (BSD-3-Clause) and builds it from source with
+# CMake. `static`, and LIBOPUS_NO_PKG in .cargo/config.toml, make every build compile and link
+# the vendored copy, never a system libopus.
+opus = "0.3.1"
+audiopus_sys = { version = "0.2.2", features = ["static"] }
 # Owner-approved: resampling to 48 kHz (aired-media). The FFT resampler is not used.
 rubato = { version = "5.1.0", default-features = false }
 # Owner-approved: EBU R128 / ITU-R BS.1770 loudness (aired-media).
