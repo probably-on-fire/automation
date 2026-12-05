@@ -20,9 +20,11 @@
 
 use aired_ring::{Geometry, PlayheadWatcher, RingWriter, Role, blocks_to_render, ring_path, wall_ns};
 use memmap2::Mmap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Samples (both channels) in one 10 ms block at 48 kHz.
 const BLOCK_SAMPLES: usize = 960;
@@ -33,6 +35,19 @@ pub const DEFAULT_LOOKAHEAD_BLOCKS: u64 = 30;
 pub const MIN_LOOKAHEAD_BLOCKS: u64 = 10;
 pub const MAX_LOOKAHEAD_BLOCKS: u64 = 50;
 pub const DEFAULT_RESCAN_SECONDS: u64 = 30;
+/// The events file is rotated once, to `.1`, when it would grow past this.
+const EVENTS_CAP_BYTES: u64 = 10 * 1024 * 1024;
+/// A file seen on a rescan must be unchanged for this long, or older than [`SETTLED_AGE`].
+const STABLE_FOR: Duration = Duration::from_secs(1);
+const SETTLED_AGE: Duration = Duration::from_secs(5);
+/// How much of a file is read before its header is judged.
+const HEADER_PROBE_BYTES: u64 = 64 * 1024;
+
+/// Writes one line to stderr, ignoring failure. the std print macros panic when stderr is a broken pipe
+/// (a supervisor whose log reader died); a panic here would be dead air.
+pub fn say(msg: &str) {
+    let _ = writeln!(std::io::stderr(), "{msg}");
+}
 
 // --- the header reader --------------------------------------------------------------------------
 
@@ -78,46 +93,71 @@ fn check_fmt(body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Why a header scan did not produce a range.
+enum Scan {
+    Bad(String),
+    /// The bytes given end before the header does, but the file is longer: read more.
+    More,
+}
+
 /// Walks the RIFF chunks of `bytes` (only ever forward, every offset checked) and returns the
 /// byte range of the PCM data, rounded down to whole 10 ms blocks. A `data` size larger than the
 /// file means "to the end of the file". Never panics, whatever the bytes.
 pub fn parse_wav_header(bytes: &[u8]) -> Result<std::ops::Range<usize>, String> {
+    scan_header(bytes, bytes.len()).map_err(|e| match e {
+        Scan::Bad(why) => why,
+        Scan::More => "truncated".to_string(),
+    })
+}
+
+/// [`parse_wav_header`] over the first bytes of a file that is `total` bytes long.
+fn scan_header(bytes: &[u8], total: usize) -> Result<std::ops::Range<usize>, Scan> {
+    let bad = |s: &str| Scan::Bad(s.to_string());
+    // The bytes needed run to `end`: more to read if the file has them, else the file is cut off.
+    let lack = |end: Option<usize>| match end {
+        Some(e) if e <= total && bytes.len() < total => Scan::More,
+        _ => Scan::Bad("truncated".to_string()),
+    };
+    if bytes.len() < 12 {
+        return Err(lack(Some(12)));
+    }
     if bytes.get(0..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
-        return Err("not a RIFF/WAVE file".into());
+        return Err(bad("not a RIFF/WAVE file"));
     }
     let mut pos = 12usize;
     let mut fmt_ok = false;
     loop {
         let (Some(id), Some(size)) = (bytes.get(pos..pos.saturating_add(4)), u32_at(bytes, pos.saturating_add(4))) else {
-            return Err("truncated: no data chunk".into());
+            return Err(lack(pos.checked_add(8)));
         };
         let body = pos + 8; // cannot overflow: u32_at succeeded, so pos + 8 <= len
         let size = size as usize;
         match id {
             b"fmt " => {
-                let end = body.checked_add(size).filter(|&e| e <= bytes.len()).ok_or("truncated fmt chunk")?;
-                check_fmt(&bytes[body..end])?;
+                let end = body.checked_add(size).ok_or_else(|| bad("truncated fmt chunk"))?;
+                let chunk = bytes.get(body..end).ok_or_else(|| lack(Some(end)))?;
+                check_fmt(chunk).map_err(Scan::Bad)?;
                 fmt_ok = true;
             }
             b"data" => {
                 if !fmt_ok {
-                    return Err("data chunk before fmt chunk".into());
+                    return Err(bad("data chunk before fmt chunk"));
                 }
-                let avail = bytes.len() - body;
+                let avail = total.saturating_sub(body);
                 let len = size.min(avail) / BYTES_PER_BLOCK * BYTES_PER_BLOCK;
                 if len == 0 {
-                    return Err("no audio (shorter than one 10 ms block)".into());
+                    return Err(bad("no audio (shorter than one 10 ms block)"));
                 }
-                return Ok(body..body + len);
+                return Ok(body..body.saturating_add(len));
             }
             _ => {}
         }
         // Chunks are padded to an even size.
-        pos = body
-            .checked_add(size)
-            .and_then(|p| p.checked_add(size & 1))
-            .filter(|&p| p <= bytes.len())
-            .ok_or("truncated chunk")?;
+        let next = body.checked_add(size).and_then(|p| p.checked_add(size & 1));
+        match next {
+            Some(n) if n <= bytes.len() => pos = n,
+            other => return Err(lack(other)),
+        }
     }
 }
 
@@ -147,6 +187,12 @@ impl Clip {
     }
 }
 
+/// Remembers what a rescan saw, so a file still being copied in is not locked in half-written.
+#[derive(Default)]
+pub struct StabilityGate {
+    seen: HashMap<String, (u64, Option<SystemTime>, Instant)>,
+}
+
 /// The endless loop over the folder's WAV files.
 pub struct Loop {
     clips: Vec<Clip>,
@@ -154,36 +200,76 @@ pub struct Loop {
     skipped: Vec<(String, String)>,
 }
 
+struct Found {
+    name: String,
+    path: PathBuf,
+    size: u64,
+    mtime: Option<SystemTime>,
+    /// Set when the file is listed as skipped without being looked at.
+    refused: Option<String>,
+}
+
 impl Loop {
     /// Reads `*.wav` from `audio_dir`, sorted by name. Unusable files are skipped and listed
     /// (name, reason). A missing or unreadable folder is an empty loop.
     pub fn open(audio_dir: &Path) -> Loop {
-        Loop::open_with_copy_limit(audio_dir, COPY_LIMIT_BYTES)
+        Loop::open_inner(audio_dir, COPY_LIMIT_BYTES, None)
     }
 
     /// Like [`Loop::open`] with the copy-into-memory threshold given (0 forces memory mapping).
     pub fn open_with_copy_limit(audio_dir: &Path, copy_limit: u64) -> Loop {
-        let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+        Loop::open_inner(audio_dir, copy_limit, None)
+    }
+
+    /// A rescan: a file is accepted only if it is older than 5 s, or its size and modification
+    /// time are unchanged since a look made at least 1 s earlier (`now` is when this look was
+    /// made). Others are skipped as "still being written".
+    pub fn open_gated(audio_dir: &Path, gate: &mut StabilityGate, now: Instant) -> Loop {
+        Loop::open_inner(audio_dir, COPY_LIMIT_BYTES, Some((gate, now)))
+    }
+
+    fn open_inner(audio_dir: &Path, copy_limit: u64, mut gate: Option<(&mut StabilityGate, Instant)>) -> Loop {
+        let mut files: Vec<Found> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(audio_dir) {
             for e in rd.flatten() {
                 let path = e.path();
-                let is_wav = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav"));
-                let Ok(meta) = e.metadata() else { continue };
-                if is_wav && meta.is_file() {
-                    files.push((e.file_name().to_string_lossy().into_owned(), path, meta.len()));
+                if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_symlink() {
+                    files.push(Found { name, path, size: 0, mtime: None, refused: Some("symlink".into()) });
+                } else if ft.is_file() {
+                    let Ok(meta) = e.metadata() else { continue };
+                    files.push(Found { name, path, size: meta.len(), mtime: meta.modified().ok(), refused: None });
                 }
             }
         }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        let copy = files.iter().map(|f| f.2).sum::<u64>() <= copy_limit;
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        let wanted: u64 = files.iter().filter(|f| f.refused.is_none()).fold(0, |t, f| t.saturating_add(f.size));
+        let copy = wanted <= copy_limit;
+        if let Some((g, _)) = gate.as_mut() {
+            g.seen.retain(|n, _| files.iter().any(|f| &f.name == n));
+        }
         let mut lp = Loop { clips: Vec::new(), total: 0, skipped: Vec::new() };
-        for (name, path, _) in files {
-            match load_clip(&path, copy, lp.total) {
+        for f in files {
+            if let Some(why) = f.refused {
+                lp.skipped.push((f.name, why));
+                continue;
+            }
+            if let Some((g, now)) = gate.as_mut() {
+                if !settled(g, &f, *now) {
+                    lp.skipped.push((f.name, "still being written".into()));
+                    continue;
+                }
+            }
+            match load_clip(&f.path, f.size, copy, lp.total) {
                 Ok(clip) => {
-                    lp.total += clip.blocks;
+                    lp.total = lp.total.saturating_add(clip.blocks);
                     lp.clips.push(clip);
                 }
-                Err(why) => lp.skipped.push((name, why)),
+                Err(why) => lp.skipped.push((f.name, why)),
             }
         }
         lp
@@ -205,9 +291,11 @@ impl Loop {
             return false;
         }
         let pos = index % self.total;
-        let i = self.clips.partition_point(|c| c.first_block + c.blocks <= pos);
+        let i = self.clips.partition_point(|c| c.first_block.saturating_add(c.blocks) <= pos);
         let Some(clip) = self.clips.get(i) else { return false };
-        let start = usize::try_from(pos - clip.first_block).unwrap_or(usize::MAX).saturating_mul(BYTES_PER_BLOCK);
+        let start = usize::try_from(pos.saturating_sub(clip.first_block))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(BYTES_PER_BLOCK);
         let Some(src) = start.checked_add(BYTES_PER_BLOCK).and_then(|e| clip.bytes().get(start..e)) else {
             return false;
         };
@@ -218,9 +306,33 @@ impl Loop {
     }
 }
 
-fn load_clip(path: &Path, copy: bool, first_block: u64) -> Result<Clip, String> {
+/// True if the file may be used now; records what this look saw.
+fn settled(gate: &mut StabilityGate, f: &Found, now: Instant) -> bool {
+    let old = f.mtime.and_then(|m| SystemTime::now().duration_since(m).ok()).is_some_and(|age| age >= SETTLED_AGE);
+    let prev = gate.seen.get(&f.name).copied();
+    match prev {
+        Some((size, mtime, first)) if size == f.size && mtime == f.mtime => {
+            old || now.saturating_duration_since(first) >= STABLE_FOR
+        }
+        _ => {
+            gate.seen.insert(f.name.clone(), (f.size, f.mtime, now));
+            old
+        }
+    }
+}
+
+fn load_clip(path: &Path, size: u64, copy: bool, first_block: u64) -> Result<Clip, String> {
     let (store, range) = if copy {
-        let bytes = std::fs::read(path).map_err(|e| format!("cannot read: {e}"))?;
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).map_err(|e| format!("cannot open: {e}"))?;
+        // Judge the header from the first bytes before reading the rest.
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file).take(HEADER_PROBE_BYTES).read_to_end(&mut bytes).map_err(|e| format!("cannot read: {e}"))?;
+        let total = usize::try_from(size).unwrap_or(usize::MAX);
+        if let Err(Scan::Bad(why)) = scan_header(&bytes, total) {
+            return Err(why);
+        }
+        file.read_to_end(&mut bytes).map_err(|e| format!("cannot read: {e}"))?;
         let range = parse_wav_header(&bytes)?;
         (Store::Owned(bytes), range)
     } else {
@@ -261,39 +373,55 @@ fn json_str(s: &str) -> String {
 }
 
 /// Events go to `<audio-dir>/../state/fallback.events.jsonl` when that folder exists, and
-/// always to stderr.
+/// always to stderr. The file is rotated once, to `.1`, past [`EVENTS_CAP_BYTES`].
 struct Events {
     file: Option<PathBuf>,
+    cap: u64,
 }
 
 impl Events {
-    fn new(audio_dir: &Path) -> Events {
+    fn new(audio_dir: &Path, cap: u64) -> Events {
         let state = audio_dir.join("..").join("state");
-        Events { file: state.is_dir().then(|| state.join("fallback.events.jsonl")) }
+        Events { file: state.is_dir().then(|| state.join("fallback.events.jsonl")), cap }
     }
 
     /// `fields` is already-formatted JSON members (may be empty).
     fn emit(&self, kind: &str, fields: &str) {
         let sep = if fields.is_empty() { "" } else { "," };
         let line = format!("{{\"wall_ns\":{},\"kind\":{}{sep}{fields}}}", wall_ns(), json_str(kind));
-        eprintln!("aired-fallback: {line}");
-        if let Some(path) = &self.file {
-            use std::io::Write;
-            let r = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .and_then(|mut f| writeln!(f, "{line}"));
-            if let Err(e) = r {
-                eprintln!("aired-fallback: cannot write {}: {e}", path.display());
+        say(&format!("aired-fallback: {line}"));
+        let Some(path) = &self.file else { return };
+        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if len > 0 && len.saturating_add(line.len() as u64 + 1) > self.cap {
+            let mut old = path.as_os_str().to_owned();
+            old.push(".1");
+            let old = PathBuf::from(old);
+            // Windows cannot rename over an existing file.
+            let _ = std::fs::remove_file(&old);
+            if let Err(e) = std::fs::rename(path, &old) {
+                say(&format!("aired-fallback: cannot rotate {}: {e}", path.display()));
             }
+        }
+        let r = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = r {
+            say(&format!("aired-fallback: cannot write {}: {e}", path.display()));
         }
     }
 }
 
-fn announce(events: &Events, lp: &Loop) {
+/// Reports each skipped (file, reason) once per run, and the loop's state when `status`.
+fn announce(events: &Events, lp: &Loop, reported: &mut HashSet<(String, String)>, status: bool) {
     for (name, why) in lp.skipped() {
-        events.emit("file_skipped", &format!("\"file\":{},\"reason\":{}", json_str(name), json_str(why)));
+        if reported.insert((name.clone(), why.clone())) {
+            events.emit("file_skipped", &format!("\"file\":{},\"reason\":{}", json_str(name), json_str(why)));
+        }
+    }
+    if !status {
+        return;
     }
     if lp.total_blocks() == 0 {
         events.emit("no_audio", "\"detail\":\"no usable WAV files; looking again later\"");
@@ -305,10 +433,12 @@ fn announce(events: &Events, lp: &Loop) {
 /// Runs until `stop` is set. Never returns early on runtime errors.
 pub fn run(cfg: &Config, stop: &AtomicBool) {
     let g = Geometry::program(48_000);
-    let events = Events::new(&cfg.audio_dir);
+    let events = Events::new(&cfg.audio_dir, EVENTS_CAP_BYTES);
+    let mut reported = HashSet::new();
     let mut lp = Loop::open(&cfg.audio_dir);
-    announce(&events, &lp);
+    announce(&events, &lp, &mut reported, true);
     let mut last_scan = Instant::now();
+    let mut gate = StabilityGate::default();
 
     let mut writer: Option<RingWriter> = None;
     let mut watcher: Option<PlayheadWatcher> = None;
@@ -319,7 +449,7 @@ pub fn run(cfg: &Config, stop: &AtomicBool) {
 
     while !stop.load(Ordering::SeqCst) {
         if writer.is_none() || watcher.is_none() {
-            // Retry (at most once a second) whatever could not be opened; report once a minute.
+            // Retry (at most once a second) whatever could not be opened; report once per outage.
             if trouble_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 match open_ring(cfg, g) {
                     Ok((w, p)) => (writer, watcher, trouble_at) = (Some(w), Some(p), None),
@@ -333,11 +463,10 @@ pub fn run(cfg: &Config, stop: &AtomicBool) {
             }
         }
         if lp.total_blocks() == 0 && last_scan.elapsed() >= cfg.rescan {
-            last_scan = Instant::now();
-            lp = Loop::open(&cfg.audio_dir);
-            if lp.total_blocks() > 0 {
-                announce(&events, &lp);
-            }
+            let now = Instant::now();
+            last_scan = now;
+            lp = Loop::open_gated(&cfg.audio_dir, &mut gate, now);
+            announce(&events, &lp, &mut reported, lp.total_blocks() > 0);
         }
         if let (Some(w), Some(p)) = (writer.as_mut(), watcher.as_mut()) {
             w.heartbeat();
@@ -346,15 +475,19 @@ pub fn run(cfg: &Config, stop: &AtomicBool) {
                 playhead = Some(s.playhead_block);
             }
             if let Some(ph) = playhead.filter(|_| lp.total_blocks() > 0) {
-                let todo = blocks_to_render(ph, next_unrendered, cfg.lookahead_blocks);
-                if todo.start == ph && next_unrendered != 0 && next_unrendered < ph {
+                if next_unrendered > ph.saturating_add(u64::from(g.slots)) {
+                    // The playhead is further behind than the ring remembers (the output
+                    // restarted): what was written is gone, so start again from the playhead.
+                    events.emit("playhead_reset", &format!("\"was\":{next_unrendered},\"playhead\":{ph}"));
+                    next_unrendered = ph;
+                } else if next_unrendered != 0 && next_unrendered < ph {
                     events.emit("stall", &format!("\"from\":{next_unrendered},\"to\":{ph}"));
                 }
-                for index in todo {
+                for index in blocks_to_render(ph, next_unrendered, cfg.lookahead_blocks) {
                     if lp.block(index, &mut buf) {
                         w.write_block(index, &buf);
                     }
-                    next_unrendered = index + 1;
+                    next_unrendered = index.saturating_add(1);
                 }
             }
         }
@@ -370,4 +503,28 @@ fn open_ring(cfg: &Config, g: Geometry) -> Result<(RingWriter, PlayheadWatcher),
     }
     let writer = RingWriter::open(&path, g).map_err(|e| format!("cannot open ring {}: {e}", path.display()))?;
     Ok((writer, watcher))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_rotate_once_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("audio");
+        std::fs::create_dir_all(&audio).unwrap();
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
+        let ev = Events::new(&audio, 300);
+        for i in 0..12 {
+            ev.emit("tick", &format!("\"n\":{i}"));
+        }
+        let main = dir.path().join("state/fallback.events.jsonl");
+        let old = dir.path().join("state/fallback.events.jsonl.1");
+        let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+        assert!(size(&main) <= 300 && size(&old) <= 300);
+        assert!(!dir.path().join("state/fallback.events.jsonl.1.1").exists());
+        // The newest event is in the live file.
+        assert!(std::fs::read_to_string(&main).unwrap().contains("\"n\":11"));
+    }
 }

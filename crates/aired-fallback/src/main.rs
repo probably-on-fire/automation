@@ -2,7 +2,7 @@
 //! bad arguments, 0 for a clean stop (Ctrl-C, SIGTERM, console close). Trouble while running is
 //! reported, never a reason to exit.
 
-use aired_fallback::{Config, DEFAULT_LOOKAHEAD_BLOCKS, DEFAULT_RESCAN_SECONDS, MAX_LOOKAHEAD_BLOCKS, MIN_LOOKAHEAD_BLOCKS};
+use aired_fallback::{Config, say, DEFAULT_LOOKAHEAD_BLOCKS, DEFAULT_RESCAN_SECONDS, MAX_LOOKAHEAD_BLOCKS, MIN_LOOKAHEAD_BLOCKS};
 use aired_ring::{Role, ring_path};
 use clap::Parser;
 use std::path::PathBuf;
@@ -36,21 +36,21 @@ fn main() -> ExitCode {
     // clap exits with code 2 on bad arguments.
     let args = Args::parse();
     if !(MIN_LOOKAHEAD_BLOCKS..=MAX_LOOKAHEAD_BLOCKS).contains(&args.lookahead_blocks) {
-        eprintln!(
+        say(&format!(
             "aired-fallback: --lookahead-blocks must be between {MIN_LOOKAHEAD_BLOCKS} and {MAX_LOOKAHEAD_BLOCKS}"
-        );
+        ));
         return ExitCode::from(2);
     }
     if args.rescan_seconds == 0 {
-        eprintln!("aired-fallback: --rescan-seconds must be at least 1");
+        say("aired-fallback: --rescan-seconds must be at least 1");
         return ExitCode::from(2);
     }
     if let Err(e) = ring_path(&args.runtime_dir, &args.station, Role::Fallback) {
-        eprintln!("aired-fallback: {e}");
+        say(&format!("aired-fallback: {e}"));
         return ExitCode::from(2);
     }
     install_stop_handlers();
-    eprintln!("aired-fallback: priority {}", aired_proc::raise_priority().describe());
+    say(&format!("aired-fallback: priority {}", aired_proc::raise_priority().describe()));
     let cfg = Config {
         runtime_dir: args.runtime_dir,
         station: args.station,
@@ -80,7 +80,7 @@ fn install_stop_handlers() {
             libc::sigaction(sig, &sa, std::ptr::null_mut())
         };
         if rc != 0 {
-            eprintln!("aired-fallback: cannot install handler for signal {sig}");
+            say(&format!("aired-fallback: cannot install handler for signal {sig}"));
         }
     }
 }
@@ -97,7 +97,7 @@ fn install_stop_handlers() {
     // SAFETY: registers a handler that only stores to a static atomic and lives for the whole
     // program.
     if let Err(e) = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) } {
-        eprintln!("aired-fallback: cannot install the Ctrl-C handler: {e}");
+        say(&format!("aired-fallback: cannot install the Ctrl-C handler: {e}"));
     }
 }
 

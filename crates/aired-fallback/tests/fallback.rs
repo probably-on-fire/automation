@@ -363,3 +363,99 @@ fn process_writes_events_when_state_folder_exists() {
     .expect("no events file");
     assert!(text.lines().all(|l| l.starts_with('{') && l.ends_with('}')));
 }
+
+// --- fix round 1 ---------------------------------------------------------------------------------
+
+#[test]
+fn no_panicking_calls_in_production_code() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let banned = ["eprintln!", "println!", "print!", "eprint!", "dbg!", ".unwrap()", ".expect(", "panic!", "unreachable!", "todo!"];
+    for entry in std::fs::read_dir(src).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let production = text.split("#[cfg(test)]").next().unwrap();
+        for b in banned {
+            assert!(!production.contains(b), "{} contains {b}", path.display());
+        }
+    }
+}
+
+#[test]
+fn rescan_waits_for_a_file_to_settle() {
+    use aired_fallback::StabilityGate;
+    let d = tempfile::tempdir().unwrap();
+    let t0 = Instant::now();
+    let mut gate = StabilityGate::default();
+    write(d.path(), "0001.wav", &good_wav(&ramp(2, 1)));
+    // First look: fresh file, not yet trusted.
+    let l = Loop::open_gated(d.path(), &mut gate, t0);
+    assert_eq!(l.total_blocks(), 0);
+    assert_eq!(l.skipped(), [("0001.wav".to_string(), "still being written".to_string())]);
+    // Less than a second later: still not.
+    assert_eq!(Loop::open_gated(d.path(), &mut gate, t0 + Duration::from_millis(500)).total_blocks(), 0);
+    // The file grows between looks: the clock restarts.
+    write(d.path(), "0001.wav", &good_wav(&ramp(3, 1)));
+    assert_eq!(Loop::open_gated(d.path(), &mut gate, t0 + Duration::from_secs(2)).total_blocks(), 0);
+    // Unchanged for over a second since that look: accepted.
+    assert_eq!(Loop::open_gated(d.path(), &mut gate, t0 + Duration::from_secs(4)).total_blocks(), 3);
+    // An old file is accepted at once.
+    let old = std::fs::File::options().write(true).open(d.path().join("0001.wav")).unwrap();
+    old.set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
+    let mut fresh_gate = StabilityGate::default();
+    assert_eq!(Loop::open_gated(d.path(), &mut fresh_gate, t0).total_blocks(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_wav_is_listed_as_skipped() {
+    let d = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    write(other.path(), "real.wav", &good_wav(&ramp(2, 1)));
+    std::os::unix::fs::symlink(other.path().join("real.wav"), d.path().join("0001.wav")).unwrap();
+    let l = Loop::open(d.path());
+    assert_eq!(l.total_blocks(), 0);
+    assert_eq!(l.skipped(), [("0001.wav".to_string(), "symlink".to_string())]);
+}
+
+#[test]
+fn non_wav_big_file_is_rejected_from_its_first_bytes() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), "0001.wav", &vec![7u8; 300_000]);
+    let l = Loop::open(d.path());
+    assert_eq!(l.skipped().len(), 1);
+    assert!(l.skipped()[0].1.contains("RIFF"));
+    // A valid file whose header sits past the 64 KiB probe (huge LIST chunk) still loads.
+    let mut extra = Vec::new();
+    extra.extend(b"LIST");
+    extra.extend(100_000u32.to_le_bytes());
+    extra.extend(vec![0u8; 100_000]);
+    write(d.path(), "0002.wav", &wav_with(fmt_chunk(1, 2, 48_000, 16), extra, &pcm_bytes(&ramp(2, 3)), None));
+    assert_eq!(Loop::open(d.path()).total_blocks(), 2);
+}
+
+fn events_text(r: &Rig) -> String {
+    std::fs::read_to_string(r.audio.parent().unwrap().join("state/fallback.events.jsonl")).unwrap_or_default()
+}
+
+#[test]
+fn process_reports_stall_and_resets_when_playhead_is_behind_the_ring() {
+    let r = rig();
+    std::fs::create_dir_all(r.audio.parent().unwrap().join("state")).unwrap();
+    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
+    let expect = Loop::open(&r.audio);
+    let _child = spawn(&r, &[]);
+    r.ctl.publish(1_000, wall_ns());
+    wait_for(10, || read_ring(&r, 1_029)).expect("first window");
+    // Jump ahead (a stall): written from the playhead, with an event.
+    r.ctl.publish(3_000, wall_ns());
+    wait_for(10, || read_ring(&r, 3_029)).expect("after jump");
+    assert_eq!(read_ring(&r, 3_000), Some(block_of(&expect, 3_000)));
+    assert!(wait_for(10, || events_text(&r).contains("\"stall\"").then_some(())).is_some());
+    // The playhead goes far behind (output restart): the ring is rewritten from there.
+    r.ctl.publish(100, wall_ns());
+    wait_for(10, || read_ring(&r, 129)).expect("after reset");
+    for i in 100..130 {
+        assert_eq!(read_ring(&r, i), Some(block_of(&expect, i)), "block {i}");
+    }
+    assert!(wait_for(10, || events_text(&r).contains("\"playhead_reset\"").then_some(())).is_some());
+}
