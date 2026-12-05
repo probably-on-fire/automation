@@ -622,9 +622,11 @@ fn abort_on_item_in_both_engines_twice_skips_it_and_recovers() {
 fn engines_started_just_before_a_skip_never_die_after_its_from_block() {
     let s = Setup::new(true);
     let two = s.first_block_of("two");
-    // "two" is 2 s in when the engines start, and is cut half a SKIP_DELAY later.
+    // "two" is 2 s in when the engines start, and is cut 0.9 s later: still inside one
+    // SKIP_DELAY (1 s), but with room for two engine processes to start and reach their first
+    // decode on a loaded host (it was 0.5 s, which could flake: no death seen at all).
     let p0 = two + 200;
-    let from = p0 + 50;
+    let from = p0 + 90;
     let state = s.station.join("state");
     fs::create_dir_all(&state).unwrap();
     append_skip(&state, &Skip { log_date: DAY, item_id: "two".into(), from_block: from }).unwrap();
