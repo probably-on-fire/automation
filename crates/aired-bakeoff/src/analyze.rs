@@ -36,6 +36,20 @@ impl Reference {
         Reference { first, sums }
     }
 
+    /// Reads a whole checksum file that must hold exactly `blocks` entries for blocks
+    /// `first`, `first + 1`, ...: a file that is shorter, longer, or ends in a partial entry is
+    /// an error (a short file would turn every fallback block past its end into a gap).
+    pub fn from_checksum_file(first: u64, blocks: u64, bytes: &[u8]) -> Result<Reference, String> {
+        let want = blocks.checked_mul(8).ok_or_else(|| format!("{blocks} blocks is too many"))?;
+        if bytes.len() as u64 != want {
+            return Err(format!(
+                "the checksum file holds {} bytes; {blocks} blocks need exactly {want}",
+                bytes.len()
+            ));
+        }
+        Ok(Reference::from_le_bytes(first, bytes))
+    }
+
     /// The blocks rendered.
     pub fn blocks(&self) -> Range<u64> {
         self.first..self.first + self.sums.len() as u64
@@ -364,6 +378,16 @@ fn in_gap<E: Expected + ?Sized>(r: &TapRecord, expected: &E) -> bool {
 /// has no checksum for. Always 0 with stand-in engines, which write every block.
 pub fn gap_fallback_blocks<E: Expected + ?Sized>(taps: &[TapRecord], expected: &E) -> u64 {
     taps.iter().filter(|r| in_gap(r, expected)).count() as u64
+}
+
+/// Engine A and B records whose checksum is the one `expected` gives: the program the engines
+/// got right. A run that played the real engines and matched none of their blocks proves
+/// nothing, whatever its other counts say.
+pub fn engine_blocks_matched<E: Expected + ?Sized>(taps: &[TapRecord], expected: &E) -> u64 {
+    taps.iter()
+        .filter(|r| matches!(r.source, Source::EngineA | Source::EngineB))
+        .filter(|r| expected.checksum(r.block_index) == Some(r.checksum))
+        .count() as u64
 }
 
 /// The same counts as [`analyze`] for a run without faults: everything, nothing attributed.
@@ -827,6 +851,41 @@ mod tests {
     fn closures_are_stand_in_expectations() {
         let f = |k: u64| k + 1;
         assert_eq!(Expected::checksum(&f, 41), Some(42));
+    }
+
+    #[test]
+    fn checksum_files_must_hold_exactly_the_blocks_asked_for() {
+        let bytes: Vec<u8> = [7u64, 0, 9].iter().flat_map(|c| c.to_le_bytes()).collect();
+        let r = Reference::from_checksum_file(100, 3, &bytes).unwrap();
+        assert_eq!(r.blocks(), 100..103);
+        assert_eq!((r.checksum(100), r.checksum(101), r.checksum(102)), (Some(7), None, Some(9)));
+        // Short: one entry missing.
+        assert!(Reference::from_checksum_file(100, 4, &bytes).unwrap_err().contains("24 bytes"));
+        // A trailing partial entry.
+        let mut partial = bytes.clone();
+        partial.extend([1, 2, 3]);
+        assert!(Reference::from_checksum_file(100, 3, &partial).is_err());
+        assert!(Reference::from_checksum_file(100, 4, &partial).is_err());
+        // Over-long.
+        assert!(Reference::from_checksum_file(100, 2, &bytes).is_err());
+        // Empty, when blocks were asked for.
+        assert!(Reference::from_checksum_file(100, 3, &[]).is_err());
+        assert!(Reference::from_checksum_file(100, 0, &[]).is_ok());
+    }
+
+    #[test]
+    fn engine_blocks_matched_counts_right_engine_blocks_only() {
+        let r = reference(1, 30, &[6, 7, 8, 9, 10]);
+        let mut taps = engine_a(1..31);
+        // Block 3 wrong, block 4 from B (right), 6..11 fallback in the hole, 20 silence.
+        taps[2].checksum ^= 1;
+        taps[3].source = Source::EngineB;
+        for t in &mut taps[5..10] {
+            t.source = Source::Fallback;
+        }
+        taps[19].source = Source::Silence;
+        assert_eq!(engine_blocks_matched(&taps, &r), 30 - 1 - 5 - 1);
+        assert_eq!(engine_blocks_matched(&taps, &Reference::from_le_bytes(0, &[])), 0);
     }
 
     #[test]

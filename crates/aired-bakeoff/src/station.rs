@@ -1,7 +1,7 @@
 //! Running a station (an output process plus stand-in or real engines) for a measurement, and
 //! reading back what it played: its tap records, its events, its xruns and its stream latency.
 
-use crate::analyze::{Counts, Expected, count, gap_fallback_blocks, stall_slack_ns, tail_loss, timing};
+use crate::analyze::{Counts, Expected, count, engine_blocks_matched, gap_fallback_blocks, stall_slack_ns, tail_loss, timing};
 use crate::content;
 use crate::faults;
 use crate::procs::{read_events, spawn, wait_for};
@@ -532,6 +532,8 @@ pub struct Played {
     /// Fallback blocks where the reference has no audio either (a hole in the program; not a
     /// loss, not in `fallback_blocks`). Always 0 with stand-in engines.
     pub gap_fallback_blocks: u64,
+    /// Engine A and B records whose checksum was the expected one.
+    pub engine_blocks_matched: u64,
     pub mismatched_blocks: u64,
     pub out_of_order_blocks: u64,
     /// Loss after the last record, less [`TAIL_ALLOWANCE_BLOCKS`].
@@ -565,6 +567,7 @@ pub fn played_with(taps: &[TapRecord], stop_wall_ns: u64, slack_ns: u64, expecte
         lost_blocks: c.lost_blocks + tail,
         fallback_blocks: c.fallback_blocks,
         gap_fallback_blocks: gap_fallback_blocks(from, expected),
+        engine_blocks_matched: engine_blocks_matched(from, expected),
         mismatched_blocks: c.mismatched_blocks,
         out_of_order_blocks: c.out_of_order_blocks,
         tail_lost_blocks: tail,
@@ -672,6 +675,7 @@ mod tests {
         let slack = stall_slack_ns(256, SAMPLE_RATE);
         let p = played(&taps, stop, slack);
         assert_eq!(p.records, 18);
+        assert_eq!(p.engine_blocks_matched, 16);
         assert_eq!(p.records_analysed, 16);
         assert!(p.program_played);
         assert_eq!((p.lost_blocks, p.tail_lost_blocks, p.stalled_blocks), (2, 0, 0));

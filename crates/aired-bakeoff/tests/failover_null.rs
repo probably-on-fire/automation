@@ -143,9 +143,9 @@ fn engine_faults_lose_nothing_on_null_backend() {
                 assert_eq!(mismatched, 0, "{ctx}");
             }
             "KillOutput" => {
-                // At least the harness's fixed 100 ms restart delay less the 40.7 ms queue; at
-                // most a second.
-                assert!((50.0..=1000.0).contains(&off_air), "{ctx}");
+                // At least the harness's 250 ms restart delay (the first restart after a life
+                // of over 10 s) less the 40.7 ms queue; at most a second.
+                assert!((200.0..=1000.0).contains(&off_air), "{ctx}");
                 assert_eq!(mismatched, 0, "{ctx}");
             }
             other => panic!("unknown fault kind {other}"),

@@ -20,8 +20,10 @@
 //! - dropouts with `--engines real` generates its content once, into the run directory's
 //!   `station/` (default length: every row plus 30 s of start-up each, and a minute, rounded up
 //!   to minutes), and each row renders its own reference for the blocks it played. Each row also
-//!   carries the engines' events, the items stood in for and the skips (see
-//!   `content::engine_report`), all filtered to the row's wall-clock span.
+//!   carries the engines' events and the items stood in for (filtered to the row's wall-clock
+//!   span) and the crash records and skips appended during the row (see
+//!   `content::engine_report`). A real-engine row whose engine blocks matched the reference
+//!   not once (or whose reference could not be rendered) is an error, and the run exits 1.
 
 use super::failover::positive;
 use super::{Ctx, EnginesOpts, ResultsArg, Target, stopping};
@@ -105,6 +107,10 @@ fn measure(
 ) -> Map<String, Value> {
     let mut procs = Procs::new();
     let row_from_ns = wall_ns();
+    let mark = match engines {
+        Engines::Real { station_dir, .. } => content::StateMark::now(station_dir),
+        Engines::StandIn => content::StateMark::default(),
+    };
     let started = st.start(&mut procs, spec, engines, roles, &stopping);
     let x0 = st.xruns();
     let mut error = started.err();
@@ -141,7 +147,12 @@ fn measure(
     }
     m.insert("engines".into(), json!(engines.name()));
     if let Engines::Real { station_dir, .. } = engines {
-        m.extend(content::engine_report(station_dir, row_from_ns, wall_ns()));
+        // Nothing the real engines played matched the reference: the other counts prove
+        // nothing.
+        if error.is_none() && m["engine_blocks_matched"] == 0 {
+            error = Some("no engine block matched the reference".to_owned());
+        }
+        m.extend(content::engine_report(station_dir, row_from_ns, wall_ns(), mark));
     }
     m.insert("measured_seconds".into(), json!(measured));
     m.insert("interrupted".into(), json!(interrupted));
@@ -366,7 +377,8 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
         disk_mb: args.load_disk_mb.unwrap_or_else(load::disk_mb_setting),
     };
     let default_minutes = dropouts_content_minutes(args.periods.len() * args.load.len(), args.seconds);
-    let (engines, content) = args.engines.engines(&run.sub("station")?, default_minutes, false)?;
+    let minutes = args.engines.minutes_or(default_minutes);
+    let (engines, content) = args.engines.engines(&run.sub("station")?, minutes, false)?;
     let mut rows: Vec<Value> = Vec::new();
     'outer: for &period in &args.periods {
         for &ld in &args.load {
@@ -377,6 +389,7 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
             let mut row = Map::new();
             row.insert("period_frames".into(), json!(period));
             row.insert("load".into(), json!(ld.name()));
+            row.insert("engines".into(), json!(engines.name()));
             let measured = run
                 .sub(&format!("p{period}-{}", ld.name()))
                 .and_then(|rt| dropouts_row(args, &engines, period, ld, &rt, &ls));
@@ -431,6 +444,13 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
         }),
     );
     let any_opened = rows.iter().any(|r| r["opened"] == true);
+    // A real-engine row that matched no engine block (its reference could not be rendered,
+    // or nothing the engines played was right) fails the run.
+    let real_unproven: Vec<String> = rows
+        .iter()
+        .filter(|r| r["engines"] == "real" && r["engine_blocks_matched"].as_u64().unwrap_or(0) == 0)
+        .map(|r| format!("period {} load {}", r["period_frames"], r["load"].as_str().unwrap_or("?")))
+        .collect();
     m.insert(
         "device_opened".into(),
         rows.iter().find_map(|r| r.get("device_opened").filter(|v| v.is_object()).cloned()).unwrap_or(Value::Null),
@@ -439,7 +459,10 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
     m.insert("rows".into(), json!(rows));
     drop(run);
     ctx.write_for(&args.target, m)?;
-    Ok(exit_ok("dropouts", any_opened))
+    if !real_unproven.is_empty() {
+        eprintln!("aired-bakeoff dropouts: no engine block matched the reference in: {}", real_unproven.join(", "));
+    }
+    Ok(exit_ok("dropouts", any_opened) && real_unproven.is_empty())
 }
 
 // ---------------------------------------------------------------------------------------------

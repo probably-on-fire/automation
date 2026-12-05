@@ -89,19 +89,23 @@ pub struct EnginesOpts {
 }
 
 impl EnginesOpts {
-    /// Stand-in engines, or real ones over content generated into `station_dir` (it must not
-    /// exist or be empty) whose log starts [`content::LEAD`] from now. `crash_item`: both engines
+    /// `--content-minutes`, else the subcommand's `default`.
+    pub fn minutes_or(&self, default: u32) -> u32 {
+        self.content_minutes.unwrap_or(default)
+    }
+
+    /// Stand-in engines, or real ones over `minutes` of content generated into `station_dir`
+    /// (it must not exist or be empty) whose log starts [`content::LEAD`] from now. `crash_item`: both engines
     /// abort on the content's crasher item (see [`Engines::Real`]).
     pub fn engines(
         &self,
         station_dir: &Path,
-        default_minutes: u32,
+        minutes: u32,
         crash_item: bool,
     ) -> Result<(Engines, Option<Content>), String> {
         if self.engines == EnginesArg::StandIn {
             return Ok((Engines::StandIn, None));
         }
-        let minutes = self.content_minutes.unwrap_or(default_minutes);
         let start = content::start_after(content::LEAD);
         println!("aired-bakeoff: generating {minutes} min of content (seed {}) in {}", self.seed, station_dir.display());
         let c = content::generate(station_dir, start, minutes, self.seed, &stopping)?;
@@ -135,12 +139,13 @@ pub fn make_content(a: &MakeContentArgs) -> Result<bool, String> {
     let start = time::OffsetDateTime::parse(&a.start, &Rfc3339).map_err(|e| format!("--start {:?}: {e}", a.start))?;
     let c = content::generate(&a.station_dir, start, a.minutes, a.seed, &stopping)?;
     println!(
-        "aired-bakeoff make-content: {} items from {} ({} min, seed {}), {:.1} MB of audio in {}",
+        "aired-bakeoff make-content: {} items from {} ({} min, seed {}), {:.1} MB of audio and {:.1} MB of fallback in {}",
         c.items,
         a.start,
         c.minutes,
         c.seed,
-        c.audio_bytes as f64 / 1e6,
+        c.audio_bytes as f64 / content::MB as f64,
+        c.fallback_bytes as f64 / content::MB as f64,
         a.station_dir.display()
     );
     println!(

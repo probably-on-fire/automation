@@ -58,6 +58,8 @@ pub const GAP_ITEM: &str = "gap";
 pub const MISSING_ITEM: &str = "missing";
 /// Length of the hole the `gap` item leaves, in 48 kHz frames (exactly 5 s).
 pub const GAP_FRAMES: u32 = 240_000;
+/// A megabyte: 10^6 bytes.
+pub const MB: u64 = 1_000_000;
 
 const RATE: u32 = 48_000;
 const SEGMENT_SECONDS: i64 = 180;
@@ -343,6 +345,8 @@ pub struct Content {
     pub seed: u64,
     pub items: usize,
     pub audio_bytes: u64,
+    /// Bytes in the fallback folder `prepare-fallback` wrote, measured.
+    pub fallback_bytes: u64,
     /// The effective time of the index rows (Unix ns).
     pub effective_ns: u64,
     pub crasher_item: String,
@@ -363,6 +367,7 @@ impl Content {
             "seed": self.seed,
             "items": self.items,
             "audio_bytes": self.audio_bytes,
+            "fallback_bytes": self.fallback_bytes,
             "index_effective_ns": self.effective_ns,
             "crasher_item": self.crasher_item,
             "gap_item": self.gap_item,
@@ -402,20 +407,34 @@ pub fn generate(
         Ok(out.stdout)
     };
     let scanned = library(&["scan", "--effective-ns", &effective_ns.to_string()])?;
-    if let Some(bad) = scanned.lines().find(|l| l.starts_with("rejected\t")) {
-        return Err(format!("the library rejected a generated file: {bad}"));
+    // `scan` prints a summary line, then one `rejected\t<path>\t<why>` or `error\t<what>` line
+    // per file it would not take.
+    if let Some(bad) = scanned.lines().find(|l| l.starts_with("rejected\t") || l.starts_with("error\t")) {
+        return Err(format!("the library did not take a generated file: {bad}"));
+    }
+    if !scanned.lines().any(|l| l.starts_with("added ")) {
+        return Err(format!("aired-library scan said nothing recognisable: {scanned}"));
     }
     let gap = station_dir.join("audio").join(&plan.gap_file);
     std::fs::remove_file(&gap).map_err(|e| format!("{}: {e}", gap.display()))?;
     let mut fallback = vec!["prepare-fallback"];
     fallback.extend(plan.fallback_from.iter().map(String::as_str));
     library(&fallback)?;
+    let fallback_dir = station_dir.join("fallback");
+    let fallback_bytes = std::fs::read_dir(&fallback_dir)
+        .map_err(|e| format!("{}: {e}", fallback_dir.display()))?
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum();
     Ok(Content {
         start: plan.start,
         minutes,
         seed,
         items: plan.items().count(),
         audio_bytes,
+        fallback_bytes,
         effective_ns,
         crasher_item: CRASHER_ITEM.to_owned(),
         gap_item: GAP_ITEM.to_owned(),
@@ -433,11 +452,35 @@ pub fn start_after(lead: Duration) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(i64::try_from(s).unwrap_or(i64::MAX)).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
+/// How many crash records and skips a station's state held at some moment: what was appended
+/// after it is what a later [`engine_report`] reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StateMark {
+    crash_records: usize,
+    skips: usize,
+}
+
+impl StateMark {
+    /// The station's state now.
+    pub fn now(station_dir: &Path) -> StateMark {
+        let state = station_dir.join("state");
+        StateMark {
+            crash_records: procs::read_events(state.join("crashes.jsonl")).len(),
+            skips: aired_render::read_skips(&state).len(),
+        }
+    }
+}
+
 /// What the real engines said and decided between `from_ns` and `to_ns` (wall clock): event
-/// counts by kind for each engine (`engine_events`), the items stood in for (`stand_ins`), and,
-/// over the whole run, the crash records (`crash_records`, as item ids in file order) and the
-/// distinct skips (`skips`, as `{item_id, from_block}`, first of each item).
-pub fn engine_report(station_dir: &Path, from_ns: u64, to_ns: u64) -> serde_json::Map<String, serde_json::Value> {
+/// counts by kind for each engine (`engine_events`), the items stood in for (`stand_ins`), and
+/// the crash records (`crash_records`, as item ids in file order) and distinct skips (`skips`,
+/// as `{item_id, from_block}`, first of each item) appended since `since`.
+pub fn engine_report(
+    station_dir: &Path,
+    from_ns: u64,
+    to_ns: u64,
+    since: StateMark,
+) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::{Value, json};
     let state = station_dir.join("state");
     let mut events = serde_json::Map::new();
@@ -459,10 +502,13 @@ pub fn engine_report(station_dir: &Path, from_ns: u64, to_ns: u64) -> serde_json
         }
         events.insert(role.to_owned(), json!(counts));
     }
-    let crash_records: Vec<Value> =
-        procs::read_events(state.join("crashes.jsonl")).iter().map(|c| c["item_id"].clone()).collect();
+    let crash_records: Vec<Value> = procs::read_events(state.join("crashes.jsonl"))
+        .iter()
+        .skip(since.crash_records)
+        .map(|c| c["item_id"].clone())
+        .collect();
     let mut skips: Vec<Value> = Vec::new();
-    for s in aired_render::read_skips(&state) {
+    for s in aired_render::read_skips(&state).into_iter().skip(since.skips) {
         if !skips.iter().any(|k| k["item_id"] == s.item_id.as_str()) {
             skips.push(json!({ "item_id": s.item_id, "from_block": s.from_block }));
         }
@@ -490,6 +536,11 @@ pub fn render_reference(station_dir: &Path, blocks: Range<u64>, stop: &dyn Fn() 
         .and_then(|t| t.format(&Rfc3339).ok())
         .ok_or_else(|| format!("block {} is out of range", blocks.start))?;
     let out = station_dir.join(format!("reference-{from_s}-{seconds}.bin"));
+    // A file left from an earlier render must not pass for this one.
+    match std::fs::remove_file(&out) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", out.display())),
+        _ => {}
+    }
     let args = [
         "--station-dir".to_owned(),
         station_dir.display().to_string(),
@@ -500,12 +551,27 @@ pub fn render_reference(station_dir: &Path, blocks: Range<u64>, stop: &dyn Fn() 
         "--checksums".to_owned(),
         out.display().to_string(),
     ];
-    let res = procs::run("aired-render", &args, stop)?;
+    read_render("aired-render", &args, &out, from_s * 100, seconds * 100, stop)
+}
+
+/// Runs `bin` with `args` to its end and reads the checksum file `out` it was to write, which
+/// must hold exactly `blocks` entries from block `first` on. Errs when the program exits
+/// non-zero, writes no file, or writes too few or too many entries. (The second half of
+/// [`render_reference`]; public so the tests can feed it a program that misbehaves.)
+pub fn read_render(
+    bin: &str,
+    args: &[String],
+    out: &Path,
+    first: u64,
+    blocks: u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<Reference, String> {
+    let res = procs::run(bin, args, stop)?;
     if !res.success {
-        return Err(format!("aired-render failed ({}): {}", res.status, res.stderr_tail(5)));
+        return Err(format!("{bin} failed ({}): {}", res.status, res.stderr_tail(5)));
     }
-    let bytes = std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    Ok(Reference::from_le_bytes(from_s * 100, &bytes))
+    let bytes = std::fs::read(out).map_err(|e| format!("{bin} wrote no checksums: {}: {e}", out.display()))?;
+    Reference::from_checksum_file(first, blocks, &bytes).map_err(|e| format!("{bin}: {e}"))
 }
 
 #[cfg(test)]
@@ -597,9 +663,10 @@ mod tests {
         assert_eq!(fills.len(), 10);
         assert!(fills.iter().all(|f| (5.0..=30.0).contains(&f.seconds())));
         assert_eq!(p.fallback_from.len(), 2);
-        // A 15-minute station stays well under 200 MB, fallback set (two fill files) included.
-        let fallback: u64 = fills[..2].iter().map(|f| f.bytes()).sum();
-        assert!(p.audio_bytes() + fallback < 200 * 1024 * 1024, "{} bytes", p.audio_bytes());
+        // A 15-minute station's audio stays well under 200 MB (10^6 bytes each). The whole
+        // station on disk, fallback set included, is measured by
+        // tests/real_engines_null.rs::make_content_station_is_under_200_mb.
+        assert!(p.audio_bytes() < 150 * MB, "{} bytes", p.audio_bytes());
     }
 
     #[test]
