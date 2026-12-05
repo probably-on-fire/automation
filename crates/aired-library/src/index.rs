@@ -266,6 +266,15 @@ impl Index {
         Ok(stmt.query_row(params![path, as_of_sql(as_of_ns)], read_row).optional()?)
     }
 
+    /// The newest ok row of `path` (whatever came after it), if it ever had one.
+    pub fn last_ok(&self, path: &str) -> Result<Option<Row>, IndexError> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM files WHERE path = ?1 AND status = 'ok' ORDER BY version DESC LIMIT 1"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        Ok(stmt.query_row(params![path], read_row).optional()?)
+    }
+
     /// The newest row of every path as of `as_of_ns`, whatever its status, sorted by path.
     pub fn rows(&self, as_of_ns: u64) -> Result<Vec<Row>, IndexError> {
         self.newest(None, as_of_ns)

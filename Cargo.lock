@@ -83,12 +83,12 @@ version = "0.1.0"
 dependencies = [
  "aired-log",
  "aired-media",
+ "aired-proc",
  "clap",
  "libc",
  "rusqlite",
  "tempfile",
  "time",
- "windows 0.101.0",
 ]
 
 [[package]]

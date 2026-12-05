@@ -151,26 +151,116 @@ fn import_spanning_midnight_writes_two_logs() {
     let (_tmp, dir) = scanned_station();
     let m3u = dir.join("p.m3u");
     fs::write(&m3u, "songs/a.wav\nsongs/b.wav\nsongs/c.wav\n").unwrap();
-    // a plays about 1.2 s, so b starts after local midnight in -05:00 (05:00 UTC).
-    let args = ["import-playlist", m3u.to_str().unwrap(), "--start", "2026-12-05T23:59:59-05:00"];
+    // a plays about 1.2 s, so b starts after local midnight in -05:00 (05:00 UTC). Dated far
+    // from today, so the on-air guard does not apply to --replace below.
+    let args = ["import-playlist", m3u.to_str().unwrap(), "--start", "2030-12-05T23:59:59-05:00"];
     ok(&run(&dir, &args));
-    let day1 = read_log(&dir, date!(2026 - 12 - 05));
-    let day2 = read_log(&dir, date!(2026 - 12 - 06));
+    let day1 = read_log(&dir, date!(2030 - 12 - 05));
+    let day2 = read_log(&dir, date!(2030 - 12 - 06));
     assert_eq!(day1.items.len(), 1);
     assert_eq!(day2.items.len(), 2);
     assert_eq!(day2.items[0].audio.as_deref(), Some("songs/b.wav"));
     assert_ne!(day1.items[0].id, day2.items[0].id);
+    // Each day's log starts with a hard item, so it is anchored on its own.
+    assert_eq!(day1.items[0].timing, Timing::Hard);
+    assert_eq!(day2.items[0].timing, Timing::Hard);
+    assert_eq!(day2.items[1].timing, Timing::None);
 
     // Never overwritten without --replace, and nothing is half-written.
-    let before = fs::read(aired_log::log_path(&dir, date!(2026 - 12 - 06))).unwrap();
-    fs::remove_file(aired_log::log_path(&dir, date!(2026 - 12 - 05))).unwrap();
+    let before = fs::read(aired_log::log_path(&dir, date!(2030 - 12 - 06))).unwrap();
+    fs::remove_file(aired_log::log_path(&dir, date!(2030 - 12 - 05))).unwrap();
     let err = failed(&run(&dir, &args));
-    assert!(err.contains("2026-12-06"), "{err}");
-    assert!(!aired_log::log_path(&dir, date!(2026 - 12 - 05)).exists());
+    assert!(err.contains("2030-12-06"), "{err}");
+    assert!(!aired_log::log_path(&dir, date!(2030 - 12 - 05)).exists());
     let mut replace = args.to_vec();
     replace.push("--replace");
     ok(&run(&dir, &replace));
-    assert_eq!(fs::read(aired_log::log_path(&dir, date!(2026 - 12 - 06))).unwrap(), before);
+    assert_eq!(fs::read(aired_log::log_path(&dir, date!(2030 - 12 - 06))).unwrap(), before);
+}
+
+#[test]
+fn replace_refuses_a_log_engines_may_hold_unless_forced() {
+    let (_tmp, dir) = scanned_station();
+    let m3u = dir.join("p.m3u");
+    fs::write(&m3u, "songs/a.wav\n").unwrap();
+    let today = OffsetDateTime::now_utc().date();
+    for day in [today.previous_day().unwrap(), today, today.next_day().unwrap()] {
+        let start = format!("{day}T12:00:00Z");
+        let args = ["import-playlist", m3u.to_str().unwrap(), "--start", start.as_str()];
+        ok(&run(&dir, &args));
+        let written = fs::read(aired_log::log_path(&dir, day)).unwrap();
+        let mut replace = args.to_vec();
+        replace.push("--replace");
+        let err = failed(&run(&dir, &replace));
+        assert!(err.contains("--force-on-air") && err.contains("Stop the engines"), "{day}: {err}");
+        assert_eq!(fs::read(aired_log::log_path(&dir, day)).unwrap(), written, "{day}");
+        replace.push("--force-on-air");
+        ok(&run(&dir, &replace));
+    }
+    // Two days away: --replace alone is enough.
+    let far = today.next_day().unwrap().next_day().unwrap();
+    let start = format!("{far}T12:00:00Z");
+    let args = ["import-playlist", m3u.to_str().unwrap(), "--start", start.as_str()];
+    ok(&run(&dir, &args));
+    let mut replace = args.to_vec();
+    replace.push("--replace");
+    ok(&run(&dir, &replace));
+    // --force-on-air means nothing without --replace.
+    let mut forced = args.to_vec();
+    forced.push("--force-on-air");
+    failed(&run(&dir, &forced));
+}
+
+fn ns_of(t: &str) -> u64 {
+    u64::try_from(OffsetDateTime::parse(t, &Rfc3339).unwrap().unix_timestamp_nanos()).unwrap()
+}
+
+#[test]
+fn import_looks_files_up_as_the_engines_will() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 1_000);
+    ok(&run(&dir, &["scan", "--effective-ns", "1000"]));
+    let start = "2030-01-01T10:00:00Z";
+    let start_ns = ns_of(start);
+    // b is scanned in 30 s before the playlist starts: the engines look the log up 60 s before
+    // its start, so b would be missing on air.
+    common::write_tone(&dir, "songs/b.wav", 1_000);
+    ok(&run(&dir, &["scan", "--effective-ns", &(start_ns - 30_000_000_000).to_string()]));
+    let m3u = dir.join("p.m3u");
+    fs::write(&m3u, "songs/a.wav\nsongs/b.wav\n").unwrap();
+    let err = failed(&run(&dir, &["import-playlist", m3u.to_str().unwrap(), "--start", start]));
+    assert!(err.contains("line 2: songs/b.wav: in the library only since 2030-01-01T09:59:30Z"), "{err}");
+    assert!(err.contains("start the playlist later"), "{err}");
+    assert!(!dir.join("logs").exists());
+    // Started 61 s after b arrived, it imports.
+    ok(&run(&dir, &["import-playlist", m3u.to_str().unwrap(), "--start", "2030-01-01T10:00:31Z"]));
+}
+
+#[test]
+fn each_days_log_is_looked_up_as_of_its_own_start() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 1_000);
+    ok(&run(&dir, &["scan", "--effective-ns", "1000"]));
+    let play = play_ns(&dir, "songs/a.wav") as u64;
+    // a starts 1 s before midnight and plays about 1.3 s, so b opens the next day's log.
+    let start = "2030-01-01T23:59:59Z";
+    let day2_as_of = ns_of(start) + play - 60_000_000_000;
+    let m3u = dir.join("p.m3u");
+    fs::write(&m3u, "songs/a.wav\nsongs/b.wav\n").unwrap();
+
+    // b arrives after the first log's look-up instant but before the second's: fine.
+    common::write_tone(&dir, "songs/b.wav", 1_000);
+    ok(&run(&dir, &["scan", "--effective-ns", &(day2_as_of - 100_000_000).to_string()]));
+    ok(&run(&dir, &["import-playlist", m3u.to_str().unwrap(), "--start", start]));
+    assert_eq!(read_log(&dir, date!(2030 - 01 - 02)).items[0].audio.as_deref(), Some("songs/b.wav"));
+
+    // c first seen just after the second log's look-up instant: refused, naming that log.
+    common::write_tone(&dir, "songs/c.wav", 1_000);
+    ok(&run(&dir, &["scan", "--effective-ns", &(day2_as_of + 100_000_000).to_string()]));
+    fs::write(&m3u, "songs/a.wav\nsongs/c.wav\n").unwrap();
+    let err = failed(&run(&dir, &["import-playlist", m3u.to_str().unwrap(), "--start", start, "--replace"]));
+    assert!(err.contains("line 2: songs/c.wav: in the library only since"), "{err}");
+    assert!(err.contains("the log for 2030-01-02"), "{err}");
 }
 
 /// (channels, rate, bits, samples) of a PCM WAV.

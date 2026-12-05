@@ -5,7 +5,8 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use aired_library::{Index, Status, scan_once, scan_once_with};
+use aired_library::{Index, MASS_REMOVAL_MIN, Status, WatchMemory, scan_once, scan_once_with, watch_pass};
+use aired_media::MediaError;
 
 const NOW: u64 = 1_000_000_000_000;
 
@@ -261,4 +262,178 @@ fn index_errors_are_not_rejections() {
     assert!(report.rejected.is_empty(), "{:?}", report.rejected);
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
     assert!(report.errors[0].starts_with("songs/a.wav: "), "{:?}", report.errors);
+}
+
+/// One watch pass with the real analyser, stamped at `at`.
+fn watch(dir: &Path, ix: &mut Index, memory: &mut WatchMemory, at: u64) -> aired_library::ScanReport {
+    watch_pass(dir, ix, Some(at), memory, &mut aired_media::analyze, &|| false)
+}
+
+#[test]
+fn watch_analyses_a_file_only_once_two_passes_agree() {
+    let (_tmp, dir) = common::station();
+    // Copied with its old modification time kept (as robocopy or rsync -t do): it looks
+    // settled, but a watch still waits for a second look.
+    let path = common::write_tone(&dir, "songs/a.wav", 1_000);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let mut memory = WatchMemory::default();
+    let r = watch(&dir, &mut ix, &mut memory, NOW);
+    assert_eq!((r.added, r.waiting), (0, 1));
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap(), None);
+
+    // Still growing at the next look (same old mtime, bigger file): waits again.
+    common::write_tone(&dir, "songs/a.wav", 2_000);
+    common::backdate(&path, 60);
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 1);
+    assert_eq!((r.added, r.waiting), (0, 1));
+
+    // Unchanged since the last look: analysed.
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 2);
+    assert_eq!((r.added, r.waiting), (1, 0));
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().analysis.unwrap().frames, 48_000 * 23 / 10);
+
+    // A change to a known file waits one pass too, and the old row stays meanwhile.
+    common::write_tone(&dir, "songs/a.wav", 1_000);
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 3);
+    assert_eq!((r.updated, r.waiting, r.removed), (0, 1, 0));
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().version, 1);
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 4);
+    assert_eq!((r.updated, r.waiting), (1, 0));
+}
+
+#[test]
+fn io_error_while_analysing_is_retried_not_rejected() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 500);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let mut flaky = |_: &Path| -> Result<aired_media::Analysis, MediaError> {
+        Err(MediaError::Io(std::io::Error::other("the share went away")))
+    };
+    let r = scan_once_with(&dir, &mut ix, Some(NOW), &mut flaky);
+    assert_eq!((r.added, r.rejected.len(), r.errors.len()), (0, 0, 1), "{r:?}");
+    assert!(r.errors[0].starts_with("songs/a.wav: ") && r.errors[0].contains("the share went away"), "{r:?}");
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap(), None);
+
+    // The next scan tries again.
+    let r = scan_once(&dir, &mut ix, Some(NOW + 1));
+    assert_eq!(r.added, 1);
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().status, Status::Ok);
+
+    // In a watch too.
+    common::write_tone(&dir, "songs/b.wav", 500);
+    let mut memory = WatchMemory::default();
+    let mut pass = |f: &mut dyn FnMut(&Path) -> Result<aired_media::Analysis, MediaError>, at| {
+        watch_pass(&dir, &mut ix, Some(at), &mut memory, f, &|| false)
+    };
+    assert_eq!(pass(&mut flaky, NOW + 2).waiting, 1);
+    let r = pass(&mut flaky, NOW + 3);
+    assert_eq!((r.added, r.errors.len()), (0, 1), "{r:?}");
+    assert_eq!(pass(&mut aired_media::analyze, NOW + 4).added, 1);
+}
+
+fn library_of(dir: &Path, n: usize) {
+    for i in 0..n {
+        common::write_tone(dir, &format!("songs/{i:02}.wav"), 300);
+    }
+}
+
+fn live_count(ix: &Index) -> usize {
+    ix.rows(u64::MAX).unwrap().iter().filter(|r| r.status == Status::Ok).count()
+}
+
+#[test]
+fn mass_disappearance_is_held_until_the_next_pass_confirms_it() {
+    let n = MASS_REMOVAL_MIN + 2;
+    let (_tmp, dir) = common::station();
+    library_of(&dir, n);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    assert_eq!(scan_once(&dir, &mut ix, Some(NOW)).added as usize, n);
+
+    // The folder is emptied but still readable (an unmounted share's mount point).
+    fs::rename(dir.join("audio"), dir.join("away")).unwrap();
+    fs::create_dir(dir.join("audio")).unwrap();
+    let mut memory = WatchMemory::default();
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 1);
+    assert_eq!((r.removed, r.held as usize), (0, n), "{r:?}");
+    assert!(r.errors.iter().any(|e| e.contains("vanished at once")), "{r:?}");
+    assert_eq!(live_count(&ix), n);
+
+    // It comes back before the next pass: nothing was removed, nothing re-analysed.
+    fs::remove_dir(dir.join("audio")).unwrap();
+    fs::rename(dir.join("away"), dir.join("audio")).unwrap();
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 2);
+    assert_eq!((r.removed, r.held, r.unchanged as usize), (0, 0, n), "{r:?}");
+
+    // Gone for two passes in a row: removed on the second.
+    fs::rename(dir.join("audio"), dir.join("away")).unwrap();
+    fs::create_dir(dir.join("audio")).unwrap();
+    assert_eq!(watch(&dir, &mut ix, &mut memory, NOW + 3).removed, 0);
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 4);
+    assert_eq!((r.removed as usize, r.held), (n, 0), "{r:?}");
+    assert_eq!(live_count(&ix), 0);
+}
+
+#[test]
+fn one_shot_scan_never_applies_a_mass_removal_but_small_ones_go_through() {
+    let n = MASS_REMOVAL_MIN + 2;
+    let (_tmp, dir) = common::station();
+    library_of(&dir, n);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+
+    // One file of twelve: removed at once.
+    fs::remove_file(dir.join("audio/songs/00.wav")).unwrap();
+    assert_eq!(scan_once(&dir, &mut ix, Some(NOW + 1)).removed, 1);
+
+    // All the rest: held, scan after scan.
+    fs::remove_dir_all(dir.join("audio/songs")).unwrap();
+    for at in [NOW + 2, NOW + 3] {
+        let r = scan_once(&dir, &mut ix, Some(at));
+        assert_eq!((r.removed, r.held as usize), (0, n - 1), "{r:?}");
+        assert!(!r.errors.is_empty());
+    }
+    assert_eq!(live_count(&ix), n - 1);
+}
+
+#[test]
+fn ten_or_fewer_or_under_half_vanishing_is_removed_at_once() {
+    let (_tmp, dir) = common::station();
+    library_of(&dir, MASS_REMOVAL_MIN);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    fs::remove_dir_all(dir.join("audio/songs")).unwrap();
+    let r = scan_once(&dir, &mut ix, Some(NOW + 1));
+    assert_eq!((r.removed as usize, r.held), (MASS_REMOVAL_MIN, 0), "{r:?}");
+}
+
+#[test]
+fn file_back_unchanged_reuses_its_last_analysis() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 800);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    let v1 = ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap();
+
+    // Moved away (a rename keeps the modification time) and back.
+    fs::rename(dir.join("audio/songs/a.wav"), dir.join("a.wav")).unwrap();
+    assert_eq!(scan_once(&dir, &mut ix, Some(NOW + 1)).removed, 1);
+    fs::rename(dir.join("a.wav"), dir.join("audio/songs/a.wav")).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let mut counting = |p: &Path| {
+        calls.set(calls.get() + 1);
+        aired_media::analyze(p)
+    };
+    // Even a watch, which would otherwise wait a pass, takes it at once.
+    let mut memory = WatchMemory::default();
+    let r = watch_pass(&dir, &mut ix, Some(NOW + 2), &mut memory, &mut counting, &|| false);
+    assert_eq!((r.added, r.waiting, calls.get()), (1, 0, 0), "{r:?}");
+    let v3 = ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap();
+    assert_eq!((v3.version, &v3.status, &v3.analysis), (3, &Status::Ok, &v1.analysis));
+
+    // Back with different content: analysed as usual.
+    fs::remove_file(dir.join("audio/songs/a.wav")).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW + 3));
+    common::write_tone(&dir, "songs/a.wav", 1_200);
+    let r = scan_once_with(&dir, &mut ix, Some(NOW + 4), &mut counting);
+    assert_eq!((r.added, calls.get()), (1, 1));
 }

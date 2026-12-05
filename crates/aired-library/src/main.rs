@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use aired_library::{Index, Row, ScanReport, Status, scan_until, wall_clock_ns};
+use aired_library::{Index, Row, ScanReport, Status, WatchMemory, scan_until, wall_clock_ns, watch_pass};
 use aired_log::{Item, Kind, Log, Segue, Timing};
 use aired_media::PROGRAM_RATE;
 use clap::{Parser, Subcommand};
@@ -33,7 +34,9 @@ enum Command {
         #[arg(long, hide = true)]
         effective_ns: Option<u64>,
     },
-    /// Scan in a loop until stopped (Ctrl-C or SIGTERM).
+    /// Scan in a loop until stopped (Ctrl-C or SIGTERM). A new or changed file is analysed once
+    /// two passes in a row find it the same size and modification time; the report goes to
+    /// stderr.
     Watch {
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
         interval_seconds: u64,
@@ -64,6 +67,11 @@ enum Command {
         /// Overwrite logs that already exist.
         #[arg(long)]
         replace: bool,
+        /// With --replace: overwrite a log engines may already have loaded (dated within a day
+        /// of today, UTC). Engines started before and after the change then play different
+        /// logs until the day passes; stop them first.
+        #[arg(long, requires = "replace")]
+        force_on_air: bool,
     },
 }
 
@@ -77,14 +85,15 @@ fn main() -> ExitCode {
         Command::PrepareFallback { target_lufs, items } => {
             cmd_prepare_fallback(dir, target_lufs, &items)
         }
-        Command::ImportPlaylist { playlist, start, station, replace } => {
-            cmd_import(dir, &playlist, &start, station, replace)
+        Command::ImportPlaylist { playlist, start, station, replace, force_on_air } => {
+            cmd_import(dir, &playlist, &start, station, Replace { replace, force_on_air })
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("aired-library: {e}");
+            // Not eprintln!: a closed stderr must not turn an error exit into a panic.
+            let _ = writeln!(std::io::stderr(), "aired-library: {e}");
             ExitCode::FAILURE
         }
     }
@@ -96,22 +105,20 @@ fn err(e: impl std::fmt::Display) -> String {
 
 // ---- scan, watch, list ----
 
-fn print_report(r: &ScanReport) {
-    println!(
-        "added {}, updated {}, unchanged {}, removed {}, rejected {}, errors {}",
+fn report_lines(r: &ScanReport) -> Vec<String> {
+    let mut lines = vec![format!(
+        "added {}, updated {}, unchanged {}, removed {}, rejected {}, waiting {}, errors {}",
         r.added,
         r.updated,
         r.unchanged,
         r.removed,
         r.rejected.len(),
+        r.waiting,
         r.errors.len()
-    );
-    for (path, why) in &r.rejected {
-        println!("rejected\t{path}\t{why}");
-    }
-    for e in &r.errors {
-        println!("error\t{e}");
-    }
+    )];
+    lines.extend(r.rejected.iter().map(|(path, why)| format!("rejected\t{path}\t{why}")));
+    lines.extend(r.errors.iter().map(|e| format!("error\t{e}")));
+    lines
 }
 
 /// Exit 0 even when files were rejected; non-zero when something kept the scan from
@@ -119,38 +126,48 @@ fn print_report(r: &ScanReport) {
 fn cmd_scan(dir: &Path, effective_ns: Option<u64>) -> Result<(), String> {
     let mut ix = Index::open_rw(dir).map_err(err)?;
     let r = scan_until(dir, &mut ix, effective_ns, &mut aired_media::analyze, &|| false);
-    print_report(&r);
+    for line in report_lines(&r) {
+        println!("{line}");
+    }
     match r.errors.len() {
         0 => Ok(()),
         n => Err(format!("{n} error(s) during the scan; see above")),
     }
 }
 
-/// Set by Ctrl-C / SIGTERM.
-static STOP: AtomicBool = AtomicBool::new(false);
-
-fn stopping() -> bool {
-    STOP.load(Ordering::SeqCst)
+/// Scans every `interval_seconds` until a stop signal. Long-running, so it writes through the
+/// shared logger (stderr, never blocking, never panicking on a closed pipe), not print macros.
+fn cmd_watch(dir: &Path, interval_seconds: u64) -> Result<(), String> {
+    let stop = aired_proc::install_stop_handlers();
+    let stopping = || stop.load(Ordering::SeqCst);
+    let result = watch_loop(dir, interval_seconds, &stopping);
+    if result.is_ok() {
+        aired_proc::say("stopped");
+    }
+    aired_proc::log::flush(Duration::from_secs(2));
+    aired_proc::stop_finished();
+    result
 }
 
-fn cmd_watch(dir: &Path, interval_seconds: u64) -> Result<(), String> {
-    install_stop_handlers();
+fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) -> Result<(), String> {
     let mut ix = Index::open_rw(dir).map_err(err)?;
     let interval = Duration::from_secs(interval_seconds);
+    let mut memory = WatchMemory::default();
     let mut first = true;
     while !stopping() {
         let started = Instant::now();
-        let r = scan_until(dir, &mut ix, None, &mut aired_media::analyze, &stopping);
+        let r = watch_pass(dir, &mut ix, None, &mut memory, &mut aired_media::analyze, stopping);
         let news = r.added + r.updated + r.removed > 0;
         if first || news || !r.rejected.is_empty() || !r.errors.is_empty() {
-            print_report(&r);
+            for line in report_lines(&r) {
+                aired_proc::say(line);
+            }
         }
         first = false;
         while !stopping() && started.elapsed() < interval {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    println!("stopped");
     Ok(())
 }
 
@@ -466,13 +483,36 @@ fn resolve(entry: &str, playlist_dir: &Path, audio: Option<&Path>) -> Result<Str
     outside_audio(&rel).map_or(Ok(rel), Err)
 }
 
-fn cmd_import(
-    dir: &Path,
-    playlist: &Path,
-    start: &str,
-    station: Option<String>,
+/// What `import-playlist` may overwrite.
+struct Replace {
+    /// Logs that already exist.
     replace: bool,
-) -> Result<(), String> {
+    /// Also logs engines may already have loaded.
+    force_on_air: bool,
+}
+
+/// How long before a segment's anchor the engines look its files up (the renderer's as-of
+/// rule): a file must be in the library this long before the log that names it starts.
+const AS_OF_LEAD_NS: u64 = 60_000_000_000;
+
+fn unix_ns(t: OffsetDateTime) -> u64 {
+    u64::try_from(t.unix_timestamp_nanos()).unwrap_or(0)
+}
+
+fn rfc3339(ns: u64) -> String {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
+        .ok()
+        .and_then(|t| t.format(&Rfc3339).ok())
+        .unwrap_or_else(|| format!("{ns} ns"))
+}
+
+/// Engines hold the logs dated from yesterday to tomorrow (UTC) and never re-read a log they
+/// have loaded, so replacing one of those makes engines started before and after disagree.
+fn engines_may_hold(date: Date) -> bool {
+    (date - OffsetDateTime::now_utc().date()).whole_days().abs() <= 1
+}
+
+fn cmd_import(dir: &Path, playlist: &Path, start: &str, station: Option<String>, mode: Replace) -> Result<(), String> {
     let station = match station {
         Some(s) => s,
         None => dir
@@ -498,7 +538,6 @@ fn cmd_import(
     }
 
     let ix = Index::open_ro(dir).map_err(err)?;
-    let now = wall_clock_ns();
     let playlist_dir = playlist.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let audio = dir.join("audio").canonicalize().ok();
     let mut logs: BTreeMap<Date, Vec<Item>> = BTreeMap::new();
@@ -507,26 +546,46 @@ fn cmd_import(
         let at = format!("line {}: {}", entry.line, entry.path);
         let path = resolve(&entry.path, &playlist_dir, audio.as_deref())
             .map_err(|why| format!("{at}: {why}"))?;
-        let row = ix.lookup(&path, now).map_err(err)?;
-        let analysis = match row {
+        // Whole-playlist frame count, so rounding never adds up along the list.
+        let offset_ns = i128::from(frames_before) * 1_000_000_000 / i128::from(PROGRAM_RATE);
+        let offset_ns = i64::try_from(offset_ns).map_err(|_| "the playlist is too long".to_string())?;
+        let time = start + time::Duration::nanoseconds(offset_ns);
+        // Each local day's log starts with a hard item, so it is its own segment, and the
+        // engines look its files up 60 s before that item: so does the import.
+        let items = logs.entry(time.date()).or_default();
+        let first_of_log = items.is_empty();
+        let as_of = match items.first() {
+            Some(first) => unix_ns(first.time),
+            None => unix_ns(time),
+        }
+        .saturating_sub(AS_OF_LEAD_NS);
+        let analysis = match ix.lookup(&path, as_of).map_err(err)? {
             Some(Row { status: Status::Ok, analysis: Some(a), .. }) => a,
             Some(r) if r.is_removed() => return Err(format!("{at}: not in the library (removed)")),
             Some(Row { status: Status::Rejected(why), .. }) => {
                 return Err(format!("{at}: rejected by the library: {why}"));
             }
-            _ => return Err(format!("{at}: not in the library")),
+            _ => {
+                let since = ix.lookup(&path, u64::MAX).map_err(err)?.filter(|r| !r.is_removed());
+                return Err(match since {
+                    Some(r) => format!(
+                        "{at}: in the library only since {}, but the engines look the log for {} up as of {} \
+                         (60 s before its first item); start the playlist later",
+                        rfc3339(r.effective_ns),
+                        time.date(),
+                        rfc3339(as_of)
+                    ),
+                    None => format!("{at}: not in the library; scan it first"),
+                });
+            }
         };
-        // Whole-playlist frame count, so rounding never adds up along the list.
-        let offset_ns = i128::from(frames_before) * 1_000_000_000 / i128::from(PROGRAM_RATE);
-        let offset_ns = i64::try_from(offset_ns).map_err(|_| "the playlist is too long".to_string())?;
-        let time = start + time::Duration::nanoseconds(offset_ns);
         frames_before += analysis.segue_at.saturating_sub(analysis.cue_in);
-        logs.entry(time.date()).or_default().push(Item {
+        items.push(Item {
             id: format!("item-{:05}", n + 1),
             kind: entry.kind,
             audio: Some(path),
             time,
-            timing: if n == 0 { Timing::Hard } else { Timing::None },
+            timing: if first_of_log { Timing::Hard } else { Timing::None },
             segue: Segue::Cue,
             droppable: false,
             hour: Some(time.hour()),
@@ -540,8 +599,16 @@ fn cmd_import(
     let mut out = Vec::new();
     for (date, items) in logs {
         let target = aired_log::log_path(dir, date);
-        if target.exists() && !replace {
+        if target.exists() && !mode.replace {
             return Err(format!("{} already exists; pass --replace to overwrite it", target.display()));
+        }
+        if target.exists() && engines_may_hold(date) && !mode.force_on_air {
+            return Err(format!(
+                "{} is within a day of today (UTC), so running engines may have loaded it, and they \
+                 never re-read it: engines started before and after the change would play different \
+                 logs. Stop the engines, then pass --force-on-air to overwrite it",
+                target.display()
+            ));
         }
         let log = Log { station: station.clone(), date, items };
         let json = aired_log::to_json(&log);
@@ -558,46 +625,3 @@ fn cmd_import(
     }
     Ok(())
 }
-
-// ---- stop signals (as in aired-output) ----
-
-#[cfg(unix)]
-fn install_stop_handlers() {
-    extern "C" fn on_signal(_sig: libc::c_int) {
-        // Async-signal-safe: a single atomic store.
-        STOP.store(true, Ordering::SeqCst);
-    }
-    for sig in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: an all-zero sigaction is a valid value (no flags, default mask) that we then
-        // fill in; sigemptyset initialises the mask it is given; the handler only stores to a
-        // static atomic and lives for the whole program.
-        let rc = unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            libc::sigemptyset(&mut sa.sa_mask);
-            sa.sa_flags = libc::SA_RESTART;
-            libc::sigaction(sig, &sa, std::ptr::null_mut())
-        };
-        if rc != 0 {
-            eprintln!("aired-library: cannot install handler for signal {sig}");
-        }
-    }
-}
-
-#[cfg(windows)]
-fn install_stop_handlers() {
-    use windows::Win32::System::Console::SetConsoleCtrlHandler;
-    use windows::core::BOOL;
-    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> BOOL {
-        STOP.store(true, Ordering::SeqCst);
-        BOOL(1)
-    }
-    // SAFETY: registers a handler that only stores to a static atomic and lives for the whole
-    // program.
-    if let Err(e) = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) } {
-        eprintln!("aired-library: cannot install the Ctrl-C handler: {e}");
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn install_stop_handlers() {}
