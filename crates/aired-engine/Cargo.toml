@@ -1,0 +1,34 @@
+[package]
+name = "aired-engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+aired-proc = { path = "../aired-proc" }
+aired-render = { path = "../aired-render" }
+aired-ring = { path = "../aired-ring" }
+clap = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+time.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Console"] }
+
+[dev-dependencies]
+aired-library = { path = "../aired-library" }
+aired-log = { path = "../aired-log" }
+aired-media = { path = "../aired-media" }
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

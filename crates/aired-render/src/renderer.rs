@@ -288,10 +288,15 @@ impl Renderer {
     /// Opens and decodes ahead what blocks `block ..= block + ahead` (at most 200 blocks
     /// ahead) will need, doing a bounded amount of work per call (about 2 s of audio decoded).
     /// It changes only how soon [`Renderer::render_block`] can answer, never its answer.
-    pub fn prepare(&mut self, block: u64, ahead: u64) {
+    ///
+    /// Returns true when it stopped because that bound was reached, so a further call has more
+    /// to do (an engine restarted in the middle of a long item catches up this way, a slice at
+    /// a time, instead of in one long `render_block`); false when everything it could do for
+    /// these blocks is done.
+    pub fn prepare(&mut self, block: u64, ahead: u64) -> bool {
         self.refresh(block);
         if self.logs.logs.is_empty() || self.index.is_none() {
-            return;
+            return false;
         }
         let (lo, _) = block_frames(block);
         let (_, hi) = block_frames(block.saturating_add(ahead.min(MAX_PREPARE_BLOCKS)));
@@ -318,6 +323,7 @@ impl Renderer {
             }
             f = tl.to_frame;
         }
+        budget == 0
     }
 
     /// The items with at least one frame in `block`, in mix order: (log date, item id).

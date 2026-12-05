@@ -66,11 +66,8 @@ pub fn render_block(signal: Signal, index: u64, g: Geometry, out: &mut [f32]) {
     }
 }
 
-/// The blocks to render now: from `max(playhead, next_unrendered)` up to
-/// `playhead + lookahead` (exclusive).
-pub fn blocks_to_render(playhead: u64, next_unrendered: u64, lookahead: u64) -> std::ops::Range<u64> {
-    playhead.max(next_unrendered)..playhead.saturating_add(lookahead)
-}
+/// Moved to `aired-ring`; re-exported so existing callers keep working.
+pub use aired_ring::blocks_to_render;
 
 #[cfg(test)]
 mod tests {
@@ -162,12 +159,5 @@ mod tests {
     fn signal_parses() {
         assert_eq!("live-tone".parse::<Signal>(), Ok(Signal::LiveTone));
         assert!("nope".parse::<Signal>().is_err());
-    }
-
-    #[test]
-    fn render_window() {
-        assert_eq!(blocks_to_render(100, 0, 10), 100..110);
-        assert_eq!(blocks_to_render(100, 105, 10), 105..110);
-        assert_eq!(blocks_to_render(100, 120, 10), 120..110);
     }
 }

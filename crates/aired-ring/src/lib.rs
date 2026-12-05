@@ -169,6 +169,13 @@ pub fn wall_ns() -> u64 {
         .unwrap_or(0)
 }
 
+/// The blocks to render now: from `max(playhead, next_unrendered)` up to
+/// `playhead + lookahead` (exclusive). Empty when everything up to there is done; after a
+/// stall it starts at the playhead, never at blocks already in the past.
+pub fn blocks_to_render(playhead: u64, next_unrendered: u64, lookahead: u64) -> std::ops::Range<u64> {
+    playhead.max(next_unrendered)..playhead.saturating_add(lookahead)
+}
+
 /// Milliseconds since the Unix epoch, for heartbeat fields.
 pub(crate) fn wall_ms() -> u64 {
     wall_ns() / 1_000_000
@@ -186,6 +193,13 @@ mod tests {
         for bad in ["", "WWKZ", "wwkz fm", "../x", "a/b", "é", &"x".repeat(33)] {
             assert!(!valid_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn render_window() {
+        assert_eq!(blocks_to_render(100, 0, 10), 100..110);
+        assert_eq!(blocks_to_render(100, 105, 10), 105..110);
+        assert_eq!(blocks_to_render(100, 120, 10), 120..110);
     }
 
     #[test]

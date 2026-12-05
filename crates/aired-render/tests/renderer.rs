@@ -507,9 +507,9 @@ fn prepare_never_changes_output() {
     let mut prepared = tm.st.renderer();
     for (i, k) in range.enumerate() {
         match i % 4 {
-            0 => prepared.prepare(k, 50),
-            1 => prepared.prepare(k + 1, 10),
-            2 => prepared.prepare(k + 2_000, 30),
+            0 => _ = prepared.prepare(k, 50),
+            1 => _ = prepared.prepare(k + 1, 10),
+            2 => _ = prepared.prepare(k + 2_000, 30),
             _ => {}
         }
         assert_eq!(sum(&mut prepared, k), want[i], "block {k}");
@@ -533,6 +533,28 @@ fn increasing_blocks_do_not_reopen_files() {
     // Going back re-opens.
     render(&mut r, b0 + 10).unwrap();
     assert_eq!(r.files_opened(), 3);
+}
+
+#[test]
+fn prepare_catches_up_in_bounded_slices() {
+    let st = Station::new();
+    st.tone("music/a.wav", 20_000, 440.0);
+    st.scan();
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
+    // 15 s into the item: catching up means passing over 720 000 frames.
+    let k = block(at(10, 0, 15));
+    let want = sum(&mut st.renderer(), k);
+    let mut r = st.renderer();
+    let mut calls = 0;
+    while r.prepare(k, 30) {
+        calls += 1;
+        assert!(calls < 100, "prepare never finished");
+    }
+    // Each call does at most about 2 s of decoding, so 15 s takes several.
+    assert!(calls >= 5, "caught up in {calls} calls");
+    assert!(!r.prepare(k, 30), "nothing left to do");
+    assert_eq!(sum(&mut r, k), want);
+    assert_eq!(r.files_opened(), 1);
 }
 
 #[test]
