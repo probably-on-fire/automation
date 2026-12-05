@@ -360,3 +360,140 @@ fn missing_file_is_an_io_error() {
     let dir = tempfile::tempdir().unwrap();
     assert!(matches!(analyze(&dir.path().join("nope.wav")), Err(MediaError::Io(_))));
 }
+
+/// A 16-bit stereo WAV whose header states `rate`, holding a short tone.
+fn wav_at_stated_rate(dir: &Path, name: &str, rate: u32) -> PathBuf {
+    let samples = tone(8_000, 2, shape(0, 1000, 0, 0));
+    wav(dir, name, rate, &samples)
+}
+
+#[test]
+fn sample_rates_outside_8k_to_384k_are_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    for rate in [1, 7_999, 384_001, u32::MAX / 4] {
+        let path = wav_at_stated_rate(dir.path(), &format!("r{rate}.wav"), rate);
+        match aired_media::Decoder::open(&path) {
+            Err(MediaError::Unsupported(why)) => assert!(why.contains("sample rate"), "{rate}: {why}"),
+            Err(e) => panic!("{rate}: expected Unsupported, got {e}"),
+            Ok(_) => panic!("{rate}: expected Unsupported, opened"),
+        }
+        assert!(matches!(analyze(&path), Err(MediaError::Unsupported(_))), "{rate}");
+    }
+    for rate in [8_000, 384_000] {
+        let path = wav_at_stated_rate(dir.path(), &format!("r{rate}.wav"), rate);
+        aired_media::Decoder::open(&path).unwrap_or_else(|e| panic!("{rate}: {e}"));
+    }
+}
+
+fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+    v.extend_from_slice(kind);
+    v.extend_from_slice(body);
+    v
+}
+
+/// About 200 bytes of MP4 whose `stsz` says it holds u32::MAX sample sizes: without the
+/// pre-flight check Symphonia would ask for 16 GB before reading a single entry.
+fn hostile_m4a() -> Vec<u8> {
+    let mut stsz = vec![0u8; 8];
+    stsz.extend_from_slice(&u32::MAX.to_be_bytes());
+    let stbl = mp4_box(b"stbl", &mp4_box(b"stsz", &stsz));
+    let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mp4_box(b"minf", &stbl)));
+    let moov = mp4_box(b"moov", &[mp4_box(b"mvhd", &[0u8; 100]), trak].concat());
+    [mp4_box(b"ftyp", b"M4A \0\0\0\0"), moov].concat()
+}
+
+/// A WAV whose LIST/INFO entry says it is 4 GB long, inside a RIFF that says the same.
+fn hostile_wav() -> Vec<u8> {
+    let le = |n: u32| n.to_le_bytes().to_vec();
+    let le16 = |n: u16| n.to_le_bytes().to_vec();
+    // PCM, 2 channels, 48 kHz, 192 000 bytes/s, 4-byte frames, 16 bits.
+    let fmt = [b"fmt ".to_vec(), le(16), le16(1), le16(2), le(48_000), le(192_000), le16(4), le16(16)].concat();
+    let info = [b"INAM".to_vec(), le(u32::MAX - 100), b"x".to_vec()].concat();
+    let list = [b"LIST".to_vec(), le(u32::MAX - 50), b"INFO".to_vec(), info].concat();
+    [b"RIFF".to_vec(), le(u32::MAX), b"WAVE".to_vec(), fmt, list, b"data".to_vec(), le(4), vec![0; 4]].concat()
+}
+
+#[test]
+fn hostile_container_sizes_are_rejected_before_symphonia() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [("hostile.m4a", hostile_m4a()), ("hostile.wav", hostile_wav())] {
+        assert!(bytes.len() < 1024, "{name}");
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let why = rejected(analyze(&path));
+        assert!(why.contains("malformed file"), "{name}: {why}");
+        assert!(matches!(aired_media::Decoder::open(&path), Err(MediaError::Rejected(_))), "{name}");
+        // Tags are read through the same gate: nothing, and no allocation.
+        assert_eq!(aired_media::read_tags(&path), aired_media::Tags::default(), "{name}");
+    }
+}
+
+/// Every committed fixture goes through the pre-flight checks exactly as before they existed:
+/// the good ones analyse, and truncated.mp3 is still rejected for being truncated.
+#[test]
+fn no_committed_fixture_is_newly_rejected() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/audio");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        seen += 1;
+        if name == "truncated.mp3" {
+            let why = rejected(analyze(&path));
+            assert!(why.contains("truncated"), "{why}");
+        } else {
+            let a = analyze(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_invariants(&a);
+        }
+    }
+    assert!(seen >= 6, "{seen} fixtures");
+}
+
+/// Pins what happens today to a WAV whose `data` size says more than the file holds (a file
+/// still being copied, or written by a tool that never went back to fix the header). It is
+/// never accepted:
+/// - when the RIFF size still says the true length, Symphonia refuses the file at open (the
+///   data chunk runs past its parent): a decode error;
+/// - when the RIFF size is overstated too (as a streaming writer leaves it), the decoder reads
+///   the samples that are there, and `analyze` rejects the file as truncated, because the
+///   container declares more frames than it delivers.
+#[test]
+fn wav_with_overstated_data_size_is_never_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = wav(dir.path(), "long.wav", RATE, &tone(RATE, 2, shape(0, 1000, 0, 0)));
+    let good = std::fs::read(&path).unwrap();
+    let at = good.windows(4).position(|w| w == b"data").unwrap() + 4;
+    let real = u32::from_le_bytes(good[at..at + 4].try_into().unwrap());
+    let mut bytes = good.clone();
+    bytes[at..at + 4].copy_from_slice(&(real * 2).to_le_bytes());
+
+    std::fs::write(&path, &bytes).unwrap();
+    match analyze(&path) {
+        Err(MediaError::Decode(why)) => assert!(why.contains("exceeds parent"), "{why}"),
+        other => panic!("expected a decode error at open, got {other:?}"),
+    }
+
+    let riff = u32::from_le_bytes(good[4..8].try_into().unwrap());
+    bytes[4..8].copy_from_slice(&(riff + real).to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    // Every real frame decodes...
+    assert_eq!(decode_all(&path).unwrap().len(), real as usize / 2);
+    // ...but the file is not accepted.
+    let why = rejected(analyze(&path));
+    assert!(why.contains("truncated"), "{why}");
+}
+
+/// A codec failure inside a damaged AAC stream is the file's fault: `analyze` rejects the
+/// file (a decode error), never reports an I/O error the library would retry.
+#[test]
+fn codec_failure_is_a_rejection_not_an_io_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = std::fs::read(committed("tone-44k-stereo.m4a")).unwrap();
+    let at = bytes.len() * 2 / 5;
+    bytes[at..at + 200].fill(0xff);
+    let path = dir.path().join("damaged.m4a");
+    std::fs::write(&path, &bytes).unwrap();
+    let why = rejected(analyze(&path));
+    assert!(why.starts_with("decode error"), "{why}");
+}

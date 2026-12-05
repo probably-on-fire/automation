@@ -184,6 +184,58 @@ mod tests {
         CartTimers { start, segue, end, intro_end }
     }
 
+    fn fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/audio").join(name)
+    }
+
+    /// The byte offset of an MPEG-1 Layer III frame header at or after `from` whose computed
+    /// length lands exactly on the next frame header, with that frame's length.
+    fn mp3_frame_at_or_after(bytes: &[u8], from: usize) -> (usize, usize) {
+        const KBPS: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+        const RATES: [usize; 3] = [44_100, 48_000, 32_000];
+        let frame_len = |at: usize| -> Option<usize> {
+            let h = bytes.get(at..at + 4)?;
+            if h[0] != 0xff || h[1] & 0xfe != 0xfa {
+                return None;
+            }
+            let kbps = *KBPS.get(usize::from(h[2] >> 4)).filter(|&&k| k > 0)?;
+            let rate = *RATES.get(usize::from((h[2] >> 2) & 3))?;
+            Some(144_000 * kbps / rate + usize::from((h[2] >> 1) & 1))
+        };
+        (from..bytes.len())
+            .find_map(|at| {
+                let len = frame_len(at)?;
+                frame_len(at + len).map(|_| (at, len))
+            })
+            .expect("an MP3 frame")
+    }
+
+    #[test]
+    fn damaged_mp3_packet_is_rejected() {
+        let mut bytes = std::fs::read(fixture("tone-44k-stereo.mp3")).unwrap();
+        let (at, len) = mp3_frame_at_or_after(&bytes, bytes.len() / 2);
+        // Keep the header (and so the sync and the frame length); spoil the side information
+        // that tells the codec how to read the frame's main data.
+        let crc = if bytes[at + 1] & 1 == 0 { 2 } else { 0 };
+        bytes[at + 4 + crc..at + 4 + crc + 17].fill(0xff);
+        assert!(len > 4 + crc + 17);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("damaged.mp3");
+        std::fs::write(&path, &bytes).unwrap();
+
+        // The decoder reads through to the end without an error...
+        let mut d = Decoder::open(&path).unwrap();
+        let mut out = Vec::new();
+        while d.read(&mut out, 4096).unwrap() > 0 {}
+        // ...but knows a packet was dropped, so the file is not taken as whole.
+        let why = d.incomplete().expect("a dropped packet is reported");
+        assert!(why.contains("damaged packets"), "{why}");
+        match analyze(&path) {
+            Err(MediaError::Rejected(reason)) => assert!(reason.contains("damaged packets"), "{reason}"),
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
     fn resolved(c: CartTimers) -> (Cues, CueSource) {
         resolve(DETECTED, &c, PROGRAM_RATE, FRAMES)
     }

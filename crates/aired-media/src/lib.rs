@@ -9,6 +9,7 @@ mod cue;
 mod decode;
 mod loudness;
 mod mp4_edit;
+mod preflight;
 mod resample;
 mod synth;
 mod wav_write;

@@ -23,6 +23,9 @@ use crate::resample::ChunkResampler;
 /// The program sample rate, in Hz.
 pub const PROGRAM_RATE: u32 = 48_000;
 
+/// The source sample rates Aired plays.
+pub(crate) const SOURCE_RATES: std::ops::RangeInclusive<u32> = 8_000..=384_000;
+
 /// Frames handed over per internal step when a whole file is read or skipped.
 const STEP_FRAMES: usize = 4096;
 
@@ -83,6 +86,7 @@ fn probe(path: &Path) -> Result<ProbeResult, MediaError> {
     if ext.eq_ignore_ascii_case("opus") {
         return Err(MediaError::Unsupported("Ogg/Opus is not supported".into()));
     }
+    crate::preflight::check(path)?;
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -114,6 +118,11 @@ impl Source {
             .ok_or_else(|| MediaError::Unsupported("no audio track".into()))?;
         let params = &track.codec_params;
         let rate = params.sample_rate.ok_or_else(|| MediaError::Unsupported("unknown sample rate".into()))?;
+        // A rate far outside real audio would make the resampler allocate and compute absurdly
+        // (1 Hz is a ratio of 48 000: about a gigabyte per voice).
+        if !SOURCE_RATES.contains(&rate) {
+            return Err(MediaError::Unsupported(format!("sample rate {rate} Hz is outside 8000..=384000 Hz")));
+        }
         let codec = symphonia::default::get_codecs().make(params, &DecoderOptions::default()).map_err(from_symphonia)?;
         // MP4 leaves the channel count to the codec's own configuration (AAC), which the
         // codec reports through the spec of its (still empty) output buffer.
@@ -291,7 +300,11 @@ impl Decoder {
                 self.damaged_packets += 1;
                 return Ok(());
             }
-            Err(e) => return Err(from_symphonia(e)),
+            // Any other codec failure is the file's content (a codec reading past the end of a
+            // corrupt packet reports an I/O error, but nothing was read from disk): a decode
+            // error, never a transient I/O one.
+            Err(SymError::Unsupported(s)) => return Err(MediaError::Unsupported(s.to_string())),
+            Err(e) => return Err(MediaError::Decode(e.to_string())),
         };
         self.good_packets += 1;
         let spec = *decoded.spec();
