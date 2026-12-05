@@ -4,9 +4,10 @@
 # libvorbis and pcm_u8. Tests never call ffmpeg; they read the committed outputs.
 #
 # Also makes the two long fixtures the bake-off's generated content plays in every 3-minute
-# segment (added 2026-12-04, fix wave C): tone-long-44k.mp3 and tone-long-44k.m4a, 40 s of our
-# own tone at 44.1 kHz stereo (examples/long_tone.rs in aired-bakeoff, with the tone's position
-# marker), at 64 kbit/s so each stays under 400 KB.
+# segment (added 2026-12-04, fix wave C; shortened from 40 s to 25 s on 2026-12-05 so two
+# kills of one engine 30 s apart cannot both land in one file): tone-long-44k.mp3 and
+# tone-long-44k.m4a, 25 s of our own tone at 44.1 kHz stereo (examples/long_tone.rs in
+# aired-bakeoff, with the tone's position marker), at 64 kbit/s so each stays under 400 KB.
 #
 # Also (added 2026-12-05, Task 13: "support everything we can") one fixture per further format,
 # each from the same tone, under 100 KB:
