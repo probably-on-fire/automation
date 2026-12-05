@@ -15,7 +15,6 @@ serde = "1"
 serde_json = "1"
 windows = "0.101"
 libc = "0.2"
-nix = "0.32"
 tempfile = "3"
 gethostname = "1"
 cmake = "0.1"
@@ -34,7 +33,8 @@ ebur128 = "0.1.11"
 # needed on the host.
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 
-# Later crates pick these up one by one; until then they are declared but unused.
+# Every dependency above is used by at least one crate (2026-12-04). The lint stays allowed so a
+# dependency declared here ahead of the crate that needs it does not fail the build.
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
 
