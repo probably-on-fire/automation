@@ -104,6 +104,8 @@ dependencies = [
  "aired-library",
  "aired-log",
  "aired-media",
+ "aired-ring",
+ "clap",
  "serde",
  "serde_json",
  "tempfile",

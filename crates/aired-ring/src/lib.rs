@@ -9,10 +9,12 @@
 #[cfg(not(target_endian = "little"))]
 compile_error!("aired-ring's file layouts are little-endian; big-endian targets are not supported");
 
+mod checksum;
 mod control;
 mod mapfile;
 mod ring;
 
+pub use checksum::checksum;
 pub use control::{ControlBlock, PlayheadSnapshot, PlayheadWatcher};
 pub use ring::{BlockSource, RingReader, RingWriter};
 
