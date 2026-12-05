@@ -27,7 +27,7 @@
 //!   after it twice. Each fault also gets `max_callback_gap_ms`, and the run `timing` (longest
 //!   gap, blocks played per second).
 //! - The "kill output" figure is made of: the harness noticing the exit (up to one 20 ms poll),
-//!   its 250 ms restart delay (see below), the new process starting and opening the device, and up to
+//!   its fixed 100 ms restart delay, the new process starting and opening the device, and up to
 //!   50 ms of blocks the killed output had played but not yet written to its tap (they count as
 //!   lost). Only the open part belongs to the backend.
 //! - A run of `--minutes` M with `--interval-s` I injects ceil(M × 60 / I) − 1 faults (none at
@@ -52,10 +52,10 @@
 //!   rendered (`reference_error` says so) and every engine block counts as mismatched.
 //!   Every run records each child process's life (`processes`: when it was started, when the
 //!   watchdog saw it exit).
-//! - Dead children are restarted 250 ms after the watchdog notices; each further exit after a
-//!   life under 10 s doubles the wait, up to 2 s (a longer life resets it). A child restarted
-//!   200 times is left dead and the run fails (`restart_cap_reached`). `restarts` counts the
-//!   restarts of each child. (Results from before this used a fixed 100 ms.)
+//! - Dead children are restarted 100 ms after the watchdog notices, as always. Only a crash loop
+//!   backs off: a child that exits within 5 s of its start waits 250 ms, doubling for each
+//!   further such exit up to 2 s; 5 s up resets it. A child restarted 200 times is left dead
+//!   and the run fails (`restart_cap_reached`). `restarts` counts each child's restarts.
 //! - `--faults` picks which kinds to cycle through (default all eight, in the order below).
 //!   The hidden `--test-crash-item` makes both real engines abort on the content's crasher item
 //!   (`--test-abort-on-item`); the watchdog restarts them like any dead child.
@@ -83,20 +83,32 @@ const STATION: &str = "failover";
 const OUTPUT: &str = "main";
 /// Watchdog poll period.
 const POLL: Duration = Duration::from_millis(20);
-/// How long after noticing an exit a child is restarted: 250 ms, doubled for each further exit
-/// that follows a life shorter than `STABLE_LIFE`, up to 2 s (see [`restart_delay`]).
-const RESTART_AFTER: Duration = Duration::from_millis(250);
+/// How long after noticing an exit a child that had been up for at least `STABLE_LIFE` is
+/// restarted (the ordinary case: one fault). Unchanged since the first results, so the "kill
+/// output" figure stays comparable.
+const RESTART_AFTER: Duration = Duration::from_millis(100);
+/// A crash loop (exits within `STABLE_LIFE` of the start) backs off: 250 ms, doubling to 2 s.
+const CRASH_LOOP_AFTER: Duration = Duration::from_millis(250);
 const RESTART_AFTER_MAX: Duration = Duration::from_secs(2);
-/// A process that ran this long before it exited resets the back-off.
-const STABLE_LIFE: Duration = Duration::from_secs(10);
+/// A process that exits sooner than this after its start is in a crash loop; one that stays up
+/// this long resets the back-off.
+const STABLE_LIFE: Duration = Duration::from_secs(5);
 /// Restarts of one child per run; after that it is left dead and the run fails.
 const RESTART_CAP: u64 = 200;
 
-/// The wait before restarting a child whose last `fast_exits` exits (at least 1) each came
-/// after a life shorter than [`STABLE_LIFE`].
+/// The wait before restarting a child whose last `fast_exits` exits in a row each came within
+/// [`STABLE_LIFE`] of its start: none, [`RESTART_AFTER`]; else 250 ms doubling to 2 s.
 fn restart_delay(fast_exits: u32) -> Duration {
-    let doublings = fast_exits.saturating_sub(1).min(16);
-    (RESTART_AFTER * (1u32 << doublings)).min(RESTART_AFTER_MAX)
+    if fast_exits == 0 {
+        return RESTART_AFTER;
+    }
+    let doublings = (fast_exits - 1).min(16);
+    (CRASH_LOOP_AFTER * (1u32 << doublings)).min(RESTART_AFTER_MAX)
+}
+
+/// `fast_exits` after an exit `lived` after its start.
+fn after_exit(fast_exits: u32, lived: Duration) -> u32 {
+    if lived < STABLE_LIFE { fast_exits.saturating_add(1) } else { 0 }
 }
 const FREEZE_ENGINE: Duration = Duration::from_secs(3);
 const FREEZE_OUTPUT: Duration = Duration::from_millis(300);
@@ -276,8 +288,7 @@ impl Kids {
                     let exited = wall_ns();
                     if let Some(life) = s.lives.last_mut() {
                         life.1 = Some(exited);
-                        let short = exited.saturating_sub(life.0) < STABLE_LIFE.as_nanos() as u64;
-                        s.fast_exits = if short { s.fast_exits.saturating_add(1) } else { 1 };
+                        s.fast_exits = after_exit(s.fast_exits, Duration::from_nanos(exited.saturating_sub(life.0)));
                     }
                     if s.restarts >= RESTART_CAP && !s.gave_up {
                         s.gave_up = true;
@@ -286,7 +297,7 @@ impl Kids {
                     }
                 }
             }
-            let delay = restart_delay(s.fast_exits.max(1));
+            let delay = restart_delay(s.fast_exits);
             if s.child.is_none() && s.dead_since.is_some_and(|t| now.duration_since(t) >= delay) {
                 match spawn(s.bin, &s.args) {
                     Ok(c) => {
@@ -600,7 +611,9 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
             "freeze_engine_ms": FREEZE_ENGINE.as_millis() as u64,
             "freeze_output_ms": FREEZE_OUTPUT.as_millis() as u64,
             "restart_after_ms": RESTART_AFTER.as_millis() as u64,
+            "crash_loop_after_ms": CRASH_LOOP_AFTER.as_millis() as u64,
             "restart_after_max_ms": RESTART_AFTER_MAX.as_millis() as u64,
+            "stable_life_ms": STABLE_LIFE.as_millis() as u64,
             "restart_cap": RESTART_CAP,
             "stall_slack_ms": slack as f64 / 1e6,
             "faults": fault_order.iter().map(|k| kind_name(*k)).collect::<Vec<_>>(),
@@ -750,9 +763,22 @@ mod tests {
     }
 
     #[test]
-    fn restarts_back_off_from_250_ms_to_2_s() {
+    fn only_crash_loops_back_off() {
         let ms = |n| restart_delay(n).as_millis();
-        assert_eq!([ms(1), ms(2), ms(3), ms(4), ms(5), ms(100)], [250, 500, 1000, 2000, 2000, 2000]);
-        assert_eq!(ms(0), 250);
+        // A first death after a stable life: the original 100 ms.
+        let first = after_exit(0, Duration::from_secs(30));
+        assert_eq!(ms(first), 100);
+        // Rapid deaths (each within 5 s of its start): 250, 500, 1000, 2000, 2000.
+        let mut n = 0;
+        let mut waits = Vec::new();
+        for _ in 0..5 {
+            n = after_exit(n, Duration::from_millis(300));
+            waits.push(ms(n));
+        }
+        assert_eq!(waits, [250, 500, 1000, 2000, 2000]);
+        assert_eq!(ms(1000), 2000);
+        // Up for 5 s resets it.
+        assert_eq!(ms(after_exit(n, Duration::from_secs(5))), 100);
+        assert_eq!(ms(after_exit(n, Duration::from_millis(4_999))), 2000);
     }
 }

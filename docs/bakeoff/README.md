@@ -313,9 +313,7 @@ the engines then skip it and the air carries on. 15 minutes of content is about 
   played). A run whose reference could not be rendered (other than by Ctrl-C), or whose engine
   blocks matched the reference not once, fails: the command exits with an error, its row says
   why, and every engine block counts as mismatched.
-- **Restarts back off.** In failover a dead child is restarted after 250 ms; each further exit
-  after less than 10 s of life doubles that, up to 2 s. A child restarted 200 times is left
-  dead and the run fails. `restarts` in the result counts each child's restarts.
+- **Only crash loops back off.** A child that dies within 5 s of its start is restarted after 250 ms, doubling to 2 s (5 s up resets it; 200 restarts and the run fails); every other restart waits the usual 100 ms.
 - **Keep periods at or below 1024 frames at 48 kHz.** The stand-in engines prepare 300 ms of
   audio ahead (results from before the 2026-12-04 engine groundwork commit used 100 ms). A card that asks for more than that in one go gets silence for the rest, and it
   is counted as lost blocks. If the events show cpal fell back to the "host's default buffer
@@ -324,8 +322,7 @@ the engines then skip it and the air carries on. 15 minutes of content is about 
   folder), not through locked memory. The disk load writes to the same disk, so the disk-load
   rows measure that arrangement as well as the sound library. Both libraries are affected alike.
 - **"Kill output" in failover is not all the library's.** It includes the harness noticing the
-  exit (up to 20 ms), a 250 ms wait before the restart (results from before 2026-12-05 used a
-  fixed 100 ms), starting the new process, and up to
+  exit (up to 20 ms), a fixed 100 ms wait before the restart, starting the new process, and up to
   50 ms of audio the killed output had played but not yet recorded. Only opening the card is the
   library's part; compare it with the open-time result.
 
