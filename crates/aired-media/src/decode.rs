@@ -149,7 +149,7 @@ struct Layout {
     moov: Option<Vec<u8>>,
     /// An Ogg Opus file whose first audio page's granule position is short of its samples
     /// ([`crate::opus::first_page_short`]).
-    opus_short: Option<(u64, bool)>,
+    opus_short: Option<crate::opus::ShortFirstPage>,
 }
 
 impl Layout {
@@ -276,13 +276,26 @@ impl Source {
                 source.declared_frames = Some(frames);
             }
         }
-        if let (Codec::Opus(_), Some((short, ends))) = (&source.codec, layout.opus_short) {
-            // RFC 7845 §4.5: a start trimmed this way is only valid on a page that ends the
-            // stream (libopusfile refuses any other). The audio plays, but is not accepted.
-            let page = if ends { "the only audio page" } else { "the first audio page, which does not end the stream," };
-            source.cut.get_or_insert(format!(
-                "{page} says its audio starts {short} samples in (a start trim Aired does not apply)"
-            ));
+        match (&source.codec, layout.opus_short) {
+            // RFC 7845 §4.5: the only audio page, ending the stream, with a granule short of
+            // its samples: end trimming, valid. The stream ends at that granule (pre-skip
+            // included). Symphonia's Ogg reader takes the shortfall for a start delay instead
+            // (and trims nothing), so the length is set here.
+            (Codec::Opus(_), Some(page)) if page.ends_stream => {
+                let frames = page.granule.saturating_sub(source.skip);
+                source.keep = Some(frames);
+                source.declared_frames = Some(frames);
+            }
+            // On a page that does not end the stream it would trim the start, which libopusfile
+            // refuses. The audio plays, but is not accepted.
+            (Codec::Opus(_), Some(page)) => {
+                source.cut.get_or_insert(format!(
+                    "the first audio page, which does not end the stream, says its audio starts {} samples \
+                     in (a start trim Aired does not apply)",
+                    page.short
+                ));
+            }
+            _ => {}
         }
         if let Some(table) = layout.caf {
             // Symphonia counts the packet table's valid frames but plays the priming too.

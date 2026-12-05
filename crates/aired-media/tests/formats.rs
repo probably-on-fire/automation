@@ -710,3 +710,74 @@ fn opus_first_page_granule_short_of_its_samples_is_not_accepted() {
     // The untouched file has no such start.
     analyze(&committed("tone-48k-stereo.opus")).unwrap();
 }
+
+/// The packets of an Ogg stream, in order (the stream must have one logical stream).
+fn ogg_packets(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let (mut packets, mut current, mut at) = (Vec::new(), Vec::new(), 0);
+    while at < bytes.len() {
+        let segments = bytes[at + 26] as usize;
+        let mut body = at + 27 + segments;
+        for &lace in &bytes[at + 27..at + 27 + segments] {
+            current.extend_from_slice(&bytes[body..body + lace as usize]);
+            body += lace as usize;
+            if lace < 255 {
+                packets.push(std::mem::take(&mut current));
+            }
+        }
+        at += ogg_page_len(bytes, at);
+    }
+    packets
+}
+
+/// One Ogg page holding whole `packets`, its checksum set.
+fn ogg_page(flags: u8, granule: u64, sequence: u32, packets: &[Vec<u8>]) -> Vec<u8> {
+    let mut lacing = Vec::new();
+    for p in packets {
+        lacing.extend(std::iter::repeat_n(255u8, p.len() / 255));
+        lacing.push((p.len() % 255) as u8);
+    }
+    assert!(lacing.len() <= 255, "too many segments for one page");
+    let mut page = b"OggS\0".to_vec();
+    page.push(flags);
+    page.extend_from_slice(&granule.to_le_bytes());
+    page.extend_from_slice(&0x4149_5245u32.to_le_bytes());
+    page.extend_from_slice(&sequence.to_le_bytes());
+    page.extend_from_slice(&[0; 4]);
+    page.push(lacing.len() as u8);
+    page.extend_from_slice(&lacing);
+    for p in packets {
+        page.extend_from_slice(p);
+    }
+    refresh_crc(&mut page, 0);
+    page
+}
+
+/// RFC 7845 §4.5: a stream whose only audio page ends it, with a granule short of the samples
+/// on it, is end trimming and valid. A 0.5 s file built here from the fixture's packets: its
+/// length is the granule less the pre-skip, analysis accepts it, and read sizes do not matter.
+#[test]
+fn single_page_opus_with_end_trimming_is_accepted() {
+    let good = std::fs::read(committed("tone-48k-stereo.opus")).unwrap();
+    let packets = ogg_packets(&good);
+    let head = &packets[0];
+    let pre_skip = u64::from(u16::from_le_bytes([head[10], head[11]]));
+    // 25 packets of 20 ms: 24 000 samples on the page; the granule ends the stream 312 sooner.
+    let audio = &packets[2..27];
+    assert!(audio.iter().all(|p| p[0] >> 3 == 31 && p[0] & 3 == 0), "the fixture's packets are not single 20 ms CELT frames");
+    let granule = 24_000 - 312;
+    let mut file = ogg_page(0x02, 0, 0, &packets[..1]);
+    file.extend(ogg_page(0, 0, 1, &packets[1..2]));
+    file.extend(ogg_page(0x04, granule, 2, audio));
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_in(&dir, "single.opus", &file);
+    let want = (granule - pre_skip) as usize;
+    let whole = decode(path.clone());
+    assert_eq!(whole.len() / 2, want);
+    let a = analyze(&path).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(a.frames, want as u64);
+    assert!(read_in_rotation(path.clone(), &[1, 441, 960, 4096]) == whole, "read sizes changed the output");
+    assert!(after_skip(path.clone(), 10_000) == whole[20_000..20_000 + 960], "skip_to changed the output");
+    // The same audio as the fixture's start.
+    let fixture = decode(committed("tone-48k-stereo.opus"));
+    assert!(whole[..want * 2 - 960 * 2] == fixture[..want * 2 - 960 * 2]);
+}

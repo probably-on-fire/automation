@@ -108,14 +108,25 @@ fn packet_samples(packet: &[u8]) -> Option<u64> {
     Some(frame * frames)
 }
 
-/// For an Ogg Opus stream (`len` bytes): by how many samples the first audio page's granule
-/// position falls short of the samples its packets hold, and whether that page ends the
-/// stream. RFC 7845 §4.5 allows such a start (it trims the beginning) only on a page that
-/// ends the stream; libopusfile refuses it on any other. `None` when the stream is not Ogg
+/// A first audio page whose granule position is less than the samples its packets hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShortFirstPage {
+    /// The page's granule position (samples at 48 kHz, the pre-skip included).
+    pub granule: u64,
+    /// Samples its packets hold less `granule`.
+    pub short: u64,
+    /// The page ends the stream (its end-of-stream flag is set).
+    pub ends_stream: bool,
+}
+
+/// For an Ogg Opus stream (`len` bytes): the first audio page, when its granule position falls
+/// short of the samples its packets hold. On a page that ends the stream that is end trimming (RFC 7845 §4.5: the granule
+/// is the stream's last sample), which is valid; on any other page it would trim the start,
+/// which libopusfile refuses. `None` when the stream is not Ogg
 /// Opus, the page's granule is not short, or the walk cannot tell (a page or packet cut
 /// short, a first audio packet that continues from an earlier page): Symphonia then decides.
 /// Seeks and bounded reads only; nothing here allocates more than one page.
-pub(crate) fn first_page_short<R: std::io::Read + std::io::Seek>(r: &mut R, len: u64) -> Option<(u64, bool)> {
+pub(crate) fn first_page_short<R: std::io::Read + std::io::Seek>(r: &mut R, len: u64) -> Option<ShortFirstPage> {
     use std::io::SeekFrom;
     let mut at = 0u64;
     let mut serial = None;
@@ -162,7 +173,11 @@ pub(crate) fn first_page_short<R: std::io::Read + std::io::Seek>(r: &mut R, len:
                 size = 0;
             }
         }
-        return (granule < samples).then_some((samples - granule, flags & 0x04 != 0));
+        return (granule < samples).then_some(ShortFirstPage {
+            granule,
+            short: samples - granule,
+            ends_stream: flags & 0x04 != 0,
+        });
     }
     None
 }
@@ -171,11 +186,6 @@ pub(crate) fn first_page_short<R: std::io::Read + std::io::Seek>(r: &mut R, len:
 mod tests {
     use super::*;
 
-    /// The decoder is the libopus that audiopus_sys vendors and builds (see
-    /// docs/engine/building.md), never a system copy found some other way. The vendored source
-    /// is libopus 1.3.1 but ships without its `package_version` file or git history, so its
-    /// CMake build names no version: it reports "libopus unknown". Any packaged libopus (a
-    /// distribution's, Homebrew's, vcpkg's) reports its real version, so this tells them apart.
     #[test]
     fn packet_sample_counts_follow_the_toc() {
         assert_eq!(packet_samples(&[0b11111_0_00]), Some(960)); // CELT 20 ms, one frame
@@ -185,6 +195,11 @@ mod tests {
         assert_eq!(packet_samples(&[]), None);
     }
 
+    /// The decoder is the libopus that audiopus_sys vendors and builds (see
+    /// docs/engine/building.md), never a system copy found some other way. The vendored source
+    /// is libopus 1.3.1 but ships without its `package_version` file or git history, so its
+    /// CMake build names no version: it reports "libopus unknown". Any packaged libopus (a
+    /// distribution's, Homebrew's, vcpkg's) reports its real version, so this tells them apart.
     #[test]
     fn the_vendored_libopus_is_linked() {
         assert_eq!(::opus::version(), "libopus unknown", "a libopus other than the vendored one is linked");
