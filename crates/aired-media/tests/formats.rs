@@ -1,0 +1,518 @@
+//! The formats added on 2026-12-05 (Task 13): MPEG audio inside WAV, plain MPEG layer II,
+//! AIFF and AIFF-C, Apple Lossless in MP4 and CAF, Microsoft and IMA ADPCM, and Ogg Opus. Each
+//! gets what `tests/decode.rs` and `tests/analyze.rs` check of the older formats, plus what is
+//! particular to it. The fixtures are made by `scripts/make-fixtures.sh` from the same tone.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use aired_media::{CueSource, Decoder, MediaError, PROGRAM_RATE, Shape, analyze, decode_all, tone};
+
+/// The tone in every fixture; must match `examples/fixture_tone.rs`.
+const SHAPE: Shape = Shape {
+    lead_silence_ms: 250,
+    body_ms: 1740,
+    fade_out_ms: 10,
+    tail_silence_ms: 0,
+    freq_hz: 1000.0,
+    level_dbfs: -6.0,
+};
+const FRAMES_2S: usize = 2 * PROGRAM_RATE as usize;
+const FRAMES_30MS: usize = 30 * PROGRAM_RATE as usize / 1000;
+/// The tone's first frame over -20 dBFS at 48 kHz (see `onset_lands_on_the_right_frame` in
+/// `tests/decode.rs`).
+const ONSET: usize = 12_002;
+/// An MP3 encoder's own delay (LAME: 576 samples at 44.1 kHz, 627 frames at 48 kHz). An MP3
+/// inside a WAV file has no LAME tag to say so, so it stays: the tone starts this much late.
+const LAME_DELAY_AT_48K: usize = 627;
+
+struct Format {
+    name: &'static str,
+    rate: u32,
+    channels: u16,
+    /// Where the tone starts at 48 kHz, and how far off it may be: 1 frame where the path is
+    /// lossless, 1 ms where a lossy codec smears the attack.
+    onset: usize,
+    tolerance: usize,
+}
+
+const fn format(name: &'static str, rate: u32, channels: u16, onset: usize, tolerance: usize) -> Format {
+    Format { name, rate, channels, onset, tolerance }
+}
+
+const FORMATS: [Format; 11] = [
+    format("tone-48k-stereo-mp2.wav", 48_000, 2, ONSET, 48),
+    format("tone-48k-stereo-mp2-cart.wav", 48_000, 2, ONSET, 48),
+    format("tone-44k-stereo-mp3.wav", 44_100, 2, ONSET + LAME_DELAY_AT_48K, 48),
+    format("tone-48k-stereo.mp2", 48_000, 2, ONSET, 48),
+    format("tone-22k-mono.aiff", 22_050, 1, ONSET, 1),
+    format("tone-16k-mono-sowt.aifc", 16_000, 1, ONSET, 1),
+    format("tone-22k-stereo-alac.m4a", 22_050, 2, ONSET, 1),
+    format("tone-22k-mono-alac.caf", 22_050, 1, ONSET, 1),
+    format("tone-22k-stereo-msadpcm.wav", 22_050, 2, ONSET, 48),
+    format("tone-22k-stereo-imaadpcm.wav", 22_050, 2, ONSET, 48),
+    format("tone-48k-stereo.opus", 48_000, 2, ONSET, 48),
+];
+
+fn committed(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/audio").join(name)
+}
+
+/// Runs `f` on its own thread and fails the test if it takes longer than 10 s or panics.
+fn within_10s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(v) => v,
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("took longer than 10 s"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("panicked"),
+    }
+}
+
+fn decode(path: PathBuf) -> Vec<f32> {
+    within_10s(move || decode_all(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+}
+
+/// Amplitude at `freq` (Goertzel) of one channel of interleaved samples.
+fn goertzel(samples: &[f32], channels: usize, channel: usize, rate: f64, freq: f64) -> f64 {
+    let coeff = 2.0 * (std::f64::consts::TAU * freq / rate).cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    let mut n = 0usize;
+    for frame in samples.chunks_exact(channels) {
+        let s0 = f64::from(frame[channel]) + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+        n += 1;
+    }
+    let power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    2.0 * power.max(0.0).sqrt() / n as f64
+}
+
+fn middle_second(samples: &[f32], channels: usize, rate: usize) -> &[f32] {
+    &samples[rate / 2 * channels..(rate / 2 + rate) * channels]
+}
+
+/// First frame where either channel's magnitude exceeds `threshold`.
+fn onset(samples: &[f32], channels: usize, threshold: f32) -> usize {
+    samples.chunks_exact(channels).position(|f| f.iter().any(|x| x.abs() > threshold)).expect("no onset")
+}
+
+/// Reads to the end with `read` calls of `sizes` frames in rotation.
+fn read_in_rotation(path: PathBuf, sizes: &'static [usize]) -> Vec<f32> {
+    within_10s(move || {
+        let mut d = Decoder::open(&path).unwrap();
+        let mut out = Vec::new();
+        for &n in sizes.iter().cycle() {
+            let before = out.len();
+            let got = d.read(&mut out, n).unwrap();
+            assert!(got <= n, "read returned {got} frames, asked for {n}");
+            assert_eq!(out.len() - before, got * 2, "appended samples do not match the count");
+            if got == 0 {
+                break;
+            }
+        }
+        out
+    })
+}
+
+/// 480 frames from `n` on, reading after `skip_to(n)`.
+fn after_skip(path: PathBuf, n: u64) -> Vec<f32> {
+    within_10s(move || {
+        let mut d = Decoder::open(&path).unwrap();
+        d.skip_to(n).unwrap();
+        let mut out = Vec::new();
+        while out.len() < 480 * 2 {
+            let want = 480 - out.len() / 2;
+            if d.read(&mut out, want).unwrap() == 0 {
+                break;
+            }
+        }
+        out
+    })
+}
+
+#[test]
+fn every_format_decodes_to_48k_stereo_at_the_right_length_and_level() {
+    let rate = PROGRAM_RATE as usize;
+    let source = tone(PROGRAM_RATE, 1, SHAPE);
+    let want = goertzel(middle_second(&source, 1, rate), 1, 0, rate as f64, 1000.0);
+    for f in FORMATS {
+        let d = Decoder::open(&committed(f.name)).unwrap_or_else(|e| panic!("{}: {e}", f.name));
+        assert_eq!((d.source_rate(), d.source_channels()), (f.rate, f.channels), "{}", f.name);
+        let out = decode(committed(f.name));
+        assert_eq!(out.len() % 2, 0, "{}: not whole stereo frames", f.name);
+        let frames = out.len() / 2;
+        assert!(frames.abs_diff(FRAMES_2S) <= FRAMES_30MS, "{}: {frames} frames, want 2 s ± 30 ms", f.name);
+        for ch in 0..2 {
+            let got = goertzel(middle_second(&out, 2, rate), 2, ch, rate as f64, 1000.0);
+            let db = 20.0 * (got / want).log10();
+            assert!(db.abs() <= 1.0, "{} channel {ch}: {db:+.2} dB from the source", f.name);
+        }
+        if f.channels == 1 {
+            assert!(out.chunks_exact(2).all(|p| p[0] == p[1]), "{}: mono is not on both channels alike", f.name);
+        }
+    }
+}
+
+/// The containers that say exactly how long the audio is are taken at their word: the WAV
+/// `fact` chunk (MPEG, ADPCM), the AIFF sound chunk, the MP4 track, the Ogg last granule.
+#[test]
+fn exact_lengths() {
+    for (name, frames) in [
+        ("tone-48k-stereo-mp2.wav", 96_000),
+        // The fact chunk counts the encoder's delay too: 89 305 frames at 44.1 kHz.
+        ("tone-44k-stereo-mp3.wav", 97_203),
+        // 44 099 frames at 22.05 kHz (the tone rounds to whole frames at each rate).
+        ("tone-22k-mono.aiff", 95_998),
+        ("tone-16k-mono-sowt.aifc", 96_000),
+        ("tone-22k-stereo-alac.m4a", 95_998),
+        ("tone-22k-mono-alac.caf", 95_998),
+        ("tone-22k-stereo-msadpcm.wav", 95_998),
+        ("tone-22k-stereo-imaadpcm.wav", 95_998),
+        ("tone-48k-stereo.opus", 96_000),
+    ] {
+        assert_eq!(decode(committed(name)).len() / 2, frames, "{name}");
+    }
+}
+
+#[test]
+fn onset_lands_on_the_right_frame() {
+    for f in FORMATS {
+        let got = onset(&decode(committed(f.name)), 2, 0.1);
+        assert!(got.abs_diff(f.onset) <= f.tolerance, "{}: onset at frame {got}, want {} ± {}", f.name, f.onset, f.tolerance);
+    }
+}
+
+#[test]
+fn read_sizes_and_skip_to_are_bit_exact() {
+    for f in FORMATS {
+        let whole = decode(committed(f.name));
+        let pieces = read_in_rotation(committed(f.name), &[1, 441, 480, 4096]);
+        assert!(whole == pieces, "{}: read sizes changed the output", f.name);
+        let last = (whole.len() / 2) as u64;
+        for n in [0, 1, 479, 48_000, last - 1] {
+            let from = n as usize * 2;
+            let want = &whole[from..(from + 480 * 2).min(whole.len())];
+            assert!(after_skip(committed(f.name), n) == want, "{}: 480 frames after skip_to({n}) differ", f.name);
+        }
+    }
+}
+
+#[test]
+fn analysis_accepts_and_counts_what_the_decoder_delivers() {
+    for f in FORMATS {
+        let samples = decode(committed(f.name));
+        let a = analyze(&committed(f.name)).unwrap_or_else(|e| panic!("{}: {e}", f.name));
+        assert_eq!(a.frames, (samples.len() / 2) as u64, "{}", f.name);
+        assert!(a.cue_in <= a.segue_at && a.segue_at <= a.cue_out && a.cue_out <= a.frames, "{}: {a:?}", f.name);
+        assert!(a.loudness_lufs.is_finite(), "{}", f.name);
+    }
+}
+
+/// A file cut to 60 % of its bytes, and one with 200 bytes of 0xff in the middle: never a
+/// panic or a hang, and a cut file is never accepted (but a plain MP2 file, which says nothing
+/// of its length: it decodes to what is there).
+#[test]
+fn cut_or_damaged_files_never_panic_or_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    for f in FORMATS {
+        let bytes = std::fs::read(committed(f.name)).unwrap();
+        let cut = dir.path().join(format!("cut-{}", f.name));
+        std::fs::write(&cut, &bytes[..bytes.len() * 6 / 10]).unwrap();
+        let (c1, c2) = (cut.clone(), cut.clone());
+        let decoded = within_10s(move || decode_all(&c1));
+        let analysed = within_10s(move || analyze(&c2));
+        if f.name.ends_with(".mp2") {
+            assert!(decoded.unwrap().len() / 2 < FRAMES_2S * 7 / 10, "{}", f.name);
+        } else {
+            assert!(analysed.is_err(), "{}: a cut file was accepted", f.name);
+        }
+
+        let mut damaged = bytes.clone();
+        let at = damaged.len() * 2 / 5;
+        damaged[at..at + 200].fill(0xff);
+        let path = dir.path().join(format!("damaged-{}", f.name));
+        std::fs::write(&path, &damaged).unwrap();
+        let (p1, p2, p3) = (path.clone(), path.clone(), path);
+        let _ = within_10s(move || decode_all(&p1));
+        let _ = within_10s(move || analyze(&p2));
+        // Reading in odd sizes reaches the same end (or error) without a panic.
+        let _ = within_10s(move || {
+            let Ok(mut d) = Decoder::open(&p3) else { return };
+            let mut out = Vec::new();
+            for n in [1, 441, 4096].iter().cycle().take(10_000) {
+                out.clear();
+                if !d.read(&mut out, *n).is_ok_and(|k| k > 0) {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// Byte offset of a RIFF chunk's header.
+fn chunk_at(bytes: &[u8], id: &[u8; 4]) -> usize {
+    let mut pos = 12;
+    loop {
+        if &bytes[pos..pos + 4] == id {
+            return pos;
+        }
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8 + size + (size & 1);
+    }
+}
+
+fn set_u32(bytes: &mut [u8], at: usize, v: u32) {
+    bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// An AES46 cart chunk (2 048 bytes) carrying `timers`, put in just before `data`.
+fn with_cart(wav: &[u8], timers: &[(&[u8; 4], u32)]) -> Vec<u8> {
+    let mut cart = vec![0u8; 2048];
+    cart[..4].copy_from_slice(b"0101");
+    for (i, (id, v)) in timers.iter().enumerate() {
+        cart[684 + i * 8..688 + i * 8].copy_from_slice(*id);
+        cart[688 + i * 8..692 + i * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let at = chunk_at(wav, b"data");
+    let mut out = wav[..at].to_vec();
+    out.extend_from_slice(b"cart");
+    out.extend_from_slice(&2048u32.to_le_bytes());
+    out.extend_from_slice(&cart);
+    out.extend_from_slice(&wav[at..]);
+    let riff = (out.len() - 8) as u32;
+    set_u32(&mut out, 4, riff);
+    out
+}
+
+#[test]
+fn mpeg_in_wav_cart_timers_are_honoured() {
+    let a = analyze(&committed("tone-48k-stereo-mp2-cart.wav")).unwrap();
+    assert_eq!((a.cue_source, a.segue_at, a.intro_end), (CueSource::Cart, 80_000, Some(24_000)));
+    // The cart chunk changes nothing in the audio.
+    assert!(decode(committed("tone-48k-stereo-mp2-cart.wav")) == decode(committed("tone-48k-stereo-mp2.wav")));
+}
+
+/// Cart timers count frames at the fmt chunk's rate (44.1 kHz here), and are scaled to 48 kHz.
+#[test]
+fn mpeg_in_wav_cart_timers_scale_from_the_fmt_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = std::fs::read(committed("tone-44k-stereo-mp3.wav")).unwrap();
+    let path = dir.path().join("cart.wav");
+    std::fs::write(&path, with_cart(&wav, &[(b"SEGs", 66_150), (b"INTe", 22_050)])).unwrap();
+    let a = analyze(&path).unwrap();
+    assert_eq!((a.cue_source, a.segue_at, a.intro_end), (CueSource::Cart, 72_000, Some(24_000)));
+    assert!(decode(path) == decode(committed("tone-44k-stereo-mp3.wav")));
+}
+
+#[test]
+fn mpeg_in_wav_hostile_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = std::fs::read(committed("tone-48k-stereo-mp2.wav")).unwrap();
+    let whole = decode(committed("tone-48k-stereo-mp2.wav"));
+    let data = chunk_at(&good, b"data");
+    let fact = chunk_at(&good, b"fact");
+    let fmt = chunk_at(&good, b"fmt ");
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+
+    // A data size of 0 or 0xFFFFFFFF (unknown when written): to the end of the file.
+    for size in [0, u32::MAX] {
+        let mut b = good.clone();
+        set_u32(&mut b, data + 4, size);
+        let path = write("size.wav", &b);
+        assert!(decode(path.clone()) == whole, "data size {size}");
+        analyze(&path).unwrap_or_else(|e| panic!("data size {size}: {e}"));
+    }
+    // A data size past the end: what is there plays, but the file is not accepted.
+    let mut b = good.clone();
+    set_u32(&mut b, data + 4, 10_000_000);
+    let path = write("size.wav", &b);
+    assert!(decode(path.clone()) == whole);
+    let why = analyze(&path).unwrap_err().to_string();
+    assert!(why.contains("truncated"), "{why}");
+
+    // A fact of 0 is no fact: everything decoded is kept (the encoder's padding too). A fact
+    // saying more than there is, as a remuxer writes it (whole frames, here far more), keeps
+    // the same; the file is whole, and accepted.
+    let mut b = good.clone();
+    set_u32(&mut b, fact + 8, 0);
+    let longer = decode(write("fact-0.wav", &b));
+    assert!(longer.len() > whole.len() && longer[..whole.len()] == whole[..]);
+    for n in [96_768, u32::MAX] {
+        let mut b = good.clone();
+        set_u32(&mut b, fact + 8, n);
+        let path = write("fact-big.wav", &b);
+        assert!(decode(path.clone()) == longer, "fact {n}");
+        assert_eq!(analyze(&path).unwrap().frames, (longer.len() / 2) as u64, "fact {n}");
+    }
+
+    // The fmt chunk naming another rate, channel count or layer than the stream holds.
+    for (what, at, bytes) in [
+        ("rate", fmt + 12, 44_100u32.to_le_bytes().to_vec()),
+        ("channels", fmt + 10, 1u16.to_le_bytes().to_vec()),
+        ("layer", fmt + 8, 0x55u16.to_le_bytes().to_vec()),
+    ] {
+        let mut b = good.clone();
+        b[at..at + bytes.len()].copy_from_slice(&bytes);
+        let path = write("fmt.wav", &b);
+        let result = within_10s(move || decode_all(&path));
+        assert!(matches!(result, Err(MediaError::Rejected(_))), "{what}: {result:?}");
+    }
+
+    // A chunk before data running past the end of the file.
+    let mut b = good.clone();
+    set_u32(&mut b, fact + 4, u32::MAX - 16);
+    let path = write("fact-size.wav", &b);
+    assert!(matches!(Decoder::open(&path), Err(MediaError::Rejected(_))));
+
+    // Garbage where the MPEG frames should be.
+    let mut b = good.clone();
+    b[data + 8..].iter_mut().enumerate().for_each(|(i, x)| *x = (i * 7 % 251) as u8);
+    let path = write("garbage.wav", &b);
+    let result = within_10s(move || analyze(&path));
+    assert!(result.is_err(), "{result:?}");
+}
+
+/// Opus decoding is libopus's float decoder: the same packets give the same samples every
+/// time, whatever the read sizes, and under either file name.
+#[test]
+fn opus_decodes_the_same_every_time() {
+    let first = decode(committed("tone-48k-stereo.opus"));
+    let second = decode(committed("tone-48k-stereo.opus"));
+    assert!(first == second, "two decodes differ");
+    assert!(read_in_rotation(committed("tone-48k-stereo.opus"), &[7, 960, 1, 5000]) == first);
+    let dir = tempfile::tempdir().unwrap();
+    let ogg = dir.path().join("tone.ogg");
+    std::fs::copy(committed("tone-48k-stereo.opus"), &ogg).unwrap();
+    assert!(decode(ogg) == first, "Opus under an .ogg name decodes differently");
+}
+
+/// Vorbis under an .opus name: the content decides, not the name.
+#[test]
+fn vorbis_under_an_opus_name_decodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tone.opus");
+    std::fs::copy(committed("tone-48k-stereo.ogg"), &path).unwrap();
+    assert!(decode(path) == decode(committed("tone-48k-stereo.ogg")));
+}
+
+/// Ogg CRC-32 (polynomial 0x04C11DB7, not reflected, initial value 0).
+fn ogg_crc(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+/// The length in bytes of the Ogg page at `at`.
+fn ogg_page_len(bytes: &[u8], at: usize) -> usize {
+    let segments = bytes[at + 26] as usize;
+    27 + segments + bytes[at + 27..at + 27 + segments].iter().map(|&s| s as usize).sum::<usize>()
+}
+
+fn refresh_crc(bytes: &mut [u8], at: usize) {
+    let len = ogg_page_len(bytes, at);
+    bytes[at + 22..at + 26].fill(0);
+    let crc = ogg_crc(&bytes[at..at + len]);
+    bytes[at + 22..at + 26].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// The pre-skip comes off the front: 480 more of it give the same samples, 480 frames on.
+#[test]
+fn opus_pre_skip_is_trimmed() {
+    let mut bytes = std::fs::read(committed("tone-48k-stereo.opus")).unwrap();
+    let head = bytes.windows(8).position(|w| w == b"OpusHead").unwrap();
+    let pre_skip = u16::from_le_bytes([bytes[head + 10], bytes[head + 11]]);
+    assert!(pre_skip > 0, "the encoder wrote no pre-skip");
+    bytes[head + 10..head + 12].copy_from_slice(&(pre_skip + 480).to_le_bytes());
+    refresh_crc(&mut bytes, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("skip.opus");
+    std::fs::write(&path, &bytes).unwrap();
+    let whole = decode(committed("tone-48k-stereo.opus"));
+    let later = decode(path.clone());
+    assert_eq!(later.len(), whole.len() - 480 * 2);
+    assert!(later[..] == whole[480 * 2..], "a longer pre-skip changed more than the start");
+    assert_eq!(analyze(&path).unwrap().frames, 96_000 - 480);
+}
+
+/// A page whose checksum fails is skipped by the Ogg reader; the stream then comes out shorter
+/// than its last granule says, and is not accepted. A file without its last page cannot say
+/// where it ends, and is not accepted either.
+#[test]
+fn opus_with_a_bad_page_or_no_last_page_is_rejected() {
+    let good = std::fs::read(committed("tone-48k-stereo.opus")).unwrap();
+    let mut pages = vec![0];
+    while let Some(&at) = pages.last().filter(|&&at| at < good.len()) {
+        pages.push(at + ogg_page_len(&good, at));
+    }
+    assert!(pages.len() > 4, "{} pages", pages.len());
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut bad = good.clone();
+    let middle = pages[pages.len() / 2];
+    let last_byte = middle + ogg_page_len(&bad, middle) - 1;
+    bad[last_byte] ^= 0x55;
+    let path = dir.path().join("crc.opus");
+    std::fs::write(&path, &bad).unwrap();
+    let why = analyze(&path).unwrap_err().to_string();
+    assert!(why.contains("truncated"), "{why}");
+
+    let cut = dir.path().join("cut.opus");
+    std::fs::write(&cut, &good[..pages[pages.len() - 2]]).unwrap();
+    let why = analyze(&cut).unwrap_err().to_string();
+    assert!(why.contains("end is unknown"), "{why}");
+    // The decoder still plays what is there.
+    assert!(decode(cut).len() / 2 > FRAMES_2S / 2);
+}
+
+/// Symphonia's ALAC decoder allocates the configuration's frame length before checking it.
+#[test]
+fn alac_with_a_huge_frame_length_is_rejected() {
+    let mut bytes = std::fs::read(committed("tone-22k-mono-alac.caf")).unwrap();
+    let kuki = bytes.windows(4).position(|w| w == b"kuki").unwrap();
+    // The cookie: 'frma' atom (12 bytes), 'alac' atom header (12), then the configuration,
+    // whose first field is the frame length.
+    let config = kuki + 12 + 24;
+    assert_eq!(u32::from_be_bytes(bytes[config..config + 4].try_into().unwrap()), 4096);
+    bytes[config..config + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge.caf");
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(Decoder::open(&path), Err(MediaError::Rejected(why)) if why.contains("frame length")));
+}
+
+/// A CAF magic cookie or packet table saying it is bigger than the file: refused before
+/// Symphonia allocates for it.
+#[test]
+fn caf_with_hostile_chunk_sizes_is_rejected() {
+    let good = std::fs::read(committed("tone-22k-mono-alac.caf")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (chunk, size) in [(b"kuki", 1u64 << 40), (b"pakt", 1 << 40)] {
+        let at = good.windows(4).position(|w| w == chunk).unwrap();
+        let mut b = good.clone();
+        b[at + 4..at + 12].copy_from_slice(&size.to_be_bytes());
+        let path = dir.path().join("hostile.caf");
+        std::fs::write(&path, &b).unwrap();
+        let why = analyze(&path).unwrap_err().to_string();
+        assert!(why.contains("malformed file"), "{}: {why}", String::from_utf8_lossy(chunk));
+    }
+    // A packet table listing more packets than it has room for.
+    let at = good.windows(4).position(|w| w == b"pakt").unwrap();
+    let mut b = good.clone();
+    b[at + 12..at + 20].copy_from_slice(&(1i64 << 40).to_be_bytes());
+    let path = dir.path().join("packets.caf");
+    std::fs::write(&path, &b).unwrap();
+    assert!(matches!(Decoder::open(&path), Err(MediaError::Rejected(_))));
+}
