@@ -1,4 +1,11 @@
-//! Process-level helpers shared by the Aired executables.
+//! Process-level helpers shared by the Aired executables: priority, a non-blocking logger
+//! ([`log`]), clean-stop handlers and Windows error dialogs ([`install_stop_handlers`]).
+
+pub mod log;
+mod stop;
+
+pub use log::say;
+pub use stop::{install_stop_handlers, stop_finished, suppress_crash_dialogs};
 
 /// What `raise_priority` managed to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
