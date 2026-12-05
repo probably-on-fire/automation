@@ -507,7 +507,7 @@ fn single_engine_killed_mid_item_twice_while_idle_skips_nothing() {
     assert!(kids.running(ia));
     // The record names an item only during a decoder call (microseconds for a WAV block), so
     // a kill from outside almost never finds one: no crash is pinned on a healthy item.
-    assert!(read_skips(&s.station.join("state")).is_empty());
+    assert!(read_skips(&s.station.join("state")).unwrap().is_empty());
     let crashes = crashes_of(&s.station);
     assert!(crashes.len() <= 1, "{crashes:?}");
     // Every run started, and each later one found the record idle (or one crash at most).
@@ -539,7 +539,7 @@ fn crash_during_predecode_names_the_next_item_not_the_current() {
     let crashes = crashes_of(&s.station);
     assert_eq!(crashes.len(), 1, "{crashes:?}");
     assert_eq!((crashes[0]["role"].as_str(), crashes[0]["item_id"].as_str()), (Some("a"), Some("two")));
-    assert!(read_skips(&s.station.join("state")).is_empty(), "one crash skips nothing");
+    assert!(read_skips(&s.station.join("state")).unwrap().is_empty(), "one crash skips nothing");
     assert!(wait_until(Duration::from_secs(2), || count(&s.kinds("a"), "crash_recorded") == 1));
 }
 
@@ -568,14 +568,14 @@ fn abort_on_item_in_both_engines_twice_skips_it_and_recovers() {
     let skipped = wait_until(Duration::from_secs(10), || {
         sup.tend();
         check_one(ph.now());
-        !read_skips(&state).is_empty()
+        !read_skips(&state).unwrap().is_empty()
     });
     assert!(skipped, "no skip after {} deaths", sup.deaths);
     assert!(sup.deaths >= 2, "only {} deaths", sup.deaths);
     // A skip takes effect 1 s after it is decided. If "two" was already on air by then (the
     // crashes came late), it plays, and crashes the engines, until that block.
     let deaths = sup.deaths;
-    let from = read_skips(&state).iter().map(|s| s.from_block).min().unwrap();
+    let from = read_skips(&state).unwrap().iter().map(|s| s.from_block).min().unwrap();
     // An engine started just before that block may still die on the last of it, once.
     let mut last_death = Instant::now();
     assert!(wait_until(Duration::from_secs(10), || {
@@ -606,7 +606,7 @@ fn abort_on_item_in_both_engines_twice_skips_it_and_recovers() {
     }
     assert_eq!(sup.deaths, settled, "an engine died once the skip was in effect (before: {deaths})");
     assert!(compared.len() >= 150, "only {} blocks compared", compared.len());
-    let skips = read_skips(&state);
+    let skips = read_skips(&state).unwrap();
     assert!(skips.iter().all(|s| s.item_id == "two" && s.log_date == DAY), "{skips:?}");
     let crashes = crashes_of(&s.station);
     assert!(crashes.iter().all(|c| c["item_id"] == "two"), "{crashes:?}");
@@ -869,7 +869,7 @@ fn main_loop_keeps_writing_while_a_control_file_is_slow_to_open() {
     let thread = {
         let stop = stop.clone();
         std::thread::spawn(move || {
-            let open = Box::new(|p: &Path| {
+            let open: aired_engine::ControlOpener = Arc::new(|p: &Path| {
                 if p.file_name().is_some_and(|n| n == "output-slow.ctl") {
                     std::thread::sleep(Duration::from_millis(1_500));
                 }
@@ -893,4 +893,84 @@ fn main_loop_keeps_writing_while_a_control_file_is_slow_to_open() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(samples > 100);
+}
+
+/// The runtime folder (rings, control files) and the state folder are removed and made again
+/// under a running engine, as a service manager or a tmp cleaner can do: the engine notices
+/// within about a second, opens its ring and in-flight record again, follows the new control
+/// file, and writes ahead of the playhead again.
+#[test]
+fn removed_runtime_and_state_folders_are_followed() {
+    let s = Setup::new(true);
+    let ph = Playhead::running(&s.rt, block(at(10, 0, 1)));
+    let mut kids = Kids::default();
+    let ia = kids.add(engine(&s.rt, &s.station, "a"));
+    let a = ring(&s.rt, Role::EngineA);
+    assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 5).is_some()));
+    let state = s.station.join("state");
+    assert!(wait_until(Duration::from_secs(10), || aired_engine::inflight_path(&state, "a").exists()));
+    let now = ph.now();
+    drop(ph);
+    fs::remove_dir_all(&s.rt).unwrap();
+    fs::remove_dir_all(&state).unwrap();
+    // The output comes back: a fresh control file in a fresh folder.
+    let ph = Playhead::running(&s.rt, now);
+    let t0 = Instant::now();
+    let path = ring_path(&s.rt, STATION, Role::EngineA).unwrap();
+    let back = wait_until(Duration::from_secs(8), || {
+        let p = ph.now();
+        RingReader::open(&path, g()).is_ok_and(|r| (p + 2..p + 20).all(|k| read_sum(&r, k).is_some()))
+    });
+    assert!(back, "the engine never wrote into the new ring");
+    assert!(t0.elapsed() < Duration::from_secs(4), "took {:?}", t0.elapsed());
+    assert!(kids.running(ia));
+    // The new ring holds what the engine renders, and the record is back in the new state folder.
+    let r = RingReader::open(&path, g()).unwrap();
+    let mut renderer = Renderer::new(&s.station, Settings::default()).unwrap();
+    let p = ph.now();
+    for k in p + 2..p + 10 {
+        if let Some(sum) = read_sum(&r, k) {
+            assert_eq!(Some(sum), s.expected(&mut renderer, k), "block {k}");
+        }
+    }
+    assert!(wait_until(Duration::from_secs(3), || aired_engine::inflight_path(&state, "a").exists()));
+    let reopened = || {
+        s.events("a")
+            .iter()
+            .filter(|e| e["kind"] == "mapping_reopened")
+            .map(|e| e["file"].as_str().unwrap_or("").to_string())
+            .collect::<BTreeSet<_>>()
+    };
+    assert!(
+        wait_until(Duration::from_secs(4), || reopened().len() == 3),
+        "{:?}",
+        s.kinds("a")
+    );
+    assert_eq!(reopened(), ["control", "inflight", "ring"].into_iter().map(String::from).collect());
+}
+
+/// SIGHUP, SIGTERM and Ctrl-C (SIGINT) all stop the engine cleanly; stderr can be a pipe nobody
+/// reads.
+#[cfg(unix)]
+#[test]
+fn sigint_stops_cleanly_with_an_unread_stderr_pipe() {
+    let s = Setup::new(true);
+    let ph = Playhead::running(&s.rt, block(at(10, 0, 1)));
+    let mut kids = Kids::default();
+    let mut cmd = engine_cmd(&s.rt, &s.station, "a", &[]);
+    cmd.stderr(Stdio::piped());
+    let ia = kids.add(cmd.spawn().unwrap());
+    let a = ring(&s.rt, Role::EngineA);
+    assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 5).is_some()));
+    assert!(wait_until(Duration::from_secs(10), || count(&s.kinds("a"), "started") == 1));
+    let pid = kids.0[ia].id() as libc::pid_t;
+    // SAFETY: sends a signal to our own child, which is still running (not yet reaped).
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let mut status = None;
+    assert!(wait_until(Duration::from_secs(4), || {
+        status = kids.0[ia].try_wait().unwrap();
+        status.is_some()
+    }));
+    assert_eq!(status.unwrap().code(), Some(0));
+    assert_eq!(s.kinds("a").last().map(String::as_str), Some("stopped"));
 }

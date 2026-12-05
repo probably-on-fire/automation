@@ -10,20 +10,24 @@
 //! At start-up: open the ring, wait up to 1 s for a playhead, run the crash check ([`crash`]),
 //! then the main loop, every 5 ms:
 //!
-//! 1. Heartbeat the ring; read the furthest playhead of the station's outputs. The control
-//!    files are found and opened by a separate thread (opening one another process is still
-//!    setting up can wait about a second); the loop only reads the ones already open, which
-//!    never blocks.
-//! 2. Once a second, look at the station and state directories (see "Disk trouble" below).
-//! 3. Render and write the blocks from `max(playhead, next unrendered)` to playhead +
-//!    look-ahead ([`aired_ring::blocks_to_render`]): never a block below one already written,
-//!    and after a stall straight from the playhead, not from blocks already in the past. Only
-//!    when the playhead is more than the ring's slot count behind what was written (an output
-//!    restarted far back) does the engine start again from the playhead (`playhead_reset`). A
-//!    block the renderer declines (`Ok(false)`) or fails (`Err`) is not written, never filled
-//!    with silence; the output then takes the other engine or the fallback player.
+//! 1. Heartbeat the ring; read the furthest playhead of the station's outputs
+//!    ([`aired_ring::Playheads`]: a helper thread finds, opens and re-checks the control files;
+//!    the loop only reads the ones already open, which never blocks).
+//! 2. Once a second, look at the station and state directories (see "Disk trouble" below), and
+//!    check that the ring and the in-flight record are still the files at their paths; when a
+//!    path now names another file or none (the runtime or state folder was removed and made
+//!    again), open it again (`mapping_reopened`) and render the look-ahead again from the
+//!    playhead into the new ring.
+//! 3. Render and write the blocks [`aired_ring::plan_render`] names: from `max(playhead, next
+//!    unrendered)` to playhead + look-ahead, so never a block below one already written, and
+//!    after a stall straight from the playhead, not from blocks already in the past. Only when
+//!    the ring no longer holds the playhead's block (an output restarted far back) does the
+//!    engine start again from the playhead (`playhead_reset`). A block the renderer declines
+//!    (`Ok(false)`) or fails (`Err`) is not written, never filled with silence; the output then
+//!    takes the other engine or the fallback player.
 //! 4. Call `prepare(playhead, 1000)` so files are decoded ahead.
-//! 5. Append what happened to `state/engine-<role>.events.jsonl`.
+//! 5. Hand what happened to the logger ([`aired_proc::log`]), whose own thread appends it to
+//!    `state/engine-<role>.events.jsonl`: the loop never waits on stderr or on the disk.
 //!
 //! The in-flight record (`state/inflight-<role>.bin`) is kept by the renderer's decode observer:
 //! it names the item whose file is inside a decoder call at this moment, so a crash is pinned on
@@ -45,8 +49,9 @@
 //! **Disk trouble.** The state directory is `<station-dir>/state/`, created when missing, but
 //! only inside a station directory that exists (a missing station directory may be a share or
 //! disk not mounted yet; the engine does not create it). While either is missing or not
-//! writable, the engine keeps rendering whatever it can, buffers its events, reports the
-//! trouble on stderr and as an event once a minute, and treats crash recording as unavailable.
+//! writable, the engine keeps rendering whatever it can, its events stay queued in the logger
+//! (which retries every second), it reports the trouble on stderr and as an event once a
+//! minute, and treats crash recording as unavailable.
 //! The crash check runs once, at start or as soon as the state directory is usable; until it has
 //! run, the in-flight record is not touched (it still holds what the last run left).
 
@@ -55,28 +60,30 @@ mod crash;
 pub use crash::*;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::collections::HashMap;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use aired_proc::log::{EventFile, json_str};
 use aired_render::{DecodePhase, RenderEvent, Renderer, Settings};
 use aired_ring::{
-    ControlBlock, Geometry, RingWriter, Role, blocks_to_render, ring_path, station_dir, wall_ns,
+    ControlBlock, Geometry, PlayheadNote, Playheads, RingWriter, Role, plan_render, ring_path, station_dir,
+    wall_ns,
 };
 use serde_json::{Map, Value, json};
 use time::Date;
 
-/// The fewest and most blocks an engine renders ahead of the playhead (`--lookahead-blocks`).
-pub const MIN_LOOKAHEAD_BLOCKS: u64 = 10;
-pub const MAX_LOOKAHEAD_BLOCKS: u64 = 50;
-/// The default look-ahead: 300 ms.
-pub const DEFAULT_LOOKAHEAD_BLOCKS: u64 = 30;
+/// The look-ahead limits (`--lookahead-blocks`), shared by every ring writer.
+pub use aired_ring::{DEFAULT_LOOKAHEAD_BLOCKS, MAX_LOOKAHEAD_BLOCKS, MIN_LOOKAHEAD_BLOCKS};
+/// Writes one line to stderr without blocking or panicking (see [`aired_proc::log`]).
+pub use aired_proc::say;
+/// Opens one output's control file; the engine uses `ControlBlock::open`, tests a slow one.
+pub use aired_ring::ControlOpener;
 /// The events file is rotated to `.1` when it would grow past this.
 pub const EVENTS_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -87,23 +94,13 @@ const CATCH_UP_PAUSE: Duration = Duration::from_millis(1);
 const STATE_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// The same trouble is reported at most this often.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
-/// A failed rotation of the events file is tried again after this.
-const ROTATE_RETRY: Duration = Duration::from_secs(60);
 /// How long start-up waits for a published playhead before using the wall clock's block.
 const FIRST_PLAYHEAD_WAIT: Duration = Duration::from_secs(1);
-/// How often the control-file thread looks for new control files.
-const CONTROL_RELIST_EVERY: Duration = Duration::from_millis(500);
+/// How often the mapped files are checked against their paths.
+const MAPPING_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// How far ahead `prepare` is asked to decode (it caps this at 2 s itself).
 const PREPARE_AHEAD_BLOCKS: u64 = 1_000;
-/// Events kept while they cannot be written; older ones are dropped and counted.
-const MAX_PENDING_EVENTS: usize = 10_000;
 const SAMPLE_RATE: u32 = 48_000;
-
-/// Writes one line to stderr. Unlike the std print macros, it does not panic when stderr is gone (a
-/// closed pipe): a broken log channel must not take the station off the air.
-pub fn say(args: std::fmt::Arguments<'_>) {
-    let _ = writeln!(io::stderr(), "{args}");
-}
 
 /// What one engine process is to do.
 #[derive(Debug, Clone)]
@@ -138,35 +135,30 @@ impl Config {
 
 // --- events -------------------------------------------------------------------------------
 
-/// The engine's events file: one JSON object per line, `{"wall_ns","block","kind",…}`.
-/// Events are queued in memory and written in one go by [`EventLog::flush`], which the loop
-/// calls after its blocks are written; while the file cannot be written they stay queued (the
-/// oldest dropped past 10 000, and counted).
+/// The engine's events file: one JSON object per line, `{"wall_ns","block","kind",…}`. Each
+/// event is handed to the logger's thread at once ([`aired_proc::log::EventFile`]), which
+/// appends it, rotates the file once past the cap, and keeps events queued (and retries) while
+/// the file cannot be written.
 pub struct EventLog {
-    path: PathBuf,
-    max_bytes: u64,
-    pending: VecDeque<String>,
-    dropped: u64,
-    rotate_retry: Duration,
-    /// After a failed rotation: no new try before this.
-    rotate_after: Option<Instant>,
+    file: EventFile,
+}
+
+/// The engine's form of a note the logger adds itself (`events_dropped`, `events_rotate_failed`).
+fn engine_note(kind: &str, members: &str) -> String {
+    format!("{{\"wall_ns\":{},\"block\":0,\"kind\":{},{members}}}", wall_ns(), json_str(kind))
 }
 
 impl EventLog {
     pub fn new(path: PathBuf, max_bytes: u64) -> EventLog {
-        EventLog::with_rotate_retry(path, max_bytes, ROTATE_RETRY)
-    }
-
-    /// As [`EventLog::new`], with another wait before a failed rotation is tried again.
-    pub fn with_rotate_retry(path: PathBuf, max_bytes: u64, rotate_retry: Duration) -> EventLog {
-        EventLog { path, max_bytes, pending: VecDeque::new(), dropped: 0, rotate_retry, rotate_after: None }
+        EventLog { file: EventFile::new(path, max_bytes, engine_note) }
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.file.path()
     }
 
-    /// Queues one event; `fields` (a JSON object) adds to `wall_ns`, `block` and `kind`.
+    /// Hands one event to the logger; `fields` (a JSON object) adds to `wall_ns`, `block` and
+    /// `kind`. Never blocks.
     pub fn push(&mut self, block: u64, kind: &str, fields: Value) {
         let mut line = Map::new();
         line.insert("wall_ns".into(), json!(wall_ns()));
@@ -175,68 +167,8 @@ impl EventLog {
         if let Value::Object(more) = fields {
             line.extend(more);
         }
-        if self.pending.len() >= MAX_PENDING_EVENTS {
-            self.pending.pop_front();
-            self.dropped += 1;
-        }
-        self.pending.push_back(Value::Object(line).to_string());
+        self.file.append(Value::Object(line).to_string());
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.dropped == 0
-    }
-
-    /// Writes every queued event, rotating the file to `.1` first when it would pass the cap.
-    /// A rotation that fails (on Windows, while a viewer holds the file open) is noted in the
-    /// file, and events go on being appended to the current file; rotation is tried again a
-    /// minute later. On a write error the events stay queued for the next call.
-    pub fn flush(&mut self) -> io::Result<()> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        if self.dropped > 0 {
-            let note = json!({"wall_ns": wall_ns(), "block": 0, "kind": "events_dropped", "count": self.dropped});
-            self.pending.push_front(note.to_string());
-            self.dropped = 0;
-        }
-        let mut bytes = Vec::new();
-        for line in &self.pending {
-            bytes.extend_from_slice(line.as_bytes());
-            bytes.push(b'\n');
-        }
-        let len = fs::metadata(&self.path).map_or(0, |m| m.len());
-        let rotate_now = self.rotate_after.is_none_or(|t| Instant::now() >= t);
-        if len > 0 && len + bytes.len() as u64 > self.max_bytes && rotate_now {
-            let mut old = self.path.clone().into_os_string();
-            old.push(".1");
-            let old = PathBuf::from(old);
-            // `rename` replaces an existing `.1` on Unix and Windows alike, but not a directory.
-            match fs::remove_file(&old).or_else(ignore_missing).and_then(|()| fs::rename(&self.path, &old)) {
-                Ok(()) => self.rotate_after = None,
-                Err(e) => {
-                    self.rotate_after = Some(Instant::now() + self.rotate_retry);
-                    let note = json!({
-                        "wall_ns": wall_ns(), "block": 0, "kind": "events_rotate_failed",
-                        "error": e.to_string(),
-                    });
-                    let mut line = note.to_string().into_bytes();
-                    line.push(b'\n');
-                    bytes.splice(0..0, line);
-                }
-            }
-        }
-        let mut file = OpenOptions::new().create(true).append(true).read(true).open(&self.path)?;
-        if crash::ends_unfinished(&mut file)? {
-            bytes.insert(0, b'\n');
-        }
-        file.write_all(&bytes)?;
-        self.pending.clear();
-        Ok(())
-    }
-}
-
-fn ignore_missing(e: io::Error) -> io::Result<()> {
-    if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
 }
 
 /// The JSON form of a renderer event: (block, kind, fields).
@@ -269,6 +201,7 @@ fn render_event(e: &RenderEvent) -> (u64, &'static str, Value) {
         RenderEvent::LogUnreadable { block, log_date, reason } => {
             (*block, "log_unreadable", json!({ "log_date": d(log_date), "reason": reason }))
         }
+        RenderEvent::SkipsUnreadable { block, reason } => (*block, "skips_unreadable", json!({ "reason": reason })),
     }
 }
 
@@ -298,71 +231,6 @@ impl Reports {
     }
 }
 
-// --- playheads ----------------------------------------------------------------------------
-
-/// Opens one output's control file (None: not usable yet, tried again at the next listing).
-/// The engine uses `ControlBlock::open`; tests put a slow one in its place.
-pub type ControlOpener = Box<dyn Fn(&Path) -> Option<ControlBlock> + Send>;
-
-/// The furthest playhead of the station's outputs, read without blocking. A thread lists the
-/// station's runtime directory every 500 ms and opens new `output-*.ctl` files, which can wait
-/// about a second for an output still setting one up; it hands each opened file over a
-/// channel. The engine's loop reads only files already open.
-struct Playheads {
-    rx: Receiver<ControlBlock>,
-    blocks: Vec<ControlBlock>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Playheads {
-    fn start(dir: PathBuf, open: ControlOpener) -> Playheads {
-        let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        let spawned = std::thread::Builder::new().name("control-files".into()).spawn(move || {
-            let mut opened: HashSet<PathBuf> = HashSet::new();
-            while !thread_stop.load(Ordering::SeqCst) {
-                // A missing directory just means no output has started yet.
-                let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
-                for path in entries.map(|e| e.path()) {
-                    let is_ctl = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                        n.starts_with("output-") && n.ends_with(".ctl")
-                    });
-                    if !is_ctl || opened.contains(&path) {
-                        continue;
-                    }
-                    if let Some(c) = open(&path) {
-                        if tx.send(c).is_err() {
-                            return;
-                        }
-                        opened.insert(path);
-                    }
-                }
-                std::thread::sleep(CONTROL_RELIST_EVERY);
-            }
-        });
-        if let Err(e) = spawned {
-            say(format_args!("aired-engine: cannot start the control-file thread: {e}"));
-        }
-        Playheads { rx, blocks: Vec::new(), stop }
-    }
-
-    /// The highest published playhead block, or None if no output has published (or every
-    /// one was busy publishing just now).
-    fn latest(&mut self) -> Option<u64> {
-        while let Ok(c) = self.rx.try_recv() {
-            self.blocks.push(c);
-        }
-        self.blocks.iter().filter_map(|c| c.snapshot()).map(|s| s.playhead_block).max()
-    }
-}
-
-impl Drop for Playheads {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
-}
-
 // --- the engine ---------------------------------------------------------------------------
 
 /// The in-flight record, once the crash check has handed it to this run; the decode observer
@@ -376,6 +244,7 @@ struct Engine<'a> {
     run_id: u64,
     renderer: Renderer,
     playheads: Playheads,
+    ring_path: PathBuf,
     events: EventLog,
     reports: Reports,
     record: RecordSlot,
@@ -386,11 +255,12 @@ struct Engine<'a> {
     state_ok: bool,
     crash_checked: bool,
     state_checked_at: Option<Instant>,
+    mappings_checked_at: Instant,
 }
 
 /// Runs the engine until `stop` is set. See the crate docs.
 pub fn run(cfg: &Config, stop: &AtomicBool, priority: &str) {
-    let open: ControlOpener = Box::new(|p: &Path| ControlBlock::open(p).ok());
+    let open: ControlOpener = Arc::new(|p: &Path| ControlBlock::open(p).ok());
     run_with_opener(cfg, stop, priority, open);
 }
 
@@ -415,7 +285,9 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
             }
         }
     };
-    let Ok(control_dir) = station_dir(&cfg.runtime_dir, &cfg.station) else {
+    let (Ok(control_dir), Ok(ring_path)) =
+        (station_dir(&cfg.runtime_dir, &cfg.station), ring_path(&cfg.runtime_dir, &cfg.station, cfg.role))
+    else {
         say(format_args!("aired-engine[{}]: bad station id {:?}", cfg.role_name(), cfg.station));
         return;
     };
@@ -429,7 +301,8 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
         state_dir,
         run_id: new_run_id(),
         renderer,
-        playheads: Playheads::start(control_dir, open),
+        playheads: Playheads::with_opener(control_dir, open),
+        ring_path,
         events: EventLog::new(events_path, EVENTS_MAX_BYTES),
         reports,
         record,
@@ -438,6 +311,7 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
         state_ok: false,
         crash_checked: false,
         state_checked_at: None,
+        mappings_checked_at: Instant::now(),
     };
     if let Some(mut writer) = engine.open_ring(stop) {
         engine.wait_for_playhead(&writer, stop);
@@ -456,7 +330,6 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
         );
         // The crash check comes before any rendering.
         engine.maintain_state();
-        engine.flush_events();
         engine.main_loop(&mut writer, stop);
     }
     engine.stop();
@@ -516,6 +389,18 @@ impl Engine<'_> {
         if let Some(p) = self.playheads.latest() {
             self.playhead = Some(p);
         }
+        for note in self.playheads.take_notes() {
+            let block = self.event_block();
+            let (kind, fields) = match note {
+                PlayheadNote::ControlReopened(p) => {
+                    ("mapping_reopened", json!({ "file": "control", "path": p.display().to_string() }))
+                }
+                PlayheadNote::ControlGone(p) => ("control_gone", json!({ "path": p.display().to_string() })),
+                PlayheadNote::HelperRestarted(why) => ("playhead_helper_restarted", json!({ "reason": why })),
+                PlayheadNote::HelperUnavailable(e) => ("playhead_helper_unavailable", json!({ "error": e })),
+            };
+            self.events.push(block, kind, fields);
+        }
     }
 
     /// Start-up: gives an output up to a second to be found, so the crash check's block comes
@@ -539,30 +424,72 @@ impl Engine<'_> {
         self.events.push(block, kind, json!({ "message": message }));
     }
 
+    fn try_open_ring(&self) -> Result<RingWriter, String> {
+        let path = &self.ring_path;
+        match path.parent().map(fs::create_dir_all) {
+            Some(Err(e)) => Err(e.to_string()),
+            _ => RingWriter::open(path, self.g).map_err(|e| e.to_string()),
+        }
+    }
+
     fn open_ring(&mut self, stop: &AtomicBool) -> Option<RingWriter> {
-        let path = match ring_path(&self.cfg.runtime_dir, &self.cfg.station, self.cfg.role) {
-            Ok(p) => p,
-            Err(e) => {
-                say(format_args!("aired-engine[{}]: {e}", self.role()));
-                return None;
-            }
-        };
         while !stop.load(Ordering::SeqCst) {
-            let opened = match path.parent().map(fs::create_dir_all) {
-                Some(Err(e)) => Err(e.to_string()),
-                _ => RingWriter::open(&path, self.g).map_err(|e| e.to_string()),
-            };
-            match opened {
+            match self.try_open_ring() {
                 Ok(w) => return Some(w),
                 Err(e) => {
-                    let msg = format!("cannot open ring {}: {e}; retrying", path.display());
+                    let msg = format!("cannot open ring {}: {e}; retrying", self.ring_path.display());
                     self.report("ring", "ring_unavailable", msg);
-                    self.flush_events();
                 }
             }
             sleep_unless_stopped(Duration::from_secs(1), stop);
         }
         None
+    }
+
+    /// Once a second: are the ring and the in-flight record still the files at their paths?
+    /// A path that names another file or none is opened again; the new ring gets the
+    /// look-ahead again from the playhead.
+    fn check_mappings(&mut self, writer: &mut RingWriter) {
+        if self.mappings_checked_at.elapsed() < MAPPING_CHECK_EVERY {
+            return;
+        }
+        self.mappings_checked_at = Instant::now();
+        if !writer.still_at(&self.ring_path) {
+            match self.try_open_ring() {
+                Ok(w) => {
+                    *writer = w;
+                    // Nothing of what was written is in the new file.
+                    self.next = 0;
+                    let block = self.event_block();
+                    let fields = json!({ "file": "ring", "path": self.ring_path.display().to_string() });
+                    self.events.push(block, "mapping_reopened", fields);
+                }
+                Err(e) => {
+                    let msg = format!("ring {} was replaced; cannot open it again: {e}", self.ring_path.display());
+                    self.report("ring_reopen", "ring_unavailable", msg);
+                }
+            }
+        }
+        if !self.state_ok {
+            return;
+        }
+        let stale = self.record.borrow().as_ref().is_some_and(|r| !r.still_at_path());
+        if stale {
+            let started = self.record.borrow().as_ref().map_or(0, InflightRecord::run_started_ns);
+            match InflightRecord::open(&self.state_dir, self.role()) {
+                Ok(mut rec) => {
+                    rec.start_run_at(self.run_id, started);
+                    *self.record.borrow_mut() = Some(rec);
+                    let block = self.event_block();
+                    let path = inflight_path(&self.state_dir, self.role()).display().to_string();
+                    self.events.push(block, "mapping_reopened", json!({ "file": "inflight", "path": path }));
+                }
+                Err(e) => {
+                    let msg = format!("in-flight record was replaced; cannot open it again: {e}");
+                    self.report("inflight_reopen", "crash_check_failed", msg);
+                }
+            }
+        }
     }
 
     fn main_loop(&mut self, writer: &mut RingWriter, stop: &AtomicBool) {
@@ -571,10 +498,18 @@ impl Engine<'_> {
             writer.heartbeat();
             self.read_playhead();
             self.maintain_state();
+            self.check_mappings(writer);
             let mut catching_up = false;
             if let Some(p) = self.playhead {
-                self.reset_if_far_behind(p);
-                let window = blocks_to_render(p, self.next, self.cfg.lookahead_blocks);
+                let plan = plan_render(p, self.next, self.cfg.lookahead_blocks, self.g.slots);
+                if let Some(from_block) = plan.reset_from {
+                    // An output that came back further behind than the ring holds is followed
+                    // from its playhead; closer than that, nothing below what was written is
+                    // written again.
+                    self.events.push(p, "playhead_reset", json!({ "from_block": from_block }));
+                    self.next = p;
+                }
+                let window = plan.blocks;
                 if !window.is_empty() {
                     // A slice of catch-up decoding; render only once there is none left.
                     catching_up = self.renderer.prepare(window.start, self.cfg.lookahead_blocks);
@@ -595,18 +530,7 @@ impl Engine<'_> {
                 let (block, kind, fields) = render_event(&e);
                 self.events.push(block, kind, fields);
             }
-            self.flush_events();
             std::thread::sleep(if catching_up { CATCH_UP_PAUSE } else { LOOP_EVERY });
-        }
-    }
-
-    /// An output that came back far behind (more than the ring holds) is followed from its
-    /// playhead; closer than that, nothing below what was written is written again.
-    fn reset_if_far_behind(&mut self, p: u64) {
-        let last = self.next.saturating_sub(1);
-        if self.next > 0 && last > p.saturating_add(u64::from(self.g.slots)) {
-            self.events.push(p, "playhead_reset", json!({ "from_block": self.next }));
-            self.next = p;
         }
     }
 
@@ -690,16 +614,6 @@ impl Engine<'_> {
         }
     }
 
-    fn flush_events(&mut self) {
-        if !self.state_ok || self.events.is_empty() {
-            return;
-        }
-        if let Err(e) = self.events.flush() {
-            let msg = format!("cannot write events to {}: {e}", self.events.path().display());
-            self.report("events", "events_write_failed", msg);
-        }
-    }
-
     /// A clean stop: the record is left idle, and a last event is written.
     fn stop(&mut self) {
         if let Some(rec) = self.record.borrow_mut().as_mut() {
@@ -707,7 +621,6 @@ impl Engine<'_> {
         }
         let block = self.event_block();
         self.events.push(block, "stopped", json!({}));
-        self.flush_events();
     }
 }
 
@@ -736,7 +649,7 @@ mod tests {
         let path = dir.path().join("engine-a.events.jsonl");
         let mut ev = EventLog::new(path.clone(), EVENTS_MAX_BYTES);
         ev.push(42, "gap", json!({"long": true}));
-        ev.flush().unwrap();
+        assert!(aired_proc::log::flush(Duration::from_secs(5)));
         let got = lines(&path);
         assert_eq!(got.len(), 1);
         assert_eq!((got[0]["block"].as_u64(), got[0]["kind"].as_str()), (Some(42), Some("gap")));
@@ -745,65 +658,10 @@ mod tests {
     }
 
     #[test]
-    fn events_rotate_once_past_the_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("engine-a.events.jsonl");
-        let old = dir.path().join("engine-a.events.jsonl.1");
-        let mut ev = EventLog::new(path.clone(), 1_000);
-        for round in 0..3u64 {
-            for i in 0..8 {
-                ev.push(round * 100 + i, "item_start", json!({"item_id": "x".repeat(40)}));
-            }
-            ev.flush().unwrap();
-            assert!(fs::metadata(&path).unwrap().len() <= 1_000);
-        }
-        // Three batches of ~900 bytes: the newest in the file, the one before it in `.1`.
-        assert_eq!(lines(&path).first().unwrap()["block"], 200);
-        assert_eq!(lines(&old).first().unwrap()["block"], 100);
-        assert!(!dir.path().join("engine-a.events.jsonl.1.1").exists());
-    }
-
-    #[test]
-    fn failed_rotation_keeps_writing_and_retries_later() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("engine-a.events.jsonl");
-        let old = dir.path().join("engine-a.events.jsonl.1");
-        // A non-empty directory where `.1` should go: the rotation cannot happen.
-        fs::create_dir_all(old.join("x")).unwrap();
-        let mut ev = EventLog::with_rotate_retry(path.clone(), 1_000, Duration::from_millis(200));
-        let batch = |ev: &mut EventLog, round: u64| {
-            for i in 0..8 {
-                ev.push(round * 100 + i, "item_start", json!({"item_id": "x".repeat(40)}));
-            }
-            ev.flush().unwrap();
-        };
-        for round in 0..3 {
-            batch(&mut ev, round);
-        }
-        let kinds: Vec<Value> = lines(&path).iter().map(|v| v["kind"].clone()).collect();
-        // Everything was written, past the cap, with one note of the failure (no retry yet).
-        assert_eq!(kinds.iter().filter(|k| *k == "item_start").count(), 24);
-        assert_eq!(kinds.iter().filter(|k| *k == "events_rotate_failed").count(), 1);
-        // Once the cause is gone and the retry time has passed, the file rotates.
-        fs::remove_dir_all(&old).unwrap();
-        std::thread::sleep(Duration::from_millis(250));
-        batch(&mut ev, 3);
-        assert_eq!(lines(&path).first().unwrap()["block"], 300);
-        assert!(old.is_file());
-    }
-
-    #[test]
-    fn unwritable_events_stay_queued() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing").join("engine-a.events.jsonl");
-        let mut ev = EventLog::new(path.clone(), EVENTS_MAX_BYTES);
-        ev.push(1, "started", json!({}));
-        assert!(ev.flush().is_err());
-        fs::create_dir(dir.path().join("missing")).unwrap();
-        ev.push(2, "no_log", json!({}));
-        ev.flush().unwrap();
-        let kinds: Vec<Value> = lines(&path).into_iter().map(|v| v["kind"].clone()).collect();
-        assert_eq!(kinds, vec![json!("started"), json!("no_log")]);
+    fn notes_the_logger_adds_have_the_engine_fields() {
+        let v: Value = serde_json::from_str(&engine_note("events_dropped", "\"count\":3")).unwrap();
+        assert_eq!((v["block"].as_u64(), v["kind"].as_str(), v["count"].as_u64()), (Some(0), Some("events_dropped"), Some(3)));
+        assert!(v["wall_ns"].as_u64().is_some_and(|n| n > 0));
     }
 
     #[test]

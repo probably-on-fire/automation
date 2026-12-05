@@ -18,9 +18,6 @@ time.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Console"] }
-
 [dev-dependencies]
 aired-library = { path = "../aired-library" }
 aired-log = { path = "../aired-log" }

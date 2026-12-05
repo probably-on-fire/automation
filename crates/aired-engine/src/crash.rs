@@ -8,20 +8,22 @@
 //! "idle", so the record still names the item. A process killed while idle (between decoder
 //! calls) leaves nothing to record, which is right: the item did not kill it.
 //!
-//! Layout, 160 bytes, little-endian:
+//! Layout, 168 bytes, little-endian:
 //!
 //! | offset | size | field                                                   |
 //! |--------|------|---------------------------------------------------------|
 //! | 0      | 4    | magic `b"AIIF"`                                         |
-//! | 4      | 4    | version, 1                                              |
+//! | 4      | 4    | version, 2                                              |
 //! | 8      | 8    | run id of the process that writes it                    |
 //! | 16     | 4    | state: 0 idle, 1 decoding                               |
 //! | 20     | 10   | log date, ASCII `YYYY-MM-DD`                            |
 //! | 30     | 1    | item id length                                          |
 //! | 31     | 128  | item id, UTF-8                                          |
+//! | 160    | 8    | run start: wall ns when that run took the record over   |
 //!
 //! The item fields are written first and `state = 1` last; "idle" writes `state = 0` only.
-//! A file of another size or with another magic or version is ignored and recreated.
+//! A file of another size or with another magic or version is ignored and recreated (written
+//! full of zeros, never left as a hole, so a full disk is an error and not a SIGBUS).
 //!
 //! **At start-up**, [`check_crashes`] reads the record. If it says "decoding", the last run of
 //! this role died inside a decoder call for that item: one [`CrashRecord`] goes into
@@ -29,12 +31,20 @@
 //! retried after a failure never counts one crash twice. Then the skip rule is applied and the
 //! record is set idle under the new run's id.
 //!
-//! **An item is skipped only after two crashes while it was being decoded** within
-//! [`CRASH_WINDOW_NS`]: one from each role, or two from one role (two different runs). With one,
-//! killing a single healthy engine would make the engines disagree and put a jump on air. The
-//! skip goes into the shared skip list (`skips.jsonl`) with `from_block = now_block +`
-//! [`SKIP_DELAY_BLOCKS`], far enough ahead that both engines read it before any block it changes
-//! is written. Records dated in the future (the clock was stepped back) are ignored.
+//! **An item is skipped only after two crash episodes while it was being decoded** within
+//! [`CRASH_WINDOW_NS`]. A crash record carries the dead run's start (`run_started_ns`: when it
+//! took the in-flight record over, which is after it recorded the crashes its own start found).
+//! The item's records are sorted by `wall_ns`; the first opens an episode, and a later one opens
+//! a new episode only if its run started after the record that opened the previous episode was
+//! written. So both engines dying in one event (a power cut, a supervisor killing both, one bad
+//! moment) is one episode and never skips; a file that really kills the decoder kills the
+//! restarted engines again, which is a second episode, and the item is skipped. One engine
+//! dying twice on the item (two runs) is two episodes as well. With fewer, killing a healthy
+//! engine would make the engines disagree and put a jump on air. The skip goes into the shared
+//! skip list (`skips.jsonl`) with `from_block = now_block +` [`SKIP_DELAY_BLOCKS`], far enough
+//! ahead that both engines read it before any block it changes is written. Records dated in the
+//! future (the clock was stepped back) are ignored, and so (on Linux, where the boot time is
+//! cheap to read) are records of runs that started before the machine last booted.
 //!
 //! Both engines may die together and start together, so two deciders can run at the same
 //! moment. Each appends its own record before reading them all back; of two such processes, the
@@ -43,12 +53,13 @@
 //! skips for one item act as one (the earliest `from_block` wins).
 //!
 //! `crashes.jsonl`: one JSON object per line,
-//! `{"role":"a","log_date":"YYYY-MM-DD","item_id":"…","run_id":N,"wall_ns":N}`, each line written
+//! `{"role":"a","log_date":"YYYY-MM-DD","item_id":"…","run_id":N,"wall_ns":N,"run_started_ns":N}`
+//! (a line without `run_started_ns`, from an older version, reads as 0), each line written
 //! by a single `write` call on a file opened for appending; a last line without its newline is a
 //! writer that died mid-line and is ignored.
 
-use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
+use std::sync::OnceLock;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, fence};
@@ -60,7 +71,7 @@ use serde::{Deserialize, Serialize};
 use time::Date;
 use time::macros::format_description;
 
-use crate::MAX_LOOKAHEAD_BLOCKS;
+use aired_ring::MAX_LOOKAHEAD_BLOCKS;
 
 /// How far after the decision a skip takes effect: 1 s.
 pub const SKIP_DELAY_BLOCKS: u64 = 100;
@@ -69,7 +80,7 @@ pub const CRASH_WINDOW_NS: u64 = 600_000_000_000;
 /// The crash log inside a state directory.
 pub const CRASHES_FILE: &str = "crashes.jsonl";
 /// The size of an in-flight record file.
-pub const INFLIGHT_SIZE: usize = 160;
+pub const INFLIGHT_SIZE: usize = 168;
 /// The longest item id an in-flight record holds, in bytes.
 pub const INFLIGHT_MAX_ID: usize = 128;
 
@@ -81,16 +92,18 @@ pub const INFLIGHT_MAX_ID: usize = 128;
 const _: () = assert!(SKIP_DELAY_BLOCKS >= 2 * MAX_LOOKAHEAD_BLOCKS);
 
 const MAGIC: [u8; 4] = *b"AIIF";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const OFF_VERSION: usize = 4;
 const OFF_RUN_ID: usize = 8;
 const OFF_STATE: usize = 16;
 const OFF_DATE: usize = 20;
 const OFF_ID_LEN: usize = 30;
 const OFF_ID: usize = 31;
+const OFF_RUN_STARTED: usize = 160;
 const STATE_IDLE: u32 = 0;
 const STATE_DECODING: u32 = 1;
-const _: () = assert!(OFF_ID + INFLIGHT_MAX_ID <= INFLIGHT_SIZE);
+const _: () = assert!(OFF_ID + INFLIGHT_MAX_ID <= OFF_RUN_STARTED);
+const _: () = assert!(OFF_RUN_STARTED + 8 <= INFLIGHT_SIZE);
 
 const DATE_FORMAT: &[time::format_description::BorrowedFormatItem<'static>] =
     format_description!("[year]-[month]-[day]");
@@ -119,6 +132,9 @@ pub fn inflight_path(state_dir: &Path, role: &str) -> PathBuf {
 /// role); the next one reads it at start-up.
 pub struct InflightRecord {
     map: MmapMut,
+    path: PathBuf,
+    /// Which file was mapped, to tell whether its path still names it.
+    id: Option<aired_ring::FileId>,
 }
 
 impl InflightRecord {
@@ -126,18 +142,21 @@ impl InflightRecord {
     /// size, magic or version is ignored and recreated idle.
     pub fn open(state_dir: &Path, role: &str) -> io::Result<InflightRecord> {
         let path = inflight_path(state_dir, role);
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+        // A new record is created full of written zeros (not a hole).
+        aired_ring::create_zeroed(&path, INFLIGHT_SIZE as u64)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         let mut fresh = file.metadata()?.len() != INFLIGHT_SIZE as u64;
         if fresh {
             file.set_len(0)?;
-            file.set_len(INFLIGHT_SIZE as u64)?;
+            aired_ring::fill_with_zeros(&mut file, INFLIGHT_SIZE as u64)?;
         }
+        let id = aired_ring::FileId::of_file(&file).ok();
         // SAFETY: the file is exactly INFLIGHT_SIZE bytes and is only ever resized by `open`
         // (above, before mapping). Another process mapping it at the same time (two engines
         // started with the same role, a misconfiguration) can only garble the record, which
         // costs a missed or extra crash record, never memory safety: the mapping is plain bytes.
         let map = unsafe { MmapOptions::new().len(INFLIGHT_SIZE).map_mut(&file)? };
-        let mut rec = InflightRecord { map };
+        let mut rec = InflightRecord { map, path, id };
         fresh |= rec.map[..4] != MAGIC || rec.u32_at(OFF_VERSION) != VERSION;
         if fresh {
             rec.map.fill(0);
@@ -150,6 +169,17 @@ impl InflightRecord {
 
     fn u32_at(&self, off: usize) -> u32 {
         u32::from_le_bytes(self.map[off..off + 4].try_into().expect("4 bytes"))
+    }
+
+    /// Whether the record's path still names the mapped file (false once the state folder or
+    /// the file was removed or replaced: open it again, or a crash of this run goes unseen).
+    pub fn still_at_path(&self) -> bool {
+        aired_ring::still_at(self.id, &self.path)
+    }
+
+    /// When the run that wrote the record last took it over (wall ns; 0 for a fresh record).
+    pub fn run_started_ns(&self) -> u64 {
+        u64::from_le_bytes(self.map[OFF_RUN_STARTED..OFF_RUN_STARTED + 8].try_into().expect("8 bytes"))
     }
 
     /// The run id of the process that wrote the record last.
@@ -197,11 +227,18 @@ impl InflightRecord {
         self.set_state(STATE_IDLE);
     }
 
-    /// Takes the record over for a new run: idle, under `run_id`.
+    /// Takes the record over for a new run: idle, under `run_id`, started now.
     pub fn start_run(&mut self, run_id: u64) {
+        self.start_run_at(run_id, wall_ns());
+    }
+
+    /// As [`InflightRecord::start_run`], with the run's start given (a run carrying on in a
+    /// record opened again keeps its own start).
+    pub fn start_run_at(&mut self, run_id: u64, started_ns: u64) {
         self.set_state(STATE_IDLE);
         fence(Ordering::SeqCst);
         self.map[OFF_RUN_ID..OFF_RUN_ID + 8].copy_from_slice(&run_id.to_le_bytes());
+        self.map[OFF_RUN_STARTED..OFF_RUN_STARTED + 8].copy_from_slice(&started_ns.to_le_bytes());
     }
 
     fn set_state(&mut self, state: u32) {
@@ -222,6 +259,8 @@ pub struct CrashRecord {
     pub run_id: u64,
     /// When the crash was recorded (at the restart that found it).
     pub wall_ns: u64,
+    /// When the run that died took its record over (0: unknown, an older record).
+    pub run_started_ns: u64,
 }
 
 impl CrashRecord {
@@ -240,6 +279,8 @@ struct RawCrash {
     item_id: String,
     run_id: u64,
     wall_ns: u64,
+    #[serde(default)]
+    run_started_ns: u64,
 }
 
 /// Appends one crash record as one line, written with a single `write` call. If the file ends
@@ -252,6 +293,7 @@ pub fn append_crash(state_dir: &Path, rec: &CrashRecord) -> io::Result<()> {
         item_id: rec.item_id.clone(),
         run_id: rec.run_id,
         wall_ns: rec.wall_ns,
+        run_started_ns: rec.run_started_ns,
     };
     let mut line = serde_json::to_vec(&raw).map_err(io::Error::other)?;
     line.push(b'\n');
@@ -298,6 +340,7 @@ pub fn read_crashes(state_dir: &Path) -> Vec<CrashRecord> {
                 item_id: raw.item_id,
                 run_id: raw.run_id,
                 wall_ns: raw.wall_ns,
+                run_started_ns: raw.run_started_ns,
             })
         })
         .collect()
@@ -336,12 +379,18 @@ pub fn check_crashes(
     let mut check = CrashCheck::default();
     if let Some((log_date, item_id)) = rec.decoding() {
         let now = wall_ns();
-        let crash =
-            CrashRecord { role: role.to_string(), log_date, item_id, run_id: rec.run_id(), wall_ns: now };
+        let crash = CrashRecord {
+            role: role.to_string(),
+            log_date,
+            item_id,
+            run_id: rec.run_id(),
+            wall_ns: now,
+            run_started_ns: rec.run_started_ns(),
+        };
         if !read_crashes(state_dir).iter().any(|c| c.same_crash(&crash)) {
             append_crash(state_dir, &crash)?;
         }
-        if let Some(skip) = due_skip(state_dir, &crash, now_block) {
+        if let Some(skip) = due_skip(state_dir, &crash, now_block)? {
             append_skip(state_dir, &skip)?;
             check.skips.push(skip);
         }
@@ -352,25 +401,58 @@ pub fn check_crashes(
 }
 
 /// The skip for `crash`'s item, if the crashes within the window call for one and none exists.
-fn due_skip(state_dir: &Path, crash: &CrashRecord, now_block: u64) -> Option<Skip> {
-    let mut runs: HashMap<&str, HashSet<u64>> = HashMap::new();
+fn due_skip(state_dir: &Path, crash: &CrashRecord, now_block: u64) -> io::Result<Option<Skip>> {
     let crashes = read_crashes(state_dir);
     // Read after the file: a record another engine appended before this read is never "in the
     // future" of this instant.
     let now = wall_ns();
-    for c in &crashes {
-        let counts = c.log_date == crash.log_date && c.item_id == crash.item_id;
-        if counts && c.wall_ns <= now && now - c.wall_ns <= CRASH_WINDOW_NS {
-            runs.entry(c.role.as_str()).or_default().insert(c.run_id);
-        }
+    let boot = boot_ns().unwrap_or(0);
+    let mine: Vec<&CrashRecord> = crashes
+        .iter()
+        .filter(|c| c.log_date == crash.log_date && c.item_id == crash.item_id)
+        .filter(|c| c.wall_ns <= now && now - c.wall_ns <= CRASH_WINDOW_NS)
+        .filter(|c| c.run_started_ns >= boot)
+        .collect();
+    if episodes(&mine) < 2 {
+        return Ok(None);
     }
-    let due = runs.len() >= 2 || runs.values().any(|r| r.len() >= 2);
-    let exists = read_skips(state_dir)
+    let exists = read_skips(state_dir)?
         .iter()
         .any(|s| s.log_date == crash.log_date && s.item_id == crash.item_id);
-    (due && !exists).then(|| Skip {
+    Ok((!exists).then(|| Skip {
         log_date: crash.log_date,
         item_id: crash.item_id.clone(),
         from_block: now_block.saturating_add(SKIP_DELAY_BLOCKS),
+    }))
+}
+
+/// How many crash episodes one item's records make (see the module docs): sorted by `wall_ns`,
+/// a record opens a new episode only if its run started after the record that opened the
+/// previous episode was written.
+pub fn episodes(records: &[&CrashRecord]) -> usize {
+    let mut sorted: Vec<&&CrashRecord> = records.iter().collect();
+    sorted.sort_by_key(|c| c.wall_ns);
+    let mut count = 0;
+    let mut opened_at: Option<u64> = None;
+    for c in sorted {
+        if opened_at.is_none_or(|w| c.run_started_ns > w) {
+            count += 1;
+            opened_at = Some(c.wall_ns);
+        }
+    }
+    count
+}
+
+/// When the machine last booted (wall ns), where that is cheap to know: Linux's `btime` in
+/// `/proc/stat`. None elsewhere, or if it cannot be read.
+fn boot_ns() -> Option<u64> {
+    static BOOT: OnceLock<Option<u64>> = OnceLock::new();
+    *BOOT.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let stat = fs::read_to_string("/proc/stat").ok()?;
+        let secs: u64 = stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+        secs.checked_mul(1_000_000_000)
     })
 }

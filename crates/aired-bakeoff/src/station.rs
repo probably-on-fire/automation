@@ -22,7 +22,7 @@ pub const OUTPUT: &str = "main";
 /// Start-up limits: the output's first playhead, then the first block from engine A.
 pub const WARMUP: Duration = Duration::from_secs(15);
 /// How far ahead of the output's playhead the stand-in engines render, in blocks (300 ms).
-pub const LOOKAHEAD_BLOCKS: u64 = 30;
+pub const LOOKAHEAD_BLOCKS: u64 = aired_ring::DEFAULT_LOOKAHEAD_BLOCKS;
 /// Blocks the output may have played but not yet written to its tap when it is stopped. The
 /// tap queue drains every 50 ms (5 blocks); this is the look-ahead, which also bounds how far
 /// the engines' last records can trail the stop.
