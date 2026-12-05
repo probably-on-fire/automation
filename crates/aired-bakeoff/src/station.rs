@@ -1,7 +1,8 @@
-//! Running a station (an output process plus stand-in engines) for a measurement, and reading
-//! back what it played: its tap records, its events, its xruns and its stream latency.
+//! Running a station (an output process plus stand-in or real engines) for a measurement, and
+//! reading back what it played: its tap records, its events, its xruns and its stream latency.
 
-use crate::analyze::{Counts, count, stall_slack_ns, tail_loss, timing};
+use crate::analyze::{Counts, Expected, count, gap_fallback_blocks, stall_slack_ns, tail_loss, timing};
+use crate::content;
 use crate::faults;
 use crate::procs::{read_events, spawn, wait_for};
 use aired_output::{Source, TapRecord, checksum, read_taps};
@@ -90,6 +91,102 @@ pub fn engine_args(rt: &Path, station: &str, role: &str, signal: &str) -> Vec<St
         .iter()
         .map(|s| (*s).to_owned())
         .collect()
+}
+
+/// Which engines a station runs.
+#[derive(Clone, Debug)]
+pub enum Engines {
+    /// `aired-testsource` for A and B (the program signal) and for the fallback (its signal).
+    StandIn,
+    /// `aired-engine` A and B over a station directory (see [`crate::content`]), and
+    /// `aired-fallback` playing its `fallback/` folder.
+    Real {
+        station_dir: PathBuf,
+        /// When the log starts (Unix ns): the engines write nothing before it.
+        program_from_ns: u64,
+        /// TEST ONLY: given to both engines as `--test-abort-on-item`.
+        abort_on_item: Option<String>,
+    },
+}
+
+impl Engines {
+    /// `stand-in` or `real`, as results and reports name them.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Engines::StandIn => "stand-in",
+            Engines::Real { .. } => "real",
+        }
+    }
+
+    /// The binary and arguments for `role` (a, b or fallback) of `station` in `rt`.
+    pub fn child(&self, rt: &Path, station: &str, role: &str) -> (&'static str, Vec<String>) {
+        let Engines::Real { station_dir, abort_on_item, .. } = self else {
+            let signal = if role == "fallback" { "fallback" } else { "program" };
+            return ("aired-testsource", engine_args(rt, station, role, signal));
+        };
+        let mut a: Vec<String> = vec!["--runtime-dir".into(), rt.display().to_string(), "--station".into(), station.into()];
+        let bin = if role == "fallback" {
+            a.extend(["--audio-dir".into(), station_dir.join("fallback").display().to_string()]);
+            "aired-fallback"
+        } else {
+            a.extend(["--role".into(), role.into(), "--station-dir".into(), station_dir.display().to_string()]);
+            if let Some(item) = abort_on_item {
+                a.extend(["--test-abort-on-item".into(), item.clone()]);
+            }
+            "aired-engine"
+        };
+        a.extend(["--lookahead-blocks".into(), LOOKAHEAD_BLOCKS.to_string()]);
+        (bin, a)
+    }
+
+    /// How long to wait for engine A's first block: [`WARMUP`], plus the time left until the
+    /// log starts.
+    pub fn warmup(&self) -> Duration {
+        match self {
+            Engines::StandIn => WARMUP,
+            Engines::Real { program_from_ns, .. } => {
+                WARMUP + Duration::from_nanos(program_from_ns.saturating_sub(aired_ring::wall_ns()))
+            }
+        }
+    }
+
+    /// What each block of a run that played `taps` should have held: the program signal for
+    /// stand-ins; for real engines, the fault-free reference render (`aired-render --checksums`,
+    /// run now, so with the final skip list) of the blocks from the first engine A record to the
+    /// last record.
+    pub fn expected(&self, taps: &[TapRecord], stop: &dyn Fn() -> bool) -> Result<Box<dyn Expected>, String> {
+        let Engines::Real { station_dir, .. } = self else { return Ok(Box::new(StandInProgram::new())) };
+        let first = taps.iter().position(|r| r.source == Source::EngineA).unwrap_or(taps.len());
+        let from = &taps[first..];
+        let lo = from.iter().map(|r| r.block_index).min().unwrap_or(0);
+        let hi = from.iter().map(|r| r.block_index + 1).max().unwrap_or(0);
+        Ok(Box::new(content::render_reference(station_dir, lo..hi, stop)?))
+    }
+}
+
+/// The stand-in engines' program: [`render_block`] of [`Signal::Program`], checksummed.
+pub struct StandInProgram {
+    buf: RefCell<Vec<f32>>,
+}
+
+impl StandInProgram {
+    pub fn new() -> StandInProgram {
+        StandInProgram { buf: RefCell::new(vec![0.0f32; Geometry::program(SAMPLE_RATE).block_samples()]) }
+    }
+}
+
+impl Default for StandInProgram {
+    fn default() -> Self {
+        StandInProgram::new()
+    }
+}
+
+impl Expected for StandInProgram {
+    fn checksum(&self, block: u64) -> Option<u64> {
+        let mut b = self.buf.borrow_mut();
+        render_block(Signal::Program, block, Geometry::program(SAMPLE_RATE), &mut b);
+        Some(checksum(&b))
+    }
 }
 
 /// How long a politely stopped output gets to drain its tap and exit before it is killed.
@@ -270,24 +367,26 @@ impl Station {
     }
 
     /// Starts the output (labelled `<station>-output`) and waits up to [`WARMUP`] for its
-    /// playhead; then starts the engines (`(role, signal)` pairs, labelled `<station>-<role>`)
-    /// and waits up to [`WARMUP`] for the first block from engine A. `stop` ends the waits early
-    /// (an Err).
+    /// playhead; then starts `engines` in `roles` (a, b, fallback; labelled `<station>-<role>`)
+    /// and waits up to [`Engines::warmup`] for the first block from engine A. `stop` ends the
+    /// waits early (an Err).
     pub fn start(
         &self,
         procs: &mut Procs,
         spec: &OutputSpec,
-        engines: &[(&str, &str)],
+        engines: &Engines,
+        roles: &[&str],
         stop: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         procs.start(&format!("{}-output", self.name), "aired-output", &spec.args(&self.rt, &self.name))?;
         if !wait_for(|| stop() || self.published(), WARMUP) || stop() {
             return Err(format!("the output never started playing; its events: {}", self.event_summary()));
         }
-        for (role, signal) in engines {
-            procs.start(&format!("{}-{role}", self.name), "aired-testsource", &engine_args(&self.rt, &self.name, role, signal))?;
+        for role in roles {
+            let (bin, args) = engines.child(&self.rt, &self.name, role);
+            procs.start(&format!("{}-{role}", self.name), bin, &args)?;
         }
-        let playing = wait_for(|| stop() || self.taps().iter().any(|r| r.source == Source::EngineA), WARMUP);
+        let playing = wait_for(|| stop() || self.taps().iter().any(|r| r.source == Source::EngineA), engines.warmup());
         if !playing || stop() {
             return Err(format!("the output never played engine A; its events: {}", self.event_summary()));
         }
@@ -362,18 +461,19 @@ impl Station {
     /// Everything measured about this station once it has been stopped at `stop_ns`: whether
     /// it opened (and on what, with what latency), its xruns after start-up (`xruns_at_start`
     /// are those reported before the measuring began), the [`Played`] fields (stalls judged
-    /// against `period_frames`, the period asked for), any device-choice warning, and whether
-    /// its output was still running at the end.
+    /// against `period_frames`, the period asked for, blocks against `expected`), any
+    /// device-choice warning, and whether its output was still running at the end.
     pub fn figures(
         &self,
         stop_ns: u64,
         xruns_at_start: u64,
         running_at_end: bool,
         period_frames: u32,
+        expected: &dyn Expected,
     ) -> serde_json::Map<String, Value> {
         let events = self.events();
         let opened = opened_detail(&events);
-        let p = played(&self.taps(), stop_ns, stall_slack_ns(period_frames, SAMPLE_RATE));
+        let p = played_with(&self.taps(), stop_ns, stall_slack_ns(period_frames, SAMPLE_RATE), expected);
         let mut m = serde_json::Map::new();
         m.insert("opened".into(), Value::Bool(opened.is_some()));
         m.insert("latency_ms".into(), serde_json::json!(opened.as_ref().and_then(latency_ms)));
@@ -429,6 +529,9 @@ pub struct Played {
     /// Lost blocks, including `tail_lost_blocks`.
     pub lost_blocks: u64,
     pub fallback_blocks: u64,
+    /// Fallback blocks where the reference has no audio either (a hole in the program; not a
+    /// loss, not in `fallback_blocks`). Always 0 with stand-in engines.
+    pub gap_fallback_blocks: u64,
     pub mismatched_blocks: u64,
     pub out_of_order_blocks: u64,
     /// Loss after the last record, less [`TAIL_ALLOWANCE_BLOCKS`].
@@ -442,18 +545,17 @@ pub struct Played {
 }
 
 /// Counts what `taps` lost and stalled (see [`crate::analyze::analyze`] for the definitions,
-/// `slack_ns` for stalls), against the program signal, given when the output was stopped.
+/// `slack_ns` for stalls), against the stand-in program signal, given when the output was
+/// stopped.
 pub fn played(taps: &[TapRecord], stop_wall_ns: u64, slack_ns: u64) -> Played {
+    played_with(taps, stop_wall_ns, slack_ns, &StandInProgram::new())
+}
+
+/// [`played`], against `expected`.
+pub fn played_with(taps: &[TapRecord], stop_wall_ns: u64, slack_ns: u64, expected: &dyn Expected) -> Played {
     let first = taps.iter().position(|r| r.source == Source::EngineA).unwrap_or(taps.len());
     let from = &taps[first..];
-    let g = Geometry::program(SAMPLE_RATE);
-    let buf = RefCell::new(vec![0.0f32; g.block_samples()]);
-    let expected = |index: u64| {
-        let mut b = buf.borrow_mut();
-        render_block(Signal::Program, index, g, &mut b);
-        checksum(&b)
-    };
-    let c: Counts = count(from, &expected, slack_ns);
+    let c: Counts = count(from, expected, slack_ns);
     let (tail, _) = tail_loss(from, &[], stop_wall_ns, TAIL_ALLOWANCE_BLOCKS);
     let t = timing(from);
     Played {
@@ -462,6 +564,7 @@ pub fn played(taps: &[TapRecord], stop_wall_ns: u64, slack_ns: u64) -> Played {
         program_played: !from.is_empty(),
         lost_blocks: c.lost_blocks + tail,
         fallback_blocks: c.fallback_blocks,
+        gap_fallback_blocks: gap_fallback_blocks(from, expected),
         mismatched_blocks: c.mismatched_blocks,
         out_of_order_blocks: c.out_of_order_blocks,
         tail_lost_blocks: tail,
@@ -592,6 +695,30 @@ mod tests {
         assert_eq!((p.lost_blocks, p.stalled_blocks), (2, 47));
         // Off air: the stall, plus the 2 lost blocks' 20 ms (taken in real time).
         assert!((p.off_air_ms - (510.0 - 40.666_666 + 20.0)).abs() < 1e-3, "{p:?}");
+    }
+
+    #[test]
+    fn real_engines_are_the_engine_and_fallback_binaries() {
+        let real = Engines::Real {
+            station_dir: PathBuf::from("/st"),
+            program_from_ns: 0,
+            abort_on_item: Some("mp3".into()),
+        };
+        let (bin, a) = real.child(Path::new("/rt"), "s", "b");
+        assert_eq!(bin, "aired-engine");
+        let pos = |a: &[String], f: &str| a.iter().position(|x| x == f).unwrap();
+        assert_eq!(a[pos(&a, "--role") + 1], "b");
+        assert_eq!(a[pos(&a, "--test-abort-on-item") + 1], "mp3");
+        assert_eq!(PathBuf::from(&a[pos(&a, "--station-dir") + 1]), PathBuf::from("/st"));
+        let (bin, a) = real.child(Path::new("/rt"), "s", "fallback");
+        assert_eq!(bin, "aired-fallback");
+        assert_eq!(PathBuf::from(&a[pos(&a, "--audio-dir") + 1]), Path::new("/st").join("fallback"));
+        assert!(!a.contains(&"--test-abort-on-item".to_owned()));
+        let (bin, a) = Engines::StandIn.child(Path::new("/rt"), "s", "fallback");
+        assert_eq!(bin, "aired-testsource");
+        assert_eq!(a[pos(&a, "--signal") + 1], "fallback");
+        assert_eq!((Engines::StandIn.name(), real.name()), ("stand-in", "real"));
+        assert_eq!(Engines::StandIn.warmup(), WARMUP);
     }
 
     #[test]

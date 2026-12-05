@@ -28,7 +28,10 @@ dependencies = [
 name = "aired-bakeoff"
 version = "0.1.0"
 dependencies = [
+ "aired-log",
+ "aired-media",
  "aired-output",
+ "aired-render",
  "aired-ring",
  "aired-sound",
  "aired-testsource",
@@ -38,6 +41,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "time",
  "windows 0.101.0",
 ]
 

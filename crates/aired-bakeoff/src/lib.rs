@@ -2,6 +2,7 @@
 //! load, analyses what was played and summarises the results.
 
 pub mod analyze;
+pub mod content;
 pub mod faults;
 pub mod load;
 pub mod procs;

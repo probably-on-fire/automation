@@ -168,7 +168,10 @@ fn plays_program_continuously() {
     assert_consecutive(recs);
     assert_all_program_from(recs, Source::EngineA);
     let kinds = run.kinds();
-    assert_eq!(kinds.first().map(String::as_str), Some("opened"), "events: {kinds:?}");
+    // The output says how its priority went before anything else (since the engine
+    // groundwork); the first event after that is the device opening.
+    assert_eq!(kinds.first().map(String::as_str), Some("priority"), "events: {kinds:?}");
+    assert_eq!(kinds.get(1).map(String::as_str), Some("opened"), "events: {kinds:?}");
     assert!(!kinds.iter().any(|k| k == "source_unavailable" || k == "device_lost"), "events: {kinds:?}");
     // The start block is chosen in the first callback, and is the first block played.
     let first = run.events().into_iter().find(|e| e["kind"] == "first_callback").expect("first_callback event");

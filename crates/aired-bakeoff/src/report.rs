@@ -118,7 +118,13 @@ pub fn render(results: &[ResultFile], warnings: &[String]) -> String {
            PortAudio's WASAPI host never flags an output underflow, so 0 xruns on WASAPI means \
            nothing (the stalled column still sees a device that stops calling back). **Latency** is \
            as each backend defines it (cpal: one callback; PortAudio: the host API's claimed \
-           output latency; null: one period) and is not comparable between backends.\n";
+           output latency; null: one period) and is not comparable between backends. **Engines** \
+           says what played the program: `stand-in` test signals (every block is known in \
+           advance), or the `real` engines over generated content, judged against a fault-free \
+           reference render; there, **Mismatched** counts engine blocks that differ from the \
+           reference or that the reference has no audio for, and **Gap fallback blocks** are \
+           fallback blocks where the reference has no audio either (a hole in the program, the \
+           right thing on air: neither lost nor off air).\n";
     if results.is_empty() {
         md += "\nNo results yet.\n";
     }
@@ -205,6 +211,7 @@ fn header(test: &str) -> Vec<&'static str> {
         "open-time" => vec!["Runs", "Opened", "Min ms", "Median ms", "Max ms"],
         "dropouts" => vec![
             "Load",
+            "Engines",
             "Opened",
             "Xruns",
             "Lost blocks",
@@ -213,6 +220,7 @@ fn header(test: &str) -> Vec<&'static str> {
             "Max gap ms",
             "Blocks/s",
             "Fallback blocks",
+            "Gap fallback blocks",
             "Latency ms (backend's own)",
         ],
         "channels" => vec!["Outputs", "Opened", "Heard"],
@@ -251,11 +259,13 @@ fn header(test: &str) -> Vec<&'static str> {
             "Blocks/s",
         ],
         "failover" => vec![
+            "Engines",
             "Faults",
             "Lost blocks",
             "Stalled blocks",
             "Off air ms",
             "Fallback blocks",
+            "Gap fallback blocks",
             "Mismatched",
             "Out of order",
             "Unattributed",
@@ -359,6 +369,11 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
     let period = text(&settings["period_frames"]);
     let seconds = text(&settings["seconds"]);
     let list = |name: &str| v[name].as_array().cloned().unwrap_or_default();
+    // Stand-in engines unless the row or the file says otherwise (older files predate the
+    // choice and always ran stand-ins).
+    let engines = |row: &Value| {
+        row["engines"].as_str().or_else(|| settings["engines"].as_str()).unwrap_or("stand-in").to_owned()
+    };
     match test {
         "open-time" => vec![make(
             v,
@@ -370,7 +385,8 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
         "dropouts" => {
             let rs = list("rows");
             if rs.is_empty() {
-                let mut row = make(v, vec!["–".to_owned(), seconds, "–".to_owned()], vec![], vec!["–".to_owned(); 9], true);
+                let setting = vec!["–".to_owned(), seconds, "–".to_owned(), engines(v)];
+                let mut row = make(v, setting, vec![], vec!["–".to_owned(); 10], true);
                 fill_note(&mut row, "no rows measured");
                 return vec![row];
             }
@@ -380,7 +396,7 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                     let (label, extra) = load_label(ld, settings);
                     let mut row = make(
                         x,
-                        vec![text(&x["period_frames"]), seconds.clone(), label],
+                        vec![text(&x["period_frames"]), seconds.clone(), label, engines(x)],
                         extra,
                         vec![
                             text(&x["opened"]),
@@ -391,6 +407,7 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                             fig(x, "max_callback_gap_ms"),
                             fig(x, "played_blocks_per_second"),
                             fig(x, "fallback_blocks"),
+                            fig(x, "gap_fallback_blocks"),
                             fig(x, "latency_ms"),
                         ],
                         false,
@@ -398,6 +415,11 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                     let loaded = matches!(ld, "disk" | "both");
                     if loaded && x["load_disk_passes"].as_u64() == Some(0) && x["load_error"].is_null() && !failed(x) {
                         fill_note(&mut row, "load: 0 disk passes");
+                    }
+                    // Dropouts has no Mismatched column: with real engines a block that differs
+                    // from the reference is worth a note.
+                    if let Some(n) = x["mismatched_blocks"].as_u64().filter(|n| *n > 0 && !failed(x)) {
+                        fill_note(&mut row, &format!("{n} mismatched blocks"));
                     }
                     row
                 })
@@ -509,7 +531,7 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
             let num = |n: Option<u64>| n.map_or_else(|| "–".to_owned(), |n| n.to_string());
             vec![make(
                 v,
-                vec![period],
+                vec![period, engines(v)],
                 vec![],
                 vec![
                     reports.len().to_string(),
@@ -517,6 +539,7 @@ fn rows(test: &str, r: &ResultFile) -> Vec<Row> {
                     num(sums[1]),
                     text(&off_air_total),
                     num(sums[2]),
+                    text(&v["gap_fallback_blocks"]),
                     num(sums[3]),
                     num(sums[4]),
                     text(&v["unattributed_blocks"]),
@@ -708,8 +731,8 @@ mod tests {
         let rows = table(&md, "dropouts");
         assert_eq!(rows.len(), 2, "{md}");
         // Periods in numeric order.
-        assert!(rows[0].contains("| 64 | 120 | none | yes | 0 | 1 |"), "{md}");
-        assert!(rows[1].contains("| 128 | 120 | none | yes | 0 | 5 |"), "{md}");
+        assert!(rows[0].contains("| 64 | 120 | none | stand-in | yes | 0 | 1 |"), "{md}");
+        assert!(rows[1].contains("| 128 | 120 | none | stand-in | yes | 0 | 5 |"), "{md}");
         assert!(md.contains("3 older or interrupted row(s) not shown."), "{md}");
     }
 
@@ -760,7 +783,7 @@ mod tests {
         let results = [dropouts("a.json", 1, false, json!([row(64, 1, false, true)])), other];
         let rows = table(&render(&results, &[]), "dropouts");
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].contains("| none | yes | 0 | 4 |"), "{rows:?}");
+        assert!(rows[0].contains("| none | stand-in | yes | 0 | 4 |"), "{rows:?}");
     }
 
     #[test]
@@ -804,7 +827,7 @@ mod tests {
     fn rows_that_never_opened_show_no_figures() {
         let md = render(&[dropouts("a.json", 1, false, json!([row(64, 0, false, false)]))], &[]);
         let rows = table(&md, "dropouts");
-        assert!(rows[0].contains("| 64 | 120 | none | no | – | – | – | – | – | – | – | – | no | no such device |"), "{md}");
+        assert!(rows[0].contains("| 64 | 120 | none | stand-in | no | – | – | – | – | – | – | – | – | – | no | no such device |"), "{md}");
     }
 
     #[test]
@@ -817,13 +840,13 @@ mod tests {
         for bad in [errored, empty] {
             // Alone: shown, with dashes.
             let rows = table(&render(&[dropouts("b.json", 2, false, json!([bad.clone()]))], &[]), "dropouts");
-            assert!(rows[0].contains("| none | yes | – | – | – | – | – | – |"), "{rows:?}");
+            assert!(rows[0].contains("| none | stand-in | yes | – | – | – | – | – | – |"), "{rows:?}");
             // Later than a clean row: both are shown, the clean one with its figures.
             let results = [dropouts("a.json", 1, false, json!([clean.clone()])), dropouts("b.json", 2, false, json!([bad]))];
             let rows = table(&render(&results, &[]), "dropouts");
             assert_eq!(rows.len(), 2, "{rows:?}");
-            assert!(rows.iter().any(|r| r.contains("| none | yes | 0 | 3 |")), "{rows:?}");
-            assert!(rows.iter().any(|r| r.contains("| none | yes | – | – |")), "{rows:?}");
+            assert!(rows.iter().any(|r| r.contains("| none | stand-in | yes | 0 | 3 |")), "{rows:?}");
+            assert!(rows.iter().any(|r| r.contains("| none | stand-in | yes | – | – |")), "{rows:?}");
         }
     }
 
@@ -855,7 +878,7 @@ mod tests {
         ];
         let rows = table(&render(&results, &[]), "dropouts");
         assert_eq!(rows.len(), 2, "{rows:?}");
-        assert!(rows.iter().any(|r| r.contains("| 64 | 120 | cpu | yes |")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("| 64 | 120 | cpu | stand-in | yes |")), "{rows:?}");
         assert!(rows.iter().any(|r| r.contains("| 64 | 120 | cpu (low priority) |")), "{rows:?}");
         // Unloaded rows ignore load parameters.
         let results = [
@@ -863,6 +886,26 @@ mod tests {
             dropouts_with("b.json", 2, false, json!([row(64, 0, false, true)]), json!({"load_disk_mb": 8})),
         ];
         assert_eq!(table(&render(&results, &[]), "dropouts").len(), 1);
+    }
+
+    #[test]
+    fn real_engine_rows_are_their_own_and_show_gap_fallback_and_mismatches() {
+        let stand_in = row(256, 0, false, true);
+        let mut real = row(256, 0, false, true);
+        real["engines"] = json!("real");
+        real["gap_fallback_blocks"] = json!(501);
+        real["mismatched_blocks"] = json!(3);
+        let results = [
+            dropouts("a.json", 1, false, json!([stand_in])),
+            dropouts_with("b.json", 2, false, json!([real]), json!({"engines": "real"})),
+        ];
+        let md = render(&results, &[]);
+        let rows = table(&md, "dropouts");
+        assert_eq!(rows.len(), 2, "{md}");
+        assert!(rows.iter().any(|r| r.contains("| none | stand-in | yes | 0 | 0 |")), "{rows:?}");
+        let real = rows.iter().find(|r| r.contains("| none | real |")).unwrap();
+        assert!(real.contains("| 0 | 501 | 10 |") && real.ends_with("| no | 3 mismatched blocks |"), "{real}");
+        assert!(md.contains("| Load | Engines | Opened |") && md.contains("| Fallback blocks | Gap fallback blocks |"), "{md}");
     }
 
     #[test]
@@ -930,7 +973,7 @@ mod tests {
         assert!(md.contains("| pc1 | null | default | Null Output | no | 256 | 60 | 8 | yes | 0 | 0 | – | – | – | 1 | 2 | – | – | – | no |  |"), "{md}");
         // An older failover file without stalled or off-air figures: dashes, not zeros, and
         // no worst fault made up from lost + stalled.
-        assert!(md.contains("| pc1 | null | default | null (not opened) | no | 256 | 2 | 41 | – | – | 2 | 0 | 0 | 0 | – | – | – | – | no |  |"), "{md}");
+        assert!(md.contains("| pc1 | null | default | null (not opened) | no | 256 | stand-in | 2 | 41 | – | – | 2 | – | 0 | 0 | 0 | – | – | – | – | no |  |"), "{md}");
         let fo = res("fo2.json", json!({"test":"failover","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false},"device":"null",
             "device_opened":{"device":"Null Output"},
             "totals":{"FreezeOutput":{"lost_blocks":3,"stalled_blocks":30,"fallback_blocks":2,"mismatched_blocks":0,"out_of_order_blocks":0},
@@ -938,17 +981,19 @@ mod tests {
             "reports":[{"lost_blocks":3,"stalled_blocks":30},{"lost_blocks":17,"stalled_blocks":4}],
             "unattributed_blocks":0,"max_callback_gap_ms":309.4,"xruns":0,"interrupted":false}));
         let md2 = render(&[fo], &[]);
-        assert!(md2.contains("| Null Output | no | 256 | 2 | 20 | 34 | – | 2 | 0 | 0 | 0 | – | 309.4 | – | 0 | no |  |"), "{md2}");
-        // A current one: off air summed and the worst fault's, and blocks played per second.
-        let fo = res("fo3.json", json!({"test":"failover","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false},"device":"null",
+        assert!(md2.contains("| Null Output | no | 256 | stand-in | 2 | 20 | 34 | – | 2 | – | 0 | 0 | 0 | – | 309.4 | – | 0 | no |  |"), "{md2}");
+        // A current one with real engines: off air summed and the worst fault's, blocks played
+        // per second, and the gap fallback blocks.
+        let fo = res("fo3.json", json!({"test":"failover","host":"pc1","settings":{"backend":"null","period_frames":256,"exclusive":false,"engines":"real"},"device":"null","gap_fallback_blocks":501,
             "device_opened":{"device":"Null Output"},
             "totals":{"FreezeOutput":{"lost_blocks":20,"stalled_blocks":27,"off_air_ms":310.0,"fallback_blocks":0,"mismatched_blocks":0,"out_of_order_blocks":0},
                       "KillOutput":{"lost_blocks":15,"stalled_blocks":0,"off_air_ms":150.5,"fallback_blocks":0,"mismatched_blocks":0,"out_of_order_blocks":0}},
             "reports":[{"lost_blocks":20,"stalled_blocks":27,"off_air_ms":310.0},{"lost_blocks":15,"stalled_blocks":0,"off_air_ms":150.5}],
             "unattributed_blocks":0,"max_callback_gap_ms":312.0,"played_blocks_per_second":99.95,"xruns":0,"interrupted":false}));
         let md3 = render(&[fo], &[]);
-        assert!(md3.contains("| Null Output | no | 256 | 2 | 35 | 27 | 460.5 | 0 | 0 | 0 | 0 | 310 | 312 | 99.95 | 0 | no |  |"), "{md3}");
+        assert!(md3.contains("| Null Output | no | 256 | real | 2 | 35 | 27 | 460.5 | 0 | 501 | 0 | 0 | 0 | 310 | 312 | 99.95 | 0 | no |  |"), "{md3}");
         assert!(md3.contains("| Off air ms |") && md3.contains("| Blocks/s |"), "{md3}");
+        assert!(md3.contains("| Engines |") && md3.contains("| Gap fallback blocks |"), "{md3}");
         assert!(md.contains("## Skipped files"), "{md}");
         // Tables appear in the fixed order.
         let at = |s: &str| md.find(s).unwrap();

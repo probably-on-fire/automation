@@ -2,6 +2,52 @@
 
 use aired_output::{Source, TapRecord};
 use serde::Serialize;
+use std::ops::Range;
+
+/// What an engine block should hold: `Some(checksum)` of the block the engines are to write,
+/// or `None` when they would write nothing there (a gap in the programme, or no log), so the
+/// output is right to play the fallback player.
+pub trait Expected {
+    fn checksum(&self, block: u64) -> Option<u64>;
+}
+
+/// Any `Fn(u64) -> u64` is an expectation that every block is written: the stand-in engines'
+/// kind, where the checksum is worked out from the block index.
+impl<F: Fn(u64) -> u64 + ?Sized> Expected for F {
+    fn checksum(&self, block: u64) -> Option<u64> {
+        Some(self(block))
+    }
+}
+
+/// The real engines' expectation: the checksums `aired-render --checksums` wrote for a
+/// fault-free render, one little-endian u64 per block from `first` on, 0 for a block the
+/// engine would not write. Blocks outside the rendered range have no expectation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    first: u64,
+    sums: Vec<u64>,
+}
+
+impl Reference {
+    /// Reads `bytes` as the checksums of blocks `first`, `first + 1`, ...; a trailing partial
+    /// entry is ignored.
+    pub fn from_le_bytes(first: u64, bytes: &[u8]) -> Reference {
+        let sums = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))).collect();
+        Reference { first, sums }
+    }
+
+    /// The blocks rendered.
+    pub fn blocks(&self) -> Range<u64> {
+        self.first..self.first + self.sums.len() as u64
+    }
+}
+
+impl Expected for Reference {
+    fn checksum(&self, block: u64) -> Option<u64> {
+        let i = usize::try_from(block.checked_sub(self.first)?).ok()?;
+        self.sums.get(i).copied().filter(|&c| c != 0)
+    }
+}
 
 /// One kind of injected fault. The failover run injects them in this order, cycling.
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,6 +76,9 @@ pub struct LossReport {
     pub wall_ns: u64,
     pub lost_blocks: u64,
     pub fallback_blocks: u64,
+    /// `Fallback` records for blocks the engines were not to write (a gap in the programme):
+    /// the right thing on air, so neither lost nor off air. Always 0 with stand-in engines.
+    pub gap_fallback_blocks: u64,
     pub mismatched_blocks: u64,
     /// Added to the brief's fields: records whose index is not above the previous record's.
     pub out_of_order_blocks: u64,
@@ -87,9 +136,13 @@ impl Owners<'_> {
 ///   the output fetched but never wrote to the tap (a killed output's undrained queue, a
 ///   `tap_overflow`) show up as gaps and so count as lost: conservative. A lost block is
 ///   program that never played; it is not always time off air (see below).
-/// - A **fallback** block is a `Fallback` record: on air, but not with the program.
+/// - A **fallback** block is a `Fallback` record for a block the engines should have written
+///   (`expected` has a checksum for it): on air, but not with the program.
+/// - A **gap fallback** block is a `Fallback` record for a block the engines were not to write
+///   (`expected` has none: a gap in the programme). It is what should be on air, so it is not
+///   lost, not off air and not unattributed.
 /// - A **mismatched** block is an `EngineA`/`EngineB` record whose checksum is not
-///   `expected(block_index)`.
+///   `expected.checksum(block_index)`, or for which `expected` has no checksum at all.
 /// - An **out-of-order** block is a record whose index is not above the previous record's: a
 ///   block played twice, or a clock that went backwards. The output never rewinds by design,
 ///   so this is an on-air fault too.
@@ -120,13 +173,13 @@ impl Owners<'_> {
 /// [`tail_loss`]'s job.
 ///
 /// Returns one report per fault, in the order of `faults`, and the number of unattributed
-/// blocks: lost + fallback + mismatched + out-of-order + stalled. (Mismatched and out-of-order
+/// blocks: lost + fallback + mismatched + out-of-order + stalled (not gap fallback). (Mismatched and out-of-order
 /// blocks are included on purpose: a wrong block with no fault to blame must not vanish from
 /// the totals.) A fault's `max_callback_gap_ms` is the longest gap revealed by a record it owns.
-pub fn analyze(
+pub fn analyze<E: Expected + ?Sized>(
     taps: &[TapRecord],
     faults: &[FaultEvent],
-    expected: &dyn Fn(u64) -> u64,
+    expected: &E,
     slack_ns: u64,
 ) -> (Vec<LossReport>, u64) {
     let mut reports: Vec<LossReport> = faults
@@ -136,6 +189,7 @@ pub fn analyze(
             wall_ns: f.wall_ns,
             lost_blocks: 0,
             fallback_blocks: 0,
+            gap_fallback_blocks: 0,
             mismatched_blocks: 0,
             out_of_order_blocks: 0,
             stalled_blocks: 0,
@@ -159,6 +213,7 @@ pub fn analyze(
                 rep.max_callback_gap_ms = rep.max_callback_gap_ms.max(gap_ms);
                 rep.lost_blocks += c.lost_blocks;
                 rep.fallback_blocks += c.fallback_blocks;
+                rep.gap_fallback_blocks += u64::from(in_gap(r, expected));
                 rep.mismatched_blocks += c.mismatched_blocks;
                 rep.out_of_order_blocks += c.out_of_order_blocks;
                 times[i].0 += c.stalled_ns;
@@ -200,7 +255,8 @@ impl Counts {
     }
 
     /// Every block that was not the right program block at the right time: lost + fallback +
-    /// mismatched + out-of-order + stalled blocks.
+    /// mismatched + out-of-order + stalled blocks. (Gap fallback, the right thing on air, is not
+    /// a count here: see [`gap_fallback_blocks`].)
     pub fn total(&self) -> u64 {
         self.lost_blocks
             + self.fallback_blocks
@@ -263,7 +319,12 @@ impl AirQueue {
 }
 
 /// What record `r` reveals, given the record before it (None for the first); moves `queue` on.
-fn classify(prev: Option<&TapRecord>, r: &TapRecord, expected: &dyn Fn(u64) -> u64, queue: &mut AirQueue) -> Counts {
+fn classify<E: Expected + ?Sized>(
+    prev: Option<&TapRecord>,
+    r: &TapRecord,
+    expected: &E,
+    queue: &mut AirQueue,
+) -> Counts {
     let mut c = Counts::default();
     let mut skipped = 0;
     if let Some(p) = prev {
@@ -276,9 +337,13 @@ fn classify(prev: Option<&TapRecord>, r: &TapRecord, expected: &dyn Fn(u64) -> u
     }
     match r.source {
         Source::Silence => c.lost_blocks += 1,
-        Source::Fallback => c.fallback_blocks += 1,
+        Source::Fallback => {
+            if !in_gap(r, expected) {
+                c.fallback_blocks += 1;
+            }
+        }
         Source::EngineA | Source::EngineB => {
-            if r.checksum != expected(r.block_index) {
+            if expected.checksum(r.block_index) != Some(r.checksum) {
                 c.mismatched_blocks += 1;
             }
         }
@@ -289,9 +354,21 @@ fn classify(prev: Option<&TapRecord>, r: &TapRecord, expected: &dyn Fn(u64) -> u
     c
 }
 
+/// Whether `r` is a gap fallback block: a `Fallback` record for a block the engines were not to
+/// write.
+fn in_gap<E: Expected + ?Sized>(r: &TapRecord, expected: &E) -> bool {
+    r.source == Source::Fallback && expected.checksum(r.block_index).is_none()
+}
+
+/// The gap fallback blocks of [`analyze`] in `taps`: `Fallback` records for blocks `expected`
+/// has no checksum for. Always 0 with stand-in engines, which write every block.
+pub fn gap_fallback_blocks<E: Expected + ?Sized>(taps: &[TapRecord], expected: &E) -> u64 {
+    taps.iter().filter(|r| in_gap(r, expected)).count() as u64
+}
+
 /// The same counts as [`analyze`] for a run without faults: everything, nothing attributed.
 /// Loss after the last record is [`tail_loss`]'s job.
-pub fn count(taps: &[TapRecord], expected: &dyn Fn(u64) -> u64, slack_ns: u64) -> Counts {
+pub fn count<E: Expected + ?Sized>(taps: &[TapRecord], expected: &E, slack_ns: u64) -> Counts {
     let mut total = Counts::default();
     let mut queue = AirQueue::new(slack_ns);
     let mut prev: Option<&TapRecord> = None;
@@ -718,6 +795,73 @@ mod tests {
         assert!((r[0].off_air_ms - 310.0).abs() < 0.1, "{:?}", r[0]);
         let c = count(&taps, &expected);
         assert_eq!(c.off_air_ns as f64 / 1e6, r[0].off_air_ms);
+    }
+
+    /// A reference that expects `expected(index)` everywhere except at the blocks in `gaps`,
+    /// which the engine would not write.
+    fn reference(first: u64, len: u64, gaps: &[u64]) -> Reference {
+        let mut bytes = Vec::new();
+        for k in first..first + len {
+            let c = if gaps.contains(&k) { 0 } else { expected(k) };
+            bytes.extend_from_slice(&c.to_le_bytes());
+        }
+        Reference::from_le_bytes(first, &bytes)
+    }
+
+    #[test]
+    fn reference_reads_little_endian_checksums_and_zero_is_none() {
+        let r = reference(100, 5, &[102]);
+        assert_eq!(r.checksum(99), None, "before the range");
+        assert_eq!(r.checksum(100), Some(expected(100)));
+        assert_eq!(r.checksum(102), None, "0 means the engine would not write it");
+        assert_eq!(r.checksum(104), Some(expected(104)));
+        assert_eq!(r.checksum(105), None, "after the range");
+        assert_eq!(r.blocks(), 100..105);
+        // A trailing partial entry is ignored.
+        let r = Reference::from_le_bytes(7, &[1, 0, 0, 0, 0, 0, 0, 0, 9, 9]);
+        assert_eq!((r.checksum(7), r.checksum(8)), (Some(1), None));
+        assert_eq!(r.blocks(), 7..8);
+    }
+
+    #[test]
+    fn closures_are_stand_in_expectations() {
+        let f = |k: u64| k + 1;
+        assert_eq!(Expected::checksum(&f, 41), Some(42));
+    }
+
+    #[test]
+    fn gap_blocks_judged_by_the_reference() {
+        // Blocks 6..=10 (taps[5..10]) are a gap: the engines write nothing there. (Block 0 is
+        // left out: its test checksum is 0, which a reference file reads as "not written".)
+        let gaps: Vec<u64> = (6..11).collect();
+        let r = reference(1, 30, &gaps);
+        let mut taps = engine_a(1..31);
+        for t in &mut taps[5..10] {
+            t.source = Source::Fallback;
+        }
+        // Fallback in the gap: neither lost, nor fallback for a failure, nor off air.
+        let c = super::count(&taps, &r, SLACK);
+        assert_eq!(c, Counts::default());
+        assert_eq!(gap_fallback_blocks(&taps, &r), 5);
+        // Fallback where the engines should have written: a failure, as before.
+        taps[12].source = Source::Fallback;
+        // An engine block where the reference has none is mismatched.
+        taps[7].source = Source::EngineB;
+        // An engine block with the wrong samples is mismatched; silence is lost.
+        taps[20].checksum ^= 1;
+        taps[21].source = Source::Silence;
+        let c = super::count(&taps, &r, SLACK);
+        assert_eq!((c.fallback_blocks, c.mismatched_blocks, c.lost_blocks), (1, 2, 1), "{c:?}");
+        assert_eq!(gap_fallback_blocks(&taps, &r), 4);
+        assert_eq!(c.off_air_ns, BLOCK_NS, "only the silent block is off air");
+        // Faults own gap fallback like everything else; it is not unattributed.
+        let at = taps[0].wall_ns;
+        let (reports, unattributed) = super::analyze(&taps, &[fault(FaultKind::KillA, at)], &r, SLACK);
+        assert_eq!(reports[0].gap_fallback_blocks, 4);
+        assert_eq!((reports[0].fallback_blocks, reports[0].mismatched_blocks), (1, 2));
+        assert_eq!(unattributed, 0);
+        let (_, unattributed) = super::analyze(&taps, &[], &r, SLACK);
+        assert_eq!(unattributed, 1 + 2 + 1, "gap fallback is not counted as unattributed");
     }
 
     #[test]

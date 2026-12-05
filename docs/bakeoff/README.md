@@ -214,6 +214,21 @@ Every run writes a new file; nothing is overwritten.
    ```
    $BIN report
    ```
+10. **The real engines** (optional, after the runs above). `dropouts` and `failover` normally
+    play test signals from stand-in engines. With `--engines real` they run the real engines
+    (`aired-engine` A and B) and the real fallback player (`aired-fallback`) instead, over test
+    content the harness makes itself in the run folder. Each run waits about 30 seconds for
+    that content's log to start before it measures anything.
+    ```
+    $BIN dropouts --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE" --engines real --load none,cpu
+    $BIN failover --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE" --engines real
+    ```
+    `--content-minutes` sets how much content is made (failover: 15 by default, so keep
+    `--minutes` below about 14 or give more; dropouts: enough for every row) and `--seed` which
+    content (the same seed gives the same audio). To look at the content without playing it:
+    ```
+    $BIN make-content --station-dir test-station --start 2026-12-04T15:00:00Z --minutes 15
+    ```
 
 If a step reports that the device never opened, it still writes its file and exits with an error.
 Keep going with the next step; the failure is part of the answer. Press Ctrl-C to stop a run early.
@@ -247,6 +262,35 @@ The result is then saved with `"interrupted": true`.
   means it ran slow.
 - **Fallback blocks:** pieces the output had to take from the fallback player because both engines
   were late or dead. A few during `failover` are expected, because that test breaks things on purpose.
+- **Engines:** `stand-in` (test signals) or `real` (the real engines; see step 10).
+- **Mismatched:** with stand-in engines, pieces that were not the test signal they should have
+  been. With the real engines, every piece the engines played is compared with a "reference":
+  the same content played straight through with no faults (by `aired-render --checksums`, after
+  the run, with whatever skips the run decided). A piece that differs from the reference, or that
+  the reference has no audio for, is mismatched. Zero is the goal.
+- **Gap fallback blocks:** pieces taken from the fallback player at a moment the reference has no
+  audio either: a hole in the program itself, which the fallback player is meant to fill. They
+  are not lost and not off air. The generated content has one 5-second hole on purpose, so expect
+  about 500 when a run covers it, and 0 with stand-in engines.
+
+### The generated content (`--engines real`, `make-content`)
+
+The content is made from a start time, a length and a seed; the same three give the same audio.
+It has:
+
+- tone "songs" of 20 to 60 seconds (48 kHz WAV files, some carrying cart-chunk cue markers),
+  each ending in a short fade;
+- the four compressed test files (MP3, FLAC, M4A, OGG) as 2-second items at the very start, so
+  every decoder is on the air within the first seconds;
+- ten "fill" files of 5 to 30 seconds (the `fill` category, used to stand in for missing files
+  and to fill short gaps); the first two are also made into the fallback player's files;
+- a log with a hard-timed item every 3 minutes, soft-timed and droppable items, one `cut` segue
+  (the rest are `cue`), one item whose file does not exist (a fill file stands in for it), and
+  one 5-second item whose file is indexed and then deleted, which leaves the 5-second hole;
+- the library index, back-dated 2 minutes so the engines use it at once.
+
+The MP3 item is the "crasher" that the failover tests make both engines abort on, to check that
+the engines then skip it and the air carries on. 15 minutes of content is about 100 MB.
 - **Latency (ms):** as each backend itself defines it, so **not comparable between cpal and
   PortAudio**: cpal reports the size of one callback, PortAudio the output latency the sound
   system claims, the null backend one period. None of them is the real delay to the speaker.
@@ -261,6 +305,10 @@ The result is then saved with `"interrupted": true`.
   PortAudio raises its own audio thread on Windows WASAPI (through MMCSS), but not on Linux ALSA.
   Under the CPU-load runs on Windows this tilts the comparison against cpal; that is our build,
   not the library.
+- **The reference is judged per block.** With `--engines real` the run's own reference render
+  happens after the run, so a long run spends a while on it (it renders every second that was
+  played). A row whose reference could not be rendered says so in its note, and then every
+  engine block counts as mismatched.
 - **Keep periods at or below 1024 frames at 48 kHz.** The stand-in engines prepare 300 ms of
   audio ahead (results from before the 2026-12-04 engine groundwork commit used 100 ms). A card that asks for more than that in one go gets silence for the rest, and it
   is counted as lost blocks. If the events show cpal fell back to the "host's default buffer

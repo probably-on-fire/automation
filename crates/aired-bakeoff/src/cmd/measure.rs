@@ -17,19 +17,27 @@
 //! - A harness failure part-way (cannot create a directory, cannot start a binary) ends the
 //!   run: the rows so far and the failing row with its `error` are still written.
 //! - open-time, dropouts and probe exit 1 when nothing opened; the JSON is written anyway.
+//! - dropouts with `--engines real` generates its content once, into the run directory's
+//!   `station/` (default length: every row plus 30 s of start-up each, and a minute, rounded up
+//!   to minutes), and each row renders its own reference for the blocks it played. Each row also
+//!   carries the engines' events, the items stood in for and the skips (see
+//!   `content::engine_report`), all filtered to the row's wall-clock span.
 
 use super::failover::positive;
-use super::{Ctx, ResultsArg, Target, stopping};
+use super::{Ctx, EnginesOpts, ResultsArg, Target, stopping};
+use aired_bakeoff::analyze::Reference;
+use aired_bakeoff::content;
 use aired_bakeoff::load::{self, CpuLoad, DiskLoad};
 use aired_bakeoff::procs::wait_for;
-use aired_bakeoff::station::{NOTES, OutputSpec, Procs, Station, WARMUP, latency_ms, sleep_unless};
+use aired_bakeoff::station::{Engines, NOTES, StandInProgram, OutputSpec, Procs, Station, WARMUP, latency_ms, sleep_unless};
 use aired_output::Source;
 use aired_ring::wall_ns;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const ENGINES: [(&str, &str); 3] = [("a", "program"), ("b", "program"), ("fallback", "fallback")];
+/// The engine roles a station runs.
+const ROLES: [&str; 3] = ["a", "b", "fallback"];
 
 // ---------------------------------------------------------------------------------------------
 // Shared
@@ -90,12 +98,14 @@ impl Loads {
 fn measure(
     st: &Station,
     spec: &OutputSpec,
-    engines: &[(&str, &str)],
+    engines: &Engines,
+    roles: &[&str],
     window: &dyn Fn() -> Duration,
     start_load: &mut dyn FnMut() -> Result<Loads, String>,
 ) -> Map<String, Value> {
     let mut procs = Procs::new();
-    let started = st.start(&mut procs, spec, engines, &stopping);
+    let row_from_ns = wall_ns();
+    let started = st.start(&mut procs, spec, engines, roles, &stopping);
     let x0 = st.xruns();
     let mut error = started.err();
     let mut interrupted = stopping();
@@ -119,9 +129,19 @@ fn measure(
     let running = procs.running(&format!("{}-output", st.name));
     let stop_ns = wall_ns();
     procs.stop_all();
-    let mut m = st.figures(stop_ns, x0, running, spec.period_frames);
+    // Real engines: the reference is rendered now, for the blocks this row played. If it
+    // cannot be, every engine block counts as mismatched and the row says why.
+    let expected = engines.expected(&st.taps(), &stopping).unwrap_or_else(|e| {
+        error.get_or_insert(format!("reference render: {e}"));
+        Box::new(Reference::from_le_bytes(0, &[]))
+    });
+    let mut m = st.figures(stop_ns, x0, running, spec.period_frames, &*expected);
     if error.is_none() && m["program_played"] != true {
         error = Some(format!("engine A was never played; events: {}", st.event_summary()));
+    }
+    m.insert("engines".into(), json!(engines.name()));
+    if let Engines::Real { station_dir, .. } = engines {
+        m.extend(content::engine_report(station_dir, row_from_ns, wall_ns()));
     }
     m.insert("measured_seconds".into(), json!(measured));
     m.insert("interrupted".into(), json!(interrupted));
@@ -294,7 +314,15 @@ pub struct DropoutsArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub load_disk_mb: Option<u64>,
     #[command(flatten)]
+    pub engines: EnginesOpts,
+    #[command(flatten)]
     pub results: ResultsArg,
+}
+
+/// Default `--content-minutes` for dropouts: every row, plus 30 s of start-up each, and a
+/// minute to spare, rounded up.
+fn dropouts_content_minutes(rows: usize, seconds: f64) -> u32 {
+    ((rows as f64 * (seconds + 30.0) + 60.0) / 60.0).ceil().clamp(1.0, f64::from(u32::MAX)) as u32
 }
 
 /// The load settings a dropouts run uses.
@@ -305,7 +333,14 @@ struct LoadSettings {
 }
 
 /// One dropouts row in `rt`.
-fn dropouts_row(args: &DropoutsArgs, period: u32, ld: Load, rt: &Path, ls: &LoadSettings) -> Result<Map<String, Value>, String> {
+fn dropouts_row(
+    args: &DropoutsArgs,
+    engines: &Engines,
+    period: u32,
+    ld: Load,
+    rt: &Path,
+    ls: &LoadSettings,
+) -> Result<Map<String, Value>, String> {
     let st = Station::new(rt, "dropouts")?;
     let spec = args.target.spec(period, 1);
     let mut start_load = || -> Result<Loads, String> {
@@ -319,7 +354,7 @@ fn dropouts_row(args: &DropoutsArgs, period: u32, ld: Load, rt: &Path, ls: &Load
         Ok(Loads { cpu, disk })
     };
     let window = Duration::from_secs_f64(args.seconds);
-    Ok(measure(&st, &spec, &ENGINES, &|| window, &mut start_load))
+    Ok(measure(&st, &spec, engines, &ROLES, &|| window, &mut start_load))
 }
 
 pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
@@ -330,6 +365,8 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
         low_priority: args.load_low_priority || load::low_priority_setting(),
         disk_mb: args.load_disk_mb.unwrap_or_else(load::disk_mb_setting),
     };
+    let default_minutes = dropouts_content_minutes(args.periods.len() * args.load.len(), args.seconds);
+    let (engines, content) = args.engines.engines(&run.sub("station")?, default_minutes, false)?;
     let mut rows: Vec<Value> = Vec::new();
     'outer: for &period in &args.periods {
         for &ld in &args.load {
@@ -342,7 +379,7 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
             row.insert("load".into(), json!(ld.name()));
             let measured = run
                 .sub(&format!("p{period}-{}", ld.name()))
-                .and_then(|rt| dropouts_row(args, period, ld, &rt, &ls));
+                .and_then(|rt| dropouts_row(args, &engines, period, ld, &rt, &ls));
             let failed = measured.is_err();
             match measured {
                 Ok(m) => row.extend(m),
@@ -353,11 +390,14 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
                     row.insert("error".into(), json!(e));
                 }
             }
+            let null = Value::Null;
             println!(
-                "aired-bakeoff dropouts: period {period}, load {}: xruns {}, lost {}, latency {} ms{}{}",
+                "aired-bakeoff dropouts: period {period}, load {}: xruns {}, lost {}, mismatched {}, gap fallback {}, latency {} ms{}{}",
                 ld.name(),
-                row.get("xruns").unwrap_or(&Value::Null),
-                row.get("lost_blocks").unwrap_or(&Value::Null),
+                row.get("xruns").unwrap_or(&null),
+                row.get("lost_blocks").unwrap_or(&null),
+                row.get("mismatched_blocks").unwrap_or(&null),
+                row.get("gap_fallback_blocks").unwrap_or(&null),
                 row.get("latency_ms").unwrap_or(&Value::Null),
                 row.get("error").and_then(Value::as_str).map(|e| format!(" ({e})")).unwrap_or_default(),
                 row.get("load_error").and_then(Value::as_str).map(|e| format!(" (load: {e})")).unwrap_or_default(),
@@ -385,6 +425,8 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
             "logical_cpus": std::thread::available_parallelism().map_or(1, |n| n.get()),
             "load_low_priority": if_used(cpu_used, json!(ls.low_priority)),
             "load_disk_mb": if_used(disk_used, json!(ls.disk_mb)),
+            "engines": engines.name(),
+            "content": content.as_ref().map(content::Content::to_json),
             "notes": notes(),
         }),
     );
@@ -450,11 +492,11 @@ pub fn shared_card(args: &SharedCardArgs) -> Result<bool, String> {
     let firsts = [1u16, second_first_channel(channels)];
     let mut procs = Procs::new();
     println!("aired-bakeoff shared-card: starting s1 on outputs 1–2");
-    let r1 = s1.start(&mut procs, &args.target.spec(args.period_frames, firsts[0]), &ENGINES, &stopping);
+    let r1 = s1.start(&mut procs, &args.target.spec(args.period_frames, firsts[0]), &Engines::StandIn, &ROLES, &stopping);
     let x1 = s1.xruns();
     let (r2, x2) = if r1.is_ok() {
         println!("aired-bakeoff shared-card: starting s2 on outputs {}–{}", firsts[1], firsts[1] + 1);
-        let r = s2.start(&mut procs, &args.target.spec(args.period_frames, firsts[1]), &ENGINES, &stopping);
+        let r = s2.start(&mut procs, &args.target.spec(args.period_frames, firsts[1]), &Engines::StandIn, &ROLES, &stopping);
         (Some(r), s2.xruns())
     } else {
         (None, 0)
@@ -479,7 +521,7 @@ pub fn shared_card(args: &SharedCardArgs) -> Result<bool, String> {
         match res {
             Some(res) => {
                 s.insert("attempted".into(), json!(true));
-                s.extend(st.figures(stop_ns, x0, running[i], args.period_frames));
+                s.extend(st.figures(stop_ns, x0, running[i], args.period_frames, &StandInProgram::new()));
                 s.insert("measured_seconds".into(), json!(measured));
                 s.insert("interrupted".into(), json!(interrupted));
                 s.insert("error".into(), json!(res.err()));
@@ -542,7 +584,7 @@ pub fn probe(args: &ProbeArgs) -> Result<bool, String> {
     let total = Duration::from_secs_f64(args.seconds);
     let spawn_ns = wall_ns();
     let t0 = Instant::now();
-    let mut row = measure(&st, &spec, &ENGINES[..2], &|| total.saturating_sub(t0.elapsed()), &mut no_load);
+    let mut row = measure(&st, &spec, &Engines::StandIn, &ROLES[..2], &|| total.saturating_sub(t0.elapsed()), &mut no_load);
     let taps = st.taps();
     let first_audio = taps.iter().find(|r| matches!(r.source, Source::EngineA | Source::EngineB));
     row.insert("first_audio_ms".into(), json!(first_audio.map(|r| ms_between(spawn_ns, r.wall_ns))));
@@ -587,6 +629,13 @@ mod tests {
         assert_eq!(second_opened(false, true), "not_attempted");
         assert_eq!(second_opened(true, true), "yes");
         assert_eq!(second_opened(true, false), "no");
+    }
+
+    #[test]
+    fn dropouts_content_covers_every_row() {
+        // 20 rows of 120 s: 20 × 150 s + 60 s = 51 minutes.
+        assert_eq!(dropouts_content_minutes(20, 120.0), 51);
+        assert_eq!(dropouts_content_minutes(1, 15.0), 2);
     }
 
     #[test]

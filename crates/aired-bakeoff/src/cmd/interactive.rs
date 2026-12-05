@@ -21,7 +21,7 @@
 use super::measure::{exit_ok, notes};
 use super::{Ctx, Prompter, ResultsArg, Target, stopping};
 use aired_bakeoff::procs::wait_for;
-use aired_bakeoff::station::{Procs, Station, opened_detail, sleep_unless};
+use aired_bakeoff::station::{Engines, Procs, StandInProgram, Station, opened_detail, sleep_unless};
 use aired_output::{Source, TapRecord};
 use aired_ring::wall_ns;
 use serde_json::{Map, Value, json};
@@ -60,7 +60,7 @@ fn channel_pair(args: &ChannelsArgs, first: u16, rt: &Path, prompter: Option<&Pr
     let st = Station::new(rt, "channels")?;
     let mut procs = Procs::new();
     println!("aired-bakeoff channels: playing the program tone on outputs {outputs} for {} s", TONE.as_secs());
-    let started = st.start(&mut procs, &args.target.spec(args.period_frames, first), &[("a", "program")], &stopping);
+    let started = st.start(&mut procs, &args.target.spec(args.period_frames, first), &Engines::StandIn, &["a"], &stopping);
     let x0 = st.xruns();
     let mut measured = 0.0;
     let mut interrupted = stopping();
@@ -86,7 +86,7 @@ fn channel_pair(args: &ChannelsArgs, first: u16, rt: &Path, prompter: Option<&Pr
     let mut m = Map::new();
     m.insert("outputs".into(), json!(outputs));
     m.insert("first_channel".into(), json!(first));
-    m.extend(st.figures(stop_ns, x0, running, args.period_frames));
+    m.extend(st.figures(stop_ns, x0, running, args.period_frames, &StandInProgram::new()));
     m.insert("heard".into(), json!(heard));
     m.insert("measured_seconds".into(), json!(measured));
     m.insert("interrupted".into(), json!(interrupted));
@@ -245,7 +245,8 @@ pub fn unplug(args: &UnplugArgs) -> Result<bool, String> {
     let started = st.start(
         &mut procs,
         &args.target.spec(args.period_frames, 1),
-        &[("a", "program"), ("b", "program"), ("fallback", "fallback")],
+        &Engines::StandIn,
+        &["a", "b", "fallback"],
         &stopping,
     );
     let x0 = st.xruns();
@@ -288,7 +289,7 @@ pub fn unplug(args: &UnplugArgs) -> Result<bool, String> {
     let stop_ns = wall_ns();
     procs.stop_all();
     rec = recovery(&st.events(), &st.taps());
-    m.extend(st.figures(stop_ns, x0, running, args.period_frames));
+    m.extend(st.figures(stop_ns, x0, running, args.period_frames, &StandInProgram::new()));
     // The original device, not a later reopen.
     m.insert("device_opened".into(), opened_detail(&st.events()).unwrap_or(Value::Null));
     m.insert("device_lost_seen".into(), json!(rec.lost.is_some()));

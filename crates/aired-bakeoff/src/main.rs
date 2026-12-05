@@ -46,6 +46,9 @@ enum Cmd {
     Probe(cmd::measure::ProbeArgs),
     /// Write summary.md from every result file in the results directory.
     Report(cmd::ResultsArg),
+    /// Generate a station folder for the real engines: tone songs, the four compressed
+    /// fixtures, fill, a log, the library index and the fallback files.
+    MakeContent(cmd::MakeContentArgs),
 }
 
 fn main() -> ExitCode {
@@ -61,6 +64,7 @@ fn main() -> ExitCode {
         Cmd::Unplug(a) => ("unplug", cmd::interactive::unplug(a)),
         Cmd::Probe(a) => ("probe", cmd::measure::probe(a)),
         Cmd::Report(a) => ("report", report(a)),
+        Cmd::MakeContent(a) => ("make-content", cmd::make_content(a)),
     };
     match res {
         Ok(true) => ExitCode::SUCCESS,

@@ -7,7 +7,8 @@ pub mod interactive;
 pub mod measure;
 
 use aired_bakeoff::results;
-use aired_bakeoff::station::{OutputSpec, RunDir};
+use aired_bakeoff::content::{self, Content};
+use aired_bakeoff::station::{Engines, OutputSpec, RunDir};
 use aired_ring::wall_ns;
 use aired_sound::{BackendKind, DeviceInfo, NullOptions, find_device};
 use serde_json::{Map, Value, json};
@@ -61,6 +62,92 @@ impl Target {
             )
         })
     }
+}
+
+/// `--engines`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnginesArg {
+    /// `aired-testsource` plays a known signal for A, B and the fallback.
+    StandIn,
+    /// `aired-engine` A and B and `aired-fallback` over generated content.
+    Real,
+}
+
+/// The engines a run uses, and the content real engines play.
+#[derive(clap::Args, Clone, Debug)]
+pub struct EnginesOpts {
+    /// stand-in: test signals; real: the real engines and fallback player over content the
+    /// harness generates into the run directory (see docs/bakeoff/README.md).
+    #[arg(long, value_enum, default_value = "stand-in")]
+    pub engines: EnginesArg,
+    /// Minutes of generated content (real engines only). Default: depends on the subcommand.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub content_minutes: Option<u32>,
+    /// Seed for the generated content (real engines only).
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+}
+
+impl EnginesOpts {
+    /// Stand-in engines, or real ones over content generated into `station_dir` (it must not
+    /// exist or be empty) whose log starts [`content::LEAD`] from now. `crash_item`: both engines
+    /// abort on the content's crasher item (see [`Engines::Real`]).
+    pub fn engines(
+        &self,
+        station_dir: &Path,
+        default_minutes: u32,
+        crash_item: bool,
+    ) -> Result<(Engines, Option<Content>), String> {
+        if self.engines == EnginesArg::StandIn {
+            return Ok((Engines::StandIn, None));
+        }
+        let minutes = self.content_minutes.unwrap_or(default_minutes);
+        let start = content::start_after(content::LEAD);
+        println!("aired-bakeoff: generating {minutes} min of content (seed {}) in {}", self.seed, station_dir.display());
+        let c = content::generate(station_dir, start, minutes, self.seed, &stopping)?;
+        let engines = Engines::Real {
+            station_dir: station_dir.to_path_buf(),
+            program_from_ns: c.start_ns(),
+            abort_on_item: crash_item.then(|| c.crasher_item.clone()),
+        };
+        Ok((engines, Some(c)))
+    }
+}
+
+/// `make-content`.
+#[derive(clap::Args, Clone, Debug)]
+pub struct MakeContentArgs {
+    /// A new (or empty) folder for the station.
+    #[arg(long)]
+    pub station_dir: PathBuf,
+    /// When the log starts: RFC 3339, e.g. 2026-12-04T15:00:00Z.
+    #[arg(long)]
+    pub start: String,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub minutes: u32,
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+}
+
+/// Generates a station's content (see `aired_bakeoff::content`) and says what it made.
+pub fn make_content(a: &MakeContentArgs) -> Result<bool, String> {
+    use time::format_description::well_known::Rfc3339;
+    let start = time::OffsetDateTime::parse(&a.start, &Rfc3339).map_err(|e| format!("--start {:?}: {e}", a.start))?;
+    let c = content::generate(&a.station_dir, start, a.minutes, a.seed, &stopping)?;
+    println!(
+        "aired-bakeoff make-content: {} items from {} ({} min, seed {}), {:.1} MB of audio in {}",
+        c.items,
+        a.start,
+        c.minutes,
+        c.seed,
+        c.audio_bytes as f64 / 1e6,
+        a.station_dir.display()
+    );
+    println!(
+        "aired-bakeoff make-content: crasher item {:?}, a 5 s hole at item {:?}, a stand-in for item {:?}",
+        c.crasher_item, c.gap_item, c.missing_item
+    );
+    Ok(true)
 }
 
 #[derive(clap::Args, Clone, Debug)]
