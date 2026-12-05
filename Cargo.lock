@@ -132,6 +132,7 @@ name = "aired-proc"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "tempfile",
  "windows 0.101.0",
 ]
 
@@ -156,6 +157,7 @@ version = "0.1.0"
 dependencies = [
  "memmap2",
  "tempfile",
+ "windows 0.101.0",
 ]
 
 [[package]]

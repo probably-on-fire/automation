@@ -11,12 +11,30 @@ compile_error!("aired-ring's file layouts are little-endian; big-endian targets 
 
 mod checksum;
 mod control;
+mod files;
 mod mapfile;
+mod playheads;
 mod ring;
 
 pub use checksum::checksum;
 pub use control::{ControlBlock, PlayheadSnapshot, PlayheadWatcher};
+pub use files::{FileId, create_zeroed, fill_with_zeros, still_at};
+pub use playheads::{ControlOpener, PlayheadNote, Playheads};
 pub use ring::{BlockSource, RingReader, RingWriter};
+
+/// Slots in a program ring: how many 10 ms blocks it holds at once.
+pub const PROGRAM_SLOTS: u32 = 64;
+/// The fewest blocks a writer (engine, fallback player, stand-in) keeps ahead of the playhead.
+pub const MIN_LOOKAHEAD_BLOCKS: u64 = 10;
+/// The usual look-ahead: 300 ms.
+pub const DEFAULT_LOOKAHEAD_BLOCKS: u64 = 30;
+/// The most blocks a writer keeps ahead of the playhead (500 ms).
+pub const MAX_LOOKAHEAD_BLOCKS: u64 = 50;
+
+// A writer must never overwrite a block the output has not played yet: everything it holds
+// ahead of the playhead has to fit in the ring at once.
+const _: () = assert!(MAX_LOOKAHEAD_BLOCKS < PROGRAM_SLOTS as u64);
+const _: () = assert!(MIN_LOOKAHEAD_BLOCKS <= DEFAULT_LOOKAHEAD_BLOCKS && DEFAULT_LOOKAHEAD_BLOCKS <= MAX_LOOKAHEAD_BLOCKS);
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -34,7 +52,7 @@ pub struct Geometry {
 impl Geometry {
     /// The program feed: stereo, 10 ms blocks, 64 slots.
     pub fn program(sample_rate: u32) -> Geometry {
-        Geometry { sample_rate, channels: 2, block_frames: sample_rate / 100, slots: 64 }
+        Geometry { sample_rate, channels: 2, block_frames: sample_rate / 100, slots: PROGRAM_SLOTS }
     }
 
     /// Interleaved samples in one block.
@@ -176,6 +194,31 @@ pub fn blocks_to_render(playhead: u64, next_unrendered: u64, lookahead: u64) -> 
     playhead.max(next_unrendered)..playhead.saturating_add(lookahead)
 }
 
+/// What a ring writer does next: [`plan_render`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderPlan {
+    /// The blocks to write now.
+    pub blocks: std::ops::Range<u64>,
+    /// Set when the writer starts again from the playhead: the first unwritten block it had
+    /// before, now abandoned.
+    pub reset_from: Option<u64>,
+}
+
+/// The one rule every ring writer follows. Normally [`blocks_to_render`]. But when the
+/// playhead is so far behind what was written that the ring no longer holds the playhead's
+/// block (`next_unrendered > playhead + slots`: an output restarted far back), what was written
+/// is gone, and the writer starts again from the playhead.
+pub fn plan_render(playhead: u64, next_unrendered: u64, lookahead: u64, slots: u32) -> RenderPlan {
+    if next_unrendered > playhead.saturating_add(u64::from(slots)) {
+        RenderPlan {
+            blocks: blocks_to_render(playhead, playhead, lookahead),
+            reset_from: Some(next_unrendered),
+        }
+    } else {
+        RenderPlan { blocks: blocks_to_render(playhead, next_unrendered, lookahead), reset_from: None }
+    }
+}
+
 /// Milliseconds since the Unix epoch, for heartbeat fields.
 pub(crate) fn wall_ms() -> u64 {
     wall_ns() / 1_000_000
@@ -200,6 +243,16 @@ mod tests {
         assert_eq!(blocks_to_render(100, 0, 10), 100..110);
         assert_eq!(blocks_to_render(100, 105, 10), 105..110);
         assert_eq!(blocks_to_render(100, 120, 10), 120..110);
+    }
+
+    #[test]
+    fn far_behind_playhead_resets() {
+        // Within the ring: nothing below what was written is written again.
+        assert_eq!(plan_render(100, 120, 30, 64), RenderPlan { blocks: 120..130, reset_from: None });
+        assert_eq!(plan_render(100, 164, 30, 64), RenderPlan { blocks: 164..130, reset_from: None });
+        // Block 100's slot already holds block 164: start again from the playhead.
+        assert_eq!(plan_render(100, 165, 30, 64), RenderPlan { blocks: 100..130, reset_from: Some(165) });
+        assert_eq!(plan_render(0, 0, 30, 64).reset_from, None);
     }
 
     #[test]

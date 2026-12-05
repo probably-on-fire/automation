@@ -4,6 +4,7 @@
 //! mapping, never through plain loads or stores, because other processes touch the same bytes.
 
 use crate::RingError;
+use crate::files::FileId;
 use memmap2::{MmapMut, MmapOptions};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -22,6 +23,8 @@ pub(crate) struct MapFile {
     _file: File,
     base: *mut u8,
     len: usize,
+    /// Which file was mapped, to tell later whether its path still names it.
+    id: Option<FileId>,
 }
 
 // SAFETY: `base` points into `_map`, which lives as long as `self` and never moves. All access
@@ -45,25 +48,14 @@ impl MapFile {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        // Never truncate: another process may have this file mapped.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
         let len = usize::try_from(size).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "mapping too large")
         })?;
-        // Size only an empty file, then check again: if another process sized it differently
-        // at the same moment, whichever size stuck is reported as a mismatch to the other side.
-        //
-        // Remaining window: two first openers with different geometries can both read length 0
-        // and both call `set_len`; if the second `set_len` runs after the first opener has
-        // mapped, that mapping is resized under it (a shrink is SIGBUS on Unix when touched).
-        // Closing that completely needs an atomic "size only if empty" the standard library
-        // does not offer. It needs two openers of one fresh file with different geometries
-        // within microseconds, which only a version or configuration mismatch can produce.
+        // A new file is created full of real zeros (written, not a hole) and only then put in
+        // place, so a full disk is an error now, never a SIGBUS at a later store.
+        crate::files::create_zeroed(path, size)?;
+        // Never truncate: another process may have this file mapped.
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let check_len = |file: &File| -> Result<(), RingError> {
             let found = file.metadata()?.len();
             if found != size {
@@ -71,10 +63,16 @@ impl MapFile {
             }
             Ok(())
         };
+        // An empty file at the path was not made by `create_zeroed` (an older version, or
+        // another program): fill it in place. This keeps one narrow window: a second opener
+        // that saw it empty could write its zeros after the first had already set the header
+        // up. It needs an empty file left by something else and two first openers within
+        // microseconds; the version and size checks then catch most of what it could do.
         if file.metadata()?.len() == 0 {
-            file.set_len(size)?;
+            crate::files::fill_with_zeros(&mut file, size)?;
         }
         check_len(&file)?;
+        let id = FileId::of_file(&file).ok();
 
         // SAFETY: the file is open read-write and was just checked to be `size` bytes long, and
         // the mapping covers exactly `size` bytes. This code never shrinks a non-empty file.
@@ -84,9 +82,15 @@ impl MapFile {
         // Re-check after mapping, in case another opener resized the file in between.
         check_len(&file)?;
         let base = map.as_mut_ptr();
-        let mf = MapFile { _map: map, _file: file, base, len };
+        let mf = MapFile { _map: map, _file: file, base, len, id };
         mf.handshake(magic, init)?;
         Ok(mf)
+    }
+
+    /// Whether `path` still names the mapped file. False once the file (or its folder) was
+    /// removed or replaced; the caller should then open the path again.
+    pub(crate) fn still_at(&self, path: &Path) -> bool {
+        crate::files::still_at(self.id, path)
     }
 
     fn handshake(&self, magic: u64, init: impl Fn(&MapFile)) -> Result<(), RingError> {

@@ -91,6 +91,12 @@ impl ControlBlock {
         None
     }
 
+    /// Whether `path` still names the file this block has mapped (see
+    /// [`crate::RingWriter::still_at`]).
+    pub fn still_at(&self, path: &Path) -> bool {
+        self.map.still_at(path)
+    }
+
     pub fn set_pid(&self, pid: u32) {
         self.map.u32_at(OFF_PID).store(pid, Ordering::Relaxed);
     }

@@ -150,6 +150,14 @@ impl RingWriter {
         self.ring.map.u64_at(OFF_WRITER_HEARTBEAT_MS).store(wall_ms(), Ordering::Relaxed);
     }
 
+    /// Whether `path` still names the file this writer has mapped. False once it (or its
+    /// folder) was removed or replaced: open the path again, or readers never see this
+    /// writer's blocks. Does a `stat` (Windows: an open) of the path; call it about once a
+    /// second, not per block.
+    pub fn still_at(&self, path: &Path) -> bool {
+        self.ring.map.still_at(path)
+    }
+
     #[cfg(test)]
     fn stamp(&self, index: u64) -> &AtomicU64 {
         self.ring.stamp(index)
@@ -164,6 +172,12 @@ pub struct RingReader {
 impl RingReader {
     pub fn open(path: &Path, g: Geometry) -> Result<RingReader, RingError> {
         Ok(RingReader { ring: Ring::open(path, g)? })
+    }
+
+    /// Whether `path` still names the file this reader has mapped (see
+    /// [`RingWriter::still_at`]).
+    pub fn still_at(&self, path: &Path) -> bool {
+        self.ring.map.still_at(path)
     }
 }
 
@@ -257,6 +271,19 @@ mod tests {
         w.write_block(7, &pattern(g, 7));
         w.stamp(7).store(0, Ordering::Relaxed);
         assert!(read(&r, g, 7).is_none());
+    }
+
+    #[test]
+    fn mappings_notice_their_file_was_replaced() {
+        let (dir, path, g) = setup();
+        let w = RingWriter::open(&path, g).unwrap();
+        let r = RingReader::open(&path, g).unwrap();
+        assert!(w.still_at(&path) && r.still_at(&path));
+        std::fs::remove_dir_all(dir.path().join("wwkz-fm")).unwrap();
+        assert!(!w.still_at(&path) && !r.still_at(&path));
+        let fresh = RingWriter::open(&path, g).unwrap();
+        assert!(fresh.still_at(&path));
+        assert!(!w.still_at(&path) && !r.still_at(&path));
     }
 
     #[test]
