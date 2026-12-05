@@ -964,11 +964,11 @@ fn hard_items_3ms_apart_each_get_a_segment() {
 }
 
 #[test]
-fn soft_item_timed_before_anchor_is_due_right_after_it() {
+fn overlapping_logs_interleave_by_time() {
     let mut lib = Lib::new();
     lib.add("songs/a.wav", 60_000, 0);
     let day2 = date!(2026 - 06 - 02);
-    // Overlapping logs: tomorrow's log starts with a soft item timed before today's last hour.
+    // Tomorrow's log starts with a soft item timed before today's last hard item.
     let logs = [
         log(DAY, vec![
             hard("A", "songs/a.wav", at(23, 58, 0)),
@@ -979,11 +979,15 @@ fn soft_item_timed_before_anchor_is_due_right_after_it() {
             hard("H", "songs/a.wav", day2.with_hms(0, 3, 0).unwrap().assume_utc()),
         ]),
     ];
-    let tl = render(block(at(23, 58, 30)), &logs, &lib).unwrap();
     let a = frame(at(23, 58, 0));
-    assert_eq!(starts(&tl), vec![s("A", a), s("S", a + ms(60_000))]);
-    assert_eq!(dropped(&tl), vec![("B".into(), DropReason::SoftOverrun)]);
+    let tl = render(block(at(23, 58, 30)), &logs, &lib).unwrap();
+    assert_eq!(starts(&tl), vec![s("A", a), s("B", a + ms(60_000))]);
+    assert!(tl.dropped.is_empty());
     assert_eq!(tl.from_frame, a);
+    // S comes first in time: with no hard item before it, it anchors the segment up to A.
+    let early = render(block(at(23, 57, 30)), &logs, &lib).unwrap();
+    assert_eq!(starts(&early), vec![s("S", frame(at(23, 57, 0)))]);
+    assert_eq!((early.placed[0].log_date, early.to_frame), (day2, a));
 }
 
 #[test]
@@ -993,13 +997,17 @@ fn logs_of_the_same_date_give_the_same_timeline_in_any_order() {
     lib.add("songs/b.wav", 50_000, 0);
     let one = log(DAY, vec![hard("A", "songs/a.wav", at(10, 0, 0))]);
     let two = log(DAY, vec![
-        hard("B", "songs/b.wav", at(11, 0, 0)),
-        none("C", "songs/a.wav", at(11, 1, 0)),
+        hard("B", "songs/b.wav", at(10, 0, 50)),
+        none("C", "songs/a.wav", at(10, 1, 0)),
     ]);
+    // Only the log with the lower fnv is used.
+    let used = if one.fnv() < two.fnv() { one.clone() } else { two.clone() };
     let ab = [one.clone(), two.clone()];
     let ba = [two, one];
-    for t in [at(10, 0, 0), at(10, 30, 0), at(11, 0, 0), at(11, 2, 0)] {
-        assert_eq!(render(block(t), &ab, &lib), render(block(t), &ba, &lib));
+    for t in [at(10, 0, 0), at(10, 0, 50), at(10, 1, 0), at(10, 1, 30)] {
+        let alone = render(block(t), std::slice::from_ref(&used), &lib);
+        assert_eq!(render(block(t), &ab, &lib), alone);
+        assert_eq!(render(block(t), &ba, &lib), alone);
     }
 }
 
@@ -1017,4 +1025,107 @@ fn standin_choice_does_not_depend_on_closing_item() {
     let open = render(block(at(10, 0, 0)), &[log(DAY, open)], &lib).unwrap();
     let closed = render(block(at(10, 0, 0)), &[log(DAY, closed)], &lib).unwrap();
     assert_eq!(open.placed[1], closed.placed[1]);
+}
+
+#[test]
+fn hard_items_out_of_order_across_logs_partition_the_timeline() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 100_000, 0);
+    lib.add("songs/c.wav", 300_000, 0);
+    let day2 = date!(2026 - 06 - 02);
+    // Hard frames 100 and 300 in one log, then 200 in the next log.
+    let logs = [
+        log(DAY, vec![
+            hard("H1", "songs/a.wav", at(10, 0, 0)),
+            hard("H3", "songs/c.wav", at(10, 10, 0)),
+        ]),
+        log(day2, vec![hard("H2", "songs/a.wav", at(10, 5, 0))]),
+    ];
+    let span = |t: OffsetDateTime| {
+        let tl = render(block(t), &logs, &lib).unwrap();
+        (tl.placed[0].item_id.clone(), tl.from_frame, tl.to_frame)
+    };
+    assert_eq!(span(at(10, 2, 30)), ("H1".into(), t0(0), t0(300_000)));
+    assert_eq!(span(at(10, 7, 30)), ("H2".into(), t0(300_000), t0(600_000)));
+    assert_eq!(span(at(10, 12, 30)), ("H3".into(), t0(600_000), t0(900_000)));
+    let mut b = block(at(10, 0, 0));
+    while let Some(tl) = render(b, &logs, &lib) {
+        let last = b * FRAMES_PER_BLOCK + FRAMES_PER_BLOCK - 1;
+        assert!(tl.from_frame <= last && last < tl.to_frame, "block {b}");
+        assert!(tl.dropped.is_empty(), "nothing dropped as an inverted segment");
+        b += 100;
+    }
+    assert_eq!(b * FRAMES_PER_BLOCK, t0(900_000));
+}
+
+/// A simple LCG, so the generated logs are the same on every run.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, below: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % below
+    }
+}
+
+#[test]
+fn generated_overlapping_logs_tile_exactly() {
+    let mut lib = Lib::new();
+    for (i, secs) in [30, 45, 70, 95, 120, 150].into_iter().enumerate() {
+        lib.add(&format!("songs/s{i}.wav"), secs * 1_000, 1_500);
+    }
+    for (i, secs) in [8, 15, 25].into_iter().enumerate() {
+        lib.add(&format!("fill/f{i}.wav"), secs * 1_000, 0);
+    }
+    let mut rng = Lcg(20_261_204);
+    let day2 = date!(2026 - 06 - 02);
+    // Today's log runs 23:00 to about 01:00; tomorrow's starts at 23:30, so they overlap.
+    let mut make = |date: Date, from: OffsetDateTime, prefix: &str| {
+        let mut t = from;
+        let items = (0..60)
+            .map(|n| {
+                t += time::Duration::milliseconds((rng.next(150_000) + 1) as i64);
+                let timing = match rng.next(6) {
+                    0 => Timing::Hard,
+                    1 => Timing::Soft,
+                    _ => Timing::None,
+                };
+                let audio = format!("songs/s{}.wav", rng.next(6));
+                let mut i = song(&format!("{prefix}{n}"), &audio, t, timing);
+                i.droppable = rng.next(3) == 0;
+                if rng.next(5) == 0 {
+                    i.audio = Some("songs/missing.wav".into());
+                }
+                i
+            })
+            .collect();
+        log(date, items)
+    };
+    let logs = [make(DAY, at(23, 0, 0), "a"), make(day2, at(23, 30, 0), "b")];
+    let first = logs.iter().flat_map(|l| &l.items).map(|i| frame(i.time)).min().unwrap();
+    let set = Settings::default();
+    let containing = |f: u64| segment_containing(f, &logs, &lib.ix, &[], &set).unwrap();
+    assert_eq!(containing(first - 1), None);
+    // Walk segment by segment: each starts exactly where the last ended, holds every block
+    // whose last frame lies inside it (checked every 5 s), and nothing in it is inverted.
+    let mut f = first;
+    let mut segments = 0;
+    while let Some(tl) = containing(f) {
+        assert_eq!(tl.from_frame, f, "segments tile");
+        assert!(tl.from_frame < tl.to_frame, "an empty or inverted segment was returned");
+        for p in &tl.placed {
+            let end = p.start_frame + (p.file_to - p.file_from);
+            assert!(p.start_frame >= tl.from_frame && end <= tl.to_frame);
+        }
+        assert_eq!(containing(tl.to_frame - 1).as_ref(), Some(&tl));
+        let mut b = tl.from_frame.div_ceil(FRAMES_PER_BLOCK);
+        while b * FRAMES_PER_BLOCK + FRAMES_PER_BLOCK - 1 < tl.to_frame {
+            assert_eq!(render(b, &logs, &lib).as_ref(), Some(&tl), "block {b}");
+            b += 500;
+        }
+        f = tl.to_frame;
+        segments += 1;
+    }
+    assert!(segments > 10, "only {segments} segments");
 }

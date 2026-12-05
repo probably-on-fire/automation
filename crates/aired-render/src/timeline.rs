@@ -130,7 +130,7 @@ pub struct Placed {
 impl Placed {
     /// The program frame just after its last frame.
     fn end_frame(&self) -> u64 {
-        self.start_frame + (self.file_to - self.file_from)
+        self.start_frame.saturating_add(self.file_to - self.file_from)
     }
 }
 
@@ -213,14 +213,19 @@ pub fn segment_for(
 
 /// The timeline segment `[from_frame, to_frame)` that holds program frame `frame`.
 ///
-/// The logs (yesterday's, today's and tomorrow's where they exist) are taken in order of date,
-/// two logs of the same date in order of [`Log::fnv`], and their items joined in that order.
+/// The logs are yesterday's, today's and tomorrow's where they exist. Only one log per date is
+/// used: of several with the same date, the one with the lowest [`Log::fnv`] (the others are
+/// ignored; on disk there is one file per date). Their items are merged into one sequence
+/// ordered by (scheduled program frame, log date, position in its log), so logs that overlap
+/// interleave by time and hard items' frames never decrease along it.
 /// The segment's anchor is the last hard item in that sequence whose scheduled frame is at or
 /// before `frame`; when there is none, the first item of the sequence if its frame is at or
 /// before `frame`. The segment ends at the next hard item after the anchor (`to_frame` is its
 /// frame), or, with none, at the natural end of what was placed. So every frame belongs to
-/// exactly one segment. None when no segment holds `frame`: no items, `frame` before the first
-/// item, or at or past the natural end of the last one.
+/// exactly one segment. Hard items on the identical frame: the last in the sequence anchors,
+/// and the segments of the earlier ones are empty and never returned. None when no segment
+/// holds `frame`: no items, `frame` before the first item, or at or past the natural end of
+/// the last one.
 ///
 /// The answer depends only on the arguments: index rows as of the anchor's time − 60 s (never
 /// the files on disk), the skips and the settings. Limitation: logs that bound a segment must
@@ -236,8 +241,11 @@ pub fn segment_containing(
 ) -> Result<Option<Timeline>, RenderError> {
     let mut ordered: Vec<&Log> = logs.iter().collect();
     ordered.sort_by_cached_key(|l| (l.date, l.fnv()));
-    let flat: Vec<(Date, &Item)> =
+    ordered.dedup_by_key(|l| l.date);
+    let mut flat: Vec<(Date, &Item)> =
         ordered.iter().flat_map(|l| l.items.iter().map(move |i| (l.date, i))).collect();
+    // A stable sort: ties keep (log date, position in its log).
+    flat.sort_by_key(|&(date, i)| (item_frame(i), date));
     let Some(&(_, first)) = flat.first() else {
         return Ok(None);
     };
@@ -559,7 +567,7 @@ impl<'a> Segment<'a> {
         let mut end = self.simulate(&dec).c;
         let floor = dec.freeze_key.max(self.entries[0].key);
         for e in self.entries.iter().rev() {
-            if end <= h + self.tolerance {
+            if end <= h.saturating_add(self.tolerance) {
                 break;
             }
             let candidate = e.key > floor
@@ -653,16 +661,17 @@ impl<'a> Segment<'a> {
 
     /// Rule 5: fill ahead of a soft item reached early; drops ahead of one reached late.
     fn arrive_soft(&self, st: &mut State, dec: &Decisions, e: &Entry<'_>) {
-        // A soft item timed before the anchor (logs that overlap) is due right after it.
+        // The merged sequence is in time order, so this clamp is only a guard: a soft item is
+        // never due before the anchor.
         let t = e.frame.max(self.from_frame);
-        if st.c + self.tolerance < t {
+        if st.c.saturating_add(self.tolerance) < t {
             self.fill_to(st, dec, t, e.key - 1, true);
         }
         if st.c <= t {
             st.c = t;
             return;
         }
-        if st.c <= t + self.tolerance {
+        if st.c <= t.saturating_add(self.tolerance) {
             return;
         }
         // Late: keep up to the item playing at its time, and everything that started before
@@ -680,7 +689,7 @@ impl<'a> Segment<'a> {
     /// added and the loop stops; ahead of a soft item (`soft`), that last fill is cut at the
     /// soft item's time here (at a hard item, [`Segment::run`] cuts everything sounding).
     fn fill_to(&self, st: &mut State, dec: &Decisions, target: u64, key: u64, soft: bool) {
-        while st.c + self.tolerance < target && st.fills < MAX_FILL_ITEMS {
+        while st.c.saturating_add(self.tolerance) < target && st.fills < MAX_FILL_ITEMS {
             let gap = target - st.c;
             let (pick, fits) = match st.chooser.best_fit(&self.pool, gap) {
                 Some(i) => (i, true),
@@ -724,7 +733,7 @@ impl<'a> Segment<'a> {
         outcome: Outcome,
     ) -> Option<usize> {
         let start = st.c;
-        let mut next = start + clip.advance(segue);
+        let mut next = start.saturating_add(clip.advance(segue));
         let mut placed = Placed {
             log_date,
             path: clip.path.clone(),
@@ -745,7 +754,8 @@ impl<'a> Segment<'a> {
                 return None;
             }
             if at < placed.end_frame() {
-                let to = placed.file_from + (at - start) + SKIP_FADE_FRAMES;
+                let played = (at - start).saturating_add(SKIP_FADE_FRAMES);
+                let to = placed.file_from.saturating_add(played);
                 placed.file_to = placed.file_to.min(to);
                 placed.fade_out = Some((at, SKIP_FADE_FRAMES as u32));
                 placed.outcome = Outcome::Cut;
@@ -759,7 +769,7 @@ impl<'a> Segment<'a> {
 
     /// Ends `placed` at frame `at` with the hard fade.
     fn cut_at(&self, placed: &mut Placed, at: u64) {
-        let to = placed.file_from + at.saturating_sub(placed.start_frame);
+        let to = placed.file_from.saturating_add(at.saturating_sub(placed.start_frame));
         placed.file_to = placed.file_to.min(to);
         let fade = u32::try_from(self.hard_fade).unwrap_or(u32::MAX);
         placed.fade_out = Some((at.saturating_sub(self.hard_fade), fade));
