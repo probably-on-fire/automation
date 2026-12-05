@@ -3,6 +3,36 @@
 What Aired plays, what it reads from each kind of file, and what it refuses. Written
 2026-12-05 (Task 13 of the engine plan), when Chris asked for "everything we can".
 
+## Aired's standard format: WAV with a cart chunk
+
+(Decided 2026-12-05. Chris: "lets make the standarad for this wav and cart chunk thouhg".)
+
+- **WAV with an AES46 `cart` chunk is Aired's standard, reference format.** It is the format
+  the engine is built and tested around; the bake-off's generated content is all cart-chunk
+  WAV (48 kHz and 44.1 kHz, 16-bit), apart from the few fixtures that exist to exercise the
+  other decoders.
+- **Cue points in the cart chunk are authoritative.** Its `AUDs`, `SEGs`, `AUDe` (or `EOD `)
+  and `INTe` timers are used as they are; Aired detects a point from the audio only when the
+  file has no timer for it, or the timer is out of range or out of order (see "Cart chunk
+  timers" below).
+- **Anything Aired itself writes is WAV with a cart chunk**: any file a later plan has Aired
+  record, convert or prepare. (Not yet so for the one file Aired writes today: the fallback set
+  from `aired-library prepare-fallback` is plain 48 kHz 16-bit WAV with no cart chunk. The
+  fallback player reads only the audio, so nothing on air depends on it; bringing it in line
+  is a change to aired-library, still to do.)
+- **Other formats still play as they are.** Everything in "Supported" below is decoded
+  directly from the station's own files; nothing is converted on import.
+
+### Open decisions for the owner
+
+- Should the library convert other formats to cart-chunk WAV on import? For: every file then
+  behaves the same way, and a restarted engine can seek into a WAV instantly instead of
+  decoding from the start of a compressed file. Against: about 45 MB per 4-minute song at
+  48 kHz 16-bit stereo, roughly ten times an MP3. Not built; the library plays files as they
+  are until Chris decides.
+
+## How files are decoded
+
 Every file is decoded to 48 kHz stereo 32-bit float the same way every time (see
 `crates/aired-media/src/decode.rs`): mono goes to both channels, other rates are resampled in
 fixed chunks from the file's first frame, and output frame *n* is the same whatever read sizes

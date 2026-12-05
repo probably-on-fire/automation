@@ -324,12 +324,17 @@ required:
 
 ### Library and audio
 
-- Plays WAV (including broadcast WAV with cart chunks), MP3, FLAC, M4A/AAC and OGG/Opus.
-  (Note from the engine build, 2026-12-04: OGG/Vorbis is in; OGG/Opus is not, by the engine
-  plan's Claude's call 1, until Chris wants the libopus build.)
-  (Note, 2026-12-05: OGG/Opus is in (mono and stereo), and so are MPEG layer II/III inside WAV
-  with cart chunks, MP1/MP2, AIFF/AIFF-C, Apple Lossless (M4A, CAF), CAF and ADPCM WAV;
-  see `docs/engine/formats.md`.)
+- **WAV with a cart chunk is Aired's standard, reference format** (added 2026-12-05; Chris:
+  "lets make the standarad for this wav and cart chunk thouhg"). Cue points in the cart chunk
+  are authoritative; anything Aired itself writes is WAV with a cart chunk; files in other
+  formats still play as they are. Whether the library should convert other formats to
+  cart-chunk WAV on import (uniform behaviour and instant restarts, against roughly 45 MB per
+  4-minute song) is an open decision for Chris, listed in `docs/engine/formats.md`.
+- Plays WAV (including broadcast WAV with cart chunks), MP3, FLAC, M4A/AAC, OGG/Vorbis and
+  OGG/Opus. (Note, 2026-12-05: OGG/Opus is supported, mono and stereo, through libopus;
+  Chris: "yes add opus too". It had been left out on 2026-12-04 by the engine plan's Claude's
+  call 1. MPEG layer II/III inside WAV with cart chunks, MP1/MP2, AIFF/AIFF-C, Apple Lossless
+  (M4A, CAF), CAF and ADPCM WAV are supported too; see `docs/engine/formats.md`.)
 - **Cue points** come from the file's own markers where present (cart chunk, broadcast WAV
   markers, tags). (Note from the engine build, 2026-12-04: only the cart chunk is read so far;
   broadcast WAV cue-chunk markers and tag cue points are not.) Otherwise they are worked out from the audio: start trimmed past leading

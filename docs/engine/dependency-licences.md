@@ -1,6 +1,8 @@
 # Dependency licences
 
-Generated 2026-12-05 by `python3 scripts/dependency-licences.py`, which reads `cargo metadata --format-version 1 --offline --locked` for the current `Cargo.lock`. Every package Cargo resolves is listed, for every target (Linux and Windows), including build and dev dependencies; some are never compiled on a given host. Run the script again after any change to `Cargo.lock`.
+Made by: `python3 scripts/dependency-licences.py > docs/engine/dependency-licences.md` (from the `aired/` folder), which reads `cargo metadata --format-version 1 --all-features --offline --locked` for the current `Cargo.lock`.
+
+Generated 2026-12-05. Every package Cargo resolves is listed, with every optional feature switched on (so the packages behind a build option, such as `aired-sound/pipewire`, are here too), for every target (Linux and Windows), including build and dev dependencies; some are never compiled on a given host or build. Run the script again after any change to `Cargo.lock`.
 
 Accepted without asking: 0BSD, Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, CC0-1.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0, Unicode-DFS-2016, Unlicense, Zlib (with LLVM-exception). A package is flagged when its licence expression names anything else, even on the side of an OR that we do not use.
 
@@ -15,7 +17,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 - audiopus_sys 0.2.2: libopus 1.3.1 (static feature): BSD-3-Clause (opus/COPYING; Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin and others), subject to the royalty-free patent licences of Xiph.Org, Microsoft and Broadcom that COPYING names (IETF IPR disclosures 1524, 1914, 1526).
 - libsqlite3-sys 0.30.1: SQLite (bundled feature): public domain.
 
-## All third-party packages (205)
+## All third-party packages (224)
 
 | Package | Version | Licence |
 |---|---|---|
@@ -23,6 +25,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | aho-corasick | 1.1.5 | Unlicense OR MIT |
 | alsa | 0.11.0 | Apache-2.0/MIT |
 | alsa-sys | 0.4.0 | MIT |
+| annotate-snippets | 0.11.5 | MIT OR Apache-2.0 |
 | anstream | 1.0.1 | MIT OR Apache-2.0 |
 | anstyle | 1.0.15 | MIT OR Apache-2.0 |
 | anstyle-parse | 1.0.1 | MIT OR Apache-2.0 |
@@ -35,6 +38,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | audioadapter-sample | 5.2.0 | MIT OR Apache-2.0 |
 | audiopus_sys | 0.2.2 | ISC |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
+| bindgen | 0.72.1 | BSD-3-Clause |
 | bindgen | 0.73.2 | BSD-3-Clause |
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
@@ -44,6 +48,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | bytes | 1.12.2 | MIT |
 | cc | 1.12.0 | MIT OR Apache-2.0 |
 | cexpr | 0.6.0 | Apache-2.0/MIT |
+| cfg-expr | 0.20.11 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | clang-sys | 1.9.1 | Apache-2.0 |
 | clap | 4.6.10 | MIT OR Apache-2.0 |
@@ -53,6 +58,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | cmake | 0.1.58 | MIT OR Apache-2.0 |
 | colorchoice | 1.0.6 | MIT OR Apache-2.0 |
 | combine | 4.6.9 | MIT |
+| cookie-factory | 0.3.3 | MIT |
 | coreaudio-rs | 0.14.2 | MIT/Apache-2.0 |
 | cpal | 0.18.2 | Apache-2.0 |
 | dasp_frame | 0.11.0 | MIT OR Apache-2.0 |
@@ -60,6 +66,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | deranged | 0.5.9 | MIT OR Apache-2.0 |
 | dispatch2 | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
 | ebur128 | 0.1.11 | MIT |
+| either | 1.19.0 | MIT OR Apache-2.0 |
 | encoding_rs | 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | errno | 0.3.15 | MIT OR Apache-2.0 |
@@ -80,6 +87,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | heck | 0.5.0 | MIT OR Apache-2.0 |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
+| itertools | 0.13.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
 | jack | 0.13.5 | MIT |
 | jack-sys | 0.5.1 | MIT OR Apache-2.0 |
@@ -93,6 +101,8 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | libc | 0.2.191 | MIT OR Apache-2.0 |
 | libloading | 0.7.4 | ISC |
 | libloading | 0.8.9 | ISC |
+| libspa | 0.10.1 | MIT |
+| libspa-sys | 0.10.1 | MIT |
 | libsqlite3-sys | 0.30.1 | MIT |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | log | 0.4.35 | MIT OR Apache-2.0 |
@@ -104,6 +114,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 |
 | ndk-sys | 0.6.0+11769913 | MIT OR Apache-2.0 |
 | nom | 7.1.3 | MIT |
+| nom | 8.0.0 | MIT |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 |
 | num-derive | 0.4.2 | MIT OR Apache-2.0 |
 | num-integer | 0.1.47 | MIT OR Apache-2.0 |
@@ -122,6 +133,8 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 |
 | opus | 0.3.1 | MIT/Apache-2.0 |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT |
+| pipewire | 0.10.1 | MIT |
+| pipewire-sys | 0.10.1 | MIT |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 |
 | prettyplease | 0.3.0 | MIT OR Apache-2.0 |
@@ -145,6 +158,8 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | serde_core | 1.0.229 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 |
+| serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
+| shlex | 1.3.0 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | simd_cesu8 | 1.2.0 | Apache-2.0 OR MIT |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
@@ -168,6 +183,8 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | symphonia-utils-xiph | 0.5.5 | MPL-2.0 |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
 | syn | 3.0.10 | MIT OR Apache-2.0 |
+| system-deps | 7.0.8 | MIT OR Apache-2.0 |
+| target-lexicon | 0.13.5 | Apache-2.0 WITH LLVM-exception |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 |
@@ -176,12 +193,16 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | time | 0.3.55 | MIT OR Apache-2.0 |
 | time-core | 0.1.9 | MIT OR Apache-2.0 |
 | time-macros | 0.2.32 | MIT OR Apache-2.0 |
+| toml | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_edit | 0.25.21+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| unicode-width | 0.2.3 | MIT OR Apache-2.0 |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT |
 | vcpkg | 0.2.15 | MIT/Apache-2.0 |
+| version-compare | 0.2.1 | MIT |
 | version_check | 0.9.5 | MIT/Apache-2.0 |
 | visibility | 0.1.1 | Zlib OR MIT OR Apache-2.0 |
 | walkdir | 2.5.1 | Unlicense/MIT |

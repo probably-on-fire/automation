@@ -50,7 +50,8 @@ Chris, 2026-12-04:
 
 Claude's calls, for Chris to overrule when he reads this plan:
 
-1. **OGG/Opus is not in this plan.** Symphonia 0.5 has no Opus decoder. The permissive route is
+1. **OGG/Opus was left out of this plan at first; it is supported since 2026-12-05 (see the
+   amendment below).** Original text: Symphonia 0.5 has no Opus decoder. The permissive route is
    the C library libopus (BSD), which means another vendored C build. Left out until Chris says
    he wants it. OGG/Vorbis is in.
    (Amended 2026-12-05, Task 13: Chris said "yes add opus too". Ogg Opus is now supported,
@@ -121,6 +122,58 @@ overrule each):
     Plan 3's clock work must keep block time minus wall time well under 30 s, or stamp rows in
     block time.
 
+Calls made later in the build (added 2026-12-05 by the harness follow-up, from the build
+ledger `progress.md` and the Task 13 report; Chris to confirm or overrule each):
+
+18. **A writer far behind resets to the playhead.** "Never write backwards" must not strand a
+    writer when the playhead legitimately restarts far behind what it last wrote (an output
+    restarted far back): if the next block the writer would write is more than 64 blocks (the
+    ring size) past the playhead, the ring no longer holds the playhead's block anyway, so the
+    engine and the fallback player start writing again from the playhead
+    (`aired_ring::plan_render`). (Ledger, Task 10 ruling, applied to aired-engine and
+    aired-fallback.)
+19. **Short files' loudness falls back to an RMS measure.** When the gated BS.1770 measure has
+    no value (under 400 ms of sound, as in a short jingle), loudness is the plain RMS level in
+    dBFS over cue-in to cue-out, never −inf or NaN, so play gain does not push such a file far
+    too loud. (Ledger, Task 5 ruling.)
+20. **A crashing item can stay on air for up to 1 s after the skip is decided.** The skip
+    takes effect `SKIP_DELAY_BLOCKS` (1 s) after the decision so both engines read it before
+    any block it changes is written; until then the item is still scheduled, and the
+    fallback player covers whatever the crashing engines cannot write. (Ledger, Task 9 fix
+    round 1.)
+21. **`prepare` may unwrite a block on an I/O error.** Decoding ahead (`prepare`) normally never
+    changes what a block holds; the one exception is an I/O error while preparing, which may
+    turn a block from written to unwritten for the rest of that block-second (never different
+    audio: the other engine or the fallback covers it). (Ledger, fix wave B ruling.)
+22. **Decode-ahead is sliced by wall-clock time, never by amount of audio.** One `prepare`
+    slice works to a 5 ms deadline (1 024 frames at a time), and `render_block` decodes at
+    most 9 600 frames past what prepare reached; a block that would need more is left
+    unwritten for the other engine or the fallback. Before this, one decode-ahead call was
+    bounded by 2 s of audio, which on a slow machine could outlast the 300 ms look-ahead and
+    put fallback on air with an engine running. Time limits only how much is prepared per
+    pass, never what a block holds. (Ledger ruling after fix wave C; Task 13 Part 1, c31d6fd.)
+23. **A codec panic is a decode error.** Symphonia's probe, packet reader and codec calls run
+    under `catch_unwind`; a panic ends that decoder at that frame with an error (the voice's
+    blocks go unwritten, the library rejects the file) instead of taking the engine down.
+    (Task 13 fix round 1, f21f870.)
+24. **A mass removal is never applied automatically while the audio folder is empty or
+    missing.** An unmounted share that stays gone longer than one watch interval must not mark
+    the library removed; with audio present, a mass removal is applied after two confirming
+    passes, and `scan --apply-removals` applies one by hand. (Ledger, fix-wave-B follow-up;
+    Task 13 follow-up, d50638f.)
+25. **The file is checked after every decoder read.** A voice stats its file after each read and
+    stops (blocks unwritten) on a size or modification-time mismatch, so an in-place rewrite is
+    never played on a local disk; this narrows call 12's one-second window. A rewrite that keeps
+    the size and restores the old modification time is still invisible. (Ledger, fix-wave-B
+    follow-up; Task 13 follow-up, bd308a9.)
+26. **An Opus file whose first page implies a start trim is refused.** RFC 7845 allows such a
+    trim only on an end-of-stream page (libopusfile refuses it otherwise); Aired plays nothing
+    trimmed and the library rejects the file. (Ledger, Task 13 review ruling.)
+
+(Call 10's crash-episode rule is unchanged by these: one engine dying twice on an item is two
+episodes, as is a kill landing inside a decoder call twice on one item. The bake-off's long
+items are therefore kept shorter than its 30 s fault interval; see Task 11's amendment.)
+
 ## Global Constraints
 
 - Everything in Plan 1's Global Constraints still applies: one Cargo workspace, every crate
@@ -149,6 +202,12 @@ overrule each):
   MPEG layer II/III inside WAV (with cart chunks), plain MP1/MP2, AIFF and AIFF-C, Apple
   Lossless in M4A and CAF, CAF with PCM or AAC, Microsoft and IMA ADPCM WAV, and Ogg Opus mono
   and stereo. The list, and what is read from each, is `docs/engine/formats.md`.)
+  (Amended 2026-12-05, Chris: "lets make the standarad for this wav and cart chunk thouhg":
+  WAV with a cart chunk is Aired's standard, reference format. Cue points in the cart chunk
+  are authoritative; anything Aired itself writes is WAV with a cart chunk; files in other
+  formats still play as they are, nothing is converted. The bake-off's generated songs and fill
+  files are all cart-chunk WAV. Converting other formats on import is an open decision for
+  Chris, listed in `docs/engine/formats.md`.)
 - Loudness: "measured once (ITU-R BS.1770 / EBU R128) and evened out at play time to a
   station-wide target, -18 LUFS by default and adjustable. Gain is never raised far enough to
   clip; there is no compression."
@@ -162,7 +221,9 @@ overrule each):
   (Amended during the build, 2026-12-04: until the fix wave the generated content played compressed files only
   as four 2 s items at its start, so the 23-fault run never restarted an engine inside one; now
   every 3-minute segment plays a 40 s 44.1 kHz MP3 and a 40 s M4A, and a third of the songs are
-  44.1 kHz WAV, so faults land inside decoder and resampler state.)
+  44.1 kHz WAV, so faults land inside decoder and resampler state. Amended 2026-12-05: the two
+  long files are now 25 s each, shorter than the 30 s fault interval, so two kills of one engine
+  cannot both land inside one file and skip it.)
 - **A file replaced on disk while it is in today's log**: both engines keep agreeing; the old
   row's item becomes a stand-in until the new row takes effect. Test
   `replaced_file_is_standin_until_new_row_effective` (Task 7). (Amended during the build, 2026-12-04: the
@@ -780,7 +841,12 @@ A station's files on disk (one root per station, passed as `--station-dir`):
     60-second rule is met at once (through a hidden `--effective-ns` option on `scan`).
     (Amended during the build, 2026-12-04: `generate` returns a `Content` description and takes a stop flag;
     `make-content` writes a station on its own. In the fix wave every 3-minute segment gained a
-    40 s 44.1 kHz MP3 and a 40 s M4A of our own tone, and a third of the songs became 44.1 kHz.)
+    40 s 44.1 kHz MP3 and a 40 s M4A of our own tone, and a third of the songs became 44.1 kHz.
+    Amended 2026-12-05, harness follow-up: the long files are 25 s each, under the 30 s fault
+    interval, so KillB and the KillBoth 30 s later can never both land inside one item (two
+    crash episodes would skip a healthy file); and, Aired's standard format being WAV with a
+    cart chunk (Chris, 2026-12-05), every generated song and fill file now carries a cart chunk
+    with AUDs, SEGs and AUDe, every other one an INTe as well.)
   - `analyze`: the expected checksum for an engine block comes from a trait
     `Expected { fn checksum(&self, block: u64) -> Option<u64> }`; the stand-in implementation is
     today's; the real one reads the `--checksums` file written by `aired-render` after the run
@@ -794,7 +860,16 @@ A station's files on disk (one root per station, passed as `--station-dir`):
     teardown. With `--engines real` a run fails (exit 1) unless it backs the proof's claim:
     0 mismatched, some engine blocks matched, no fallback during a single-engine fault, no more
     gap fallback than the planted hole, and no skip but the `--test-crash-item` item
-    (`src/proof.rs`). The run keeps its tap and reference checksums. Process tests refuse to run
+    (`src/proof.rs`). Amended 2026-12-05, harness follow-up: the claim is "for engine faults",
+    and the fallback rule is now whole-run: no fallback block outside the planted hole except
+    while both engines were down (from when both had died until one was back on air with a
+    block it wrote after its restart, measured from the processes' lives and the tap), whatever
+    fault was or was not near, apart from up to 10 blocks at the edge where an output resuming
+    after an output fault catches up with what the writers had ready (the output fault's cost,
+    reported as `fallback_at_output_resume`; found in the rehearsal run); no block lost or out of order and no time off air that an output
+    fault does not own (killing or freezing the output is off air by design, reported per
+    fault); with `--test-crash-item`, exactly one skip, of the crash item, and both engines
+    running and writing ahead at the end. The run keeps its tap and reference checksums. Process tests refuse to run
     when a binary they start is missing or older than its sources: run `cargo build
     --workspace` first.)
 
@@ -807,7 +882,12 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   `item_that_crashes_both_engines_is_skipped_and_air_continues`, using the engines'
   `--test-abort-on-item`; it and the kill test are `#[ignore]`d (about 50 s each, run one at a
   time). In the fix wave the kill test asserts 0 fallback blocks outside the hole, and the
-  crasher test that every fallback block came while both engines were down.)
+  crasher test that every fallback block came while both engines were down. Amended
+  2026-12-05: both assert, from the result file, the same conditions the command enforces
+  (no fallback outside both-engines-down over the whole run, nothing lost, out of order or off
+  air for engine faults; the crasher test also exactly one skip of the crash item, crash cycles
+  of both engines, and both engines writing ahead at the end); the rules themselves have unit
+  tests in `src/proof.rs`.)
 - [ ] **Step 2–4:** Fail, implement, pass.
 - [ ] **Step 5:** Update `docs/bakeoff/README.md` with the `--engines real` commands.
 - [ ] **Step 6:** Commit: `Bake-off harness: real engines, generated content, reference comparison`.
@@ -817,33 +897,52 @@ A station's files on disk (one root per station, passed as `--station-dir`):
 **Files:**
 - Create: `docs/engine/results/rvc-125.md`
 
-- [ ] **Step 1:** On rvc-125, null backend, capped as always:
-  `aired-bakeoff failover --engines real --backend null --device Null` (the standard 23 faults)
-  and `aired-bakeoff dropouts --engines real --backend null --device Null --load none,cpu
-  --periods 256`, with the CPU load capped at 4 threads exactly as in Plan 1's rvc-125 run.
-  (Amended during the build, 2026-12-04: also
-  `aired-bakeoff failover --engines real --backend null --device Null --test-crash-item
-  --minutes 2` once, to show a file that crashes both engines being skipped on final code; each
-  real-engine run exits 1 unless it backs the proof's claim. Keep the tap and reference files
-  each run leaves under `<results-dir>/artefacts/`.)
-- [ ] **Step 2:** Run the ignored tests `full_day_render_speed` and
-  `two_hour_item_seek_is_bounded` once, at `nice -n 15`, and record their figures. (Amended
-  during the build, 2026-12-04: also the two ignored real-engine tests, one at a time:
-  `cargo test -p aired-bakeoff --test real_engines_null -- --ignored --exact
-  real_engines_survive_engine_kills`, then the same with
-  `item_that_crashes_both_engines_is_skipped_and_air_continues`; record their figures.)
-- [ ] **Step 3:** `cargo build --workspace -j 8`, then `cargo test --workspace -j 8` and the
-  Windows cross-build (`cargo zigbuild --workspace --all-targets --target
-  x86_64-pc-windows-gnu -j 8`); record the counts and the suite's wall time. (Amended during
-  the build, 2026-12-04: the build first, because the harness's process tests refuse to run
-  with missing or stale binaries; and the zig cross-build replaced `cargo check`, which no
-  longer works with bundled SQLite.)
-- [ ] **Step 4:** Cross-build the Windows programs
-  (`cargo zigbuild --release --workspace --target x86_64-pc-windows-gnu -j 8`) and put a new zip
-  in File Drop with a `STEPS.txt` giving the two real-engine commands for Chris's Realtek card.
-  Tell Chris it is there; do not wait for him. (Amended during the build, 2026-12-04: keep
-  `--test-crash-item` out of STEPS.txt — an intended abort may raise a Windows error-reporting
-  dialog — and say in the zip notes that the bake-off binary links SQLite through aired-render.)
+(Steps 1 to 4 rewritten 2026-12-05 by the harness follow-up so they can be followed
+literally. Every command runs from the `aired/` folder, at `nice -n 15`, with `-j 8` for cargo;
+`export PATH=$HOME/.cargo/bin:$PATH` first. After every run that starts processes, check that
+`pgrep -fa 'aired-(engine|fallback|output|testsource|library|render)'` lists nothing. Run the
+long ones one at a time.)
+
+- [ ] **Step 1: Build.** `nice -n 15 cargo build --workspace -j 8` (the process tests refuse
+  missing or stale binaries) and `nice -n 15 cargo build --release --workspace -j 8` (the proof
+  runs use the release programs). `BIN=target/release/aired-bakeoff`.
+- [ ] **Step 2: The proof runs, null backend.** Each real-engine run exits 1 unless it backs
+  the claim (`src/proof.rs`; `docs/bakeoff/README.md`, "When a real-engine run fails"); keep
+  each result file and its `artefacts/<result name>/` folder (tap and reference checksums).
+  1. The standard real-engine failover, 23 faults, 12 minutes (about 13 with start-up and the
+     reference render):
+     `nice -n 15 $BIN failover --engines real --backend null --device Null`
+     Record the exit code, `failures`, `run_counts`, `engine_fault_loss`, `engines_down`,
+     `totals` per fault kind (the output faults' off-air time is reported here and not
+     judged), `restarts`, `skips` and `crash_records`.
+  2. A crash-item failover:
+     `nice -n 15 $BIN failover --engines real --backend null --device Null --test-crash-item --minutes 2`
+     Record the same, plus `crash_item` (crash cycles per engine, both-engines-down time) and
+     `engine_lead_blocks_at_end`.
+  3. A real-engine dropouts row set, CPU load capped at 4 threads exactly as in Plan 1's rvc-125
+     run:
+     `nice -n 15 $BIN dropouts --engines real --backend null --device Null --load none,cpu --periods 256 --load-cpu-threads 4 --seconds 30`
+     Record each row's figures and `failures`.
+- [ ] **Step 3: The `#[ignore]`d tests, one at a time.**
+  1. `nice -n 15 cargo test -p aired-bakeoff --test real_engines_null -j 8 -- --ignored --exact real_engines_survive_engine_kills --nocapture`
+  2. `nice -n 15 cargo test -p aired-bakeoff --test real_engines_null -j 8 -- --ignored --exact item_that_crashes_both_engines_is_skipped_and_air_continues --nocapture`
+  3. The measurements:
+     `nice -n 15 cargo test -p aired-render --test renderer -j 8 -- --ignored --exact full_day_render_speed --nocapture`,
+     then the same with `two_hour_item_seek_is_bounded`.
+  Record each one's printed figures and wall time.
+- [ ] **Step 4: Full suite and Windows.** `nice -n 15 cargo test --workspace -j 8` (record
+  passed / failed / ignored and the wall time); the Windows cross-build check
+  `PATH=$HOME/.cache/lrn-station-zig/bin:$HOME/.cargo/bin:$PATH nice -n 15 cargo zigbuild --workspace --all-targets --target x86_64-pc-windows-gnu -j 8`;
+  then the Windows programs
+  `PATH=$HOME/.cache/lrn-station-zig/bin:$HOME/.cargo/bin:$PATH nice -n 15 cargo zigbuild --release --workspace --target x86_64-pc-windows-gnu -j 8`
+  and a new zip in File Drop with a `STEPS.txt` giving the two real-engine commands for
+  Chris's Realtek card (`failover --engines real` and `dropouts --engines real`, his card's
+  backend, host API and device). Tell Chris it is there; do not wait for him. Keep
+  `--test-crash-item` out of STEPS.txt (an intended abort may raise a Windows error-reporting
+  dialog), and say in the zip notes that the bake-off binary links SQLite through aired-render.
+  (The earlier Steps 1 to 4, kept for the record: Step 1 the standard failover and the dropouts
+  rows, and from 2026-12-04 the `--test-crash-item` failover; Step 2 the ignored measurement and
+  real-engine tests; Step 3 build, full suite and zig cross-check; Step 4 the Windows zip.)
 - [ ] **Step 5:** Write `docs/engine/results/rvc-125.md` in plain language: what passed with
   counts; off-air time per fault kind against the stand-in figures; mismatched blocks (must be
   0, or say exactly which and why); render speed for a day; how long a deep restart takes; the
@@ -854,7 +953,12 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   length, so the spec's "decode every file once to prove it plays" holds only in part; that
   each real-engine run writes about 100 MB of content, over the 64 MB the Global Constraints
   name; that MSRV 1.87 is declared but untested; that rustfmt and clippy are not installed here;
-  and the suite's wall time.)
+  and the suite's wall time. Amended 2026-12-05: also that renders are bit-identical on one
+  machine but not across CPU types (rubato and libopus pick SIMD code at run time; both engines
+  and the reference run on the same PC, so the comparison holds); word the claim "for engine
+  faults", and say that killing or freezing the output is off air by design for the time it
+  takes to restart or thaw, with that time from `totals` per kind; and give each Claude's call
+  through 26.)
 - [ ] **Step 6:** Commit: `Engine proof run write-up`. Then stop: Plan 3 (station runtime) is
   written only after Chris has read these results.
 
@@ -866,5 +970,5 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   detection inside program audio, reloading a log that is on air, card-clock drift, several
   stations, live mix, MCP and the `aired` command (Plan 3).
 - Installers, running as a service, the 72-hour soak, the low-end PC (Plan 4).
-- OGG/Opus (Claude's call 1; added after all on 2026-12-05, Task 13), importers for other automation systems' logs, tags beyond title
+- Importers for other automation systems' logs, tags beyond title
   and artist, cue points stored in MP3 or FLAC tags.

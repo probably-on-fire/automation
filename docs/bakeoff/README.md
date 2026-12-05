@@ -269,7 +269,9 @@ The result is then saved with `"interrupted": true`.
   is real time. Clearly more means the "card" has no real clock and runs too fast; clearly less
   means it ran slow.
 - **Fallback blocks:** pieces the output had to take from the fallback player because both engines
-  were late or dead. A few during `failover` are expected, because that test breaks things on purpose.
+  were late or dead. With stand-in engines a few during `failover` are expected, because that
+  test breaks things on purpose. With the real engines, fallback outside the planted hole is
+  allowed only while both engines were down (see "When a real-engine run fails").
 - **Engines:** `stand-in` (test signals) or `real` (the real engines; see step 10).
 - **Mismatched:** with stand-in engines, pieces that were not the test signal they should have
   been. With the real engines, every piece the engines played is compared with a "reference":
@@ -295,18 +297,21 @@ The result is then saved with `"interrupted": true`.
 The content is made from a start time, a length and a seed; the same three give the same audio.
 It has:
 
-- tone "songs" of 20 to 60 seconds as WAV files, about a third of them at 44.1 kHz (so the
-  resampler is on the air) and the rest at 48 kHz, some carrying cart-chunk cue markers, each
-  ending in a short fade;
+- tone "songs" of 20 to 60 seconds as WAV files with a cart chunk (Aired's standard format; see
+  `docs/engine/formats.md`), about a third of them at 44.1 kHz (so the resampler is on the
+  air) and the rest at 48 kHz, each ending in a short fade; every song's cart chunk carries its
+  start (AUDs), segue (SEGs) and end (AUDe) markers, and every other one an intro end (INTe);
 - the four compressed test files (MP3, FLAC, M4A, OGG) as 2-second items at the very start, so
   every decoder is on the air within the first seconds;
-- in every 3-minute stretch of the log, a 40-second MP3 and a 40-second M4A (our own tone, at
-  44.1 kHz), so a fault every 30 seconds lands inside a compressed, resampled file about every
-  other time: an engine restarted there must pick up mid-file with exactly the same audio
-  (added 2026-12-04; before that, only the 2-second files were compressed and a 23-fault run
-  never restarted an engine inside one);
-- ten "fill" files of 5 to 30 seconds (the `fill` category, used to stand in for missing files
-  and to fill short gaps); the first two are also made into the fallback player's files;
+- in every 3-minute stretch of the log, a 25-second MP3 and a 25-second M4A (our own tone, at
+  44.1 kHz), so a fault every 30 seconds often lands inside a compressed, resampled file: an
+  engine restarted there must pick up mid-file with exactly the same audio (added 2026-12-04
+  at 40 seconds; shortened on 2026-12-05 to stay under the 30-second fault interval, because a
+  kill inside a decoder call leaves a crash record, and kill B and the kill-both 30 seconds
+  later landing in one item would be two crash episodes and skip a healthy file);
+- ten "fill" files of 5 to 30 seconds, also cart-chunk WAV (the `fill` category, used to stand
+  in for missing files and to fill short gaps); the first two are also made into the fallback
+  player's files;
 - a log with a hard-timed item every 3 minutes, soft-timed and droppable items, one `cut` segue
   (the rest are `cue`), one item whose file does not exist (a fill file stands in for it), and
   one 5-second item whose file is indexed and then deleted, which leaves the 5-second hole;
@@ -318,22 +323,89 @@ check that the engines then skip it and the air carries on. 15 minutes of conten
 
 ### When a real-engine run fails
 
-With `--engines real`, `failover` and each `dropouts` row fail (the command exits with an error
-and the row's `error` and `failures` say why) unless the run backs the claim "every engine
-block that reached the output equalled the fault-free render":
+With `--engines real`, a run backs this claim, **for engine faults**: every engine block that
+reached the output equalled the fault-free render; nothing was lost and nothing was off air;
+the fallback player played only in the planted hole and while both engines were down; a file
+that crashes both engines is skipped and air continues. Killing or freezing the **output** is
+different: the station is off air by design for the time the output takes to restart (or to
+thaw). That time is reported, not judged: per fault in the summary table `failover` prints
+(the `freeze-output` and `kill-output` rows) and in the result file (`reports`, `totals`).
 
-- any engine block that differs from the reference (Mismatched above 0), or no engine block
-  matched at all;
-- in `failover`, any fallback block during a fault that left the other engine running (kill A,
-  kill B, freeze A, freeze B): one engine was always there to play;
+`failover` fails (the command exits with an error; the result's `error` and `failures` say
+why) on any of these:
+
+- an engine block that differs from the reference, or that the reference has no audio for
+  (Mismatched above 0), or no engine block matched at all;
+- any fallback block outside the planted hole played while an engine was up, anywhere in the
+  run, whatever fault was or was not near it (`run_counts.fallback_outside_engines_down`; the
+  first 100 such blocks, each with the latest fault before it, are in
+  `fallback_outside_engines_down_records`). "Both engines down" (`engines_down`) runs from
+  the moment both engine processes had died (the last time the harness saw each running: the
+  moment it killed it, or its last 20 ms check) until one was back on air with a block it
+  wrote after its restart (a block beyond what was played by the restart plus the 300 ms
+  look-ahead, since a dead engine's ring still holds what it wrote before dying). Only kill
+  both, and the hidden crash-item test, can put fallback on air legitimately; kill A, kill B,
+  freeze A, freeze B and kill fallback must show none. Freeze output and kill output must show
+  none either, with one exception that is the output's doing, not the engines': every program
+  (engines and fallback player) writes 300 ms ahead of the output's *playhead*, which stands
+  still while the output is frozen or dead. A resumed output fetches what it is behind in one
+  burst (or, restarted, skips ahead by the time it was gone) and so reaches the edge of what
+  was written within a few milliseconds; at that edge all programs write the next blocks at
+  once, and the fallback player, which looks every 2 ms against an idle engine's 5 ms, can be
+  first. Fallback blocks within 10 blocks (100 ms) of that edge after an output fault are that
+  fault's cost: counted in `run_counts.fallback_at_output_resume` and listed in
+  `fallback_at_output_resume_records`, not judged. (On a real card a restarted output can skip
+  ahead by seconds, beyond what the engines have decoded; fallback for longer than the 100 ms
+  then fails the run. Say so when you send it back.)
 - more gap fallback than the planted 5-second hole (500 blocks, plus 6 for where its edges
   fall);
-- any item skipped as bad (only the crasher of the hidden test option may be).
+- any block lost or played out of order, or any time off air, that an output fault does not
+  account for (`engine_fault_loss`; what the latest freeze-output or kill-output within 10
+  seconds before it costs is the output fault's and is reported instead);
+- any item skipped as bad;
+- with the hidden `--test-crash-item`: unless exactly one item was skipped and it is the crash
+  item, both engines were running at the end, and each had at least 10 blocks (100 ms) written
+  ahead of the output's playhead at the end (`engine_lead_blocks_at_end`). The result's
+  `crash_item` gives each engine's crash cycles on the item and how long both were down.
+
+Each `dropouts` row with `--engines real` fails on the same block rules (mismatched, none
+matched, any fallback outside the hole, too much gap fallback, any skip): a row injects no
+faults and restarts nothing, so both engines are never down. Lost blocks and off-air time are
+what `dropouts` measures under load, so they are reported there, not judged.
 
 Each such run also keeps its tap (the record of every block played) and the reference
 checksums in `artefacts/<result name>/` in the results folder, so a mismatch can be looked at
-later. `failover` records `engines_down` (when both engines were down at once) and
-`fallback_outside_engines_down` (fallback blocks, outside the hole, while an engine was up).
+later.
+
+The harness restarts a dead program after 100 ms, but backs off when a program dies within 5
+seconds of its start (250 ms, doubling to 2 s). It cannot tell its own kills from crashes, so
+deliberate kills of one program less than 5 seconds apart back off too (a short
+`--interval-s`, or a fault list that repeats a kind within 5 seconds); both engines then stay
+down longer and the fallback covers. At the default 30 seconds this never happens.
+
+### The proof runs (rvc-125, null backend)
+
+The commands the engine plan's proof (its Task 12) runs, from the `aired` folder, one at a
+time; each real-engine run exits with an error unless it backs the claim above:
+
+```
+cargo build --workspace -j 8
+cargo build --release --workspace -j 8
+BIN=target/release/aired-bakeoff
+# the standard real-engine failover: 23 faults over 12 minutes
+nice -n 15 $BIN failover --engines real --backend null --device Null
+# a file that crashes both engines: skipped, air continues
+nice -n 15 $BIN failover --engines real --backend null --device Null --test-crash-item --minutes 2
+# real-engine dropouts rows, CPU load capped at 4 threads
+nice -n 15 $BIN dropouts --engines real --backend null --device Null --load none,cpu --periods 256 --load-cpu-threads 4 --seconds 30
+# the two long real-engine tests, one at a time
+nice -n 15 cargo test -p aired-bakeoff --test real_engines_null -j 8 -- --ignored --exact real_engines_survive_engine_kills --nocapture
+nice -n 15 cargo test -p aired-bakeoff --test real_engines_null -j 8 -- --ignored --exact item_that_crashes_both_engines_is_skipped_and_air_continues --nocapture
+```
+
+`--test-crash-item` is a hidden test option: it makes both engines abort when they start
+decoding the content's crash item. Do not use it on Windows (an intended abort may raise an
+error-reporting dialog).
 
 ### How the numbers are made: caveats
 
@@ -348,7 +420,7 @@ later. `failover` records `engines_down` (when both engines were down at once) a
   rendered (other than by Ctrl-C) fails: the command exits with an error, its row says why, and
   every engine block counts as mismatched. For the other ways a real-engine run fails, see
   above.
-- **Only crash loops back off.** A child that dies within 5 s of its start is restarted after 250 ms, doubling to 2 s (5 s up resets it; 200 restarts and the run fails); every other restart waits the usual 100 ms. The harness cannot tell a crash from its own kill, so deliberate kills of one program less than 5 s apart (a short `--interval-s`) back off too; at the default 30 s they never do.
+- **Only crash loops back off.** A child that dies within 5 s of its start is restarted after 250 ms, doubling to 2 s (5 s up resets it; 200 restarts and the run fails); every other restart waits the usual 100 ms. The harness cannot tell a crash from its own kill, so deliberate kills of one program less than 5 s apart (a short `--interval-s`, or a fault list repeating a kind within 5 s) back off too; at the default 30 s they never do.
 - **The run ends politely.** At the end the harness asks the output, then the engines and the fallback player, to stop, and gives each 2 s before killing it, so the end of a run is never mistaken for a crash. The faults themselves are hard kills.
 - **A card period must stay well under 300 ms.** The engines prepare 300 ms of audio ahead
   (14 400 frames at 48 kHz; results from before the 2026-12-04 engine groundwork commit used

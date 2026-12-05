@@ -85,7 +85,9 @@ writer needs both.)
   must lie within a day of their log's date.
 - **Overlapping logs interleave.** When two logs (for example the end of one local day and the
   start of the next, near midnight UTC) have items in the same stretch of time, they are merged
-  by time into one running order; hard items must still not go backwards across the merge.
+  by time into one running order. The merge sorts by time, so the merged order can never go
+  backwards, hard items included. (Corrected 2026-12-05: this said hard items "must still not
+  go backwards across the merge", a rule the merge makes impossible to break.)
 - **A loaded log is not read again.** An engine reads a day's log once. Editing or replacing a
   log that an engine has already loaded is not supported in this plan: the engine reports it
   (`log_changed`) and keeps playing the copy it loaded, while an engine started after the edit

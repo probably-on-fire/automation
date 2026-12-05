@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Write docs/engine/dependency-licences.md from `cargo metadata` for the current Cargo.lock.
 
-Run from the aired/ folder:  python3 scripts/dependency-licences.py
-It reads only what Cargo already has (--offline --locked); nothing is downloaded.
+Run from the aired/ folder:  python3 scripts/dependency-licences.py > docs/engine/dependency-licences.md
+It reads only what Cargo already has (--offline --locked); nothing is downloaded. Optional
+features are included (--all-features), so packages behind a build option (aired-sound's
+pipewire and portaudio-jack features) are listed too, matching Cargo.lock.
 """
 import datetime
 import json
@@ -29,6 +31,8 @@ BUNDLED = {
                     "royalty-free patent licences of Xiph.Org, Microsoft and Broadcom that "
                     "COPYING names (IETF IPR disclosures 1524, 1914, 1526).",
 }
+# How the list is made: every package of the lock file's resolve, optional features included.
+COMMAND = ["cargo", "metadata", "--format-version", "1", "--all-features", "--offline", "--locked"]
 # Exceptions that only widen what a licence allows.
 EXCEPTIONS = {"LLVM-exception"}
 
@@ -44,7 +48,7 @@ def flagged(expr):
 
 def main():
     out = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--offline", "--locked"],
+        COMMAND,
         check=True, capture_output=True, text=True,
     ).stdout
     meta = json.loads(out)
@@ -58,11 +62,15 @@ def main():
     lines = [
         "# Dependency licences",
         "",
-        f"Generated {today} by `python3 scripts/dependency-licences.py`, which reads "
-        "`cargo metadata --format-version 1 --offline --locked` for the current `Cargo.lock`. "
-        "Every package Cargo resolves is listed, for every target (Linux and Windows), including "
-        "build and dev dependencies; some are never compiled on a given host. Run the script "
-        "again after any change to `Cargo.lock`.",
+        "Made by: `python3 scripts/dependency-licences.py > docs/engine/dependency-licences.md` "
+        "(from the `aired/` folder), which reads `" + " ".join(COMMAND) + "` for the current "
+        "`Cargo.lock`.",
+        "",
+        f"Generated {today}. Every package Cargo resolves is listed, with every optional feature "
+        "switched on (so the packages behind a build option, such as `aired-sound/pipewire`, are "
+        "here too), for every target (Linux and Windows), including build and dev dependencies; "
+        "some are never compiled on a given host or build. Run the script again after any change "
+        "to `Cargo.lock`.",
         "",
         "Accepted without asking: " + ", ".join(sorted(ACCEPTED)) +
         " (with " + ", ".join(sorted(EXCEPTIONS)) + "). A package is flagged when its licence "
