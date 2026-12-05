@@ -673,23 +673,21 @@ impl Renderer {
 
     /// Reports why a voice failed a rendered block, once per item and kind of failure.
     fn report_failure(&mut self, key: &VoiceKey, why: Failure, block: u64) {
-        let kind = match why {
-            Failure::Mismatch => 0,
-            Failure::Open(_) => 1,
-            Failure::Decode(_) => 2,
-            Failure::Io(_) => 3,
+        // The kind of failure, and its reason (none for a file that no longer matches).
+        let (kind, reason) = match why {
+            Failure::Mismatch => (0, None),
+            Failure::Open(reason) => (1, Some(reason)),
+            Failure::Decode(reason) => (2, Some(reason)),
+            Failure::Io(reason) => (3, Some(reason)),
             Failure::Behind => return,
         };
         if !self.reported_items.insert((key.clone(), kind)) {
             return;
         }
         let (log_date, item_id, path) = (key.log_date, key.item_id.clone(), key.path.clone());
-        self.events.push(match why {
-            Failure::Mismatch => RenderEvent::FileMismatch { block, log_date, item_id, path },
-            Failure::Open(reason) | Failure::Decode(reason) | Failure::Io(reason) => {
-                RenderEvent::DecodeFailed { block, log_date, item_id, path, reason }
-            }
-            Failure::Behind => return,
+        self.events.push(match reason {
+            None => RenderEvent::FileMismatch { block, log_date, item_id, path },
+            Some(reason) => RenderEvent::DecodeFailed { block, log_date, item_id, path, reason },
         });
     }
 
