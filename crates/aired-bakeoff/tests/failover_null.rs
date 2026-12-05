@@ -2,9 +2,10 @@
 //! for at most a second each, and a frozen output shows up as stalled and off-air time, counted
 //! once. Takes about 50 s.
 //!
-//! Needs the other binaries built first: `cargo build --workspace`.
+//! Needs the other binaries built first: `cargo build --workspace` (the test refuses to run
+//! with missing or stale ones; see `aired_bakeoff::procs::require_fresh_binaries`).
 
-use aired_bakeoff::procs::wait_for;
+use aired_bakeoff::procs::{require_fresh_binaries, wait_for};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -49,6 +50,7 @@ fn result_file(dir: &std::path::Path) -> PathBuf {
 
 #[test]
 fn engine_faults_lose_nothing_on_null_backend() {
+    require_fresh_binaries();
     let results = tempfile::tempdir().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_aired-bakeoff"))
         .args(["failover", "--backend", "null", "--device", "null", "--minutes", "0.75", "--interval-s", "5"])

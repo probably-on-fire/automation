@@ -6,6 +6,7 @@ pub mod content;
 pub mod faults;
 pub mod load;
 pub mod procs;
+pub mod proof;
 pub mod report;
 pub mod results;
 pub mod station;

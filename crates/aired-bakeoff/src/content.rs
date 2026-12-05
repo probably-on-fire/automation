@@ -15,6 +15,8 @@
 //! | T+6 s  | `flac`    | `formats/tone.flac`      | FLAC decoder                                 |
 //! | T+8 s  | `gap`     | `music/gap.wav` (5 s)    | indexed, then deleted: a 5 s hole            |
 //! | T+13 s | `missing` | `music/missing.wav`      | never written: a stand-in from `fill` plays  |
+//! | then   | `long-mp3-K` | `formats/long.mp3`    | 40 s, 44.1 kHz MP3: decoder and resampler    |
+//! | then   | `long-m4a-K` | `formats/long.m4a`    | 40 s, 44.1 kHz AAC: decoder and resampler    |
 //! | then   | `song-N`  | `music/song-NN.wav`      | 20–60 s tones, one segment every 3 minutes  |
 //!
 //! The 2-second fixtures are copied in so every decoder is on the air path within the first
@@ -22,8 +24,17 @@
 //! the second song of each segment is soft and the rest are untimed (chained one after the
 //! other); every third song is droppable; the first song is the one `cut` segue (all others are
 //! `cue`). Songs come from a pool of at most eight files (odd ones carry a cart chunk with
-//! AUDs/SEGs/AUDe timers), each with a short fade so segue detection finds something; ten fill
-//! files of 5–30 s make up the `fill` category, and the first two of them are the fallback set.
+//! AUDs/SEGs/AUDe timers; the first, fourth and seventh are 44.1 kHz, so the resampler is on
+//! the air path, the others 48 kHz), each with a short fade so segue detection finds something;
+//! ten fill files of 5–30 s make up the `fill` category, and the first two of them are the
+//! fallback set.
+//!
+//! **The long compressed files.** Every 3-minute segment plays `formats/long.mp3` and then
+//! `formats/long.m4a` (40 s each, our own tone with its position marker, from
+//! `scripts/make-fixtures.sh`): in the first segment right after `missing`, in the others right
+//! after the hard song (segment K's items are `long-mp3-K` and `long-m4a-K`). That is 80 s of
+//! every 180 s, so faults injected every 30 s land inside an MP3 or AAC decode with resampling
+//! (a restarted engine must rejoin mid-file exactly) about every other time.
 //!
 //! **The 5-second hole.** A scheduled gap in a log is not a hole on air: the timeline fills any
 //! gap of more than the 2 s tolerance from the fill category before a hard item (and before a
@@ -77,6 +88,17 @@ const FIXTURES: [(&str, &str, &[u8]); 4] = [
     ("flac", "formats/tone.flac", include_bytes!("../../../tests/fixtures/audio/tone-48k-stereo.flac")),
 ];
 
+/// The two long compressed files every segment plays (see the module docs): item id prefix,
+/// path under `audio/`, bytes.
+const LONG_FIXTURES: [(&str, &str, &[u8]); 2] = [
+    ("long-mp3", "formats/long.mp3", include_bytes!("../../../tests/fixtures/audio/tone-long-44k.mp3")),
+    ("long-m4a", "formats/long.m4a", include_bytes!("../../../tests/fixtures/audio/tone-long-44k.m4a")),
+];
+/// Length of each long file (`examples/long_tone.rs`).
+pub const LONG_SECONDS: f64 = 40.0;
+/// The rate of every third song (the others are 48 kHz).
+const RATE_44K: u32 = 44_100;
+
 /// A generated WAV file: where it goes under `audio/`, its tone, and whether it carries cart
 /// timers (AUDs at the end of the lead silence, SEGs at the start of the fade, AUDe at its end).
 #[derive(Debug, Clone)]
@@ -84,12 +106,15 @@ pub struct ToneFile {
     pub path: String,
     pub shape: Shape,
     pub cart: bool,
+    /// Sample rate of the file.
+    pub rate: u32,
 }
 
 impl ToneFile {
-    /// Frames from the start of the file to the start of the fade, and to its end.
+    /// Frames (at the file's own rate) from the start of the file to the end of the lead
+    /// silence, to the start of the fade, and to its end.
     fn marks(&self) -> (u32, u32, u32) {
-        let f = |ms: u32| (u64::from(RATE) * u64::from(ms) / 1000) as u32;
+        let f = |ms: u32| (u64::from(self.rate) * u64::from(ms) / 1000) as u32;
         let s = &self.shape;
         let lead = f(s.lead_silence_ms);
         let fade_at = lead + f(s.body_ms);
@@ -107,7 +132,7 @@ impl ToneFile {
         let s = &self.shape;
         let ms = u64::from(s.lead_silence_ms + s.body_ms + s.fade_out_ms + s.tail_silence_ms);
         let header = if self.cart { 44 + 8 + 2048 } else { 44 };
-        u64::from(RATE) * ms / 1000 * 4 + header
+        u64::from(self.rate) * ms / 1000 * 4 + header
     }
 }
 
@@ -136,7 +161,7 @@ impl Plan {
 
     /// Bytes of audio written (fixtures and WAV files; not the index or fallback set).
     pub fn audio_bytes(&self) -> u64 {
-        let fixtures: u64 = FIXTURES.iter().map(|f| f.2.len() as u64).sum();
+        let fixtures: u64 = FIXTURES.iter().chain(&LONG_FIXTURES).map(|f| f.2.len() as u64).sum();
         fixtures + self.files.iter().map(ToneFile::bytes).sum::<u64>()
     }
 }
@@ -159,8 +184,8 @@ impl Rng {
     }
 }
 
-/// A tone file of `seconds` (whole), at `freq_hz`, with a fade so segue detection finds it.
-fn tone_file(rng: &mut Rng, path: String, seconds: u32, cart: bool) -> ToneFile {
+/// A tone file of `seconds` (whole) at `rate`, with a fade so segue detection finds it.
+fn tone_file(rng: &mut Rng, path: String, seconds: u32, cart: bool, rate: u32) -> ToneFile {
     let lead = rng.range(50, 200);
     let fade = rng.range(500, 1_500);
     let tail = rng.range(100, 300);
@@ -172,7 +197,7 @@ fn tone_file(rng: &mut Rng, path: String, seconds: u32, cart: bool) -> ToneFile 
         freq_hz: rng.range(220, 880) as f32,
         level_dbfs: -(rng.range(8, 14) as f32),
     };
-    ToneFile { path, shape, cart }
+    ToneFile { path, shape, cart, rate }
 }
 
 fn item(id: &str, kind: Kind, audio: &str, time: OffsetDateTime) -> Item {
@@ -205,13 +230,14 @@ pub fn plan(start: OffsetDateTime, minutes: u32, seed: u64) -> Plan {
     let pool: Vec<ToneFile> = (0..pool_len)
         .map(|i| {
             let seconds = rng.range(20, 60);
-            tone_file(&mut rng, format!("music/song-{:02}.wav", i + 1), seconds, i % 2 == 1)
+            let rate = if i % 3 == 0 { RATE_44K } else { RATE };
+            tone_file(&mut rng, format!("music/song-{:02}.wav", i + 1), seconds, i % 2 == 1, rate)
         })
         .collect();
     let fills: Vec<ToneFile> = (0..FILLS)
         .map(|i| {
             let seconds = rng.range(5, 30);
-            tone_file(&mut rng, format!("fill/fill-{:02}.wav", i + 1), seconds, false)
+            tone_file(&mut rng, format!("fill/fill-{:02}.wav", i + 1), seconds, false, RATE)
         })
         .collect();
     let gap = ToneFile {
@@ -225,6 +251,7 @@ pub fn plan(start: OffsetDateTime, minutes: u32, seed: u64) -> Plan {
             level_dbfs: -12.0,
         },
         cart: true,
+        rate: RATE,
     };
     let missing = "music/missing.wav".to_owned();
 
@@ -237,10 +264,21 @@ pub fn plan(start: OffsetDateTime, minutes: u32, seed: u64) -> Plan {
     items.push(item(GAP_ITEM, Kind::Spot, &gap.path, at(8.0)));
     items.push(item(MISSING_ITEM, Kind::VoiceTrack, &missing, at(13.0)));
 
-    // The songs, with a hard one opening every 3-minute segment.
+    // The two long compressed files, chained from `t`, for segment `k`; returns the new `t`.
+    let long_items = |items: &mut Vec<Item>, k: usize, mut t: f64| {
+        for (prefix, path, _) in LONG_FIXTURES {
+            items.push(item(&format!("{prefix}-{k:02}"), Kind::Song, path, at(t)));
+            t += LONG_SECONDS;
+        }
+        t
+    };
+
+    // The songs, with a hard one opening every 3-minute segment, each segment's chain starting
+    // with the long files (in the first, before the songs; in the others, after the hard song).
     let mut used = vec![false; pool.len()];
-    let mut t = SONGS_FROM_SECONDS;
+    let mut t = long_items(&mut items, 0, SONGS_FROM_SECONDS);
     let mut next_hard = SEGMENT_SECONDS as f64;
+    let mut segment = 0usize;
     let mut in_segment = 0usize;
     let mut last: Option<usize> = None;
     let mut n = 0usize;
@@ -249,6 +287,7 @@ pub fn plan(start: OffsetDateTime, minutes: u32, seed: u64) -> Plan {
         if hard {
             t = next_hard;
             next_hard += SEGMENT_SECONDS as f64;
+            segment += 1;
             in_segment = 0;
         }
         let mut pick = (rng.next() % pool.len() as u64) as usize;
@@ -271,6 +310,9 @@ pub fn plan(start: OffsetDateTime, minutes: u32, seed: u64) -> Plan {
         items.push(it);
         in_segment += 1;
         t += pool[pick].seconds();
+        if hard {
+            t = long_items(&mut items, segment, t);
+        }
     }
 
     // One log per UTC date.
@@ -309,23 +351,23 @@ pub fn write_files(station_dir: &Path, plan: &Plan) -> Result<u64, String> {
     }
     mkdir(&station_dir.join("logs"))?;
     mkdir(&station_dir.join("state"))?;
-    for (_, path, bytes) in FIXTURES {
+    for (_, path, bytes) in FIXTURES.iter().chain(&LONG_FIXTURES) {
         let p = audio.join(path);
         std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
         backdate(&p)?;
     }
     for f in &plan.files {
         let p = audio.join(&f.path);
-        let samples = tone(RATE, 2, f.shape);
+        let samples = tone(f.rate, 2, f.shape);
         let written = if f.cart {
             let (aud_s, seg_s, aud_e) = if f.path == plan.gap_file {
                 (0, GAP_FRAMES, GAP_FRAMES)
             } else {
                 f.marks()
             };
-            write_wav_with_cart(&p, RATE, 2, &samples, &[(*b"AUDs", aud_s), (*b"SEGs", seg_s), (*b"AUDe", aud_e)])
+            write_wav_with_cart(&p, f.rate, 2, &samples, &[(*b"AUDs", aud_s), (*b"SEGs", seg_s), (*b"AUDe", aud_e)])
         } else {
-            write_wav_i16(&p, RATE, 2, &samples)
+            write_wav_i16(&p, f.rate, 2, &samples)
         };
         written.map_err(|e| format!("{}: {e}", p.display()))?;
         backdate(&p)?;
@@ -554,6 +596,22 @@ pub fn render_reference(station_dir: &Path, blocks: Range<u64>, stop: &dyn Fn() 
     read_render("aired-render", &args, &out, from_s * 100, seconds * 100, stop)
 }
 
+/// The reference checksum files [`render_reference`] has left in `station_dir`, each with its
+/// file name (`reference-<first second>-<seconds>.bin`).
+pub fn reference_files(station_dir: &Path) -> Vec<(std::path::PathBuf, String)> {
+    let mut out: Vec<(std::path::PathBuf, String)> = std::fs::read_dir(station_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name.starts_with("reference-") && name.ends_with(".bin")).then(|| (e.path(), name))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// Runs `bin` with `args` to its end and reads the checksum file `out` it was to write, which
 /// must hold exactly `blocks` entries from block `first` on. Errs when the program exits
 /// non-zero, writes no file, or writes too few or too many entries. (The second half of
@@ -660,6 +718,23 @@ mod tests {
         assert!((2..=8).contains(&songs.len()));
         assert!(songs.iter().all(|f| (20.0..=60.0).contains(&f.seconds())));
         assert!(songs.iter().any(|f| f.cart) && songs.iter().any(|f| !f.cart));
+        // About a third of the songs are 44.1 kHz (the first, fourth and seventh of the pool).
+        assert!(songs.iter().any(|f| f.rate == 44_100) && songs.iter().any(|f| f.rate == 48_000));
+        assert!(p.files.iter().filter(|f| f.rate == 44_100).all(|f| f.path.starts_with("music/song-")));
+        // Every 3-minute segment plays the long MP3, then the long M4A, before its songs (after
+        // the hard song in all but the first).
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        for k in 0..5 {
+            let mp3 = ids.iter().position(|id| *id == format!("long-mp3-{k:02}")).unwrap_or_else(|| panic!("segment {k}"));
+            assert_eq!(ids[mp3 + 1], format!("long-m4a-{k:02}"));
+            let seg = |i: usize| (items[i].time - START).whole_seconds() / 180;
+            assert_eq!((seg(mp3), seg(mp3 + 1)), (k as i64, k as i64), "both in segment {k}");
+            if k == 0 {
+                assert_eq!(ids[mp3 - 1], MISSING_ITEM);
+            }
+            assert_eq!(items[mp3 - 1].timing, if k == 0 { Timing::None } else { Timing::Hard });
+            assert_eq!((items[mp3].timing, items[mp3].droppable), (Timing::None, false));
+        }
         assert_eq!(fills.len(), 10);
         assert!(fills.iter().all(|f| (5.0..=30.0).contains(&f.seconds())));
         assert_eq!(p.fallback_from.len(), 2);
@@ -672,14 +747,38 @@ mod tests {
     #[test]
     fn gap_file_is_exactly_five_seconds_by_its_cart() {
         let dir = tempfile::tempdir().unwrap();
-        let p = plan(START, 1, 1);
+        let p = plan(START, 8, 1);
         write_files(dir.path(), &p).unwrap();
         let a = aired_media::analyze(&dir.path().join("audio").join(&p.gap_file)).unwrap();
         assert_eq!((a.cue_in, a.segue_at, a.cue_out), (0, u64::from(GAP_FRAMES), u64::from(GAP_FRAMES)));
-        // A song with a cart chunk has its marks taken from it.
-        let song = p.files.iter().find(|f| f.cart && f.path.starts_with("music/song-")).unwrap();
-        let a = aired_media::analyze(&dir.path().join("audio").join(&song.path)).unwrap();
-        let (s, seg, e) = song.marks();
-        assert_eq!((a.cue_in, a.segue_at, a.cue_out), (u64::from(s), u64::from(seg), u64::from(e)));
+        // A song with a cart chunk has its marks taken from it, at 48 kHz and at 44.1 kHz
+        // (converted to 48 kHz frames, rounded to the nearest).
+        let to_48k = |frames: u32, rate: u32| (u64::from(frames) * 48_000 + u64::from(rate) / 2) / u64::from(rate);
+        for rate in [48_000, 44_100] {
+            let song = p.files.iter().find(|f| f.cart && f.rate == rate && f.path.starts_with("music/song-"));
+            let song = song.unwrap_or_else(|| panic!("no {rate} Hz song with a cart chunk"));
+            let a = aired_media::analyze(&dir.path().join("audio").join(&song.path)).unwrap();
+            let (s, seg, e) = song.marks();
+            let want = (to_48k(s, rate), to_48k(seg, rate), to_48k(e, rate));
+            assert_eq!((a.cue_in, a.segue_at, a.cue_out), want, "{}", song.path);
+        }
+    }
+
+    /// The two long fixtures are accepted by the library's analysis and decode to 40 s (within
+    /// 30 ms, as for the short fixtures) at 48 kHz; each is under the 400 KB cap.
+    #[test]
+    fn long_fixtures_are_accepted_and_forty_seconds_long() {
+        let dir = tempfile::tempdir().unwrap();
+        for (_, path, bytes) in LONG_FIXTURES {
+            assert!(bytes.len() <= 400_000, "{path}: {} bytes", bytes.len());
+            let p = dir.path().join(path.rsplit('/').next().unwrap());
+            std::fs::write(&p, bytes).unwrap();
+            let a = aired_media::analyze(&p).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let want = (LONG_SECONDS * 48_000.0) as u64;
+            assert!(a.frames.abs_diff(want) <= 1_440, "{path}: {} frames, want {want} ± 30 ms", a.frames);
+            // 250 ms of lead silence, then the tone to the end.
+            assert!(a.cue_in.abs_diff(12_000) <= 480, "{path}: cue_in {}", a.cue_in);
+            assert!(a.cue_out + 1_440 >= a.frames, "{path}: cue_out {} of {}", a.cue_out, a.frames);
+        }
     }
 }

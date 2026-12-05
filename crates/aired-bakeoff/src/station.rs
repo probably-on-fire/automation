@@ -24,8 +24,9 @@ pub const WARMUP: Duration = Duration::from_secs(15);
 /// How far ahead of the output's playhead the stand-in engines render, in blocks (300 ms).
 pub const LOOKAHEAD_BLOCKS: u64 = aired_ring::DEFAULT_LOOKAHEAD_BLOCKS;
 /// Blocks the output may have played but not yet written to its tap when it is stopped. The
-/// tap queue drains every 50 ms (5 blocks); this is the look-ahead, which also bounds how far
-/// the engines' last records can trail the stop.
+/// output drains its tap queue every 50 ms (5 blocks); 30 (300 ms) also covers a late drain
+/// and the time the polite stop takes to arrive. It only ever forgives loss at the very end of
+/// a run: an output that died within 300 ms of the stop goes uncounted.
 pub const TAIL_ALLOWANCE_BLOCKS: u64 = 30;
 
 /// How to start an output process.
@@ -189,15 +190,33 @@ impl Expected for StandInProgram {
     }
 }
 
-/// How long a politely stopped output gets to drain its tap and exit before it is killed.
-pub const STOP_GRACE: Duration = Duration::from_secs(3);
+/// How long a child asked to stop gets to exit before it is killed. An output drains its tap one
+/// last time and logs `stopped`; an engine clears its in-flight record, so a teardown never reads
+/// as a crash to the next engine of that role (a hard kill inside a decoder call would).
+pub const STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// Child processes. [`Procs::stop_all`] (also run on drop, so on error or panic) first asks
-/// every `aired-output` child to stop (SIGTERM; on Windows CTRL_BREAK to its own process group)
-/// and waits up to [`STOP_GRACE`] for it to exit: it then drains its tap one last time and logs
-/// `stopped`, so no played block is missing from the tap. An output that does not exit in time
-/// is killed. The other children (engines) are killed after the outputs, so an output never
-/// plays an engine-less tail.
+/// Asks every child in `kids` that is still running to stop (SIGTERM; on Windows CTRL_BREAK to
+/// its own process group), waits up to `grace` for all of them to exit, then kills and reaps
+/// whatever is left. Fault injection does not use this: its kills are hard on purpose.
+pub fn stop_politely(kids: &mut [&mut Child], grace: Duration) {
+    let mut asked = Vec::new();
+    for (i, c) in kids.iter_mut().enumerate() {
+        if matches!(c.try_wait(), Ok(None)) && ask_to_stop(c.id()) {
+            asked.push(i);
+        }
+    }
+    if !asked.is_empty() {
+        wait_for(|| asked.iter().all(|&i| !matches!(kids[i].try_wait(), Ok(None))), grace);
+    }
+    for c in kids.iter_mut() {
+        faults::kill(c);
+    }
+}
+
+/// Child processes. [`Procs::stop_all`] (also run on drop, so on error or panic) first stops
+/// every `aired-output` child politely (see [`stop_politely`]), so no played block is missing
+/// from the tap, then the other children (engines, fallback) the same way. The outputs go first,
+/// so an output never plays an engine-less tail.
 ///
 /// The output logs its xrun count every 50 ms and a final count before `stopped`; only an
 /// output that is killed (not stopped politely) can leave its last 50 ms of xruns unreported.
@@ -232,31 +251,19 @@ impl Procs {
             .is_some_and(|k| matches!(k.child.try_wait(), Ok(None)))
     }
 
-    /// Stops every output politely (all at once), then kills and reaps everything left.
+    /// Stops every output politely (all at once), then every other child the same way.
     pub fn stop_all(&mut self) {
-        let outputs: Vec<usize> = (0..self.kids.len()).filter(|&i| self.kids[i].bin == "aired-output").collect();
-        let mut asked = Vec::new();
-        for &i in &outputs {
-            let c = &mut self.kids[i].child;
-            if matches!(c.try_wait(), Ok(None)) && ask_to_stop(c.id()) {
-                asked.push(i);
-            }
-        }
-        if !asked.is_empty() {
-            wait_for(|| asked.iter().all(|&i| !matches!(self.kids[i].child.try_wait(), Ok(None))), STOP_GRACE);
-        }
-        for &i in &outputs {
-            faults::kill(&mut self.kids[i].child);
-        }
-        for mut k in self.kids.drain(..) {
-            faults::kill(&mut k.child);
-        }
+        let (mut outputs, mut others): (Vec<&mut Kid>, Vec<&mut Kid>) =
+            self.kids.iter_mut().partition(|k| k.bin == "aired-output");
+        stop_politely(&mut outputs.iter_mut().map(|k| &mut k.child).collect::<Vec<_>>(), STOP_GRACE);
+        stop_politely(&mut others.iter_mut().map(|k| &mut k.child).collect::<Vec<_>>(), STOP_GRACE);
+        self.kids.clear();
     }
 }
 
 /// Asks process `pid` to stop the way Ctrl-C would. False if that could not be sent.
 #[cfg(unix)]
-fn ask_to_stop(pid: u32) -> bool {
+pub fn ask_to_stop(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
     if pid <= 0 {
         return false;
@@ -269,7 +276,7 @@ fn ask_to_stop(pid: u32) -> bool {
 /// Asks process `pid` to stop the way Ctrl-C would: CTRL_BREAK to its process group (children
 /// are started in their own group, see `procs::spawn`). Fails when the harness has no console.
 #[cfg(windows)]
-fn ask_to_stop(pid: u32) -> bool {
+pub fn ask_to_stop(pid: u32) -> bool {
     use windows::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
     // SAFETY: takes plain integers; the group id is our own running child's pid, which is the
     // id of the process group it was created with.
@@ -277,7 +284,7 @@ fn ask_to_stop(pid: u32) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn ask_to_stop(_pid: u32) -> bool {
+pub fn ask_to_stop(_pid: u32) -> bool {
     false
 }
 
@@ -509,7 +516,7 @@ pub const NOTES: [&str; 10] = [
     "xruns exclude the start-up window; xruns_at_start are those reported before the measuring began. xruns are whatever the backend reports: cpal reports none on WASAPI output and PortAudio's WASAPI host never flags an output underflow, so 0 xruns on WASAPI means nothing; stalled_blocks still see a device that stops calling back",
     "latency_ms is as each backend defines it and is not comparable between backends: cpal reports one callback's frames, PortAudio the output latency the host API claims, null one period",
     "audio thread priority differs by build, not by library: cpal is built without its `realtime` feature, so its callback threads run at normal priority on every host; PortAudio's WASAPI host raises its own thread through MMCSS, and its ALSA host does not (rtSched off). Loaded rows on Windows are therefore tilted against cpal",
-    "engines render 30 blocks (300 ms) ahead; a device callback asking for more than that gets silence for the rest, booked as lost blocks. Keep periods at or below 1024 frames at 48 kHz, and distrust lost counts when the events show cpal fell back to the host's default buffer size",
+    "engines render 30 blocks (300 ms, 14 400 frames at 48 kHz) ahead; a device callback asking for more than the engines have ready gets silence for the rest, booked as lost blocks, so a period must stay well under 300 ms (the bake-off measures 64 to 1024 frames). Distrust lost counts when the events show cpal fell back to the host's default buffer size, which can be far larger than the period asked for",
     "rings are memory-mapped files in the runtime directory under the results directory (a real disk), not locked in memory; the disk load writes to the same disk, so disk-load rows measure this IPC placement as well as the sound layer",
     "tap wall times are taken in the audio callback when the block is fetched, i.e. before it reaches the speaker by up to latency_ms",
     "the disk load's read-back mostly hits the page cache; its writes and flushes reach the disk. load_disk_mb is the size of its file, not the traffic: it rewrites and rereads that file as fast as it can (load_disk_mb_moved says how much moved)",

@@ -14,9 +14,11 @@
 //! - Loss after the last tap record (an output that died and never came back) is counted as
 //!   `tail_lost_blocks`: the time from the last record to when the harness stopped the output,
 //!   in blocks, less `TAIL_ALLOWANCE_BLOCKS` (30) for blocks the output played but had not yet
-//!   written: it drains its tap queue every 50 ms (5 blocks), so 10 covers a drain plus a
-//!   late tick. It is attributed like any other loss (with the stop as the revealing moment)
-//!   and added to that fault's `lost_blocks`, or to `unattributed_blocks`.
+//!   written to its tap (it drains its tap queue every 50 ms, 5 blocks; 30 also covers a late
+//!   drain and the polite stop). The allowance only ever forgives tail loss: an output that
+//!   died within 300 ms of the stop is not counted. It is attributed like any other loss (with
+//!   the stop as the revealing moment) and added to that fault's `lost_blocks`, or to
+//!   `unattributed_blocks`.
 //! - Start-up silence (before the engines have seen the output's first playhead) is not a
 //!   fault's doing: the analysis starts at the first block played from engine A.
 //! - Stalls (time the output fell behind real time, counted cumulatively: while frozen, while a
@@ -52,9 +54,23 @@
 //!   rendered (`reference_error` says so) and every engine block counts as mismatched.
 //!   Every run records each child process's life (`processes`: when it was started, when the
 //!   watchdog saw it exit).
+//! - A real-engine run that does not back the proof's claim fails (exit 1, `error`, and the
+//!   list `failures`): an engine block that differs from the reference, no engine block
+//!   matched, fallback during a single-engine fault (KillA/KillB/FreezeA/FreezeB), more gap
+//!   fallback than the planted 5 s hole, or a skip of any item but the `--test-crash-item` one
+//!   (see `aired_bakeoff::proof`). The run also records `engines_down` (when both engines were
+//!   down at once, from `processes`), `run_counts.fallback_outside_engines_down` (fallback
+//!   blocks outside the hole played while an engine was up) and the first 100 such fallback
+//!   records (`fallback_records`), and keeps the tap and the reference checksums in
+//!   `<results-dir>/artefacts/<result name>/`.
+//! - The run ends with a polite stop: the output first, then the engines and the fallback
+//!   player, each given 2 s to exit before it is killed (an engine stopped politely clears its
+//!   in-flight record, so the teardown never reads as a crash). Fault kills stay hard kills.
 //! - Dead children are restarted 100 ms after the watchdog notices, as always. Only a crash loop
 //!   backs off: a child that exits within 5 s of its start waits 250 ms, doubling for each
-//!   further such exit up to 2 s; 5 s up resets it. A child restarted 200 times is left dead
+//!   further such exit up to 2 s; 5 s up resets it. The back-off does not know why a child
+//!   exited, so deliberate kills of one child less than 5 s apart (`--interval-s` under 5 with
+//!   one kind, or a kind repeating within 5 s) back off too; at the default 30 s it never does. A child restarted 200 times is left dead
 //!   and the run fails (`restart_cap_reached`). `restarts` counts each child's restarts.
 //! - `--faults` picks which kinds to cycle through (default all eight, in the order below).
 //!   The hidden `--test-crash-item` makes both real engines abort on the content's crasher item
@@ -67,9 +83,10 @@ use aired_bakeoff::analyze::{
 use aired_bakeoff::content;
 use aired_bakeoff::faults;
 use aired_bakeoff::procs::{read_events, spawn, wait_for};
+use aired_bakeoff::proof::{self, DownTime};
 use aired_bakeoff::results::{self, timestamp};
 use aired_bakeoff::station::{
-    Engines, NOTES, OutputSpec, RunDir, SAMPLE_RATE, TAIL_ALLOWANCE_BLOCKS, WARMUP, device_warning, xruns_total,
+    self, Engines, NOTES, OutputSpec, RunDir, SAMPLE_RATE, TAIL_ALLOWANCE_BLOCKS, WARMUP, device_warning, xruns_total,
 };
 use aired_output::{Source, TAP_RECORD_BYTES, TapRecord, read_taps};
 use aired_ring::{ControlBlock, ctl_path, events_path, tap_path, wall_ns};
@@ -95,6 +112,8 @@ const RESTART_AFTER_MAX: Duration = Duration::from_secs(2);
 const STABLE_LIFE: Duration = Duration::from_secs(5);
 /// Restarts of one child per run; after that it is left dead and the run fails.
 const RESTART_CAP: u64 = 200;
+/// Fallback records (outside the hole) listed in a result, so a stray one can be found.
+const FALLBACK_LISTED: usize = 100;
 
 /// The wait before restarting a child whose last `fast_exits` exits in a row each came within
 /// [`STABLE_LIFE`] of its start: none, [`RESTART_AFTER`]; else 250 ms doubling to 2 s.
@@ -358,18 +377,22 @@ impl Kids {
         }
     }
 
-    /// Thaws and kills every child, the output first (so it plays no engine-less tail).
+    /// Thaws every frozen child, then stops the output politely (so it plays no engine-less
+    /// tail and drains its tap), then the engines and the fallback player (so an engine clears
+    /// its in-flight record and the teardown leaves no crash record): see
+    /// [`station::stop_politely`]. Whatever does not exit within [`station::STOP_GRACE`] is
+    /// killed.
     fn stop_all(&mut self) {
-        for w in [Who::Output, Who::A, Who::B, Who::Fallback] {
-            let s = self.slot(w);
+        for s in &mut self.slots {
             s.dead_since = None;
-            if let Some(mut c) = s.child.take() {
-                if s.frozen {
-                    let _ = faults::thaw(c.id());
-                    s.frozen = false;
-                }
-                faults::kill(&mut c);
+            if let (true, Some(c)) = (s.frozen, &s.child) {
+                let _ = faults::thaw(c.id());
             }
+            s.frozen = false;
+        }
+        for group in [&[Who::Output][..], &[Who::A, Who::B, Who::Fallback]] {
+            let mut children: Vec<Child> = group.iter().filter_map(|&w| self.slot(w).child.take()).collect();
+            station::stop_politely(&mut children.iter_mut().collect::<Vec<_>>(), station::STOP_GRACE);
         }
     }
 
@@ -542,9 +565,6 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
     if let Some(e) = reference_error.as_ref().filter(|_| !interrupted) {
         failures.push(format!("the reference render failed: {e}"));
     }
-    if matches!(engines, Engines::Real { .. }) && matched == 0 && !interrupted {
-        failures.push("no engine block matched the reference".to_owned());
-    }
     if !gave_up.is_empty() {
         failures.push(format!("restarted {RESTART_CAP} times and left dead: {}", gave_up.join(", ")));
     }
@@ -570,6 +590,39 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         t.off_air_ms += r.off_air_ms;
         t.max_callback_gap_ms = t.max_callback_gap_ms.max(r.max_callback_gap_ms);
     }
+    // Real engines: what the engines recorded (events, stand-ins, crash records, skips), how
+    // long both were down at once, and whether the run backs the proof's claim (see
+    // `aired_bakeoff::proof`).
+    let engine_record = match &engines {
+        Engines::Real { station_dir, .. } => {
+            Some(content::engine_report(station_dir, started_ns, ended_ns, content::StateMark::default()))
+        }
+        Engines::StandIn => None,
+    };
+    let lives_of = |w: Who| kids.slots[w as usize].lives.clone();
+    let down = DownTime::from_lives(&lives_of(Who::A), &lives_of(Who::B), stop_wall_ns);
+    let fallback_outside = down.fallback_outside(taps, &|b| expected.checksum(b).is_some());
+    let fallback_seen: Vec<Value> = taps
+        .iter()
+        .filter(|r| r.source == Source::Fallback && expected.checksum(r.block_index).is_some())
+        .take(FALLBACK_LISTED)
+        .map(|r| json!({ "block": r.block_index, "wall_ns": r.wall_ns, "both_engines_down": down.contains(r.wall_ns) }))
+        .collect();
+    if let (Some(record), false, None) = (&engine_record, interrupted, &reference_error) {
+        let skips: Vec<String> = record["skips"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|s| s["item_id"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        let crash_item = content.as_ref().filter(|_| args.test_crash_item).map(|c| c.crasher_item.as_str());
+        failures.extend(proof::failures(&proof::Figures {
+            mismatched_blocks: run.mismatched_blocks,
+            engine_blocks_matched: matched,
+            gap_fallback_blocks: gap_fallback,
+            reports: &reports,
+            skips: &skips,
+            allowed_skip: crash_item,
+        }));
+    }
     let all_events = read_events(&events);
     let mut event_counts: BTreeMap<String, u64> = BTreeMap::new();
     for e in &all_events {
@@ -586,6 +639,7 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         "fallback_blocks": run.fallback_blocks,
         "gap_fallback_blocks": gap_fallback,
         "engine_blocks_matched": matched,
+        "fallback_outside_engines_down": fallback_outside,
         "mismatched_blocks": run.mismatched_blocks,
         "out_of_order_blocks": run.out_of_order_blocks,
         "stalled_blocks": run.stalled_blocks(),
@@ -625,6 +679,14 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         "engines": engines.name(),
         "run_counts": run_counts,
         "error": if failures.is_empty() { Value::Null } else { json!(failures.join("; ")) },
+        "failures": failures,
+        "engines_down": {
+            "blocks": down.blocks(),
+            "spans_wall_ns": down.spans,
+            "death_margin_ms": proof::DEATH_MARGIN_NS / 1_000_000,
+            "restart_allowance_ms": proof::RESTART_ALLOWANCE_NS / 1_000_000,
+        },
+        "fallback_records": fallback_seen,
         "restart_cap_reached": gave_up,
         "gap_fallback_blocks": gap_fallback,
         "reference_error": reference_error,
@@ -659,11 +721,19 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         "injection_failures": injection_failures,
         "output_running_at_end": output_ran_to_end,
     });
-    if let (Engines::Real { station_dir, .. }, Some(m)) = (&engines, result.as_object_mut()) {
-        m.extend(content::engine_report(station_dir, started_ns, ended_ns, content::StateMark::default()));
+    if let (Some(record), Some(m)) = (engine_record, result.as_object_mut()) {
+        m.extend(record);
     }
     let name = results::file_name("failover", &args.backend, args.host_api.as_deref(), &stamp);
     let out = results::write(&results, &name, &result)?;
+    if let Engines::Real { station_dir, .. } = &engines {
+        let mut keep = vec![(tap.clone(), "tap.bin".to_owned())];
+        keep.extend(content::reference_files(station_dir));
+        match results::keep_artefacts(&results, &out, &keep) {
+            Ok(dir) => println!("aired-bakeoff failover: tap and reference kept in {}", dir.display()),
+            Err(e) => eprintln!("aired-bakeoff failover: could not keep the tap and reference: {e}"),
+        }
+    }
     drop(kids);
     drop(run_dir);
 

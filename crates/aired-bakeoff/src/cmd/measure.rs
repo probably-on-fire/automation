@@ -22,8 +22,11 @@
 //!   to minutes), and each row renders its own reference for the blocks it played. Each row also
 //!   carries the engines' events and the items stood in for (filtered to the row's wall-clock
 //!   span) and the crash records and skips appended during the row (see
-//!   `content::engine_report`). A real-engine row whose engine blocks matched the reference
-//!   not once (or whose reference could not be rendered) is an error, and the run exits 1.
+//!   `content::engine_report`). A real-engine row that does not back the proof's claim is an
+//!   error (its reference could not be rendered, or a reason from `aired_bakeoff::proof`: an
+//!   engine block that differs from the reference, none matched, more gap fallback than the
+//!   planted hole, a skip), listed in `failures`, and the run exits 1. Each row's tap and
+//!   reference checksums are kept in `<results-dir>/artefacts/<result name>/`.
 
 use super::failover::positive;
 use super::{Ctx, EnginesOpts, ResultsArg, Target, stopping};
@@ -31,6 +34,7 @@ use aired_bakeoff::analyze::Reference;
 use aired_bakeoff::content;
 use aired_bakeoff::load::{self, CpuLoad, DiskLoad};
 use aired_bakeoff::procs::wait_for;
+use aired_bakeoff::proof;
 use aired_bakeoff::station::{Engines, NOTES, StandInProgram, OutputSpec, Procs, Station, WARMUP, latency_ms, sleep_unless};
 use aired_output::Source;
 use aired_ring::wall_ns;
@@ -147,12 +151,31 @@ fn measure(
     }
     m.insert("engines".into(), json!(engines.name()));
     if let Engines::Real { station_dir, .. } = engines {
-        // Nothing the real engines played matched the reference: the other counts prove
-        // nothing.
-        if error.is_none() && m["engine_blocks_matched"] == 0 {
-            error = Some("no engine block matched the reference".to_owned());
+        // The row must back the proof's claim (see `aired_bakeoff::proof`); a reason it does
+        // not is the row's error. Not judged when the row did not run to its end.
+        let record = content::engine_report(station_dir, row_from_ns, wall_ns(), mark);
+        let skips: Vec<String> = record["skips"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|s| s["item_id"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        let count = |k: &str| m[k].as_u64().unwrap_or(0);
+        let failures = if error.is_none() && !interrupted {
+            proof::failures(&proof::Figures {
+                mismatched_blocks: count("mismatched_blocks"),
+                engine_blocks_matched: count("engine_blocks_matched"),
+                gap_fallback_blocks: count("gap_fallback_blocks"),
+                reports: &[],
+                skips: &skips,
+                allowed_skip: None,
+            })
+        } else {
+            Vec::new()
+        };
+        if error.is_none() && !failures.is_empty() {
+            error = Some(failures.join("; "));
         }
-        m.extend(content::engine_report(station_dir, row_from_ns, wall_ns(), mark));
+        m.insert("failures".into(), json!(failures));
+        m.extend(record);
     }
     m.insert("measured_seconds".into(), json!(measured));
     m.insert("interrupted".into(), json!(interrupted));
@@ -380,6 +403,8 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
     let minutes = args.engines.minutes_or(default_minutes);
     let (engines, content) = args.engines.engines(&run.sub("station")?, minutes, false)?;
     let mut rows: Vec<Value> = Vec::new();
+    // Each real-engine row's tap, kept with the reference checksums after the run.
+    let mut taps: Vec<(PathBuf, String)> = Vec::new();
     'outer: for &period in &args.periods {
         for &ld in &args.load {
             if stopping() {
@@ -390,9 +415,13 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
             row.insert("period_frames".into(), json!(period));
             row.insert("load".into(), json!(ld.name()));
             row.insert("engines".into(), json!(engines.name()));
-            let measured = run
-                .sub(&format!("p{period}-{}", ld.name()))
-                .and_then(|rt| dropouts_row(args, &engines, period, ld, &rt, &ls));
+            let row_name = format!("p{period}-{}", ld.name());
+            let measured = run.sub(&row_name).and_then(|rt| {
+                if let Ok(tap) = aired_ring::tap_path(&rt, "dropouts", aired_bakeoff::station::OUTPUT) {
+                    taps.push((tap, format!("{row_name}-tap.bin")));
+                }
+                dropouts_row(args, &engines, period, ld, &rt, &ls)
+            });
             let failed = measured.is_err();
             match measured {
                 Ok(m) => row.extend(m),
@@ -444,11 +473,11 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
         }),
     );
     let any_opened = rows.iter().any(|r| r["opened"] == true);
-    // A real-engine row that matched no engine block (its reference could not be rendered,
-    // or nothing the engines played was right) fails the run.
+    // A real-engine row that does not back the proof's claim (its reference could not be
+    // rendered, or `proof::failures` found a reason) fails the run.
     let real_unproven: Vec<String> = rows
         .iter()
-        .filter(|r| r["engines"] == "real" && r["engine_blocks_matched"].as_u64().unwrap_or(0) == 0)
+        .filter(|r| r["engines"] == "real" && !r["error"].is_null())
         .map(|r| format!("period {} load {}", r["period_frames"], r["load"].as_str().unwrap_or("?")))
         .collect();
     m.insert(
@@ -457,10 +486,18 @@ pub fn dropouts(args: &DropoutsArgs) -> Result<bool, String> {
     );
     m.insert("interrupted".into(), json!(stopping() || rows.iter().any(|r| r["interrupted"] == true)));
     m.insert("rows".into(), json!(rows));
+    let out = ctx.write_for(&args.target, m)?;
+    if let Engines::Real { station_dir, .. } = &engines {
+        let mut keep: Vec<(PathBuf, String)> = taps.into_iter().filter(|(p, _)| p.is_file()).collect();
+        keep.extend(content::reference_files(station_dir));
+        match aired_bakeoff::results::keep_artefacts(&ctx.results, &out, &keep) {
+            Ok(dir) => println!("aired-bakeoff dropouts: taps and references kept in {}", dir.display()),
+            Err(e) => eprintln!("aired-bakeoff dropouts: could not keep the taps and references: {e}"),
+        }
+    }
     drop(run);
-    ctx.write_for(&args.target, m)?;
     if !real_unproven.is_empty() {
-        eprintln!("aired-bakeoff dropouts: no engine block matched the reference in: {}", real_unproven.join(", "));
+        eprintln!("aired-bakeoff dropouts: FAILED (see each row's error): {}", real_unproven.join(", "));
     }
     Ok(exit_ok("dropouts", any_opened) && real_unproven.is_empty())
 }

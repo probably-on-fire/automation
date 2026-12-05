@@ -1,8 +1,9 @@
 //! The measurement subcommands on the null backend, with short durations.
 //!
-//! Needs the other binaries built first: `cargo build --workspace`.
+//! Needs the other binaries built first: `cargo build --workspace` (the tests refuse to run
+//! with missing or stale ones; see `aired_bakeoff::procs::require_fresh_binaries`).
 
-use aired_bakeoff::procs::wait_for;
+use aired_bakeoff::procs::{require_fresh_binaries, wait_for};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -36,6 +37,7 @@ impl Drop for Harness {
 /// Runs `aired-bakeoff <args> --results-dir <dir>` to completion (at most `limit`) and asserts
 /// it succeeded.
 fn run(args: &[&str], dir: &Path, limit: Duration) {
+    require_fresh_binaries();
     let child = Command::new(env!("CARGO_BIN_EXE_aired-bakeoff"))
         .args(args)
         .arg("--results-dir")

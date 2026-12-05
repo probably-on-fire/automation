@@ -69,6 +69,19 @@ pub fn write(dir: &Path, name: &str, value: &serde_json::Value) -> Result<PathBu
     unreachable!("the loop returns by n = 1000")
 }
 
+/// Copies `files` (source, name to keep it under) into `<dir>/artefacts/<stem of
+/// result_file>/`, so a real-engine run's tap and reference checksums can be checked again
+/// after the run directory is gone. A tap is a few MB per hour of air. Returns the folder.
+pub fn keep_artefacts(dir: &Path, result_file: &Path, files: &[(PathBuf, String)]) -> Result<PathBuf, String> {
+    let stem = result_file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "run".to_owned());
+    let to = dir.join("artefacts").join(stem);
+    std::fs::create_dir_all(&to).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
+    for (from, name) in files {
+        std::fs::copy(from, to.join(name)).map_err(|e| format!("cannot copy {}: {e}", from.display()))?;
+    }
+    Ok(to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

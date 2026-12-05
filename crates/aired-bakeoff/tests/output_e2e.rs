@@ -2,7 +2,7 @@
 //!
 //! Needs the binaries built first: `cargo build --workspace`.
 
-use aired_bakeoff::procs::{read_events, spawn, wait_for};
+use aired_bakeoff::procs::{read_events, require_fresh_binaries, spawn, wait_for};
 use aired_output::{Source, TapRecord, checksum, read_taps};
 use aired_ring::{Geometry, RingWriter, Role, ctl_path, events_path, ring_path, tap_path};
 use aired_testsource::{Signal, render_block};
@@ -91,6 +91,7 @@ fn output_args(rt: &Path, extra: &[&str]) -> Vec<String> {
 }
 
 fn testsource(rt: &Path, role: &str) -> Child {
+    require_fresh_binaries();
     let args = [
         s("--runtime-dir"),
         rt.display().to_string(),
@@ -107,6 +108,7 @@ fn testsource(rt: &Path, role: &str) -> Child {
 /// Starts the output, waits (if `wait_playhead`) for its first published playhead so the
 /// engines find its control file on their first look, then starts engines A and B.
 fn start(extra: &[&str], wait_playhead: bool, prepare: impl FnOnce(&Path)) -> Run {
+    require_fresh_binaries();
     let dir = tempfile::tempdir().unwrap();
     prepare(dir.path());
     let mut kids = Kids(Vec::new());
@@ -307,6 +309,7 @@ fn stale_control_file_is_replaced_not_fatal() {
 
 #[test]
 fn bad_arguments_exit_2() {
+    require_fresh_binaries();
     let dir = tempfile::tempdir().unwrap();
     let mut args = output_args(dir.path(), &[]);
     args[3] = s("Bad Id");

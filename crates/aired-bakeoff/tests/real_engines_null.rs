@@ -6,10 +6,16 @@
 //! at a time with
 //! `cargo test -p aired-bakeoff --test real_engines_null -- --ignored --test-threads 1`.
 //!
-//! Needs the other binaries built first: `cargo build --workspace`.
+//! Needs the other binaries built first: `cargo build --workspace` (the tests refuse to run
+//! with missing or stale ones; see `aired_bakeoff::procs::require_fresh_binaries`).
+//!
+//! Each run must pass the harness's own proof rules (`aired_bakeoff::proof`: the command exits
+//! 1 otherwise, which `run` asserts against), and the tests check the same figures again here,
+//! so a weakened rule in the harness does not go unnoticed.
 
 use aired_bakeoff::content;
-use aired_bakeoff::procs::wait_for;
+use aired_bakeoff::procs::{require_fresh_binaries, wait_for};
+use aired_bakeoff::proof::{HOLE_BLOCKS, HOLE_TOLERANCE_BLOCKS};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -43,6 +49,7 @@ impl Drop for Harness {
 /// Runs `aired-bakeoff <args> --results-dir <dir>` to its end (at most 120 s), asserts it
 /// succeeded and left no run directory, and returns its one result file, parsed.
 fn run(args: &[&str], results: &Path, prefix: &str) -> Value {
+    require_fresh_binaries();
     let child = Command::new(env!("CARGO_BIN_EXE_aired-bakeoff"))
         .args(args)
         .arg("--results-dir")
@@ -71,6 +78,12 @@ fn run(args: &[&str], results: &Path, prefix: &str) -> Value {
         !files.iter().any(|p| p.file_name().unwrap().to_string_lossy().starts_with("run-")),
         "the run directory was left behind: {files:?}"
     );
+    // The tap and the reference checksums are kept for a later look.
+    let kept = results.join("artefacts");
+    let kept: Vec<PathBuf> = std::fs::read_dir(&kept).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    assert_eq!(kept.len(), 1, "artefacts: {kept:?}");
+    let names: Vec<String> = std::fs::read_dir(&kept[0]).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.iter().any(|n| n.starts_with("reference-")), "{names:?}");
     let results: Vec<&PathBuf> =
         files.iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix)).collect();
     assert_eq!(results.len(), 1, "expected one {prefix}* file, found {files:?}");
@@ -81,18 +94,22 @@ fn u(v: &Value) -> u64 {
     v.as_u64().unwrap_or_else(|| panic!("not a count: {v}"))
 }
 
-/// The floor for `engine_blocks_matched`: 80 % of the run's blocks outside the deliberate hole
-/// (`gap`) and outside the time the fallback player covered for dead engines (`fallback`).
-/// Every one of those blocks should be an engine block that matches the reference; 80 % leaves
-/// room for out-of-order records and the first blocks after start-up, and still fails a run
-/// whose engines matched little or nothing.
-fn matched_floor(records: u64, gap: u64, fallback: u64) -> u64 {
-    records.saturating_sub(gap + fallback) * 8 / 10
-}
+/// The 5 s hole is 500 blocks, give or take where the fade-out and the cart's AUDe fall on
+/// block boundaries: the same tolerance the harness's proof rule allows above it.
+const GAP_BLOCKS: std::ops::RangeInclusive<u64> = HOLE_BLOCKS - HOLE_TOLERANCE_BLOCKS..=HOLE_BLOCKS + HOLE_TOLERANCE_BLOCKS;
 
-/// The 5 s hole is 500 blocks; a block either side for where the fade-out and the cart's
-/// AUDe fall on block boundaries.
-const GAP_BLOCKS: std::ops::RangeInclusive<u64> = 495..=506;
+/// What the harness's proof rules require of every real-engine run, checked again from the
+/// result: no failures listed, 0 mismatched, some engine blocks matched, gap fallback only the
+/// hole, no skip but `allowed_skip`.
+fn assert_proof(failures: &Value, counts: &Value, skips: &Value, allowed_skip: Option<&str>) {
+    assert_eq!(failures, &serde_json::json!([]), "the harness failed the run");
+    assert_eq!(u(&counts["mismatched_blocks"]), 0, "{counts}");
+    assert!(u(&counts["engine_blocks_matched"]) > 0, "{counts}");
+    assert!(GAP_BLOCKS.contains(&u(&counts["gap_fallback_blocks"])), "the 5 s hole came from fallback: {counts}");
+    for s in skips.as_array().unwrap() {
+        assert_eq!(s["item_id"].as_str(), allowed_skip, "unexpected skip: {skips}");
+    }
+}
 
 #[test]
 fn real_engines_fault_free_run_matches_reference() {
@@ -122,12 +139,11 @@ fn real_engines_fault_free_run_matches_reference() {
     );
     assert_eq!(row["error"], Value::Null, "{row}");
     assert_eq!(row["engines"], "real");
+    assert_proof(&row["failures"], row, &row["skips"], None);
     assert!(u(&row["records_analysed"]) >= 1_300, "{row}");
-    assert_eq!(u(&row["mismatched_blocks"]), 0, "{row}");
     assert_eq!(u(&row["lost_blocks"]), 0, "{row}");
     assert_eq!(u(&row["stalled_blocks"]), 0, "{row}");
     assert_eq!(u(&row["fallback_blocks"]), 0, "{row}");
-    assert!(GAP_BLOCKS.contains(&u(&row["gap_fallback_blocks"])), "the 5 s hole came from fallback: {row}");
     assert_eq!(row["stand_ins"], serde_json::json!(["missing"]), "{row}");
     for role in ["a", "b"] {
         assert_eq!(row["engine_events"][role]["stand_in"], 1, "{role}: {row}");
@@ -135,9 +151,6 @@ fn real_engines_fault_free_run_matches_reference() {
     }
     assert_eq!(row["skips"], serde_json::json!([]));
     assert_eq!(row["crash_records"], serde_json::json!([]));
-    // Records 1406, gap 501 in the reference run: floor about 724.
-    let floor = matched_floor(u(&row["records_analysed"]), u(&row["gap_fallback_blocks"]), u(&row["fallback_blocks"]));
-    assert!(u(&row["engine_blocks_matched"]) >= floor.max(1), "matched {} < floor {floor}: {row}", row["engine_blocks_matched"]);
 }
 
 #[test]
@@ -171,28 +184,24 @@ fn real_engines_survive_engine_kills() {
     let kinds: Vec<&str> = r["reports"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["KillA", "KillB", "FreezeA"]);
     assert_eq!(r["injection_failures"], serde_json::json!([]));
+    assert_proof(&r["failures"], c, &r["skips"], None);
     assert_eq!(c["off_air_ms"].as_f64(), Some(0.0), "{c}");
-    assert_eq!(u(&c["mismatched_blocks"]), 0, "{c}");
     assert_eq!(u(&c["lost_blocks"]), 0, "{c}");
-    assert!(GAP_BLOCKS.contains(&u(&c["gap_fallback_blocks"])), "{c}");
+    // One engine was always running: the fallback player had no business on air outside the
+    // hole, in any fault's window or outside one.
+    assert_eq!(u(&c["fallback_blocks"]), 0, "fallback outside the hole: {c}; {}", r["fallback_records"]);
+    for f in r["reports"].as_array().unwrap() {
+        assert_eq!(u(&f["fallback_blocks"]), 0, "{f}");
+    }
+    assert_eq!(u(&r["engines_down"]["blocks"]), 0, "both engines were never down at once: {}", r["engines_down"]);
     assert!(u(&r["restarts"]["engine-a"]) >= 1 && u(&r["restarts"]["engine-b"]) >= 1, "{}", r["restarts"]);
     assert_eq!(r["engines_running_at_end"], serde_json::json!({ "a": true, "b": true }));
     assert_eq!(r["error"], Value::Null);
     // A kill can write a crash record: the engine keeps an in-flight record around every
     // decoder call, so one killed inside a call (here, likely while decoding a compressed
     // fixture ahead of air) is, to the engine that restarts after it, an engine that crashed
-    // on that item. Two such records for one item (within 10 minutes) make a skip. So after
-    // KillA, KillB and FreezeA either there is no skip, or every skipped item has at least two
-    // crash records; and either way the run matches the reference rendered with the final
-    // skip list (0 mismatched, above).
-    let crashes: Vec<&str> = r["crash_records"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
-    for skip in r["skips"].as_array().unwrap() {
-        let item = skip["item_id"].as_str().unwrap();
-        assert!(crashes.iter().filter(|c| **c == item).count() >= 2, "skip of {item} without two crash records: {crashes:?}");
-    }
-    // Records 1803, gap 501, fallback 1 in the reference run: floor about 1040.
-    let floor = matched_floor(u(&r["tap_records_analysed"]), u(&c["gap_fallback_blocks"]), u(&c["fallback_blocks"]));
-    assert!(u(&c["engine_blocks_matched"]) >= floor.max(1), "matched {} < floor {floor}: {c}", c["engine_blocks_matched"]);
+    // on that item. A skip needs two crash episodes of one item; one engine killed at a time
+    // never makes two, so there is no skip (`assert_proof` above).
 }
 
 #[test]
@@ -225,17 +234,21 @@ fn item_that_crashes_both_engines_is_skipped_and_air_continues() {
     let crasher = r["settings"]["content"]["crasher_item"].as_str().unwrap();
     assert_eq!(crasher, "mp3");
     assert_eq!(r["reference_error"], Value::Null);
+    assert_proof(&r["failures"], c, &r["skips"], Some(crasher));
     // Exactly one effective skip, of the crasher.
     let skips = r["skips"].as_array().unwrap();
     assert_eq!(skips.len(), 1, "{skips:?}");
     assert_eq!(skips[0]["item_id"], crasher);
     assert!(r["crash_records"].as_array().unwrap().iter().all(|c| c == crasher));
-    // Air went on: what the engines could not play came from the fallback player.
-    assert_eq!(u(&c["mismatched_blocks"]), 0, "{c}");
+    // Air went on: what the engines could not play came from the fallback player, and only
+    // while both engines were down (from a second before each death was noticed to 2 s after
+    // the restart; `aired_bakeoff::proof::DownTime`).
     assert_eq!(u(&c["lost_blocks"]), 0, "{c}");
     assert_eq!(c["off_air_ms"].as_f64(), Some(0.0), "{c}");
-    assert!(u(&c["fallback_blocks"]) > 0, "the fallback player covered the dead engines: {c}");
-    assert!(GAP_BLOCKS.contains(&u(&c["gap_fallback_blocks"])), "{c}");
+    let (fallback, down) = (u(&c["fallback_blocks"]), u(&r["engines_down"]["blocks"]));
+    assert!(fallback > 0, "the fallback player covered the dead engines: {c}");
+    assert_eq!(u(&c["fallback_outside_engines_down"]), 0, "fallback while an engine was up: {}", r["fallback_records"]);
+    assert!(fallback <= down, "fallback {fallback} blocks > both engines down {down} blocks: {}", r["engines_down"]);
     // Both engines died on the crasher; no engine process started after the skip took effect
     // died, and the last of each ran to the end. (One started before it may still be catching
     // up on the crasher's last blocks and abort once more after it.)
@@ -249,10 +262,6 @@ fn item_that_crashes_both_engines_is_skipped_and_air_continues() {
     }
     assert_eq!(r["engines_running_at_end"], serde_json::json!({ "a": true, "b": true }));
     assert_eq!(r["error"], Value::Null);
-    // The crasher's down-time is the fallback count. Records 2400, gap 501, fallback 304 in
-    // the reference run: floor about 1276.
-    let floor = matched_floor(u(&r["tap_records_analysed"]), u(&c["gap_fallback_blocks"]), u(&c["fallback_blocks"]));
-    assert!(u(&c["engine_blocks_matched"]) >= floor.max(1), "matched {} < floor {floor}: {c}", c["engine_blocks_matched"]);
 }
 
 /// The reference checksum file must hold exactly the blocks asked for: a render that exits
@@ -260,6 +269,7 @@ fn item_that_crashes_both_engines_is_skipped_and_air_continues() {
 /// shorter reference (whose missing blocks would read as a hole).
 #[test]
 fn reference_render_must_write_exactly_the_blocks_asked_for() {
+    require_fresh_binaries();
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("sums.bin");
     let never = || false;
@@ -294,6 +304,7 @@ fn reference_render_must_write_exactly_the_blocks_asked_for() {
 /// logs) stays under 200 MB (10^6 bytes each).
 #[test]
 fn make_content_station_is_under_200_mb() {
+    require_fresh_binaries();
     let dir = tempfile::tempdir().unwrap();
     let st = dir.path().join("station");
     let status = Command::new(env!("CARGO_BIN_EXE_aired-bakeoff"))

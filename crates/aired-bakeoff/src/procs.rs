@@ -29,6 +29,79 @@ pub fn bin_dir() -> PathBuf {
     dir
 }
 
+/// Every program the harness starts.
+pub const BINARIES: [&str; 6] =
+    ["aired-output", "aired-testsource", "aired-engine", "aired-fallback", "aired-library", "aired-render"];
+
+/// What a person must run before the harness's process tests, which start these programs from
+/// [`bin_dir`]: `cargo test -p aired-bakeoff` builds none of them, and a stale one hides
+/// changes.
+pub const BUILD_FIRST: &str = "cargo build --workspace";
+
+/// Which of `bins` in [`bin_dir`] cannot be trusted, and why: missing, or older than a source
+/// file it was built from. The sources are the ones listed in Cargo's dep-info file next to the
+/// binary (`<bin>.d`, which Cargo writes on every build of it); a binary without one is only
+/// checked for existence (an `AIRED_BIN_DIR` of copied programs, for example). Empty: all good.
+pub fn stale_binaries(bins: &[&str]) -> Vec<String> {
+    let dir = bin_dir();
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut out = Vec::new();
+    for bin in bins {
+        let path = dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+        let Some(built) = mtime(&path) else {
+            out.push(format!("{} is missing", path.display()));
+            continue;
+        };
+        let Ok(depinfo) = std::fs::read_to_string(dir.join(format!("{bin}.d"))) else { continue };
+        if let Some(newer) = depinfo_sources(&depinfo).into_iter().find(|src| mtime(src).is_some_and(|t| t > built)) {
+            out.push(format!("{} is older than {}", path.display(), newer.display()));
+        }
+    }
+    out
+}
+
+/// Panics with a message that says to run [`BUILD_FIRST`] when any of [`BINARIES`] is missing
+/// or stale (see [`stale_binaries`]). For the process tests: `cargo test --workspace` builds
+/// every binary first (each of those crates has integration tests, which make Cargo build its
+/// binaries), but `cargo test -p aired-bakeoff` builds none.
+pub fn require_fresh_binaries() {
+    let stale = stale_binaries(&BINARIES);
+    assert!(
+        stale.is_empty(),
+        "the programs this test starts are not up to date; run `{BUILD_FIRST}` first:\n  {}",
+        stale.join("\n  ")
+    );
+}
+
+/// The source files a Cargo dep-info file (`target: src src ...`, spaces in names written as
+/// `\ `) lists.
+fn depinfo_sources(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((_, deps)) = line.split_once(": ") else { continue };
+        let mut cur = String::new();
+        let mut chars = deps.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if chars.peek() == Some(&' ') => {
+                    cur.push(' ');
+                    chars.next();
+                }
+                ' ' => {
+                    if !cur.is_empty() {
+                        out.push(PathBuf::from(std::mem::take(&mut cur)));
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(PathBuf::from(cur));
+        }
+    }
+    out
+}
+
 /// A command for `bin` (no extension; the platform's is added) from [`bin_dir`] with `args`
 /// and stdin closed.
 ///
@@ -159,5 +232,29 @@ pub fn wait_for(mut pred: impl FnMut() -> bool, timeout: Duration) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depinfo_lists_sources_with_escaped_spaces() {
+        let text = "/t/debug/aired-engine: /src/a.rs /src/my\\ dir/b.rs  /src/c.rs\n\n";
+        assert_eq!(
+            depinfo_sources(text),
+            [PathBuf::from("/src/a.rs"), PathBuf::from("/src/my dir/b.rs"), PathBuf::from("/src/c.rs")]
+        );
+        // A Windows target: the drive letter's colon is not the separator.
+        let text = r"C:\t\aired-engine.exe: C:\src\a.rs";
+        assert_eq!(depinfo_sources(text), [PathBuf::from(r"C:\src\a.rs")]);
+    }
+
+    #[test]
+    fn missing_binary_is_reported() {
+        let v = stale_binaries(&["aired-no-such-program"]);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].contains("missing"), "{v:?}");
     }
 }
