@@ -276,8 +276,15 @@ log entry can crash both at the same moment, and again every time they restart. 
 required:
 
 1. Every file is fully decoded once by the library process before any engine may play it.
+   (Note from the engine build, 2026-12-04: the decoder drops a corrupt MP3 packet without an
+   error, and a truncated MP3 without a LAME tag is accepted at its shorter length, so this
+   defence is met only in part for MP3; see the engine plan's write-up.)
 2. An engine that restarts after a crash skips the item it was playing and marks it bad, so a
-   restart cannot crash on the same item again.
+   restart cannot crash on the same item again. (Note from the engine build, 2026-12-04: the
+   engine plan's Claude's call 3 overrides this, pending Chris: an item is skipped only after
+   two crash episodes, the crash naming the item being decoded rather than the one on air;
+   both engines dying in one event is one episode. A restart may therefore crash on the item
+   once more before the skip, with the fallback player covering.)
 3. If both engines are silent for longer than the output's look-ahead, the fallback player fills
    in until an engine recovers.
 
@@ -293,7 +300,8 @@ required:
   about logs and does no networking.
 - Commands (play, skip, and later hot buttons) take effect at the first block not yet handed to
   the output, so they are heard after at most the look-ahead. **(my call)** The look-ahead is
-  100 ms or less **(superseded: see Amendments (2026-12-04); it is now 300 ms)**, so a button press is heard within about a tenth of a second. The bake-off
+  100 ms or less **(superseded: see Amendments (2026-12-04); it is now 300 ms)**, so a button press is heard within about a third of a second (amended
+  2026-12-04: the text said "about a tenth of a second", which went with 100 ms). The bake-off
   measures whether engines reliably stay that far ahead on a low-end PC under load. If they
   cannot, project 4 starts hot buttons through the live path instead.
 
@@ -317,8 +325,11 @@ required:
 ### Library and audio
 
 - Plays WAV (including broadcast WAV with cart chunks), MP3, FLAC, M4A/AAC and OGG/Opus.
+  (Note from the engine build, 2026-12-04: OGG/Vorbis is in; OGG/Opus is not, by the engine
+  plan's Claude's call 1, until Chris wants the libopus build.)
 - **Cue points** come from the file's own markers where present (cart chunk, broadcast WAV
-  markers, tags). Otherwise they are worked out from the audio: start trimmed past leading
+  markers, tags). (Note from the engine build, 2026-12-04: only the cart chunk is read so far;
+  broadcast WAV cue-chunk markers and tag cue points are not.) Otherwise they are worked out from the audio: start trimmed past leading
   silence, segue point where the level falls near the end **(my call)**.
 - **Loudness**: each file's loudness is measured once (ITU-R BS.1770 / EBU R128) and evened out at
   play time to a station-wide target, -18 LUFS by default and adjustable **(my call)**. Gain is
@@ -432,7 +443,8 @@ hear, and must survive the system clock being stepped forwards or backwards.
   **(my call)**.
 - **Button delay**: time from a command to its audio at the output, under load.
 - **Reference render**: the fault-free render compared sample for sample with what actually
-  reached the output, as in the earlier test.
+  reached the output, as in the earlier test. (Note from the engine build, 2026-12-04: the
+  bake-off compares a 64-bit checksum of each 10 ms block, not the samples themselves.)
 
 ### Done means
 

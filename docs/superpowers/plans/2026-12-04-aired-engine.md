@@ -18,7 +18,9 @@ Symphonia, and writes blocks 300 ms ahead of the output's playhead into its ring
 A separate fallback player, sharing no decoding code with the engines, loops ready-made PCM
 files into the fallback ring.
 
-**Tech Stack:** Rust (edition 2024, MSRV 1.85), the Plan 1 workspace. New dependencies, all
+**Tech Stack:** Rust (edition 2024, MSRV 1.87 — amended during the build, 2026-12-04: rubato
+5.1 needs 1.87; the first text said 1.85; never built with 1.87 itself, only with 1.100), the
+Plan 1 workspace. New dependencies, all
 permissive: `symphonia` 0.5 (MPL-2.0; features `mp3`, `aac`, `isomp4`, `flac`, `vorbis`, `ogg`,
 `wav`, `pcm`), `rubato` (MIT), `ebur128` (MIT), `rusqlite` 0.32 with `bundled` (MIT; SQLite is
 public domain), `time` 0.3 with `parsing`, `formatting`, `macros` (MIT/Apache-2.0). Already in
@@ -56,15 +58,62 @@ Claude's calls, for Chris to overrule when he reads this plan:
    planned, so the answer could still change.)
 3. **An item is skipped as "bad" only after two crashes while it was playing** (both engines, or
    one engine twice), not one as the spec says. With one, killing a single healthy engine would
-   make the engines disagree and put a jump on air.
+   make the engines disagree and put a jump on air. (Amended during the build, 2026-12-04: a crash is now
+   recorded against the item an engine was *decoding* when it died, which includes decoding
+   ahead of air and catching up after a restart; so a supervisor or a person hard-killing an
+   engine inside a decoder call records a crash against a healthy item. A skip needs two crash
+   *episodes* of one item within 10 minutes: both engines dying in one event (a power cut, both
+   killed at once) is one episode and never skips; the restarted engines dying on it again is
+   the second. Two separate kills that each land inside a decoder call on the same item still
+   skip it.)
 4. **Replacing the log of a day already on air waits for Plan 3**, which adds "load or reload a
    log" with an agreed changeover block. In this plan engines read a day's log once.
 5. **Engines, fallback player and output run at raised process priority** (best effort; no
    administrator rights are asked for).
 6. **When nothing is scheduled (a gap, or no log), engines write no blocks**, so the output takes
    the fallback player. Silence *inside* a file is not detected here; that alarm is Plan 3.
+   (Amended during the build, 2026-12-04: a gap inside a segment no longer than the 2 s tolerance is written as
+   *silence*, so the fallback player does not burst in for under 2 s; only longer gaps and
+   no-log are left unwritten. Up to 2 s of true silence can therefore go out; the spec's "no
+   silence beyond the station's threshold" makes that Chris's call, to check by ear. A voice
+   that fails — its file will not open, no longer matches its index row, or hits a decode or
+   read error — leaves its blocks unwritten too, never silence.)
 7. **Card-clock drift is Plan 3.** Here the output's block count is the clock.
 8. Stand-in for a missing file: one item from the station's fill category.
+
+Calls made during the build (added 2026-12-04, from the build ledger; Chris to confirm or
+overrule each):
+
+9. **Per-segment as-of.** Every item in a segment is looked up in the index as of one instant,
+   the segment's anchor (its opening hard item) − 60 s, and no engine builds a segment before
+   anchor − 30 s. A file must therefore be in the library 60 s before the hard event that opens
+   its segment (call 2 as amended).
+10. **Crash episodes.** A skip needs two crash episodes of one item (call 3 as amended).
+11. **Silence for short gaps.** Gaps of up to 2 s inside a segment are written as silence (call
+    6 as amended).
+12. **File check at voice open, and each second.** The timeline depends on index rows only; the
+    file's size and modification time are checked when a voice opens it and once per second of
+    block time while it plays. A mismatch leaves the item's blocks unwritten (fallback), never
+    different audio. A file rewritten in place (same inode) can still be read for up to one
+    second before the check stops it; replace-by-rename is safe. Versioned copies, which close
+    this, are Plan 3.
+13. **Fill seed.** The fill chooser starts from FNV(anchor log date, anchor's scheduled program
+    frame), nothing from the closing item, so a log that arrives later cannot re-pick fill
+    already played.
+14. **Crash record at decode time.** The in-flight record (`inflight-<role>.bin`) names the item
+    being decoded at that moment, set and cleared around every decoder call; killing an idle
+    engine records nothing. Crashes outside decoder calls (log, index, timeline) are not
+    attributed to any item, so such a crash loops on fallback with no skip until Plan 3's alarm.
+15. **Deep-seek cost accepted.** A voice always decodes from the file's first frame. Restarting
+    110 minutes into a 2-hour 44.1 kHz MP3 took 94.7 s on rvc-125 (a 4-minute song: about 3 s);
+    the other engine covers. A faster seek that stays bit-identical is a follow-up for Plan 3/4.
+16. **An in-place overwrite of a scheduled file plays fallback**, not a stand-in, until the next
+    segment (a stand-in is chosen only from index rows as of the anchor). Versioned copies are
+    Plan 3.
+17. **Clock and drift depend on Plan 3.** Index rows are stamped with the wall clock while
+    engines run on block time; card-clock drift and clock steps erode the 30 s margin of call 9.
+    Plan 3's clock work must keep block time minus wall time well under 30 s, or stamp rows in
+    block time.
 
 ## Global Constraints
 
@@ -100,9 +149,16 @@ Claude's calls, for Chris to overrule when he reads this plan:
 
 - **An engine restarted in the middle of an MP3** writes the same samples as one that never
   stopped. Test `restart_mid_item_matches_continuous` (Task 8) and the tap comparison in Task 11.
+  (Amended during the build, 2026-12-04: until the fix wave the generated content played compressed files only
+  as four 2 s items at its start, so the 23-fault run never restarted an engine inside one; now
+  every 3-minute segment plays a 40 s 44.1 kHz MP3 and a 40 s M4A, and a third of the songs are
+  44.1 kHz WAV, so faults land inside decoder and resampler state.)
 - **A file replaced on disk while it is in today's log**: both engines keep agreeing; the old
   row's item becomes a stand-in until the new row takes effect. Test
-  `replaced_file_is_standin_until_new_row_effective` (Task 7).
+  `replaced_file_is_standin_until_new_row_effective` (Task 7). (Amended during the build, 2026-12-04: the
+  timeline no longer looks at files on disk, so in the segment already planned the item now
+  plays *fallback* (its voice finds the file changed and leaves its blocks unwritten), not a
+  stand-in; from the next segment the new row applies. Call 16.)
 - **Days of 23 and 25 hours**, and a log whose items are out of time order or share an id:
   `dst_spring_day_has_23_hours`, `dst_autumn_day_has_25_hours`, `rejects_out_of_order_times`,
   `rejects_duplicate_ids` (Task 2).
@@ -138,8 +194,10 @@ A station's files on disk (one root per station, passed as `--station-dir`):
 <station-dir>/logs/<YYYY-MM-DD>.json
 <station-dir>/fallback/NNNN.wav           written by `aired-library prepare-fallback`
 <station-dir>/library.sqlite
-<station-dir>/state/                      skips.jsonl, crashes.jsonl, inflight-<role>.json,
+<station-dir>/state/                      skips.jsonl, crashes.jsonl, inflight-<role>.bin,
                                           engine-<role>.events.jsonl, fallback.events.jsonl
+                                          (amended during the build, 2026-12-04: the in-flight
+                                          record is a memory-mapped .bin, not .json)
 ```
 
 ---
@@ -390,6 +448,7 @@ A station's files on disk (one root per station, passed as `--station-dir`):
       pub fn category(&self, category: &str, as_of_ns: u64) -> Result<Vec<Row>, IndexError>;
       pub fn append(&mut self, row: &Row) -> Result<(), IndexError>;   // never updates or deletes
       pub fn mark_removed(&mut self, path: &str, now_ns: u64) -> Result<(), IndexError>; // appends a Rejected("removed") row
+                                                    // (as built, the time is an Option)
   }
   pub fn scan_once(station_dir: &Path, index: &mut Index, now_ns: u64) -> ScanReport;
   pub struct ScanReport { pub added: u32, pub updated: u32, pub rejected: Vec<(String, String)>,
@@ -468,12 +527,20 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   1. **Segment.** Starts at the last `Hard` item with `start_block ≤ block` in the loaded logs;
      if there is none, at the first item of the earliest loaded log, treated as hard. Ends at the
      next `Hard` item after `block`, or at the natural end of the last item if there is none.
+     (Amended during the build, 2026-12-04: the segment of a block is the one holding its *last* frame, so every
+     frame is in exactly one segment; `segment_containing(frame, ..)` was added, and the
+     renderer walks a block that straddles a hard event not on a 10 ms boundary segment by
+     segment. Logs of different dates are merged by frame into one running order.)
   2. **Rows.** Every item in a segment is looked up as of one instant, the segment's anchor
      time − 60 s: `index.lookup(audio, anchor − 60 s)`; fill uses `index.category(.., anchor −
      60 s)`. No row, a rejected row, or a file on disk whose size or mtime no longer matches the
      row → the item is missing. The file check goes through an injectable closure so tests need
      no real files. A caller must not build a segment before anchor − 30 s (the renderer in
      Task 8 enforces this), so every lookup is at least 30 s in the past and its answer final.
+     (Amended during the build, 2026-12-04: the on-disk check and its closure were removed again during Task 7's
+     review: the timeline depends on index rows only, and missing means no row or a rejected row
+     as of anchor − 60 s. The size/mtime check moved to the voice in Task 8, where a mismatch
+     leaves blocks unwritten. Claude's calls 9, 12 and 16.)
   3. **Missing.** A missing item is replaced by one stand-in from the fill category (rule 6's
      chooser); with an empty fill category it is dropped.
   4. **Chaining.** The segment's first item starts at its own time. Each next item starts when
@@ -487,13 +554,16 @@ A station's files on disk (one root per station, passed as `--station-dir`):
      E > H + tolerance and a droppable item remains, drop the latest droppable one and re-chain.
      While E < H − tolerance, append the fill-category file whose length best fits H − E
      (longest that fits; ties by path), never the same file twice running; the chooser starts
-     from index `fnv(log_date, hour) mod count` so both engines choose alike. When no fill fits
+     from index `fnv(log_date, hour) mod count` so both engines choose alike. (Amended during the build, 2026-12-04: the
+     seed is FNV(anchor log date, anchor's scheduled program frame); Claude's call 13.) When no fill fits
      and E < H, append the shortest fill and let it be cut. Whatever is still sounding at H gets
      `fade_out = Some((H − hard_fade, hard_fade))`, `file_to` trimmed, outcome `Cut`; this
      applies to every overlapping item, not only the last.
   7. **Skips.** A skip for an item of this segment ends it with a 20 ms fade at `from_block` and
      re-chains everything after it from that block, then rule 6 runs again.
   8. **Gaps.** Program frames no `Placed` covers are gaps (rule for the engine: no block written).
+     (Amended during the build, 2026-12-04: a gap inside a segment of at most `tolerance_ms` is written as
+     silence; only longer gaps and no-log leave blocks unwritten. Claude's call 6.)
 
 - [ ] **Step 1:** Write `tests/timeline.rs` with a helper that builds an index from generated
   tones (lengths chosen per test) and a log from a compact table. Tests:
@@ -518,13 +588,16 @@ A station's files on disk (one root per station, passed as `--station-dir`):
 - Test: `crates/aired-render/tests/renderer.rs`
 
 **Interfaces:**
-- Consumes: Task 7; `aired_media::Decoder`; `aired_output::checksum`.
+- Consumes: Task 7; `aired_media::Decoder`; `aired_output::checksum`. (Amended during the
+  build, 2026-12-04: `checksum` moved to `aired_ring::checksum`, re-exported by `aired-output`,
+  so the renderer does not link the sound layer.)
 - Produces:
   ```rust
   pub struct Renderer { /* private */ }
   impl Renderer {
       pub fn new(station_dir: &Path, settings: Settings) -> Result<Renderer, RenderError>;
       /// Fills `out` (960 samples) with block `block`; Ok(false) = gap or no log, `out` untouched.
+      /// (Amended during the build: Ok(false) also when a voice the block needs has failed.)
       pub fn render_block(&mut self, block: u64, out: &mut [f32]) -> Result<bool, RenderError>;
       /// Opens and pre-decodes what blocks `block..block + ahead` will need. Bounded work per call.
       pub fn prepare(&mut self, block: u64, ahead: u64);
@@ -537,12 +610,18 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   items summed in `start_frame` order. A voice always produces file frame *f* by decoding from
   the file's first frame (`Decoder::skip_to`), so its samples do not depend on where rendering
   began. A decode error ends that voice at the error frame (event `DecodeFailed`); the timeline
-  is not moved. The renderer reloads logs when `block` crosses into a date it has not loaded and
+  is not moved. (Amended during the build, 2026-12-04: a failing voice — open failure, size/mtime mismatch at open or
+  at the once-per-second check, decode error — makes the blocks that need it *unwritten*
+  (`Ok(false)`) from the exact failing frame, so the other engine or the fallback player covers;
+  it never writes partial audio or silence. An I/O error while reading is retried at the next
+  second of block time by reopening and decoding from the file start; decode errors are
+  permanent. The renderer reports a changed loaded log (`LogChanged`) without reloading it.) The renderer reloads logs when `block` crosses into a date it has not loaded and
   re-reads `skips.jsonl` when its size changes. `render_block` may be called for any `block` in
   any order; calling it for increasing blocks must not re-open files.
 - Offline bin: `aired-render --station-dir <dir> --from <RFC 3339> --seconds <n>
   [--wav out.wav] [--checksums out.bin]` writes the fault-free render; `--checksums` writes one
-  little-endian u64 per block (0 for a gap) using `aired_output::checksum`.
+  little-endian u64 per block (0 for a gap) using `aired_output::checksum` (now
+  `aired_ring::checksum`, see above).
 
 - [ ] **Step 1:** Tests:
   - `renders_single_item_sample_exact` — a generated WAV at 48 kHz, gain 1: blocks equal the
@@ -559,11 +638,13 @@ A station's files on disk (one root per station, passed as `--station-dir`):
     with size and mtime restored.
   - `two_hour_item_seek_is_bounded` — `#[ignore]` by default: a 2-hour generated MP3; starting
     110 minutes in produces its first block in under 20 s on the build machine; the measured
-    time goes in the test output. (Slow starts deep into very long files are a known cost of
+    time goes in the test output. (Amended during the build, 2026-12-04: it took 94.7 s, so the
+    test is a measurement only, with no limit; Claude's call 15.) (Slow starts deep into very long files are a known cost of
     always decoding from the start; the other engine covers.)
   - `skip_appended_while_running_is_applied`.
   - `full_day_render_speed` — `#[ignore]`: a generated 24-hour day of 456 items rendered through
-    `aired-render` with 4 threads' worth of time budget; prints seconds taken.
+    `aired-render` with 4 threads' worth of time budget; prints seconds taken. (Amended during
+    the build: run single-threaded at nice 15; a measurement, not a gate.)
 - [ ] **Step 2–4:** Fail, implement, pass. **Step 5:** Commit:
   `aired-render: block renderer and offline render`.
 
@@ -597,6 +678,15 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   `engine-<role>.events.jsonl`. A clean stop (Ctrl-C, SIGTERM, console close) deletes the
   in-flight marker. A `RenderError` on one block is logged and that block is not written; the
   process does not exit. Events file is capped at 10 MB, then rotated once to `.1`.
+  (Amended during the build, 2026-12-04: the in-flight record is a memory-mapped `inflight-<role>.bin` naming the
+  item being *decoded*, set and cleared around every decoder call through a renderer decode
+  observer, not the set of items sounding; `CrashRecord` gained `run_id` and `run_started_ns`,
+  and records are deduplicated. A skip needs two crash episodes (Claude's calls 3, 10, 14).
+  The control files are found and opened on a helper thread (now the shared playhead reader in
+  `aired-ring`, also used by the fallback player and test source) and the main loop only reads
+  snapshots, so it never blocks. A hidden `--test-abort-on-item <id>` makes the engine abort
+  when it starts decoding that item, to reproduce a file that crashes both engines. Logging goes
+  through `aired-proc`'s non-blocking logger; stop handlers and look-ahead limits are shared.)
 
 - [ ] **Step 1:** `tests/crash.rs`: `one_crash_records_but_does_not_skip`,
   `both_roles_crashing_on_item_skips_it`, `same_role_twice_skips_it`,
@@ -607,6 +697,8 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   `engine_writes_blocks_ahead_of_playhead` (30 ahead within 2 s),
   `two_engines_write_identical_blocks` (compare ring contents by checksum over 5 s),
   `killed_engine_rejoins_identically` (kill A mid-item, restart, compare with B),
+  (amended during the build: `kill_both_twice_on_one_item_skips_it` in Task 11 became an
+  abort-on-item test, since a kill while idle no longer records a crash)
   `no_log_writes_nothing_and_reports` (`NoLog` event once, ring stays empty),
   `engine_survives_missing_station_dir` (keeps running, reports, starts playing when it appears).
 - [ ] **Step 3–5:** Fail, implement, pass on Linux; Windows `cargo check` passes.
@@ -619,7 +711,8 @@ A station's files on disk (one root per station, passed as `--station-dir`):
 - Test: `crates/aired-fallback/tests/fallback.rs`
 
 **Interfaces:**
-- Consumes only `aired-ring`, `aired-proc`, `memmap2`, `clap`. It must not depend on
+- Consumes only `aired-ring`, `aired-proc`, `memmap2`, `clap` (amended during the build,
+  2026-12-04: and `libc` as a Unix dev-dependency for its tests). It must not depend on
   `aired-media`, `aired-render`, `aired-library`, `aired-log`, `symphonia` or `rusqlite`; a test
   reads the crate's `Cargo.toml` as text and fails if any of those names appears in it.
 - Produces: bin `aired-fallback --runtime-dir <dir> --station <id> --audio-dir <dir>
@@ -651,7 +744,8 @@ A station's files on disk (one root per station, passed as `--station-dir`):
 **Files:**
 - Create: `crates/aired-bakeoff/src/content.rs`
 - Modify: `crates/aired-bakeoff/src/station.rs`, `src/analyze.rs`, `src/cmd/failover.rs`,
-  `src/cmd/dropouts.rs`, `src/report.rs`, `docs/bakeoff/README.md`
+  `src/cmd/dropouts.rs`, `src/report.rs`, `docs/bakeoff/README.md` (amended during the build,
+  2026-12-04: dropouts lives in `src/cmd/measure.rs`; `src/proof.rs` was added in the fix wave)
 - Test: `crates/aired-bakeoff/tests/real_engines_null.rs`
 
 **Interfaces:**
@@ -665,6 +759,9 @@ A station's files on disk (one root per station, passed as `--station-dir`):
     item, droppable items, one item whose file is missing, and one segue of each kind; runs
     `aired-library scan` and `prepare-fallback`; back-dates index rows by 2 minutes so the
     60-second rule is met at once (through a hidden `--effective-ns` option on `scan`).
+    (Amended during the build, 2026-12-04: `generate` returns a `Content` description and takes a stop flag;
+    `make-content` writes a station on its own. In the fix wave every 3-minute segment gained a
+    40 s 44.1 kHz MP3 and a 40 s M4A of our own tone, and a third of the songs became 44.1 kHz.)
   - `analyze`: the expected checksum for an engine block comes from a trait
     `Expected { fn checksum(&self, block: u64) -> Option<u64> }`; the stand-in implementation is
     today's; the real one reads the `--checksums` file written by `aired-render` after the run
@@ -672,13 +769,26 @@ A station's files on disk (one root per station, passed as `--station-dir`):
     mismatched; a fallback block during a gap is reported in a new figure `gap_fallback_blocks`
     and is not a loss.
   - Report: columns `Engines` and `Gap fallback blocks`.
+  - (Amended during the build, 2026-12-04, from the fix rounds and the fix wave: also an
+    `Engine blocks matched` column; `--faults` to choose fault kinds; a restart back-off for
+    crash loops (250 ms doubling to 2 s) and a cap of 200 restarts per child; a polite stop at
+    teardown. With `--engines real` a run fails (exit 1) unless it backs the proof's claim:
+    0 mismatched, some engine blocks matched, no fallback during a single-engine fault, no more
+    gap fallback than the planted hole, and no skip but the `--test-crash-item` item
+    (`src/proof.rs`). The run keeps its tap and reference checksums. Process tests refuse to run
+    when a binary they start is missing or older than its sources: run `cargo build
+    --workspace` first.)
 
 - [ ] **Step 1:** `tests/real_engines_null.rs` (null backend, capped, 90 s):
   `real_engines_fault_free_run_matches_reference` (0 mismatched, 0 lost, 0 stalled, gap blocks
   come from fallback), `real_engines_survive_engine_kills` (KillA, KillB, FreezeA: 0 off air,
   0 mismatched), `kill_both_twice_on_one_item_skips_it` (two KillBoth inside one 60 s item: a
   skip is appended, both engines carry on in agreement, 0 mismatched against a reference
-  rendered with that skip list).
+  rendered with that skip list). (Amended during the build, 2026-12-04: the last became
+  `item_that_crashes_both_engines_is_skipped_and_air_continues`, using the engines'
+  `--test-abort-on-item`; it and the kill test are `#[ignore]`d (about 50 s each, run one at a
+  time). In the fix wave the kill test asserts 0 fallback blocks outside the hole, and the
+  crasher test that every fallback block came while both engines were down.)
 - [ ] **Step 2–4:** Fail, implement, pass.
 - [ ] **Step 5:** Update `docs/bakeoff/README.md` with the `--engines real` commands.
 - [ ] **Step 6:** Commit: `Bake-off harness: real engines, generated content, reference comparison`.
@@ -692,18 +802,40 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   `aired-bakeoff failover --engines real --backend null --device Null` (the standard 23 faults)
   and `aired-bakeoff dropouts --engines real --backend null --device Null --load none,cpu
   --periods 256`, with the CPU load capped at 4 threads exactly as in Plan 1's rvc-125 run.
+  (Amended during the build, 2026-12-04: also
+  `aired-bakeoff failover --engines real --backend null --device Null --test-crash-item
+  --minutes 2` once, to show a file that crashes both engines being skipped on final code; each
+  real-engine run exits 1 unless it backs the proof's claim. Keep the tap and reference files
+  each run leaves under `<results-dir>/artefacts/`.)
 - [ ] **Step 2:** Run the ignored tests `full_day_render_speed` and
-  `two_hour_item_seek_is_bounded` once, at `nice -n 15`, and record their figures.
-- [ ] **Step 3:** `cargo test --workspace -j 8` and the Windows `cargo check`; record the counts.
+  `two_hour_item_seek_is_bounded` once, at `nice -n 15`, and record their figures. (Amended
+  during the build, 2026-12-04: also the two ignored real-engine tests, one at a time:
+  `cargo test -p aired-bakeoff --test real_engines_null -- --ignored --exact
+  real_engines_survive_engine_kills`, then the same with
+  `item_that_crashes_both_engines_is_skipped_and_air_continues`; record their figures.)
+- [ ] **Step 3:** `cargo build --workspace -j 8`, then `cargo test --workspace -j 8` and the
+  Windows cross-build (`cargo zigbuild --workspace --all-targets --target
+  x86_64-pc-windows-gnu -j 8`); record the counts and the suite's wall time. (Amended during
+  the build, 2026-12-04: the build first, because the harness's process tests refuse to run
+  with missing or stale binaries; and the zig cross-build replaced `cargo check`, which no
+  longer works with bundled SQLite.)
 - [ ] **Step 4:** Cross-build the Windows programs
   (`cargo zigbuild --release --workspace --target x86_64-pc-windows-gnu -j 8`) and put a new zip
   in File Drop with a `STEPS.txt` giving the two real-engine commands for Chris's Realtek card.
-  Tell Chris it is there; do not wait for him.
+  Tell Chris it is there; do not wait for him. (Amended during the build, 2026-12-04: keep
+  `--test-crash-item` out of STEPS.txt — an intended abort may raise a Windows error-reporting
+  dialog — and say in the zip notes that the bake-off binary links SQLite through aired-render.)
 - [ ] **Step 5:** Write `docs/engine/results/rvc-125.md` in plain language: what passed with
   counts; off-air time per fault kind against the stand-in figures; mismatched blocks (must be
   0, or say exactly which and why); render speed for a day; how long a deep restart takes; the
   Claude's-calls list above with what the run showed about each; what was changed from this plan
-  and why; what this machine cannot tell us.
+  and why; what this machine cannot tell us. (Amended during the build, 2026-12-04: say that
+  blocks are compared by a 64-bit checksum, not sample by sample; that corrupt MP3 packets are
+  dropped by the decoder and a truncated MP3 without a LAME tag is accepted at its shorter
+  length, so the spec's "decode every file once to prove it plays" holds only in part; that
+  each real-engine run writes about 100 MB of content, over the 64 MB the Global Constraints
+  name; that MSRV 1.87 is declared but untested; that rustfmt and clippy are not installed here;
+  and the suite's wall time.)
 - [ ] **Step 6:** Commit: `Engine proof run write-up`. Then stop: Plan 3 (station runtime) is
   written only after Chris has read these results.
 

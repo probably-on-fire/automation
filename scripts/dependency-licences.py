@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Write docs/engine/dependency-licences.md from `cargo metadata` for the current Cargo.lock.
+
+Run from the aired/ folder:  python3 scripts/dependency-licences.py
+It reads only what Cargo already has (--offline --locked); nothing is downloaded.
+"""
+import datetime
+import json
+import re
+import subprocess
+import sys
+
+# Licences we take without asking. Anything else is flagged for a person to look at.
+ACCEPTED = {
+    "MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "MPL-2.0", "Unlicense", "Zlib",
+    "ISC", "Unicode-3.0", "Unicode-DFS-2016", "0BSD", "CC0-1.0", "BSL-1.0",
+}
+# What we decided about a flagged package, shown next to it.
+DECIDED = {
+    "r-efi": "An OR choice; Aired takes it under MIT OR Apache-2.0. Only compiled for UEFI "
+             "targets (through getrandom), never for Linux or Windows.",
+}
+# Exceptions that only widen what a licence allows.
+EXCEPTIONS = {"LLVM-exception"}
+
+
+def flagged(expr):
+    """Licence identifiers in an SPDX expression that are not accepted (conservative: every
+    identifier is checked, also on the unused side of an OR)."""
+    if not expr:
+        return ["(no licence field)"]
+    ids = [t for t in re.split(r"[\s()/]+", expr) if t and t not in ("OR", "AND", "WITH")]
+    return [i for i in ids if i not in ACCEPTED and i not in EXCEPTIONS]
+
+
+def main():
+    out = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--offline", "--locked"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    meta = json.loads(out)
+    members = set(meta["workspace_members"])
+    third = sorted(
+        (p for p in meta["packages"] if p["id"] not in members),
+        key=lambda p: (p["name"], p["version"]),
+    )
+    ours = sorted(p["name"] for p in meta["packages"] if p["id"] in members)
+    today = datetime.date.today().isoformat()
+    lines = [
+        "# Dependency licences",
+        "",
+        f"Generated {today} by `python3 scripts/dependency-licences.py`, which reads "
+        "`cargo metadata --format-version 1 --offline --locked` for the current `Cargo.lock`. "
+        "Every package Cargo resolves is listed, for every target (Linux and Windows), including "
+        "build and dev dependencies; some are never compiled on a given host. Run the script "
+        "again after any change to `Cargo.lock`.",
+        "",
+        "Accepted without asking: " + ", ".join(sorted(ACCEPTED)) +
+        " (with " + ", ".join(sorted(EXCEPTIONS)) + "). A package is flagged when its licence "
+        "expression names anything else, even on the side of an OR that we do not use.",
+        "",
+        f"Our own crates ({len(ours)}, not listed): " + ", ".join(ours) + ".",
+        "",
+    ]
+    flags = [(p, flagged(p.get("license"))) for p in third]
+    flags = [(p, f) for p, f in flags if f]
+    lines.append("## Flagged")
+    lines.append("")
+    if flags:
+        for p, f in flags:
+            note = DECIDED.get(p["name"])
+            lines.append(f"- {p['name']} {p['version']}: `{p.get('license')}` (flagged: {', '.join(f)})"
+                         + (f". {note}" if note else ". Not yet looked at."))
+    else:
+        lines.append("None.")
+    lines += ["", f"## All third-party packages ({len(third)})", "", "| Package | Version | Licence |", "|---|---|---|"]
+    for p in third:
+        lic = p.get("license") or "(none)"
+        mark = " **(flagged)**" if flagged(p.get("license")) else ""
+        lines.append(f"| {p['name']} | {p['version']} | {lic}{mark} |")
+    sys.stdout.write("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()

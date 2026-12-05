@@ -70,8 +70,16 @@ cargo build --release --workspace
 ```
 
 This makes the programs in `target/release/` (on Windows `target\release\`): `aired-bakeoff`,
-`aired-output` and `aired-testsource`. The three must stay together in one folder.
+`aired-output` and `aired-testsource`, and for `--engines real` also `aired-engine`,
+`aired-fallback`, `aired-library` and `aired-render`. They must stay together in one folder.
 cpal and PortAudio are both built in by default.
+
+**For developers running the tests:** run `cargo build --workspace` before `cargo test`. The
+bake-off's own tests start the other programs from the build folder, and `cargo test -p
+aired-bakeoff` does not build them; those tests refuse to run (and say so) when a program they
+start is missing or older than its source files. `cargo test --workspace` builds them all, so
+from a clean checkout either `cargo build --workspace` then `cargo test --workspace`, or
+`cargo test --workspace` alone, works.
 
 Optional extras. They are off by default, and each is a "feature" you add to the build line:
 
@@ -275,16 +283,28 @@ The result is then saved with `"interrupted": true`.
   audio either: a hole in the program itself, which the fallback player is meant to fill. They
   are not lost and not off air. The generated content has one 5-second hole on purpose, so expect
   about 500 when a run covers it, and 0 with stand-in engines.
+- **Latency (ms):** as each backend itself defines it, so **not comparable between cpal and
+  PortAudio**: cpal reports the size of one callback, PortAudio the output latency the sound
+  system claims, the null backend one period. None of them is the real delay to the speaker.
+- **Seconds to reopen / to audio** (unplug): how long the output took to find the card again and
+  then to play again.
+- **Second opened** (shared-card): whether a second station could use the same card at the same time.
 
 ### The generated content (`--engines real`, `make-content`)
 
 The content is made from a start time, a length and a seed; the same three give the same audio.
 It has:
 
-- tone "songs" of 20 to 60 seconds (48 kHz WAV files, some carrying cart-chunk cue markers),
-  each ending in a short fade;
+- tone "songs" of 20 to 60 seconds as WAV files, about a third of them at 44.1 kHz (so the
+  resampler is on the air) and the rest at 48 kHz, some carrying cart-chunk cue markers, each
+  ending in a short fade;
 - the four compressed test files (MP3, FLAC, M4A, OGG) as 2-second items at the very start, so
   every decoder is on the air within the first seconds;
+- in every 3-minute stretch of the log, a 40-second MP3 and a 40-second M4A (our own tone, at
+  44.1 kHz), so a fault every 30 seconds lands inside a compressed, resampled file about every
+  other time: an engine restarted there must pick up mid-file with exactly the same audio
+  (added 2026-12-04; before that, only the 2-second files were compressed and a 23-fault run
+  never restarted an engine inside one);
 - ten "fill" files of 5 to 30 seconds (the `fill` category, used to stand in for missing files
   and to fill short gaps); the first two are also made into the fallback player's files;
 - a log with a hard-timed item every 3 minutes, soft-timed and droppable items, one `cut` segue
@@ -292,14 +312,28 @@ It has:
   one 5-second item whose file is indexed and then deleted, which leaves the 5-second hole;
 - the library index, back-dated 2 minutes so the engines use it at once.
 
-The MP3 item is the "crasher" that the failover tests make both engines abort on, to check that
-the engines then skip it and the air carries on. 15 minutes of content is about 100 MB.
-- **Latency (ms):** as each backend itself defines it, so **not comparable between cpal and
-  PortAudio**: cpal reports the size of one callback, PortAudio the output latency the sound
-  system claims, the null backend one period. None of them is the real delay to the speaker.
-- **Seconds to reopen / to audio** (unplug): how long the output took to find the card again and
-  then to play again.
-- **Second opened** (shared-card): whether a second station could use the same card at the same time.
+The 2-second MP3 item is the "crasher" that the failover tests make both engines abort on, to
+check that the engines then skip it and the air carries on. 15 minutes of content is about
+100 MB.
+
+### When a real-engine run fails
+
+With `--engines real`, `failover` and each `dropouts` row fail (the command exits with an error
+and the row's `error` and `failures` say why) unless the run backs the claim "every engine
+block that reached the output equalled the fault-free render":
+
+- any engine block that differs from the reference (Mismatched above 0), or no engine block
+  matched at all;
+- in `failover`, any fallback block during a fault that left the other engine running (kill A,
+  kill B, freeze A, freeze B): one engine was always there to play;
+- more gap fallback than the planted 5-second hole (500 blocks, plus 6 for where its edges
+  fall);
+- any item skipped as bad (only the crasher of the hidden test option may be).
+
+Each such run also keeps its tap (the record of every block played) and the reference
+checksums in `artefacts/<result name>/` in the results folder, so a mismatch can be looked at
+later. `failover` records `engines_down` (when both engines were down at once) and
+`fallback_outside_engines_down` (fallback blocks, outside the hole, while an engine was up).
 
 ### How the numbers are made: caveats
 
@@ -308,16 +342,21 @@ the engines then skip it and the air carries on. 15 minutes of content is about 
   PortAudio raises its own audio thread on Windows WASAPI (through MMCSS), but not on Linux ALSA.
   Under the CPU-load runs on Windows this tilts the comparison against cpal; that is our build,
   not the library.
-- **The reference is judged per block.** With `--engines real` the run's own reference render
-  happens after the run, so a long run spends a while on it (it renders every second that was
-  played). A run whose reference could not be rendered (other than by Ctrl-C), or whose engine
-  blocks matched the reference not once, fails: the command exits with an error, its row says
-  why, and every engine block counts as mismatched.
-- **Only crash loops back off.** A child that dies within 5 s of its start is restarted after 250 ms, doubling to 2 s (5 s up resets it; 200 restarts and the run fails); every other restart waits the usual 100 ms.
-- **Keep periods at or below 1024 frames at 48 kHz.** The stand-in engines prepare 300 ms of
-  audio ahead (results from before the 2026-12-04 engine groundwork commit used 100 ms). A card that asks for more than that in one go gets silence for the rest, and it
-  is counted as lost blocks. If the events show cpal fell back to the "host's default buffer
-  size", distrust that row's lost blocks.
+- **The reference is judged per block,** by a 64-bit checksum of each 10 ms block. With
+  `--engines real` the run's own reference render happens after the run, so a long run spends a
+  while on it (it renders every second that was played). A run whose reference could not be
+  rendered (other than by Ctrl-C) fails: the command exits with an error, its row says why, and
+  every engine block counts as mismatched. For the other ways a real-engine run fails, see
+  above.
+- **Only crash loops back off.** A child that dies within 5 s of its start is restarted after 250 ms, doubling to 2 s (5 s up resets it; 200 restarts and the run fails); every other restart waits the usual 100 ms. The harness cannot tell a crash from its own kill, so deliberate kills of one program less than 5 s apart (a short `--interval-s`) back off too; at the default 30 s they never do.
+- **The run ends politely.** At the end the harness asks the output, then the engines and the fallback player, to stop, and gives each 2 s before killing it, so the end of a run is never mistaken for a crash. The faults themselves are hard kills.
+- **A card period must stay well under 300 ms.** The engines prepare 300 ms of audio ahead
+  (14 400 frames at 48 kHz; results from before the 2026-12-04 engine groundwork commit used
+  100 ms). A card that asks for more than they have ready in one go gets silence for the rest,
+  and it is counted as lost blocks. The periods the bake-off tries (64 to 1024 frames) are far
+  below that. If the events show cpal fell back to the "host's default buffer size", which can be
+  much larger than the period asked for, distrust that row's lost blocks. (Amended 2026-12-04:
+  this said "keep periods at or below 1024 frames", a rule left from the 100 ms look-ahead.)
 - **The engines and the output talk through files on disk** (memory-mapped, in the results
   folder), not through locked memory. The disk load writes to the same disk, so the disk-load
   rows measure that arrangement as well as the sound library. Both libraries are affected alike.
