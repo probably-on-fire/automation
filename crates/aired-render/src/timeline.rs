@@ -2,18 +2,19 @@
 //! and gain.
 //!
 //! A segment runs from a hard item (its *anchor*) to the next hard item (its *closing* item) or,
-//! when none follows, to the natural end of the last loaded log. [`segment_for_env`] is a pure
-//! function of its arguments: the same logs, index answers, file checks, skips and settings
-//! give the identical [`Timeline`] whichever block of the segment it is asked for, whenever and
-//! however often. Nothing here reads a clock.
+//! when none follows, to the natural end of the last loaded log. [`segment_containing`] (and
+//! [`segment_for`]) is a pure function of its arguments: the same logs, index answers, skips
+//! and settings give the identical [`Timeline`] whichever frame of the segment it is asked
+//! for, whenever and however often. Nothing here reads a clock or the files on disk.
 //!
 //! Units: a *program frame* is Unix time × 48 000. Block `k` starts at program frame `k × 480`.
 //!
 //! How a segment is built, in order:
 //!
 //! 1. Every item is resolved once, against the index as of the anchor's time − 60 s. An item
-//!    with no row, a rejected row, or a file on disk that no longer matches its row is
-//!    *missing*; the fill category is read as of the same instant.
+//!    with no row then, or whose row then is rejected (removed included), is *missing*; the
+//!    fill category is read as of the same instant. Files on disk are not looked at: whether a
+//!    file still matches its row is the renderer's business when it opens it.
 //! 2. The chain is walked item by item ([`Segment::simulate`]). The first item starts at its own
 //!    scheduled frame; each next item starts where the one before reaches its segue point
 //!    (`segue_at` for [`Segue::Cue`], `cue_out` for [`Segue::Cut`]). Commands take no time and
@@ -32,15 +33,18 @@
 //!    the chooser's rotation). When none fits, the shortest is appended and the loop stops.
 //! 5. Everything still sounding at H is cut there with the hard fade (outcome `Cut`); an item
 //!    that would only start at or after H is dropped (`HardOverrun`).
-//! 6. Skips, in order of their block: a skip ends its item with a 20 ms fade at the skip's
-//!    frame, the rest re-chains from there, and steps 3–5 run again for the items after it.
-//!    What came before the skipped item (including which items were dropped to land) is kept
-//!    exactly as it was, because it has already played.
+//! 6. Skips, in order of their block, each judged against the timeline with the skips before
+//!    it applied. A skip whose item is not placed there, or has ended by the skip's frame, is
+//!    ignored. At or before the item's start, the item is dropped (`Skipped`); before its segue
+//!    point, it ends with a 20 ms fade at the skip's frame and the rest re-chains from there;
+//!    later, only its tail is cut and nothing moves. When something moves, steps 3–5 run again
+//!    for the items after it. What started before the skip's frame (including which items were
+//!    dropped to land) is kept exactly as it was, because it has already played.
 //!
 //! The fill chooser: the fill category's ok rows whose file checks out and whose advance is
 //! more than zero, in path order. Its cursor starts at `seed mod count`, where `seed` is
 //! FNV-1a 64 over the anchor's log date as `YYYY-MM-DD` followed by the 8 little-endian bytes
-//! of (closing item's start block, or the anchor's when there is none) / 360 000. Every pick
+//! of the anchor's scheduled program frame (nothing about the closing item). Every pick
 //! scans the files in rotation from the cursor, skipping the previous pick when there is more
 //! than one file; a stand-in takes the first file of the scan, a fill takes the best fit as
 //! above; then the cursor moves to the file after the one picked. Picks are made in timeline
@@ -48,8 +52,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::Path;
-use std::time::UNIX_EPOCH;
 
 use aired_library::{Index, IndexError, Row, Status};
 use aired_log::{Item, Kind, Log, Segue, Timing};
@@ -68,7 +70,6 @@ const AS_OF_MARGIN_NS: i128 = 60_000_000_000;
 const SKIP_FADE_FRAMES: u64 = 20 * FRAMES_PER_MS;
 /// Fill added to one segment stops here, whatever is left of the gap.
 const MAX_FILL_ITEMS: usize = 10_000;
-const BLOCKS_PER_HOUR: u64 = 360_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -193,71 +194,64 @@ impl From<IndexError> for RenderError {
     }
 }
 
-/// What the timeline reads besides the logs: the index, and whether the file on disk is still
-/// the one a row describes.
-pub struct Env<'a> {
-    pub index: &'a Index,
-    pub file_matches: &'a dyn Fn(&Row) -> bool,
-}
-
-/// [`segment_for_env`] with the station's real files: a row's file is
-/// `<station_dir>/audio/<row.path>`, and it matches when its size and modification time are
-/// the row's.
+/// The timeline segment that holds the last frame of `block` (`block × 480 + 479`); see
+/// [`segment_containing`] for the rule. Frames of `block` before the returned `from_frame`
+/// belong to earlier segments: ask [`segment_containing`] for `from_frame − 1` (usually that is
+/// `segment_for(block − 1)`; hard items under 10 ms apart can put three segments in one block).
+/// None when no segment holds that frame; the block's first frames may still end the last
+/// segment of the loaded logs.
 pub fn segment_for(
     block: u64,
     logs: &[Log],
     index: &Index,
     skips: &[Skip],
     settings: &Settings,
-    station_dir: &Path,
 ) -> Result<Option<Timeline>, RenderError> {
-    let audio = station_dir.join("audio");
-    let file_matches = |row: &Row| match std::fs::symlink_metadata(audio.join(&row.path)) {
-        Ok(meta) => {
-            meta.is_file()
-                && meta.len() == row.size
-                && meta.modified().map_or(0, unix_ns) == row.mtime_ns
-        }
-        Err(_) => false,
-    };
-    segment_for_env(block, logs, &Env { index, file_matches: &file_matches }, skips, settings)
+    let last_frame = block.saturating_mul(FRAMES_PER_BLOCK).saturating_add(FRAMES_PER_BLOCK - 1);
+    segment_containing(last_frame, logs, index, skips, settings)
 }
 
-/// As the library scanner stamps `mtime_ns`.
-fn unix_ns(t: std::time::SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-}
-
-/// The timeline segment that covers `block`: from the last hard item at or before it to the
-/// next hard item (or the end of the last loaded log). `logs` holds yesterday's, today's and
-/// tomorrow's logs where they exist; they are taken in date order. When no hard item starts at
-/// or before `block`, the first item of the earliest log is the anchor. None when no log covers
-/// `block`: no items, `block` before the first item, or past the natural end of the last one.
-pub fn segment_for_env(
-    block: u64,
+/// The timeline segment `[from_frame, to_frame)` that holds program frame `frame`.
+///
+/// The logs (yesterday's, today's and tomorrow's where they exist) are taken in order of date,
+/// two logs of the same date in order of [`Log::fnv`], and their items joined in that order.
+/// The segment's anchor is the last hard item in that sequence whose scheduled frame is at or
+/// before `frame`; when there is none, the first item of the sequence if its frame is at or
+/// before `frame`. The segment ends at the next hard item after the anchor (`to_frame` is its
+/// frame), or, with none, at the natural end of what was placed. So every frame belongs to
+/// exactly one segment. None when no segment holds `frame`: no items, `frame` before the first
+/// item, or at or past the natural end of the last one.
+///
+/// The answer depends only on the arguments: index rows as of the anchor's time − 60 s (never
+/// the files on disk), the skips and the settings. Limitation: logs that bound a segment must
+/// be present before the segment's anchor; changing the set of logs while a segment is on air
+/// is not supported until the station runtime manages log activation (a newly loaded log can
+/// give an open-ended segment a closing item, which changes it).
+pub fn segment_containing(
+    frame: u64,
     logs: &[Log],
-    env: &Env<'_>,
+    index: &Index,
     skips: &[Skip],
     settings: &Settings,
 ) -> Result<Option<Timeline>, RenderError> {
     let mut ordered: Vec<&Log> = logs.iter().collect();
-    ordered.sort_by_key(|l| l.date);
+    ordered.sort_by_cached_key(|l| (l.date, l.fnv()));
     let flat: Vec<(Date, &Item)> =
         ordered.iter().flat_map(|l| l.items.iter().map(move |i| (l.date, i))).collect();
     let Some(&(_, first)) = flat.first() else {
         return Ok(None);
     };
     let is_hard = |i: &Item| i.timing == Timing::Hard;
-    let anchor = match flat.iter().rposition(|(_, i)| is_hard(i) && i.start_block() <= block) {
+    let anchor = match flat.iter().rposition(|(_, i)| is_hard(i) && item_frame(i) <= frame) {
         Some(a) => a,
-        None if first.start_block() <= block => 0,
+        None if item_frame(first) <= frame => 0,
         None => return Ok(None),
     };
     let closing = flat[anchor + 1..].iter().position(|(_, i)| is_hard(i)).map(|j| anchor + 1 + j);
     let items = &flat[anchor..closing.unwrap_or(flat.len())];
-    let seg = Segment::resolve(items, closing.map(|j| flat[j].1), env, settings)?;
+    let seg = Segment::resolve(items, closing.map(|j| flat[j].1), index, settings)?;
     let tl = seg.build(skips);
-    if closing.is_none() && block.saturating_mul(FRAMES_PER_BLOCK) >= tl.to_frame {
+    if closing.is_none() && frame >= tl.to_frame {
         return Ok(None);
     }
     Ok(Some(tl))
@@ -403,31 +397,16 @@ struct Decisions {
     skips: Vec<ActiveSkip>,
     /// Landing never drops an entry at or before this key (it has played).
     freeze_key: u64,
-    /// A soft overrun never drops an item that starts at or before this frame.
+    /// A soft overrun never drops an item that starts before this frame (it has played).
     freeze_frame: u64,
 }
 
 impl Decisions {
-    /// The earliest active skip for this placed id, and its index.
-    fn skip_for(&self, log_date: Date, item_id: &str) -> Option<(usize, u64)> {
-        self.skips
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.log_date == log_date && s.item_id == item_id)
-            .map(|(i, s)| (i, s.at))
-            .min_by_key(|&(i, at)| (at, i))
+    /// The earliest active skip's frame for this placed id.
+    fn skip_for(&self, log_date: Date, item_id: &str) -> Option<u64> {
+        let named = |s: &&ActiveSkip| s.log_date == log_date && s.item_id == item_id;
+        self.skips.iter().filter(named).map(|s| s.at).min()
     }
-}
-
-/// What applying a skip did.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Effect {
-    /// Its item was not placed, or had already ended.
-    Nothing,
-    /// It cut the tail of an item whose successor had already started.
-    Tail,
-    /// It ended (or removed) the item at this key and moved what follows.
-    Chain(u64),
 }
 
 #[derive(Debug)]
@@ -435,6 +414,8 @@ struct Slot {
     placed: Placed,
     /// Where the next item starts.
     next: u64,
+    /// The key of the entry (or fill position) it was placed for.
+    key: u64,
 }
 
 /// One walk of the chain.
@@ -448,7 +429,6 @@ struct State {
     /// The log item fill follows, and how many fill items follow it so far.
     prev: (String, Date),
     fill_n: u32,
-    effects: Vec<Effect>,
 }
 
 struct Segment<'a> {
@@ -466,17 +446,14 @@ impl<'a> Segment<'a> {
     fn resolve(
         items: &[(Date, &'a Item)],
         closing: Option<&Item>,
-        env: &Env<'_>,
+        index: &Index,
         settings: &Settings,
     ) -> Result<Segment<'a>, RenderError> {
         let (anchor_date, anchor) = items[0];
         let as_of =
             u64::try_from(anchor.time.unix_timestamp_nanos() - AS_OF_MARGIN_NS).unwrap_or(0);
         let target = settings.target_lufs;
-        let usable = |row: Row| {
-            let on_disk = (env.file_matches)(&row);
-            Clip::from_row(&row, target).filter(|_| on_disk)
-        };
+        let usable = |row: Row| Clip::from_row(&row, target);
         let mut entries = Vec::with_capacity(items.len());
         for (i, &(log_date, item)) in items.iter().enumerate() {
             let play = if item.kind == Kind::Command {
@@ -484,7 +461,7 @@ impl<'a> Segment<'a> {
             } else {
                 match &item.audio {
                     Some(path) => {
-                        let row = env.index.lookup(path, as_of)?;
+                        let row = index.lookup(path, as_of)?;
                         row.and_then(usable).map_or(Play::Missing, Play::File)
                     }
                     None => Play::Missing,
@@ -493,20 +470,19 @@ impl<'a> Segment<'a> {
             let key = 2 * i as u64 + 1;
             entries.push(Entry { item, log_date, key, frame: item_frame(item), play });
         }
-        let pool: Vec<Clip> = env
-            .index
+        let pool: Vec<Clip> = index
             .category(&settings.fill_category, as_of)?
             .into_iter()
             .filter_map(usable)
             .filter(|c| c.cue_advance > 0)
             .collect();
-        let hour = closing.unwrap_or(anchor).start_block() / BLOCKS_PER_HOUR;
+        let from_frame = item_frame(anchor);
         let (y, m, d) = (anchor_date.year(), u8::from(anchor_date.month()), anchor_date.day());
         let date = format!("{y:04}-{m:02}-{d:02}");
-        let seed = fnv1a(date.bytes().chain(hour.to_le_bytes()));
+        let seed = fnv1a(date.bytes().chain(from_frame.to_le_bytes()));
         let seed_cursor = if pool.is_empty() { 0 } else { (seed % pool.len() as u64) as usize };
         Ok(Segment {
-            from_frame: entries[0].frame,
+            from_frame,
             entries,
             pool,
             seed_cursor,
@@ -516,23 +492,34 @@ impl<'a> Segment<'a> {
         })
     }
 
-    /// The whole timeline: land, then apply skips one by one in block order.
+    /// The whole timeline: land, then apply skips one by one in block order. Each skip is
+    /// judged against the timeline as it stands with the skips before it applied: a skip whose
+    /// item is not placed there, or has ended by the skip's frame, changes nothing.
     fn build(&self, skips: &[Skip]) -> Timeline {
         let mut dec = self.land(Decisions::default());
         for skip in self.relevant_skips(skips) {
+            let now = self.run(&dec);
+            let named =
+                |s: &&Slot| s.placed.log_date == skip.log_date && s.placed.item_id == skip.item_id;
+            let Some(slot) = now.slots.iter().find(named) else {
+                continue;
+            };
+            let (start, next, end) = (slot.placed.start_frame, slot.next, slot.placed.end_frame());
+            if skip.at >= end {
+                continue;
+            }
+            let key = slot.key;
             let mut trial = dec.clone();
             trial.skips.push(skip.clone());
-            let walked = self.run(&trial);
-            match walked.effects.last().copied().unwrap_or(Effect::Nothing) {
-                Effect::Nothing => {}
-                Effect::Tail => dec = trial,
-                Effect::Chain(key) => {
-                    trial.drops.retain(|&k| k < key);
-                    trial.freeze_key = trial.freeze_key.max(key);
-                    trial.freeze_frame = trial.freeze_frame.max(skip.at);
-                    dec = self.land(trial);
-                }
+            if skip.at > start && skip.at >= next {
+                // Only the tail, under the next item, is cut: nothing moves.
+                dec = trial;
+                continue;
             }
+            trial.drops.retain(|&k| k < key);
+            trial.freeze_key = trial.freeze_key.max(key);
+            trial.freeze_frame = trial.freeze_frame.max(skip.at);
+            dec = self.land(trial);
         }
         let st = self.run(&dec);
         let placed: Vec<Placed> = st.slots.into_iter().map(|s| s.placed).collect();
@@ -626,7 +613,6 @@ impl<'a> Segment<'a> {
             fills: 0,
             prev: (first.item.id.clone(), first.log_date),
             fill_n: 0,
-            effects: vec![Effect::Nothing; dec.skips.len()],
         };
         for (i, e) in self.entries.iter().enumerate() {
             let id = &e.item.id;
@@ -667,7 +653,8 @@ impl<'a> Segment<'a> {
 
     /// Rule 5: fill ahead of a soft item reached early; drops ahead of one reached late.
     fn arrive_soft(&self, st: &mut State, dec: &Decisions, e: &Entry<'_>) {
-        let t = e.frame;
+        // A soft item timed before the anchor (logs that overlap) is due right after it.
+        let t = e.frame.max(self.from_frame);
         if st.c + self.tolerance < t {
             self.fill_to(st, dec, t, e.key - 1, true);
         }
@@ -678,9 +665,10 @@ impl<'a> Segment<'a> {
         if st.c <= t + self.tolerance {
             return;
         }
-        // Late: keep up to the item playing at its time (never anything before a skip point).
-        let mark = t.max(dec.freeze_frame);
-        let keep = st.slots.iter().rposition(|s| s.placed.start_frame <= mark).map_or(0, |i| i + 1);
+        // Late: keep up to the item playing at its time, and everything that started before
+        // the latest skip's frame (it has played). Slots are in start order.
+        let kept = |s: &Slot| s.placed.start_frame <= t || s.placed.start_frame < dec.freeze_frame;
+        let keep = st.slots.iter().rposition(kept).map_or(0, |i| i + 1);
         for slot in st.slots.split_off(keep) {
             let reason = DropReason::SoftOverrun;
             st.dropped.push(Dropped { item_id: slot.placed.item_id, reason });
@@ -751,9 +739,8 @@ impl<'a> Segment<'a> {
             outcome,
             item_id,
         };
-        if let Some((si, at)) = dec.skip_for(log_date, &placed.item_id) {
+        if let Some(at) = dec.skip_for(log_date, &placed.item_id) {
             if at <= start {
-                st.effects[si] = Effect::Chain(key);
                 st.dropped.push(Dropped { item_id: placed.item_id, reason: DropReason::Skipped });
                 return None;
             }
@@ -762,16 +749,11 @@ impl<'a> Segment<'a> {
                 placed.file_to = placed.file_to.min(to);
                 placed.fade_out = Some((at, SKIP_FADE_FRAMES as u32));
                 placed.outcome = Outcome::Cut;
-                if at < next {
-                    next = at;
-                    st.effects[si] = Effect::Chain(key);
-                } else {
-                    st.effects[si] = Effect::Tail;
-                }
+                next = next.min(at);
             }
         }
         st.c = next;
-        st.slots.push(Slot { placed, next });
+        st.slots.push(Slot { placed, next, key });
         Some(st.slots.len() - 1)
     }
 

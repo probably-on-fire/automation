@@ -2,14 +2,13 @@
 
 use std::fs;
 use std::io::Write;
-use std::time::UNIX_EPOCH;
 
 use aired_library::{Index, Row, Status};
 use aired_log::{Item, Kind, Log, Segue, Timing};
 use aired_media::{Analysis, CueSource, Tags, play_gain};
 use aired_render::{
-    DropReason, Dropped, Env, FRAMES_PER_BLOCK, Outcome, Settings, Skip, Timeline, append_skip,
-    read_skips, segment_for, segment_for_env,
+    DropReason, Dropped, FRAMES_PER_BLOCK, Outcome, Settings, Skip, Timeline, append_skip,
+    read_skips, segment_containing, segment_for,
 };
 use tempfile::TempDir;
 use time::macros::{date, datetime};
@@ -164,18 +163,36 @@ fn render_with(
     lib: &Lib,
     skips: &[Skip],
     settings: &Settings,
-    file_matches: &dyn Fn(&Row) -> bool,
 ) -> Option<Timeline> {
-    let env = Env { index: &lib.ix, file_matches };
-    segment_for_env(b, logs, &env, skips, settings).unwrap()
+    segment_for(b, logs, &lib.ix, skips, settings).unwrap()
 }
 
 fn render(b: u64, logs: &[Log], lib: &Lib) -> Option<Timeline> {
-    render_with(b, logs, lib, &[], &Settings::default(), &|_| true)
+    render_with(b, logs, lib, &[], &Settings::default())
+}
+
+/// What a timeline plays before frame `at`: every placed item that starts before it, with its
+/// file span clipped at `at` and only a fade that starts before it.
+#[allow(clippy::type_complexity)]
+fn audio_before(
+    tl: &Timeline,
+    at: u64,
+) -> Vec<(String, Date, String, u64, u64, u64, u64, f32, Option<(u64, u32)>)> {
+    tl.placed
+        .iter()
+        .filter(|p| p.start_frame < at)
+        .map(|p| {
+            let to = p.file_to.min(p.file_from + (at - p.start_frame));
+            let fade = p.fade_out.filter(|f| f.0 < at);
+            let id = p.item_id.clone();
+            let path = p.path.clone();
+            (id, p.log_date, path, p.version, p.start_frame, p.file_from, to, p.gain, fade)
+        })
+        .collect()
 }
 
 fn render_skips(b: u64, logs: &[Log], lib: &Lib, skips: &[Skip]) -> Option<Timeline> {
-    render_with(b, logs, lib, skips, &Settings::default(), &|_| true)
+    render_with(b, logs, lib, skips, &Settings::default())
 }
 
 /// (item id, start frame) of every placed item.
@@ -251,7 +268,7 @@ fn gain_comes_from_index() {
     assert_eq!(tl.placed[1].gain, play_gain(-10.0, 0.95, -18.0));
     assert!(tl.placed[0].gain > 1.0 && tl.placed[1].gain < 1.0);
     let quieter = Settings { target_lufs: -23.0, ..Settings::default() };
-    let tl = render_with(block(at(10, 0, 0)), &logs, &lib, &[], &quieter, &|_| true).unwrap();
+    let tl = render_with(block(at(10, 0, 0)), &logs, &lib, &[], &quieter).unwrap();
     assert_eq!(tl.placed[0].gain, play_gain(-26.0, 0.25, -23.0));
 }
 
@@ -557,26 +574,33 @@ fn replaced_file_is_standin_until_new_row_effective() {
     lib.add("songs/top.wav", 60_000, 0);
     lib.add("fill/x.wav", 100_000, 0);
     lib.add_at("songs/song.wav", 100_000, 1_000, EARLY_NS + 100);
-    // Replaced on disk at 10:30: the new file is 2000 bytes.
-    lib.add_at("songs/song.wav", 100_000, 2_000, ns(at(10, 30, 0)));
-    let on_disk = |r: &Row| r.path != "songs/song.wav" || r.size == 2_000;
+    // The file goes at 10:30 and a new one (2000 bytes) is measured at 11:30.
+    lib.ix.mark_removed("songs/song.wav", Some(ns(at(10, 30, 0)))).unwrap();
+    lib.add_at("songs/song.wav", 100_000, 2_000, ns(at(11, 30, 0)));
     let logs = [log(DAY, vec![
         hard("H1", "songs/top.wav", at(10, 0, 0)),
         none("B", "songs/song.wav", at(10, 1, 0)),
         hard("H2", "songs/top.wav", at(11, 0, 0)),
         none("C", "songs/song.wav", at(11, 1, 0)),
         hard("H3", "songs/top.wav", at(12, 0, 0)),
+        none("D", "songs/song.wav", at(12, 1, 0)),
+        hard("H4", "songs/top.wav", at(13, 0, 0)),
     ])];
-    let set = Settings::default();
-    let ten = render_with(block(at(10, 40, 0)), &logs, &lib, &[], &set, &on_disk).unwrap();
+    // As of 09:59 the old row is the newest: it plays, although the index now says removed.
+    let ten = render(block(at(10, 40, 0)), &logs, &lib).unwrap();
     assert_eq!(ten.placed[1].item_id, "B");
-    assert_eq!(ten.placed[1].path, "fill/x.wav");
-    assert_eq!(ten.placed[1].outcome, Outcome::StandIn { for_item: "B".into() });
-    let eleven = render_with(block(at(11, 0, 0)), &logs, &lib, &[], &set, &on_disk).unwrap();
+    assert_eq!((ten.placed[1].path.as_str(), ten.placed[1].version), ("songs/song.wav", 1));
+    assert_eq!(ten.placed[1].outcome, Outcome::AsScheduled);
+    // As of 10:59 the newest row is "removed": a stand-in.
+    let eleven = render(block(at(11, 0, 0)), &logs, &lib).unwrap();
     assert_eq!(eleven.placed[1].item_id, "C");
-    assert_eq!(eleven.placed[1].path, "songs/song.wav");
-    assert_eq!((eleven.placed[1].version, eleven.placed[1].size), (2, 2_000));
-    assert_eq!(eleven.placed[1].outcome, Outcome::AsScheduled);
+    assert_eq!(eleven.placed[1].path, "fill/x.wav");
+    assert_eq!(eleven.placed[1].outcome, Outcome::StandIn { for_item: "C".into() });
+    // As of 11:59 the new file's row is in effect.
+    let twelve = render(block(at(12, 0, 0)), &logs, &lib).unwrap();
+    assert_eq!(twelve.placed[1].path, "songs/song.wav");
+    assert_eq!((twelve.placed[1].version, twelve.placed[1].size), (3, 2_000));
+    assert_eq!(twelve.placed[1].outcome, Outcome::AsScheduled);
 }
 
 #[test]
@@ -793,33 +817,204 @@ fn skips_file_round_trips_and_ignores_bad_lines() {
 }
 
 #[test]
-fn segment_for_checks_files_on_disk() {
-    let tmp = tempfile::tempdir().unwrap();
-    let station = tmp.path();
-    for rel in ["songs/a.wav", "songs/b.wav", "fill/x.wav"] {
-        let p = station.join("audio").join(rel);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(&p, rel.as_bytes()).unwrap();
+fn skip_naming_an_item_that_is_not_placed_changes_nothing() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 60_000, 0);
+    let logs = [log(DAY, vec![
+        hard("A", "songs/a.wav", at(10, 0, 0)),
+        none("P", "songs/a.wav", at(10, 0, 10)),
+        none("N1", "songs/a.wav", at(10, 0, 20)),
+        none("K", "songs/a.wav", at(10, 0, 30)),
+        song("S", "songs/a.wav", at(10, 1, 40), Timing::Soft),
+        hard("H", "songs/a.wav", at(10, 3, 0)),
+    ])];
+    let base = render(block(at(10, 0, 0)), &logs, &lib).unwrap();
+    assert_eq!(starts(&base), vec![s("A", t0(0)), s("P", t0(60_000)), s("S", t0(120_000))]);
+    assert_eq!(dropped(&base), vec![
+        ("N1".into(), DropReason::SoftOverrun),
+        ("K".into(), DropReason::SoftOverrun),
+    ]);
+    // K (and N1) were dropped when S came late: skipping them must not bring N1 back.
+    for id in ["K", "N1"] {
+        let skip = Skip { log_date: DAY, item_id: id.into(), from_block: block(at(10, 2, 30)) };
+        assert_eq!(render_skips(block(at(10, 2, 30)), &logs, &lib, &[skip]).unwrap(), base);
     }
-    let mut ix = Index::open_rw(station).unwrap();
-    let files = [("songs/a.wav", 100_000), ("songs/b.wav", 200_000), ("fill/x.wav", 200_000)];
-    for (i, (rel, adv)) in files.into_iter().enumerate() {
-        let meta = fs::metadata(station.join("audio").join(rel)).unwrap();
-        let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
-        // b.wav's row says another size: the file on disk is not the one measured.
-        let size = if rel == "songs/b.wav" { meta.len() + 1 } else { meta.len() };
-        let row = Row { size, mtime_ns: mtime, ..Lib::row(rel, adv, 0, -20.0, 0.5, 0) };
-        ix.commit(&row, Some(EARLY_NS + i as u64)).unwrap();
+}
+
+#[test]
+fn skip_on_fill_item_refills_from_the_skip() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 200_000, 0);
+    let fills =
+        [("f30", 30_000), ("f40", 40_000), ("f45", 45_000), ("f60", 60_000), ("f120", 120_000)];
+    for (p, len) in fills {
+        lib.add(&format!("fill/{p}.wav"), len, 0);
     }
     let logs = [log(DAY, vec![
         hard("A", "songs/a.wav", at(10, 0, 0)),
-        none("B", "songs/b.wav", at(10, 1, 0)),
-        hard("C", "songs/a.wav", at(10, 5, 0)),
+        hard("B", "songs/a.wav", at(10, 5, 0)),
     ])];
-    let tl = segment_for(block(at(10, 0, 0)), &logs, &ix, &[], &Settings::default(), station)
-        .unwrap()
-        .unwrap();
-    assert_eq!(tl.placed[0].outcome, Outcome::AsScheduled);
-    assert_eq!(tl.placed[1].path, "fill/x.wav");
-    assert_eq!(tl.placed[1].outcome, Outcome::StandIn { for_item: "B".into() });
+    let base = render(block(at(10, 0, 0)), &logs, &lib).unwrap();
+    let at_frame = t0(230_000);
+    let skip = Skip { log_date: DAY, item_id: "A+fill1".into(), from_block: at_frame / 480 };
+    let tl = render_skips(block(at(10, 0, 0)), &logs, &lib, &[skip]).unwrap();
+    assert_eq!(audio_before(&tl, at_frame), audio_before(&base, at_frame));
+    let f1 = &tl.placed[1];
+    assert_eq!((f1.item_id.as_str(), f1.path.as_str()), ("A+fill1", "fill/f60.wav"));
+    assert_eq!(f1.file_to, CUE_IN + ms(30_000) + SKIP_FADE);
+    assert_eq!(f1.fade_out, Some((at_frame, SKIP_FADE as u32)));
+    // 70 s left: f45 (f60 was the last pick), then nothing fits 25 s: the shortest, cut.
+    assert_eq!(starts(&tl)[2..], [s("A+fill2", at_frame), s("A+fill3", t0(275_000))]);
+    assert_eq!(tl.placed[2].path, "fill/f45.wav");
+    assert_eq!(tl.placed[3].path, "fill/f30.wav");
+    assert_eq!(tl.placed[3].outcome, Outcome::Cut);
+}
+
+#[test]
+fn skip_before_item_starts_drops_it() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 100_000, 0);
+    lib.add("fill/x.wav", 100_000, 0);
+    let logs = [log(DAY, vec![
+        hard("A", "songs/a.wav", at(10, 0, 0)),
+        none("B", "songs/a.wav", at(10, 1, 0)),
+        none("C", "songs/a.wav", at(10, 2, 0)),
+        hard("D", "songs/a.wav", at(10, 5, 0)),
+    ])];
+    let base = render(block(at(10, 0, 0)), &logs, &lib).unwrap();
+    let at_frame = t0(150_000);
+    let skip = Skip { log_date: DAY, item_id: "C".into(), from_block: at_frame / 480 };
+    let tl = render_skips(block(at(10, 0, 0)), &logs, &lib, &[skip]).unwrap();
+    assert_eq!(audio_before(&tl, at_frame), audio_before(&base, at_frame));
+    assert_eq!(starts(&tl), vec![s("A", t0(0)), s("B", t0(100_000)), s("B+fill1", t0(200_000))]);
+    assert_eq!(dropped(&tl), vec![("C".into(), DropReason::Skipped)]);
+}
+
+#[test]
+fn skip_in_the_tail_cuts_only_the_tail() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 100_000, 0);
+    lib.add("songs/b.wav", 100_000, 10_000);
+    let logs = [log(DAY, vec![
+        hard("A", "songs/a.wav", at(10, 0, 0)),
+        none("B", "songs/b.wav", at(10, 1, 0)),
+        none("C", "songs/a.wav", at(10, 2, 0)),
+        hard("D", "songs/a.wav", at(10, 5, 0)),
+    ])];
+    let base = render(block(at(10, 0, 0)), &logs, &lib).unwrap();
+    let at_frame = t0(205_000);
+    let skip = Skip { log_date: DAY, item_id: "B".into(), from_block: at_frame / 480 };
+    let tl = render_skips(block(at(10, 0, 0)), &logs, &lib, &[skip]).unwrap();
+    assert_eq!(audio_before(&tl, at_frame), audio_before(&base, at_frame));
+    assert_eq!(tl.placed[1].file_to, CUE_IN + ms(105_000) + SKIP_FADE);
+    assert_eq!(tl.placed[1].fade_out, Some((at_frame, SKIP_FADE as u32)));
+    assert_eq!(tl.placed[2], base.placed[2]);
+    assert_eq!(tl.placed.len(), base.placed.len());
+}
+
+#[test]
+fn hard_item_off_block_boundary_splits_segments_at_its_frame() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 300_000, 0);
+    let b_time = datetime!(2026-06-01 10:05:00.007 UTC);
+    let logs = [log(DAY, vec![
+        hard("A", "songs/a.wav", at(10, 0, 0)),
+        hard("B", "songs/a.wav", b_time),
+    ])];
+    let h = frame(b_time);
+    assert_eq!(h, t0(300_000) + 336);
+    let b = h / FRAMES_PER_BLOCK;
+    let before = render(b - 1, &logs, &lib).unwrap();
+    let after = render(b, &logs, &lib).unwrap();
+    assert_eq!((before.from_frame, before.to_frame), (t0(0), h));
+    assert_eq!(after.from_frame, h);
+    assert_eq!(after.placed[0].start_frame, h);
+    // Every frame belongs to the segment that holds it.
+    let set = Settings::default();
+    assert_eq!(segment_containing(h - 1, &logs, &lib.ix, &[], &set).unwrap(), Some(before));
+    assert_eq!(segment_containing(h, &logs, &lib.ix, &[], &set).unwrap(), Some(after));
+}
+
+#[test]
+fn hard_items_3ms_apart_each_get_a_segment() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 300_000, 0);
+    let t1 = datetime!(2026-06-01 10:05:00.002 UTC);
+    let t2 = datetime!(2026-06-01 10:05:00.005 UTC);
+    let logs = [log(DAY, vec![
+        hard("A", "songs/a.wav", at(10, 0, 0)),
+        hard("B", "songs/a.wav", t1),
+        hard("C", "songs/a.wav", t2),
+    ])];
+    let (h1, h2) = (frame(t1), frame(t2));
+    assert_eq!(h1 / FRAMES_PER_BLOCK, h2 / FRAMES_PER_BLOCK, "both in one block");
+    let b = h2 / FRAMES_PER_BLOCK;
+    let set = Settings::default();
+    let first = render(b - 1, &logs, &lib).unwrap();
+    let last = render(b, &logs, &lib).unwrap();
+    let middle = segment_containing(h2 - 1, &logs, &lib.ix, &[], &set).unwrap().unwrap();
+    assert_eq!(first.to_frame, h1);
+    assert_eq!((middle.from_frame, middle.to_frame), (h1, h2));
+    assert_eq!(last.from_frame, h2);
+    assert_eq!(segment_containing(h1, &logs, &lib.ix, &[], &set).unwrap(), Some(middle.clone()));
+    let bp = &middle.placed[0];
+    assert_eq!((bp.item_id.as_str(), bp.start_frame), ("B", h1));
+    assert_eq!(bp.file_to, CUE_IN + (h2 - h1));
+    assert_eq!(bp.outcome, Outcome::Cut);
+}
+
+#[test]
+fn soft_item_timed_before_anchor_is_due_right_after_it() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 60_000, 0);
+    let day2 = date!(2026 - 06 - 02);
+    // Overlapping logs: tomorrow's log starts with a soft item timed before today's last hour.
+    let logs = [
+        log(DAY, vec![
+            hard("A", "songs/a.wav", at(23, 58, 0)),
+            none("B", "songs/a.wav", at(23, 58, 30)),
+        ]),
+        log(day2, vec![
+            song("S", "songs/a.wav", at(23, 57, 0), Timing::Soft),
+            hard("H", "songs/a.wav", day2.with_hms(0, 3, 0).unwrap().assume_utc()),
+        ]),
+    ];
+    let tl = render(block(at(23, 58, 30)), &logs, &lib).unwrap();
+    let a = frame(at(23, 58, 0));
+    assert_eq!(starts(&tl), vec![s("A", a), s("S", a + ms(60_000))]);
+    assert_eq!(dropped(&tl), vec![("B".into(), DropReason::SoftOverrun)]);
+    assert_eq!(tl.from_frame, a);
+}
+
+#[test]
+fn logs_of_the_same_date_give_the_same_timeline_in_any_order() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 100_000, 0);
+    lib.add("songs/b.wav", 50_000, 0);
+    let one = log(DAY, vec![hard("A", "songs/a.wav", at(10, 0, 0))]);
+    let two = log(DAY, vec![
+        hard("B", "songs/b.wav", at(11, 0, 0)),
+        none("C", "songs/a.wav", at(11, 1, 0)),
+    ]);
+    let ab = [one.clone(), two.clone()];
+    let ba = [two, one];
+    for t in [at(10, 0, 0), at(10, 30, 0), at(11, 0, 0), at(11, 2, 0)] {
+        assert_eq!(render(block(t), &ab, &lib), render(block(t), &ba, &lib));
+    }
+}
+
+#[test]
+fn standin_choice_does_not_depend_on_closing_item() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 100_000, 0);
+    for p in ["x", "y", "z", "w", "v"] {
+        lib.add(&format!("fill/{p}.wav"), 50_000, 0);
+    }
+    let open =
+        vec![hard("A", "songs/a.wav", at(10, 0, 0)), none("B", "songs/gone.wav", at(10, 1, 0))];
+    let mut closed = open.clone();
+    closed.push(hard("C", "songs/a.wav", at(14, 0, 0)));
+    let open = render(block(at(10, 0, 0)), &[log(DAY, open)], &lib).unwrap();
+    let closed = render(block(at(10, 0, 0)), &[log(DAY, closed)], &lib).unwrap();
+    assert_eq!(open.placed[1], closed.placed[1]);
 }

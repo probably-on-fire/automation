@@ -7,6 +7,6 @@ mod timeline;
 
 pub use skips::{SKIPS_FILE, Skip, append_skip, read_skips};
 pub use timeline::{
-    DropReason, Dropped, Env, FRAMES_PER_BLOCK, Outcome, Placed, RenderError, Settings, Timeline,
-    segment_for, segment_for_env,
+    DropReason, Dropped, FRAMES_PER_BLOCK, Outcome, Placed, RenderError, Settings, Timeline,
+    segment_containing, segment_for,
 };
