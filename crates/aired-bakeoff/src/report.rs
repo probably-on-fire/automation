@@ -126,7 +126,13 @@ pub fn render(results: &[ResultFile], warnings: &[String]) -> String {
            engine blocks that were exactly right (a real-engine run with none fails), and \
            **Gap fallback blocks** are \
            fallback blocks where the reference has no audio either (a hole in the program, the \
-           right thing on air: neither lost nor off air).\n";
+           right thing on air: neither lost nor off air). A `real` failover run passes only if, \
+           **for engine faults**, every engine block equalled the fault-free render, no block was \
+           lost and no time was off air, and fallback played only in the planted hole and while \
+           both engines were down; otherwise it fails and its row's note says why. Killing or \
+           freezing the **output** is off air by design for the time it takes to restart (or \
+           thaw): that time is in this table's off-air and lost columns, and per fault in the \
+           result file (`reports`, `totals`).\n";
     if results.is_empty() {
         md += "\nNo results yet.\n";
     }

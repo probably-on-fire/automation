@@ -24,8 +24,11 @@
 //!   span) and the crash records and skips appended during the row (see
 //!   `content::engine_report`). A real-engine row that does not back the proof's claim is an
 //!   error (its reference could not be rendered, or a reason from `aired_bakeoff::proof`: an
-//!   engine block that differs from the reference, none matched, more gap fallback than the
-//!   planted hole, a skip), listed in `failures`, and the run exits 1. Each row's tap and
+//!   engine block that differs from the reference, none matched, any fallback block outside
+//!   the planted hole (a row injects no fault and restarts nothing, so both engines are never
+//!   down), more gap fallback than the planted hole, a skip), listed in `failures`, and the run
+//!   exits 1. Lost blocks and off-air time are reported, not judged: they are what a dropouts
+//!   row measures. Each row's tap and
 //!   reference checksums are kept in `<results-dir>/artefacts/<result name>/`.
 
 use super::failover::positive;
@@ -164,9 +167,13 @@ fn measure(
                 mismatched_blocks: count("mismatched_blocks"),
                 engine_blocks_matched: count("engine_blocks_matched"),
                 gap_fallback_blocks: count("gap_fallback_blocks"),
-                reports: &[],
+                // No fault is injected and no engine is restarted in a dropouts row, so there
+                // is no time both engines were down: every fallback block outside the hole
+                // counts.
+                fallback_outside_down: count("fallback_blocks"),
+                engine_fault_loss: None,
                 skips: &skips,
-                allowed_skip: None,
+                crash_item: None,
             })
         } else {
             Vec::new()

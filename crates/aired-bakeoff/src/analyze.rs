@@ -196,6 +196,19 @@ pub fn analyze<E: Expected + ?Sized>(
     expected: &E,
     slack_ns: u64,
 ) -> (Vec<LossReport>, u64) {
+    let (reports, unattributed) = analyze_counts(taps, faults, expected, slack_ns);
+    (reports, unattributed.total())
+}
+
+/// [`analyze`], with what no fault owns given as [`Counts`] (by kind, and stalled and off-air
+/// time in ns) rather than as one total. Every record's counts go either to one fault or to
+/// the unattributed counts, so the reports and the unattributed counts add up to [`count`].
+pub fn analyze_counts<E: Expected + ?Sized>(
+    taps: &[TapRecord],
+    faults: &[FaultEvent],
+    expected: &E,
+    slack_ns: u64,
+) -> (Vec<LossReport>, Counts) {
     let mut reports: Vec<LossReport> = faults
         .iter()
         .map(|f| LossReport {
@@ -240,7 +253,7 @@ pub fn analyze<E: Expected + ?Sized>(
         rep.stalled_blocks = ns_to_blocks(stalled_ns);
         rep.off_air_ms = off_air_ns as f64 / 1e6;
     }
-    (reports, unattributed.total())
+    (reports, unattributed)
 }
 
 /// Nanoseconds as 10 ms blocks, rounded to the nearest.

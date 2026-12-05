@@ -10,12 +10,16 @@
 //! with missing or stale ones; see `aired_bakeoff::procs::require_fresh_binaries`).
 //!
 //! Each run must pass the harness's own proof rules (`aired_bakeoff::proof`: the command exits
-//! 1 otherwise, which `run` asserts against), and the tests check the same figures again here,
-//! so a weakened rule in the harness does not go unnoticed.
+//! 1 otherwise, which `run` asserts against), and the tests check the same conditions again
+//! here from the result file, so a weakened rule in the harness does not go unnoticed: every
+//! engine block equal to the reference; no fallback outside the planted hole except while both
+//! engines were down, over the whole run; nothing lost and nothing off air for engine faults;
+//! no skip, or with `--test-crash-item` exactly one, of the crash item, with both engines
+//! running and writing ahead at the end.
 
 use aired_bakeoff::content;
 use aired_bakeoff::procs::{require_fresh_binaries, wait_for};
-use aired_bakeoff::proof::{HOLE_BLOCKS, HOLE_TOLERANCE_BLOCKS};
+use aired_bakeoff::proof::{self, HOLE_BLOCKS, HOLE_TOLERANCE_BLOCKS};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -111,6 +115,23 @@ fn assert_proof(failures: &Value, counts: &Value, skips: &Value, allowed_skip: O
     }
 }
 
+/// What the proof rules require of a failover run besides [`assert_proof`]: no fallback block
+/// outside the hole except while both engines were down (over the whole run), and nothing lost,
+/// out of order or off air that an output fault does not own.
+fn assert_failover_proof(r: &Value) {
+    let c = &r["run_counts"];
+    assert_eq!(
+        u(&c["fallback_outside_engines_down"]),
+        0,
+        "fallback while an engine was up: {}",
+        r["fallback_outside_engines_down_records"]
+    );
+    assert_eq!(r["fallback_outside_engines_down_records"], serde_json::json!([]));
+    let l = &r["engine_fault_loss"];
+    assert_eq!((u(&l["lost_blocks"]), u(&l["out_of_order_blocks"])), (0, 0), "{l}");
+    assert_eq!(l["off_air_ms"].as_f64(), Some(0.0), "{l}");
+}
+
 #[test]
 fn real_engines_fault_free_run_matches_reference() {
     let results = tempfile::tempdir().unwrap();
@@ -185,6 +206,7 @@ fn real_engines_survive_engine_kills() {
     assert_eq!(kinds, ["KillA", "KillB", "FreezeA"]);
     assert_eq!(r["injection_failures"], serde_json::json!([]));
     assert_proof(&r["failures"], c, &r["skips"], None);
+    assert_failover_proof(&r);
     assert_eq!(c["off_air_ms"].as_f64(), Some(0.0), "{c}");
     assert_eq!(u(&c["lost_blocks"]), 0, "{c}");
     // One engine was always running: the fallback player had no business on air outside the
@@ -231,24 +253,36 @@ fn item_that_crashes_both_engines_is_skipped_and_air_continues() {
         r["crash_records"],
         r["processes"]
     );
+    println!("crasher: crash item {}, lead at end {}, engines down {}", r["crash_item"], r["engine_lead_blocks_at_end"], r["engines_down"]);
     let crasher = r["settings"]["content"]["crasher_item"].as_str().unwrap();
     assert_eq!(crasher, "mp3");
     assert_eq!(r["reference_error"], Value::Null);
     assert_proof(&r["failures"], c, &r["skips"], Some(crasher));
+    assert_failover_proof(&r);
     // Exactly one effective skip, of the crasher.
     let skips = r["skips"].as_array().unwrap();
     assert_eq!(skips.len(), 1, "{skips:?}");
     assert_eq!(skips[0]["item_id"], crasher);
     assert!(r["crash_records"].as_array().unwrap().iter().all(|c| c == crasher));
     // Air went on: what the engines could not play came from the fallback player, and only
-    // while both engines were down (from a second before each death was noticed to 2 s after
-    // the restart; `aired_bakeoff::proof::DownTime`).
+    // while both engines were down (from when both had died until one was back on air with a
+    // block it wrote after its restart; `aired_bakeoff::proof::DownTime`; checked in
+    // `assert_failover_proof`).
     assert_eq!(u(&c["lost_blocks"]), 0, "{c}");
     assert_eq!(c["off_air_ms"].as_f64(), Some(0.0), "{c}");
     let (fallback, down) = (u(&c["fallback_blocks"]), u(&r["engines_down"]["blocks"]));
     assert!(fallback > 0, "the fallback player covered the dead engines: {c}");
-    assert_eq!(u(&c["fallback_outside_engines_down"]), 0, "fallback while an engine was up: {}", r["fallback_records"]);
     assert!(fallback <= down, "fallback {fallback} blocks > both engines down {down} blocks: {}", r["engines_down"]);
+    // Each engine crashed on the item at least once, and the report says how long both were
+    // down.
+    let ci = &r["crash_item"];
+    assert_eq!(ci["item"], crasher, "{ci}");
+    assert!(u(&ci["crash_cycles"]["a"]) >= 1 && u(&ci["crash_cycles"]["b"]) >= 1, "{ci}");
+    assert_eq!(u(&ci["both_engines_down_blocks"]), down, "{ci}");
+    // Both engines were writing ahead of the playhead at the end.
+    for role in ["a", "b"] {
+        assert!(u(&r["engine_lead_blocks_at_end"][role]) >= proof::WRITING_AHEAD_BLOCKS, "{}", r["engine_lead_blocks_at_end"]);
+    }
     // Both engines died on the crasher; no engine process started after the skip took effect
     // died, and the last of each ran to the end. (One started before it may still be catching
     // up on the crasher's last blocks and abort once more after it.)

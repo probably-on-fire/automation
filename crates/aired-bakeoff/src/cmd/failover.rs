@@ -55,14 +55,26 @@
 //!   Every run records each child process's life (`processes`: when it was started, when the
 //!   watchdog saw it exit).
 //! - A real-engine run that does not back the proof's claim fails (exit 1, `error`, and the
-//!   list `failures`): an engine block that differs from the reference, no engine block
-//!   matched, fallback during a single-engine fault (KillA/KillB/FreezeA/FreezeB), more gap
-//!   fallback than the planted 5 s hole, or a skip of any item but the `--test-crash-item` one
-//!   (see `aired_bakeoff::proof`). The run also records `engines_down` (when both engines were
-//!   down at once, from `processes`), `run_counts.fallback_outside_engines_down` (fallback
-//!   blocks outside the hole played while an engine was up) and the first 100 such fallback
-//!   records (`fallback_records`), and keeps the tap and the reference checksums in
-//!   `<results-dir>/artefacts/<result name>/`.
+//!   list `failures`; the rules are in `aired_bakeoff::proof`). The claim is for engine faults:
+//!   every engine block equal to the reference (and at least one matched); no fallback block
+//!   outside the planted hole except while both engines were down (`engines_down`: from when
+//!   both had died until one was back on air with a block it wrote after its restart),
+//!   judged over the whole run, not per fault (except fallback at the edge where an output
+//!   resuming after an output fault catches up with what the writers had ready:
+//!   `run_counts.fallback_at_output_resume`, that output fault's cost, reported and not judged;
+//!   see `proof::output_resume_edge`); gap fallback no more than the hole; no block
+//!   lost or out of order and no time off air except what an output fault owns
+//!   (`engine_fault_loss`; killing or freezing the output is off air by design for the time
+//!   it takes to restart or thaw, reported per fault as before); no skip. With
+//!   `--test-crash-item`: exactly one skip, of the crash item, and both engines running and
+//!   writing ahead of the playhead at the end (`engine_lead_blocks_at_end`); `crash_item`
+//!   reports each engine's crash cycles on it and how long both were down. The run also
+//!   records `run_counts.fallback_outside_engines_down`, the first 100 fallback records
+//!   (`fallback_records`) and the first 100 outside the down time with the latest fault
+//!   before each (`fallback_outside_engines_down_records`), and keeps the tap and the
+//!   reference checksums in `<results-dir>/artefacts/<result name>/`. Each process's life in
+//!   `processes` carries `last_alive_wall_ns`: the last watchdog pass that found it running,
+//!   or the moment the harness killed it.
 //! - The run ends with a polite stop: the output first, then the engines and the fallback
 //!   player, each given 2 s to exit before it is killed (an engine stopped politely clears its
 //!   in-flight record, so the teardown never reads as a crash). Fault kills stay hard kills.
@@ -78,18 +90,18 @@
 
 use super::{EnginesArg, EnginesOpts, stopping};
 use aired_bakeoff::analyze::{
-    FaultEvent, FaultKind, LossReport, Reference, analyze, count, engine_blocks_matched, gap_fallback_blocks, stall_slack_ns, tail_loss, timing,
+    FaultEvent, FaultKind, LossReport, Reference, analyze, analyze_counts, count, engine_blocks_matched, gap_fallback_blocks, stall_slack_ns, tail_loss, timing,
 };
 use aired_bakeoff::content;
 use aired_bakeoff::faults;
 use aired_bakeoff::procs::{read_events, spawn, wait_for};
-use aired_bakeoff::proof::{self, DownTime};
+use aired_bakeoff::proof::{self, DownTime, Life};
 use aired_bakeoff::results::{self, timestamp};
 use aired_bakeoff::station::{
     self, Engines, NOTES, OutputSpec, RunDir, SAMPLE_RATE, TAIL_ALLOWANCE_BLOCKS, WARMUP, device_warning, xruns_total,
 };
 use aired_output::{Source, TAP_RECORD_BYTES, TapRecord, read_taps};
-use aired_ring::{ControlBlock, ctl_path, events_path, tap_path, wall_ns};
+use aired_ring::{BlockSource, ControlBlock, Geometry, RingReader, Role, ctl_path, events_path, ring_path, tap_path, wall_ns};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -234,9 +246,10 @@ struct Slot {
     fast_exits: u32,
     /// The restart cap was reached: the child is left dead.
     gave_up: bool,
-    /// Each process started in this slot: when it was started, and when the watchdog noticed
-    /// it had exited (None if it ran until `stop_all`). Wall clock, ns.
-    lives: Vec<(u64, Option<u64>)>,
+    /// Each process started in this slot: when it was started, the last moment it was known
+    /// to be running, and when the watchdog noticed it had exited (None if it ran until
+    /// `stop_all`). Wall clock, ns.
+    lives: Vec<Life>,
 }
 
 /// The four children. On drop every child is thawed and killed, the output first, so a
@@ -289,7 +302,7 @@ impl Kids {
         s.child = Some(child);
         s.frozen = false;
         s.dead_since = None;
-        s.lives.push((wall_ns(), None));
+        s.lives.push(new_life());
         Ok(())
     }
 
@@ -300,14 +313,19 @@ impl Kids {
         for s in &mut self.slots {
             if let Some(c) = &mut s.child {
                 // try_wait does not report a stopped (frozen) child, only one that exited.
-                if let Ok(Some(_)) = c.try_wait() {
+                let state = c.try_wait();
+                if let (Ok(None), Some(life)) = (&state, s.lives.last_mut()) {
+                    life.last_alive_ns = wall_ns();
+                }
+                if let Ok(Some(_)) = state {
                     s.child = None;
                     s.frozen = false;
                     s.dead_since = Some(now);
                     let exited = wall_ns();
                     if let Some(life) = s.lives.last_mut() {
-                        life.1 = Some(exited);
-                        s.fast_exits = after_exit(s.fast_exits, Duration::from_nanos(exited.saturating_sub(life.0)));
+                        life.exited_ns = Some(exited);
+                        s.fast_exits =
+                            after_exit(s.fast_exits, Duration::from_nanos(exited.saturating_sub(life.started_ns)));
                     }
                     if s.restarts >= RESTART_CAP && !s.gave_up {
                         s.gave_up = true;
@@ -323,7 +341,7 @@ impl Kids {
                         s.child = Some(c);
                         s.dead_since = None;
                         s.restarts += 1;
-                        s.lives.push((wall_ns(), None));
+                        s.lives.push(new_life());
                     }
                     Err(e) => {
                         eprintln!("aired-bakeoff: cannot restart {}: {e}; retrying", s.name);
@@ -341,6 +359,10 @@ impl Kids {
         if s.frozen {
             let _ = faults::thaw(c.id());
             s.frozen = false;
+        }
+        // It was running up to now: the moment of the kill is known exactly.
+        if let Some(life) = s.lives.last_mut() {
+            life.last_alive_ns = wall_ns();
         }
         faults::kill(c);
         Ok(())
@@ -399,6 +421,12 @@ impl Kids {
     fn running(&mut self, w: Who) -> bool {
         self.slot(w).child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
+}
+
+/// A life that starts now.
+fn new_life() -> Life {
+    let now = wall_ns();
+    Life { started_ns: now, last_alive_ns: now, exited_ns: None }
 }
 
 impl Drop for Kids {
@@ -528,13 +556,24 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         tick(&mut kids);
     }
     let interrupted = stopping();
+    // Real engines: how far ahead of the playhead each engine had written as the run ended (the
+    // watchdog keeps running meanwhile, so what follows sees any exit in that second).
+    let lead_at_end = match &engines {
+        Engines::Real { .. } if !interrupted => Some(lead_at_end(&rt, &ctl, &mut kids)),
+        _ => None,
+    };
     let output_ran_to_end = kids.running(Who::Output);
     let restarts: BTreeMap<&str, u64> = kids.slots.iter().map(|s| (s.name, s.restarts)).collect();
     let gave_up: Vec<&str> = kids.slots.iter().filter(|s| s.gave_up).map(|s| s.name).collect();
     let lives: BTreeMap<&str, Vec<Value>> = kids
         .slots
         .iter()
-        .map(|s| (s.name, s.lives.iter().map(|(from, to)| json!({ "started_wall_ns": from, "exited_wall_ns": to })).collect()))
+        .map(|s| {
+            let lives = s.lives.iter().map(|l| {
+                json!({ "started_wall_ns": l.started_ns, "last_alive_wall_ns": l.last_alive_ns, "exited_wall_ns": l.exited_ns })
+            });
+            (s.name, lives.collect())
+        })
         .collect();
     let engines_running_at_end = [kids.running(Who::A), kids.running(Who::B)];
     // Output first, so the tap ends with program, not with an engine-less tail.
@@ -557,6 +596,10 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
     });
     let slack = stall_slack_ns(args.period_frames, SAMPLE_RATE);
     let (mut reports, mut unattributed) = analyze(taps, &fault_events, &*expected, slack);
+    // What engine faults cost: everything the output faults do not own (by the same 10 s
+    // attribution), the tail included unless an output fault owns it.
+    let output_faults: Vec<FaultEvent> = fault_events.iter().copied().filter(|f| proof::output_fault(f.kind)).collect();
+    let (_, not_output) = analyze_counts(taps, &output_faults, &*expected, slack);
     let run = count(taps, &*expected, slack);
     let gap_fallback = gap_fallback_blocks(taps, &*expected);
     let matched = engine_blocks_matched(taps, &*expected);
@@ -570,6 +613,8 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
     }
     let run_timing = timing(taps);
     let (tail_lost, tail_owner) = tail_loss(taps, &fault_events, stop_wall_ns, TAIL_ALLOWANCE_BLOCKS);
+    let tail_by_output = tail_loss(taps, &output_faults, stop_wall_ns, TAIL_ALLOWANCE_BLOCKS).1.is_some();
+    let engine_fault_loss = proof::EngineFaultLoss::from_counts(&not_output, if tail_by_output { 0 } else { tail_lost });
     match tail_owner {
         Some(i) => {
             reports[i].lost_blocks += tail_lost;
@@ -600,27 +645,74 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         Engines::StandIn => None,
     };
     let lives_of = |w: Who| kids.slots[w as usize].lives.clone();
-    let down = DownTime::from_lives(&lives_of(Who::A), &lives_of(Who::B), stop_wall_ns);
-    let fallback_outside = down.fallback_outside(taps, &|b| expected.checksum(b).is_some());
+    let down = DownTime::measure(&lives_of(Who::A), &lives_of(Who::B), taps, stop_wall_ns, station::LOOKAHEAD_BLOCKS);
+    let program = |b: u64| expected.checksum(b).is_some();
+    // Fallback at the edge where an output resuming after an output fault catches up with what
+    // the writers had ready is that output fault's cost (`proof::output_resume_edge`), reported
+    // and not judged; any other fallback outside the down time fails the run.
+    let edges: Vec<(u64, std::ops::Range<u64>)> = output_faults
+        .iter()
+        .map(|f| (f.wall_ns, proof::output_resume_edge(taps, f.wall_ns, station::LOOKAHEAD_BLOCKS)))
+        .collect();
+    let at_output_edge = |r: &TapRecord| edges.iter().any(|(at, e)| *at <= r.wall_ns && e.contains(&r.block_index));
+    let (output_edge, outside): (Vec<&TapRecord>, Vec<&TapRecord>) =
+        down.fallback_outside(taps, &program).into_iter().partition(|r| at_output_edge(r));
+    let fallback_outside = outside.len() as u64;
+    let owner_of = |wall: u64| {
+        fault_events
+            .iter()
+            .filter(|f| f.wall_ns <= wall)
+            .max_by_key(|f| f.wall_ns)
+            .map(|f| json!({ "kind": f.kind, "seconds_after": (wall - f.wall_ns) as f64 / 1e9 }))
+    };
     let fallback_seen: Vec<Value> = taps
         .iter()
-        .filter(|r| r.source == Source::Fallback && expected.checksum(r.block_index).is_some())
+        .filter(|r| r.source == Source::Fallback && program(r.block_index))
         .take(FALLBACK_LISTED)
         .map(|r| json!({ "block": r.block_index, "wall_ns": r.wall_ns, "both_engines_down": down.contains(r.wall_ns) }))
         .collect();
+    let fallback_outside_seen: Vec<Value> = outside
+        .iter()
+        .take(FALLBACK_LISTED)
+        .map(|r| json!({ "block": r.block_index, "wall_ns": r.wall_ns, "latest_fault": owner_of(r.wall_ns) }))
+        .collect();
+    let crash_item = content.as_ref().filter(|_| args.test_crash_item).map(|c| c.crasher_item.clone());
+    let writing_ahead = lead_at_end.map(|l| l.map(|n| n >= proof::WRITING_AHEAD_BLOCKS)).unwrap_or([false; 2]);
+    // `--test-crash-item`: how often each engine died on the item, and how long both were down.
+    let crash_report = match (&engines, &crash_item) {
+        (Engines::Real { station_dir, .. }, Some(item)) => {
+            let records = read_events(station_dir.join("state").join("crashes.jsonl"));
+            let cycles = |role: &str| {
+                records.iter().filter(|c| c["role"] == role && c["item_id"].as_str() == Some(item.as_str())).count()
+            };
+            let exits = |w: Who| kids.slots[w as usize].lives.iter().filter(|l| l.exited_ns.is_some()).count();
+            Some(json!({
+                "item": item,
+                "crash_cycles": { "a": cycles("a"), "b": cycles("b") },
+                "engine_exits": { "a": exits(Who::A), "b": exits(Who::B) },
+                "both_engines_down_blocks": down.blocks(),
+                "both_engines_down_ms": down.spans.iter().map(|(a, b)| b - a).sum::<u64>() as f64 / 1e6,
+            }))
+        }
+        _ => None,
+    };
     if let (Some(record), false, None) = (&engine_record, interrupted, &reference_error) {
         let skips: Vec<String> = record["skips"]
             .as_array()
             .map(|a| a.iter().filter_map(|s| s["item_id"].as_str().map(str::to_owned)).collect())
             .unwrap_or_default();
-        let crash_item = content.as_ref().filter(|_| args.test_crash_item).map(|c| c.crasher_item.as_str());
         failures.extend(proof::failures(&proof::Figures {
             mismatched_blocks: run.mismatched_blocks,
             engine_blocks_matched: matched,
             gap_fallback_blocks: gap_fallback,
-            reports: &reports,
+            fallback_outside_down: fallback_outside,
+            engine_fault_loss: Some(engine_fault_loss),
             skips: &skips,
-            allowed_skip: crash_item,
+            crash_item: crash_item.as_deref().map(|item| proof::CrashItem {
+                item,
+                running_at_end: engines_running_at_end,
+                writing_ahead_at_end: writing_ahead,
+            }),
         }));
     }
     let all_events = read_events(&events);
@@ -640,6 +732,7 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         "gap_fallback_blocks": gap_fallback,
         "engine_blocks_matched": matched,
         "fallback_outside_engines_down": fallback_outside,
+        "fallback_at_output_resume": output_edge.len(),
         "mismatched_blocks": run.mismatched_blocks,
         "out_of_order_blocks": run.out_of_order_blocks,
         "stalled_blocks": run.stalled_blocks(),
@@ -683,8 +776,6 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         "engines_down": {
             "blocks": down.blocks(),
             "spans_wall_ns": down.spans,
-            "death_margin_ms": proof::DEATH_MARGIN_NS / 1_000_000,
-            "restart_allowance_ms": proof::RESTART_ALLOWANCE_NS / 1_000_000,
         },
         "fallback_records": fallback_seen,
         "restart_cap_reached": gave_up,
@@ -721,6 +812,25 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
         "injection_failures": injection_failures,
         "output_running_at_end": output_ran_to_end,
     });
+    // (Added outside the `json!` above, which is at the macro's recursion limit.)
+    let proof_figures = json!({
+        "engine_fault_loss": {
+            "lost_blocks": engine_fault_loss.lost_blocks,
+            "out_of_order_blocks": engine_fault_loss.out_of_order_blocks,
+            "off_air_ms": engine_fault_loss.off_air_ns as f64 / 1e6,
+        },
+        "fallback_outside_engines_down_records": fallback_outside_seen,
+        "fallback_at_output_resume_records": output_edge
+            .iter()
+            .take(FALLBACK_LISTED)
+            .map(|r| json!({ "block": r.block_index, "wall_ns": r.wall_ns, "latest_fault": owner_of(r.wall_ns) }))
+            .collect::<Vec<_>>(),
+        "engine_lead_blocks_at_end": lead_at_end.map(|l| json!({ "a": l[0], "b": l[1] })),
+        "crash_item": crash_report,
+    });
+    if let (Value::Object(extra), Some(m)) = (proof_figures, result.as_object_mut()) {
+        m.extend(extra);
+    }
     if let (Some(record), Some(m)) = (engine_record, result.as_object_mut()) {
         m.extend(record);
     }
@@ -758,11 +868,53 @@ pub fn failover(args: &FailoverArgs) -> Result<bool, String> {
             all.len()
         );
     }
+    if content.is_some() {
+        println!(
+            "aired-bakeoff failover: engine faults: lost {}, out of order {}, off air {:.1} ms; fallback outside the times both engines were down: {fallback_outside}; both engines down {} blocks; fallback where an output resumed after an output fault (reported, not judged): {}",
+            engine_fault_loss.lost_blocks,
+            engine_fault_loss.out_of_order_blocks,
+            engine_fault_loss.off_air_ns as f64 / 1e6,
+            result["engines_down"]["blocks"],
+            result["run_counts"]["fallback_at_output_resume"],
+        );
+        if let Some(c) = result.get("crash_item").filter(|c| !c.is_null()) {
+            println!(
+                "aired-bakeoff failover: crash item {}: crash cycles {}, engine exits {}, both down {} ms, skips {}, lead at end {}",
+                c["item"], c["crash_cycles"], c["engine_exits"], c["both_engines_down_ms"], result["skips"], result["engine_lead_blocks_at_end"]
+            );
+        }
+    }
     println!("aired-bakeoff failover: results in {}", out.display());
     for f in &failures {
         eprintln!("aired-bakeoff failover: FAILED: {f}");
     }
     Ok(!interrupted && failures.is_empty())
+}
+
+/// How long [`lead_at_end`] looks.
+const LEAD_LOOK: Duration = Duration::from_secs(1);
+
+/// How many blocks in a row from the output's playhead on engine A's and engine B's rings
+/// hold: the most seen in up to [`LEAD_LOOK`] of looks every [`POLL`] (it stops early once both
+/// reach `proof::WRITING_AHEAD_BLOCKS`), with the watchdog running meanwhile. 0 for an engine
+/// whose ring cannot be opened.
+fn lead_at_end(rt: &Path, ctl: &Path, kids: &mut Kids) -> [u64; 2] {
+    let g = Geometry::program(SAMPLE_RATE);
+    let mut buf = vec![0f32; g.block_samples()];
+    let mut best = [0u64; 2];
+    let t0 = Instant::now();
+    while t0.elapsed() < LEAD_LOOK && best.iter().any(|&n| n < proof::WRITING_AHEAD_BLOCKS) {
+        let playhead = ControlBlock::open(ctl).ok().and_then(|c| c.snapshot()).map(|s| s.playhead_block);
+        for (i, role) in [Role::EngineA, Role::EngineB].into_iter().enumerate() {
+            let ring = ring_path(rt, STATION, role).ok().and_then(|p| RingReader::open(&p, g).ok());
+            if let (Some(ring), Some(p)) = (ring, playhead) {
+                let n = (0..station::LOOKAHEAD_BLOCKS).take_while(|k| ring.read_block(p + k, &mut buf)).count() as u64;
+                best[i] = best[i].max(n);
+            }
+        }
+        tick(kids);
+    }
+    best
 }
 
 fn inject(kids: &mut Kids, kind: FaultKind, thaws: &mut Vec<(Who, Instant)>) -> Result<(), String> {
