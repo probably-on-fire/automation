@@ -4,7 +4,7 @@
 pub mod log;
 mod stop;
 
-pub use log::say;
+pub use log::{install_panic_hook, say};
 pub use stop::{install_stop_handlers, stop_finished, suppress_crash_dialogs};
 
 /// What `raise_priority` managed to do.

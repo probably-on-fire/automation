@@ -30,6 +30,8 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    // Panics (caught ones too) become one non-blocking log line, never a stderr write.
+    aired_proc::install_panic_hook();
     // clap exits with code 2 on bad arguments.
     let args = Args::parse();
     if !(MIN_LOOKAHEAD_BLOCKS..=MAX_LOOKAHEAD_BLOCKS).contains(&args.lookahead_blocks) {

@@ -116,6 +116,50 @@ pub fn say(line: impl std::fmt::Display) {
     }
 }
 
+/// The most bytes of a panic's message the hook passes on; the rest is cut (at a character
+/// boundary) and marked with "...".
+pub const MAX_PANIC_MESSAGE: usize = 1024;
+
+/// Replaces the default panic hook with one that hands a single line to [`say`]:
+/// `aired: thread '<name>' panicked at <file>:<line>:<column>: <message>`. The default hook
+/// writes to stderr synchronously from the panicking thread, so a panic that is caught (a
+/// codec's, turned into a decode error by aired-media) would block an audio or render loop on
+/// a full stderr pipe; this one never blocks, never captures a backtrace, cuts the message to
+/// [`MAX_PANIC_MESSAGE`] bytes and puts it on one line. Call it first thing in `main`. The
+/// logger's writer thread is started here, so the hook itself never has to start it.
+pub fn install_panic_hook() {
+    let _ = logger();
+    std::panic::set_hook(Box::new(|info| say(panic_line(info))));
+}
+
+/// The one line the panic hook logs.
+fn panic_line(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("Box<dyn Any>");
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("<unnamed>");
+    let at = info.location().map_or_else(|| "an unknown place".to_string(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+    format!("aired: thread '{name}' panicked at {at}: {}", one_line(message, MAX_PANIC_MESSAGE))
+}
+
+/// `text` on one line (line breaks as " | "), at most `max` bytes of it, cut at a character
+/// boundary.
+fn one_line(text: &str, max: usize) -> String {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out: String = text[..end].replace("\r\n", " | ").replace(['\n', '\r'], " | ");
+    if end < text.len() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Waits (at most `timeout`) until everything handed to the logger before this call has been
 /// written, or tried. For a clean stop, so the last events are on disk before the process ends.
 /// True if the writer confirmed in time.
@@ -307,6 +351,13 @@ fn ends_unfinished(file: &mut fs::File) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_line_cuts_at_a_character_boundary_and_joins_lines() {
+        assert_eq!(one_line("a\nb\r\nc", 100), "a | b | c");
+        assert_eq!(one_line("ééé", 3), "é...");
+        assert_eq!(one_line("abc", 3), "abc");
+    }
+
     use super::*;
 
     fn note(kind: &str, members: &str) -> String {
