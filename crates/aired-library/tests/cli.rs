@@ -79,6 +79,22 @@ fn scan_prints_report_and_exits_zero_with_rejects() {
 }
 
 #[test]
+fn scan_apply_removals_removes_a_held_mass_removal() {
+    let (_tmp, dir) = common::station();
+    for i in 0..12 {
+        common::write_tone(&dir, &format!("songs/{i:02}.wav"), 200);
+    }
+    ok(&run(&dir, &["scan", "--effective-ns", "1000"]));
+    fs::remove_dir_all(dir.join("audio/songs")).unwrap();
+    let held = failed(&run(&dir, &["scan", "--effective-ns", "2000"]));
+    assert!(held.contains("error(s)"), "{held}");
+    let out = ok(&run(&dir, &["scan", "--effective-ns", "3000", "--apply-removals"]));
+    assert!(out.contains("removed 12"), "{out}");
+    let list = ok(&run(&dir, &["list"]));
+    assert!(list.lines().count() == 12 && list.lines().all(|l| l.contains("removed")), "{list}");
+}
+
+#[test]
 fn import_m3u_writes_valid_log() {
     let (_tmp, dir) = scanned_station();
     fs::create_dir_all(dir.join("playlists")).unwrap();

@@ -10,6 +10,6 @@ mod scan;
 
 pub use index::{INDEX_FILE, Index, IndexError, REMOVED, Row, Status, wall_clock_ns};
 pub use scan::{
-    AUDIO_EXTENSIONS, MASS_REMOVAL_MIN, SETTLE_NS, ScanReport, WatchMemory, category_of, scan_once, scan_once_with,
-    scan_until, watch_pass,
+    AUDIO_EXTENSIONS, MASS_REMOVAL_CONFIRMATIONS, MASS_REMOVAL_MIN, SETTLE_NS, ScanReport, WatchMemory, category_of,
+    scan_applying_removals, scan_once, scan_once_with, scan_until, watch_pass,
 };

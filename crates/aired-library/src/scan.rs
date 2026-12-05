@@ -5,18 +5,23 @@
 //! [`SETTLE_NS`]. A long-running watch ([`watch_pass`]) instead analyses a file only once a pass
 //! finds the same size and modification time as the pass before, because copy tools that keep
 //! the source's modification time make a half-copied file look old. Either way:
-//! - an I/O error while analysing is not the file's fault: it is reported as an error, no row
-//!   is written, and the next pass tries again;
+//! - an I/O error while analysing is not the file's fault (a permission refused, the file gone,
+//!   a device error): it is reported as an error, no row is written, and the next pass tries
+//!   again. But a file that ends too early to be read (an unexpected end of file) or holds
+//!   data that cannot be read as what it says is the file's fault: a rejected row;
 //! - when a pass finds more than half of the live files (and more than 10) gone at once, as an
 //!   unmounted or emptied audio folder looks, their removal is held back and reported as an
-//!   error; a watch removes them only if its next pass finds the same files still gone (a
-//!   one-shot scan, having no next pass, never does);
+//!   error (by a watch, at most once a minute). While the audio folder is missing, unreadable
+//!   or holds no audio file at all, it is never applied. Otherwise a watch applies it once two
+//!   more passes in a row find the same files gone. A one-shot scan applies it only when asked
+//!   to (`aired-library scan --apply-removals`, [`scan_applying_removals`]);
 //! - a file that comes back with the size and modification time of its last ok row gets that
 //!   analysis again without being decoded.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, DirEntry, Metadata};
+use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
@@ -60,14 +65,25 @@ pub struct ScanReport {
     pub errors: Vec<String>,
 }
 
+/// Passes in a row, after the one that first held them back, that must find the same files
+/// gone (with audio files still in the folder) before a watch applies a mass removal.
+pub const MASS_REMOVAL_CONFIRMATIONS: u32 = 2;
+/// A watch reports a held mass removal at most this often (it holds it on every pass).
+const HELD_REPORT_EVERY_NS: u64 = 60_000_000_000;
+
 /// What a long-running watch remembers from one pass to the next. It lives in the process
-/// only, never in the index: a restarted watch starts afresh (one more interval of waiting).
+/// only, never in the index: a restarted watch starts afresh.
 #[derive(Debug, Default)]
 pub struct WatchMemory {
     /// (size, modification time) of every audio file the previous pass saw.
     previous: HashMap<String, (u64, u64)>,
     /// Paths whose removal the previous pass held back.
     held: HashSet<String>,
+    /// Passes in a row since `held` was first held that found the same files gone while the
+    /// audio folder still held audio files.
+    confirmations: u32,
+    /// Wall-clock time a held removal was last reported.
+    held_reported_ns: Option<u64>,
 }
 
 /// One scan of `<station_dir>/audio` with [`aired_media::analyze`]. Each row is stamped when it
@@ -96,13 +112,28 @@ pub fn scan_until(
     analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
     stop: &dyn Fn() -> bool,
 ) -> ScanReport {
-    pass(station_dir, index, at, analyze, stop, None)
+    pass(station_dir, index, at, analyze, stop, None, false)
+}
+
+/// [`scan_until`] that applies a mass removal it would hold back (`aired-library scan
+/// --apply-removals`): for when the audio folder really was emptied, or a watch cannot be
+/// left to confirm it. Removals are never applied for files under a folder that could not be
+/// read.
+pub fn scan_applying_removals(
+    station_dir: &Path,
+    index: &mut Index,
+    at: Option<u64>,
+    analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
+    stop: &dyn Fn() -> bool,
+) -> ScanReport {
+    pass(station_dir, index, at, analyze, stop, None, true)
 }
 
 /// One pass of a long-running watch: as [`scan_until`], except that a new or changed file is
 /// analysed only when this pass finds the same size and modification time as the previous
-/// pass did (`memory`), and that a held-back mass removal is applied when this pass finds the
-/// same files still gone.
+/// pass did (`memory`), and that a held-back mass removal is applied once
+/// [`MASS_REMOVAL_CONFIRMATIONS`] more passes find the same files gone while the audio folder
+/// still holds audio files.
 pub fn watch_pass(
     station_dir: &Path,
     index: &mut Index,
@@ -111,7 +142,7 @@ pub fn watch_pass(
     analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
     stop: &dyn Fn() -> bool,
 ) -> ScanReport {
-    pass(station_dir, index, at, analyze, stop, Some(memory))
+    pass(station_dir, index, at, analyze, stop, Some(memory), false)
 }
 
 fn pass(
@@ -121,6 +152,7 @@ fn pass(
     analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
     stop: &dyn Fn() -> bool,
     mut memory: Option<&mut WatchMemory>,
+    apply_removals: bool,
 ) -> ScanReport {
     let mut walk = Walk::default();
     walk.dir(&station_dir.join("audio"), "");
@@ -225,29 +257,64 @@ fn pass(
         .map(|(path, _)| path)
         .collect();
     let mass = vanished.len() > MASS_REMOVAL_MIN && vanished.len() * 2 > live_before;
-    let confirmed = memory.as_deref_mut().map(|m| std::mem::take(&mut m.held)).unwrap_or_default();
-    let mut held = HashSet::new();
-    for path in vanished {
-        if mass && !confirmed.contains(path) {
-            held.insert(path.clone());
-            continue;
+    // An unmounted share leaves the folder missing or empty: never a reason to remove.
+    let no_audio = walk.unread.iter().any(String::is_empty) || walk.seen.is_empty();
+    let vanished_set: HashSet<String> = vanished.iter().map(|p| (*p).clone()).collect();
+    let apply = !mass
+        || apply_removals
+        || match memory.as_deref_mut() {
+            None => false,
+            Some(m) => {
+                if no_audio {
+                    m.confirmations = 0;
+                } else if m.held == vanished_set {
+                    m.confirmations += 1;
+                } else {
+                    m.confirmations = 0;
+                }
+                m.confirmations >= MASS_REMOVAL_CONFIRMATIONS
+            }
+        };
+    if apply {
+        for path in &vanished {
+            match index.mark_removed(path, at) {
+                Ok(()) => report.removed += 1,
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
         }
-        match index.mark_removed(path, at) {
-            Ok(()) => report.removed += 1,
-            Err(e) => report.errors.push(format!("{path}: {e}")),
+    } else {
+        report.held = vanished.len() as u32;
+        let due = memory.as_deref().is_none_or(|m| {
+            m.held_reported_ns.is_none_or(|t| wall.saturating_sub(t) >= HELD_REPORT_EVERY_NS) || m.held != vanished_set
+        });
+        if due {
+            let why = if no_audio {
+                "the audio folder holds no audio file (is it mounted?); never marked removed while it is so"
+                    .to_string()
+            } else {
+                format!(
+                    "marked removed once {MASS_REMOVAL_CONFIRMATIONS} more passes of `watch` find them still gone"
+                )
+            };
+            report.errors.push(format!(
+                "{AUDIO_ROOT}: {} of {live_before} files vanished at once; {why}, or by `aired-library scan \
+                 --apply-removals`",
+                vanished.len()
+            ));
+            if let Some(m) = memory.as_deref_mut() {
+                m.held_reported_ns = Some(wall);
+            }
         }
-    }
-    if !held.is_empty() {
-        report.held = held.len() as u32;
-        report.errors.push(format!(
-            "{AUDIO_ROOT}: {} of {live_before} files vanished at once; not marked removed until a later \
-             pass of `watch` finds them still gone (is the audio folder there and complete?)",
-            held.len()
-        ));
     }
     if let Some(m) = memory {
         m.previous = seen_now;
-        m.held = held;
+        if apply {
+            m.held.clear();
+            m.confirmations = 0;
+            m.held_reported_ns = None;
+        } else {
+            m.held = vanished_set;
+        }
     }
     report
 }
@@ -261,15 +328,20 @@ enum Analysed {
     Ok(Analysis),
     /// Not fit to play: a rejected row.
     Rejected(String),
-    /// Not the file's fault (an I/O error): no row; tried again next scan.
+    /// Not the file's fault (an I/O error other than the file ending early): no row; tried
+    /// again next scan.
     Transient(String),
 }
 
 /// Runs the analyser, turning an error or a panic into the rejection reason, except an I/O
-/// error, which is transient.
+/// error that is not the file's content (permission, gone, device), which is transient.
 fn analyse_safely(analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>, path: &Path) -> Analysed {
     match catch_unwind(AssertUnwindSafe(|| analyze(path))) {
         Ok(Ok(a)) => Analysed::Ok(a),
+        // A file too short for what it says, or whose bytes are not what they claim, stays so.
+        Ok(Err(MediaError::Io(e))) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::InvalidData) => {
+            Analysed::Rejected(MediaError::Io(e).to_string())
+        }
         Ok(Err(e @ MediaError::Io(_))) => Analysed::Transient(e.to_string()),
         Ok(Err(e)) => Analysed::Rejected(e.to_string()),
         Err(payload) => {

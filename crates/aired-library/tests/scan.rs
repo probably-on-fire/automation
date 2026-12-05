@@ -5,7 +5,9 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use aired_library::{Index, MASS_REMOVAL_MIN, Status, WatchMemory, scan_once, scan_once_with, watch_pass};
+use aired_library::{
+    Index, MASS_REMOVAL_MIN, Status, WatchMemory, scan_applying_removals, scan_once, scan_once_with, watch_pass,
+};
 use aired_media::MediaError;
 
 const NOW: u64 = 1_000_000_000_000;
@@ -377,36 +379,144 @@ fn live_count(ix: &Index) -> usize {
     ix.rows(u64::MAX).unwrap().iter().filter(|r| r.status == Status::Ok).count()
 }
 
+/// Moves `audio/` aside and leaves an empty folder in its place (an unmounted share's mount
+/// point), or puts it back.
+fn unmount(dir: &Path) {
+    fs::rename(dir.join("audio"), dir.join("away")).unwrap();
+    fs::create_dir(dir.join("audio")).unwrap();
+}
+
+fn remount(dir: &Path) {
+    fs::remove_dir(dir.join("audio")).unwrap();
+    fs::rename(dir.join("away"), dir.join("audio")).unwrap();
+}
+
 #[test]
-fn mass_disappearance_is_held_until_the_next_pass_confirms_it() {
+fn an_empty_audio_folder_never_removes_the_library() {
     let n = MASS_REMOVAL_MIN + 2;
     let (_tmp, dir) = common::station();
     library_of(&dir, n);
     let mut ix = Index::open_rw(&dir).unwrap();
     assert_eq!(scan_once(&dir, &mut ix, Some(NOW)).added as usize, n);
 
-    // The folder is emptied but still readable (an unmounted share's mount point).
-    fs::rename(dir.join("audio"), dir.join("away")).unwrap();
-    fs::create_dir(dir.join("audio")).unwrap();
+    unmount(&dir);
     let mut memory = WatchMemory::default();
-    let r = watch(&dir, &mut ix, &mut memory, NOW + 1);
-    assert_eq!((r.removed, r.held as usize), (0, n), "{r:?}");
-    assert!(r.errors.iter().any(|e| e.contains("vanished at once")), "{r:?}");
+    for pass in 1..=5 {
+        let r = watch(&dir, &mut ix, &mut memory, NOW + pass);
+        assert_eq!((r.removed, r.held as usize), (0, n), "pass {pass}: {r:?}");
+        // Held on every pass, reported once a minute (the passes here are milliseconds apart).
+        let reported = r.errors.iter().any(|e| e.contains("vanished at once") && e.contains("holds no audio file"));
+        assert_eq!(reported, pass == 1, "pass {pass}: {r:?}");
+    }
     assert_eq!(live_count(&ix), n);
 
-    // It comes back before the next pass: nothing was removed, nothing re-analysed.
+    // A missing folder holds them too (nothing under an unreadable folder is removed).
     fs::remove_dir(dir.join("audio")).unwrap();
-    fs::rename(dir.join("away"), dir.join("audio")).unwrap();
-    let r = watch(&dir, &mut ix, &mut memory, NOW + 2);
-    assert_eq!((r.removed, r.held, r.unchanged as usize), (0, 0, n), "{r:?}");
-
-    // Gone for two passes in a row: removed on the second.
-    fs::rename(dir.join("audio"), dir.join("away")).unwrap();
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 6);
+    assert_eq!(r.removed, 0, "{r:?}");
     fs::create_dir(dir.join("audio")).unwrap();
-    assert_eq!(watch(&dir, &mut ix, &mut memory, NOW + 3).removed, 0);
-    let r = watch(&dir, &mut ix, &mut memory, NOW + 4);
+
+    // It comes back: rows untouched, nothing re-analysed.
+    remount(&dir);
+    let mut calls = 0;
+    let mut counting = |p: &Path| {
+        calls += 1;
+        aired_media::analyze(p)
+    };
+    let r = watch_pass(&dir, &mut ix, Some(NOW + 7), &mut memory, &mut counting, &|| false);
+    assert_eq!((r.removed, r.held, r.unchanged as usize), (0, 0, n), "{r:?}");
+    assert_eq!(calls, 0);
+    for i in 0..n {
+        assert_eq!(ix.lookup(&format!("songs/{i:02}.wav"), u64::MAX).unwrap().unwrap().version, 1);
+    }
+}
+
+#[test]
+fn a_folder_emptied_but_for_a_few_files_is_removed_after_two_confirming_passes() {
+    let n = MASS_REMOVAL_MIN + 8;
+    let (_tmp, dir) = common::station();
+    library_of(&dir, n);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    for i in 2..n {
+        fs::remove_file(dir.join(format!("audio/songs/{i:02}.wav"))).unwrap();
+    }
+    let mut memory = WatchMemory::default();
+    // First seen: held. Then two passes in a row find the same files gone: removed on the second.
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 1);
+    assert_eq!((r.removed, r.held as usize), (0, n - 2), "{r:?}");
+    assert!(r.errors.iter().any(|e| e.contains("2 more passes")), "{r:?}");
+    assert_eq!(watch(&dir, &mut ix, &mut memory, NOW + 2).removed, 0);
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 3);
+    assert_eq!((r.removed as usize, r.held), (n - 2, 0), "{r:?}");
+    assert_eq!(live_count(&ix), 2);
+
+    // A changing set starts the count again.
+    let (_tmp2, dir2) = common::station();
+    library_of(&dir2, n);
+    let mut ix2 = Index::open_rw(&dir2).unwrap();
+    scan_once(&dir2, &mut ix2, Some(NOW));
+    let mut memory = WatchMemory::default();
+    for i in 3..n {
+        fs::remove_file(dir2.join(format!("audio/songs/{i:02}.wav"))).unwrap();
+    }
+    assert_eq!(watch(&dir2, &mut ix2, &mut memory, NOW + 1).removed, 0);
+    fs::remove_file(dir2.join("audio/songs/02.wav")).unwrap();
+    assert_eq!(watch(&dir2, &mut ix2, &mut memory, NOW + 2).removed, 0);
+    assert_eq!(watch(&dir2, &mut ix2, &mut memory, NOW + 3).removed, 0);
+    assert_eq!(watch(&dir2, &mut ix2, &mut memory, NOW + 4).removed as usize, n - 2);
+}
+
+#[test]
+fn apply_removals_forces_a_held_removal_in_a_one_shot_scan() {
+    let n = MASS_REMOVAL_MIN + 2;
+    let (_tmp, dir) = common::station();
+    library_of(&dir, n);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    unmount(&dir);
+    assert_eq!(scan_once(&dir, &mut ix, Some(NOW + 1)).held as usize, n);
+    let r = scan_applying_removals(&dir, &mut ix, Some(NOW + 2), &mut aired_media::analyze, &|| false);
     assert_eq!((r.removed as usize, r.held), (n, 0), "{r:?}");
     assert_eq!(live_count(&ix), 0);
+}
+
+/// A file that ends too early to read (an I/O "unexpected end of file" from the decoder) is
+/// the file's fault: rejected, not retried forever. Permission, gone-missing and device errors
+/// stay transient.
+#[test]
+fn a_cut_file_is_rejected_but_other_io_errors_are_retried() {
+    use std::io::{Error, ErrorKind};
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 500);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound, ErrorKind::Other] {
+        let mut failing = |_: &Path| -> Result<aired_media::Analysis, MediaError> { Err(MediaError::Io(Error::new(kind, "x"))) };
+        let r = scan_once_with(&dir, &mut ix, Some(NOW), &mut failing);
+        assert_eq!((r.added, r.errors.len()), (0, 1), "{kind:?}: {r:?}");
+    }
+    for kind in [ErrorKind::UnexpectedEof, ErrorKind::InvalidData] {
+        let (_tmp, dir) = common::station();
+        common::write_tone(&dir, "songs/a.wav", 500);
+        let mut ix = Index::open_rw(&dir).unwrap();
+        let mut failing = |_: &Path| -> Result<aired_media::Analysis, MediaError> { Err(MediaError::Io(Error::new(kind, "end of stream"))) };
+        let r = scan_once_with(&dir, &mut ix, Some(NOW), &mut failing);
+        assert_eq!((r.added, r.rejected.len(), r.errors.len()), (1, 1, 0), "{kind:?}: {r:?}");
+    }
+
+    // Real files: a CAF and an MP4 cut before their index (packet table, moov).
+    let (_tmp, dir) = common::station();
+    let songs = dir.join("audio/songs");
+    fs::create_dir_all(&songs).unwrap();
+    for name in ["tone-22k-mono-alac.caf", "tone-22k-stereo-alac.m4a"] {
+        let bytes = fs::read(common::committed(name)).unwrap();
+        let path = songs.join(name);
+        fs::write(&path, &bytes[..bytes.len() * 6 / 10]).unwrap();
+        common::backdate(&path, 60);
+    }
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let r = scan_once(&dir, &mut ix, Some(NOW));
+    assert_eq!((r.rejected.len(), r.errors.len()), (2, 0), "{r:?}");
 }
 
 #[test]

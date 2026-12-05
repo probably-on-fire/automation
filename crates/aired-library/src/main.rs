@@ -9,7 +9,9 @@ use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use aired_library::{Index, Row, ScanReport, Status, WatchMemory, scan_until, wall_clock_ns, watch_pass};
+use aired_library::{
+    Index, Row, ScanReport, Status, WatchMemory, scan_applying_removals, scan_until, wall_clock_ns, watch_pass,
+};
 use aired_log::{Item, Kind, Log, Segue, Timing};
 use aired_media::PROGRAM_RATE;
 use clap::{Parser, Subcommand};
@@ -33,6 +35,10 @@ enum Command {
         /// Give appended rows this effective time (Unix ns) instead of the wall clock.
         #[arg(long, hide = true)]
         effective_ns: Option<u64>,
+        /// Mark files removed even when more than half of the library (and more than 10 files)
+        /// vanished at once, which is otherwise held back as a missing or unmounted folder.
+        #[arg(long)]
+        apply_removals: bool,
     },
     /// Scan in a loop until stopped (Ctrl-C or SIGTERM). A new or changed file is analysed once
     /// two passes in a row find it the same size and modification time; the report goes to
@@ -79,7 +85,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let dir = &cli.station_dir;
     let result = match cli.command {
-        Command::Scan { effective_ns } => cmd_scan(dir, effective_ns),
+        Command::Scan { effective_ns, apply_removals } => cmd_scan(dir, effective_ns, apply_removals),
         Command::Watch { interval_seconds } => cmd_watch(dir, interval_seconds),
         Command::List { rejected } => cmd_list(dir, rejected),
         Command::PrepareFallback { target_lufs, items } => {
@@ -123,9 +129,10 @@ fn report_lines(r: &ScanReport) -> Vec<String> {
 
 /// Exit 0 even when files were rejected; non-zero when something kept the scan from
 /// recording a file (an unreadable folder, an index error).
-fn cmd_scan(dir: &Path, effective_ns: Option<u64>) -> Result<(), String> {
+fn cmd_scan(dir: &Path, effective_ns: Option<u64>, apply_removals: bool) -> Result<(), String> {
     let mut ix = Index::open_rw(dir).map_err(err)?;
-    let r = scan_until(dir, &mut ix, effective_ns, &mut aired_media::analyze, &|| false);
+    let scan = if apply_removals { scan_applying_removals } else { scan_until };
+    let r = scan(dir, &mut ix, effective_ns, &mut aired_media::analyze, &|| false);
     for line in report_lines(&r) {
         println!("{line}");
     }
