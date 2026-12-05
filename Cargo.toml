@@ -44,7 +44,9 @@ rusqlite = { version = "0.32.1", features = ["bundled"] }
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
 
-# Decoding is optimised in test builds too, for test speed only: unoptimised, the sinc
+# Decoding is optimised in test builds too, for test speed only (no test needs it to pass,
+# and no profile sets panic = "abort": aired-media turns a codec panic into an error with
+# catch_unwind, which needs unwinding): unoptimised, the sinc
 # resampler makes the decode tests ten times slower, and the renderer tests take about 160 s
 # instead of 45 s. Nothing depends on it any more: the engine's decode-ahead is sliced by
 # time (5 ms per `prepare` call, Task 13), and with these overrides removed the real-engine
@@ -82,4 +84,20 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.symphonia-format-riff]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-alac]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-adpcm]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-caf]
+opt-level = 3
+
+[profile.dev.package.opus]
+opt-level = 3
+
+# Also makes the cmake crate build the vendored libopus as Release.
+[profile.dev.package.audiopus_sys]
 opt-level = 3

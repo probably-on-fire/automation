@@ -1,11 +1,14 @@
-# Build settings for the whole workspace.
+# Build settings for the whole workspace. Cargo reads this file only when it runs from the
+# aired/ directory (or below): see docs/engine/building.md. `force = true` makes these values
+# win over the same variables set in the caller's environment.
 
 [env]
 # audiopus_sys (Opus decoding in aired-media): never link a system libopus found through
 # pkg-config; always build and statically link the libopus source it vendors, so every machine
-# runs the same decoder and nothing needs installing.
-LIBOPUS_NO_PKG = "1"
-LIBOPUS_STATIC = "1"
+# runs the same decoder and nothing needs installing. (Cargo cannot unset a variable: a set
+# LIBOPUS_LIB_DIR or OPUS_LIB_DIR would still win, so aired-media's build script refuses one.)
+LIBOPUS_NO_PKG = { value = "1", force = true }
+LIBOPUS_STATIC = { value = "1", force = true }
 # The libopus that audiopus_sys vendors declares cmake_minimum_required(3.1), which CMake 4
 # refuses unless told the oldest policy level to assume (CMake reads this from the environment).
-CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+CMAKE_POLICY_VERSION_MINIMUM = { value = "3.5", force = true }
