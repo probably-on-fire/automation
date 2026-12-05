@@ -10,7 +10,11 @@
 //! * [`run`] is the process: write blocks up to the playhead + look-ahead, heartbeat, and with no
 //!   usable audio write nothing and look at the folder again every 30 s (wall time is used only
 //!   for that housekeeping, never for audio position). Runtime trouble is reported, never a
-//!   reason to exit.
+//!   reason to exit. The playhead comes from [`aired_ring::Playheads`] (a helper thread opens
+//!   the control files; the loop only reads them, never blocking); events and stderr lines go
+//!   through aired-proc's logger thread, so the loop never waits on a pipe or a disk. Once a
+//!   second the ring is checked against its path and opened again if the path now names
+//!   another file or none (`mapping_reopened`).
 //!
 //! Memory safety: in the normal case (at most [`COPY_LIMIT_BYTES`] of PCM, about 23 minutes) every
 //! file is read into memory at start-up, so a file that shrinks or vanishes afterwards cannot
@@ -18,14 +22,16 @@
 //! mapped file truncated by someone else can raise SIGBUS on Unix. Fallback folders are expected
 //! to be small and static, so this is accepted and documented rather than guarded.
 
-use aired_ring::{Geometry, PlayheadWatcher, RingWriter, Role, blocks_to_render, ring_path, wall_ns};
+use aired_proc::log::{EventFile, json_str};
+use aired_ring::{
+    ControlBlock, ControlOpener, Geometry, PlayheadNote, Playheads, RingWriter, Role, plan_render, ring_path,
+    station_dir, wall_ns,
+};
 use memmap2::Mmap;
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Samples (both channels) in one 10 ms block at 48 kHz.
@@ -33,9 +39,8 @@ const BLOCK_SAMPLES: usize = 960;
 const BYTES_PER_BLOCK: usize = BLOCK_SAMPLES * 2;
 /// Files are copied into memory when the total is at most this much PCM (256 MB).
 pub const COPY_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
-pub const DEFAULT_LOOKAHEAD_BLOCKS: u64 = 30;
-pub const MIN_LOOKAHEAD_BLOCKS: u64 = 10;
-pub const MAX_LOOKAHEAD_BLOCKS: u64 = 50;
+/// The look-ahead limits, shared by every ring writer.
+pub use aired_ring::{DEFAULT_LOOKAHEAD_BLOCKS, MAX_LOOKAHEAD_BLOCKS, MIN_LOOKAHEAD_BLOCKS};
 pub const DEFAULT_RESCAN_SECONDS: u64 = 30;
 /// The events file is rotated once, to `.1`, when it would grow past this.
 const EVENTS_CAP_BYTES: u64 = 10 * 1024 * 1024;
@@ -45,11 +50,11 @@ const SETTLED_AGE: Duration = Duration::from_secs(5);
 /// How much of a file is read before its header is judged.
 const HEADER_PROBE_BYTES: u64 = 64 * 1024;
 
-/// Writes one line to stderr, ignoring failure. the std print macros panic when stderr is a broken pipe
-/// (a supervisor whose log reader died); a panic here would be dead air.
-pub fn say(msg: &str) {
-    let _ = writeln!(std::io::stderr(), "{msg}");
-}
+/// Writes one line to stderr through the logger thread: never blocks, never panics (the std
+/// print macros panic when stderr is a broken pipe, and any write blocks on a full one).
+pub use aired_proc::say;
+/// How often the ring is checked against its path.
+const MAPPING_CHECK_EVERY: Duration = Duration::from_secs(1);
 
 // --- the header reader --------------------------------------------------------------------------
 
@@ -361,86 +366,45 @@ pub struct Config {
     pub timing: Timing,
 }
 
-/// How long the main loop waits before it decides the playhead thread is in trouble.
+/// When a missing or still playhead is reported.
 #[derive(Clone, Copy)]
 pub struct Timing {
-    /// No completed playhead read for this long: report and respawn the thread.
-    pub stall_after: Duration,
-    /// Between attempts to build a new playhead source.
-    pub respawn_every: Duration,
-    /// Reads complete but the playhead does not move for this long: report (diagnosis only).
+    /// The playhead is absent or does not move for this long: report (diagnosis only).
     pub no_playhead_after: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Timing {
-        Timing {
-            stall_after: Duration::from_secs(5),
-            respawn_every: Duration::from_secs(5),
-            no_playhead_after: Duration::from_secs(10),
-        }
+        Timing { no_playhead_after: Duration::from_secs(10) }
     }
 }
 
-fn json_str(s: &str) -> String {
-    let mut o = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
+/// The fallback's form of a note the logger adds itself (`events_dropped`, ...).
+fn fallback_note(kind: &str, members: &str) -> String {
+    format!("{{\"wall_ns\":{},\"kind\":{},{members}}}", wall_ns(), json_str(kind))
 }
 
 /// Events go to `<audio-dir>/../state/fallback.events.jsonl` when that folder exists, and
-/// always to stderr. The file is rotated once, to `.1`, past [`EVENTS_CAP_BYTES`].
+/// always to stderr, both through the logger thread. The file is rotated once, to `.1`, past
+/// [`EVENTS_CAP_BYTES`].
 struct Events {
-    file: Option<PathBuf>,
-    cap: u64,
-    /// After a failed rotation, the file just keeps growing until this moment.
-    rotate_retry_at: Cell<Option<Instant>>,
+    file: Option<EventFile>,
 }
 
 impl Events {
     fn new(audio_dir: &Path, cap: u64) -> Events {
         let state = audio_dir.join("..").join("state");
-        Events { file: state.is_dir().then(|| state.join("fallback.events.jsonl")), cap, rotate_retry_at: Cell::new(None) }
+        let file = state.is_dir().then(|| EventFile::new(state.join("fallback.events.jsonl"), cap, fallback_note));
+        Events { file }
     }
 
     /// `fields` is already-formatted JSON members (may be empty).
     fn emit(&self, kind: &str, fields: &str) {
         let sep = if fields.is_empty() { "" } else { "," };
         let line = format!("{{\"wall_ns\":{},\"kind\":{}{sep}{fields}}}", wall_ns(), json_str(kind));
-        say(&format!("aired-fallback: {line}"));
-        let Some(path) = &self.file else { return };
-        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let may_rotate = self.rotate_retry_at.get().is_none_or(|t| Instant::now() >= t);
-        if may_rotate && len > 0 && len.saturating_add(line.len() as u64 + 1) > self.cap {
-            let mut old = path.as_os_str().to_owned();
-            old.push(".1");
-            let old = PathBuf::from(old);
-            // Windows cannot rename over an existing file.
-            let _ = std::fs::remove_file(&old);
-            match std::fs::rename(path, &old) {
-                Ok(()) => self.rotate_retry_at.set(None),
-                Err(e) => {
-                    // Keep appending (never lose the ability to write) and try again in a minute.
-                    self.rotate_retry_at.set(Some(Instant::now() + Duration::from_secs(60)));
-                    say(&format!("aired-fallback: cannot rotate {}: {e}", path.display()));
-                }
-            }
-        }
-        let r = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if let Err(e) = r {
-            say(&format!("aired-fallback: cannot write {}: {e}", path.display()));
+        say(format_args!("aired-fallback: {line}"));
+        if let Some(f) = &self.file {
+            f.append(line);
         }
     }
 }
@@ -462,90 +426,13 @@ fn announce(events: &Events, lp: &Loop, reported: &mut HashSet<(String, String)>
     }
 }
 
-/// Where the output's playhead comes from. `PlayheadWatcher::max_playhead` can block for about a
-/// second while another process sets up a control file, so it is only ever called from the
-/// watcher thread; the trait lets a test supply a slow one.
-pub trait PlayheadSource: Send {
-    /// The furthest playhead block over all outputs; None means no new information.
-    fn playhead_block(&mut self) -> Option<u64>;
-}
-
-impl PlayheadSource for PlayheadWatcher {
-    fn playhead_block(&mut self) -> Option<u64> {
-        self.max_playhead().map(|s| s.playhead_block)
-    }
-}
-
-/// Builds a fresh playhead source; None if it cannot be built right now. Called from the main
-/// loop at start-up and whenever the playhead thread has to be replaced.
-pub type SourceFactory = Box<dyn FnMut() -> Option<Box<dyn PlayheadSource>> + Send>;
-
-/// What one watcher thread publishes. A replaced thread keeps its own (abandoned) copy.
-#[derive(Default)]
-struct SharedPlayhead {
-    block: AtomicU64,
-    have: AtomicBool,
-    /// Incremented on every completed read, whether or not it returned a playhead.
-    ticks: AtomicU64,
-    /// Reads that panicked (the thread carries on).
-    panics: AtomicU64,
-}
-
-struct Watcher {
-    shared: Arc<SharedPlayhead>,
-    done: Arc<AtomicBool>,
-}
-
-impl Watcher {
-    fn stop(&self) {
-        self.done.store(true, Ordering::Relaxed);
-    }
-}
-
-fn spawn_watcher(mut source: Box<dyn PlayheadSource>) -> Option<Watcher> {
-    let shared = Arc::new(SharedPlayhead::default());
-    let done = Arc::new(AtomicBool::new(false));
-    let (sh, dn) = (Arc::clone(&shared), Arc::clone(&done));
-    std::thread::Builder::new()
-        .name("aired-fallback-playhead".into())
-        .spawn(move || {
-            while !dn.load(Ordering::Relaxed) {
-                // A panic inside the source must not end the thread.
-                let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.playhead_block()));
-                match read {
-                    Ok(Some(b)) => {
-                        sh.block.store(b, Ordering::Relaxed);
-                        sh.have.store(true, Ordering::Release);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        sh.panics.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                sh.ticks.fetch_add(1, Ordering::Release);
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        })
-        .ok()?;
-    Some(Watcher { shared, done })
-}
-
 /// Runs until `stop` is set. Never returns early on runtime errors.
 pub fn run(cfg: &Config, stop: &AtomicBool) {
-    let (dir, station) = (cfg.runtime_dir.clone(), cfg.station.clone());
-    let factory: SourceFactory = Box::new(move || {
-        let w = PlayheadWatcher::new(&dir, &station).ok()?;
-        Some(Box::new(w) as Box<dyn PlayheadSource>)
-    });
-    run_with_source(cfg, stop, factory);
+    run_with_opener(cfg, stop, Arc::new(|p: &Path| ControlBlock::open(p).ok()));
 }
 
-/// [`run`] with the way to make a playhead source supplied.
-///
-/// The playhead thread is supervised: if its reads stop completing (a hang, or the source cannot
-/// be built) the main loop reports `playhead_thread_stalled` and builds a new source and thread.
-/// A hung thread cannot be killed, so it is abandoned (leaked) with its own shared state.
-pub fn run_with_source(cfg: &Config, stop: &AtomicBool, mut factory: SourceFactory) {
+/// [`run`] with another way of opening control files (a test hook).
+pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, open: ControlOpener) {
     let g = Geometry::program(48_000);
     let events = Events::new(&cfg.audio_dir, EVENTS_CAP_BYTES);
     let mut reported = HashSet::new();
@@ -554,14 +441,14 @@ pub fn run_with_source(cfg: &Config, stop: &AtomicBool, mut factory: SourceFacto
     let mut last_scan = Instant::now();
     let mut gate = StabilityGate::default();
 
-    let t = cfg.timing;
-    let mut watcher: Option<Watcher> = factory().and_then(spawn_watcher);
-    let mut last_ticks = 0u64;
-    let mut ticks_moved_at = Instant::now();
-    let mut next_respawn = Instant::now() + t.respawn_every;
-    let mut stalled = false;
-    let mut panics_seen = 0u64;
-    // The last playhead heard from any thread, and when it last changed.
+    let mut playheads = match station_dir(&cfg.runtime_dir, &cfg.station) {
+        Ok(dir) => Some(Playheads::with_opener(dir, open)),
+        Err(e) => {
+            events.emit("bad_station", &format!("\"error\":{}", json_str(&e.to_string())));
+            None
+        }
+    };
+    // The last playhead read, and when it last changed.
     let mut playhead: Option<u64> = None;
     let mut playhead_moved_at = Instant::now();
     let mut no_playhead = false;
@@ -570,27 +457,13 @@ pub fn run_with_source(cfg: &Config, stop: &AtomicBool, mut factory: SourceFacto
     let mut buf = vec![0.0f32; g.block_samples()];
     let mut next_unrendered = 0u64;
     let mut trouble_at: Option<Instant> = None;
+    let mut reopening = false;
+    let mut mapping_checked_at = Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
-        // --- supervise the playhead thread ---
-        if let Some(w) = &watcher {
-            let ticks = w.shared.ticks.load(Ordering::Acquire);
-            if ticks != last_ticks {
-                last_ticks = ticks;
-                ticks_moved_at = now;
-                if stalled {
-                    stalled = false;
-                    events.emit("playhead_thread_recovered", "");
-                }
-            }
-            let panics = w.shared.panics.load(Ordering::Relaxed);
-            if panics != panics_seen {
-                panics_seen = panics;
-                events.emit("playhead_read_panicked", &format!("\"count\":{panics}"));
-            }
-            if w.shared.have.load(Ordering::Acquire) {
-                let b = w.shared.block.load(Ordering::Relaxed);
+        if let Some(ph) = playheads.as_mut() {
+            if let Some(b) = ph.latest() {
                 if playhead != Some(b) {
                     playhead = Some(b);
                     playhead_moved_at = now;
@@ -600,34 +473,49 @@ pub fn run_with_source(cfg: &Config, stop: &AtomicBool, mut factory: SourceFacto
                     }
                 }
             }
-        }
-        if now.saturating_duration_since(ticks_moved_at) >= t.stall_after {
-            if !stalled {
-                stalled = true;
-                events.emit("playhead_thread_stalled", &format!("\"seconds\":{}", t.stall_after.as_secs()));
-            }
-            if now >= next_respawn {
-                next_respawn = now + t.respawn_every;
-                if let Some(fresh) = factory().and_then(spawn_watcher) {
-                    if let Some(old) = watcher.replace(fresh) {
-                        old.stop();
+            for note in ph.take_notes() {
+                let (kind, fields) = match note {
+                    PlayheadNote::ControlReopened(p) => {
+                        ("mapping_reopened", format!("\"file\":\"control\",\"path\":{}", json_str(&p.display().to_string())))
                     }
-                    last_ticks = 0;
-                    panics_seen = 0;
-                    ticks_moved_at = now;
-                }
+                    PlayheadNote::ControlGone(p) => ("control_gone", format!("\"path\":{}", json_str(&p.display().to_string()))),
+                    PlayheadNote::HelperRestarted(why) => ("playhead_helper_restarted", format!("\"reason\":{}", json_str(why))),
+                    PlayheadNote::HelperUnavailable(e) => ("playhead_helper_unavailable", format!("\"error\":{}", json_str(&e))),
+                };
+                events.emit(kind, &fields);
             }
-        } else if !no_playhead && now.saturating_duration_since(playhead_moved_at) >= t.no_playhead_after {
-            // Reads complete, but the playhead is absent or not moving: for diagnosis only.
+        }
+        if !no_playhead && now.saturating_duration_since(playhead_moved_at) >= cfg.timing.no_playhead_after {
+            // The playhead is absent or not moving: for diagnosis only.
             no_playhead = true;
             events.emit("no_playhead", &format!("\"last\":{}", playhead.map_or(-1, |p| i64::try_from(p).unwrap_or(i64::MAX))));
         }
 
+        if mapping_checked_at.elapsed() >= MAPPING_CHECK_EVERY {
+            mapping_checked_at = Instant::now();
+            let stale = match (&writer, ring_path(&cfg.runtime_dir, &cfg.station, Role::Fallback)) {
+                (Some(w), Ok(path)) => !w.still_at(&path),
+                _ => false,
+            };
+            if stale {
+                // Opened again below; nothing written so far is in the new file.
+                writer = None;
+                next_unrendered = 0;
+                reopening = true;
+                trouble_at = None;
+            }
+        }
         if writer.is_none() {
             // Retry (at most once a second) whatever could not be opened; report once per outage.
             if trouble_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 match open_ring(cfg, g) {
-                    Ok(w) => (writer, trouble_at) = (Some(w), None),
+                    Ok(w) => {
+                        if reopening {
+                            reopening = false;
+                            events.emit("mapping_reopened", "\"file\":\"ring\"");
+                        }
+                        (writer, trouble_at) = (Some(w), None);
+                    }
                     Err(e) => {
                         if trouble_at.is_none() {
                             events.emit("ring_unavailable", &format!("\"error\":{}", json_str(&e)));
@@ -646,15 +534,15 @@ pub fn run_with_source(cfg: &Config, stop: &AtomicBool, mut factory: SourceFacto
         if let Some(w) = writer.as_mut() {
             w.heartbeat();
             if let Some(ph) = playhead.filter(|_| lp.total_blocks() > 0) {
-                if next_unrendered > ph.saturating_add(u64::from(g.slots)) {
+                let plan = plan_render(ph, next_unrendered, cfg.lookahead_blocks, g.slots);
+                if let Some(was) = plan.reset_from {
                     // The playhead is further behind than the ring remembers (the output
                     // restarted): what was written is gone, so start again from the playhead.
-                    events.emit("playhead_reset", &format!("\"was\":{next_unrendered},\"playhead\":{ph}"));
-                    next_unrendered = ph;
+                    events.emit("playhead_reset", &format!("\"was\":{was},\"playhead\":{ph}"));
                 } else if next_unrendered != 0 && next_unrendered < ph {
                     events.emit("stall", &format!("\"from\":{next_unrendered},\"to\":{ph}"));
                 }
-                for index in blocks_to_render(ph, next_unrendered, cfg.lookahead_blocks) {
+                for index in plan.blocks {
                     if lp.block(index, &mut buf) {
                         w.write_block(index, &buf);
                     }
@@ -663,9 +551,6 @@ pub fn run_with_source(cfg: &Config, stop: &AtomicBool, mut factory: SourceFacto
             }
         }
         std::thread::sleep(Duration::from_millis(2));
-    }
-    if let Some(w) = &watcher {
-        w.stop();
     }
 }
 
@@ -682,7 +567,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn events_rotate_once_past_the_cap() {
+    fn events_reach_the_file_through_the_logger() {
         let dir = tempfile::tempdir().unwrap();
         let audio = dir.path().join("audio");
         std::fs::create_dir_all(&audio).unwrap();
@@ -690,31 +575,20 @@ mod tests {
         let ev = Events::new(&audio, 300);
         for i in 0..12 {
             ev.emit("tick", &format!("\"n\":{i}"));
+            // One line per batch, so the cap is checked line by line.
+            assert!(aired_proc::log::flush(Duration::from_secs(5)));
         }
         let main = dir.path().join("state/fallback.events.jsonl");
         let old = dir.path().join("state/fallback.events.jsonl.1");
         let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+        // Rotated once past the cap; the newest event is in the live file.
         assert!(size(&main) <= 300 && size(&old) <= 300);
-        assert!(!dir.path().join("state/fallback.events.jsonl.1.1").exists());
-        // The newest event is in the live file.
         assert!(std::fs::read_to_string(&main).unwrap().contains("\"n\":11"));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn failed_rotation_keeps_appending() {
-        let dir = tempfile::tempdir().unwrap();
-        let audio = dir.path().join("audio");
-        std::fs::create_dir_all(&audio).unwrap();
-        let state = dir.path().join("state");
-        std::fs::create_dir_all(state.join("fallback.events.jsonl.1")).unwrap();
-        std::fs::write(state.join("fallback.events.jsonl.1/keep"), b"x").unwrap();
-        let ev = Events::new(&audio, 100);
-        for i in 0..10 {
-            ev.emit("tick", &format!("\"n\":{i}"));
-        }
-        let text = std::fs::read_to_string(state.join("fallback.events.jsonl")).unwrap();
-        assert_eq!(text.lines().count(), 10, "nothing lost, nothing truncated");
-        assert!(ev.rotate_retry_at.get().is_some());
+    fn note_format_matches_the_events() {
+        let n = fallback_note("events_dropped", "\"count\":2");
+        assert!(n.starts_with("{\"wall_ns\":") && n.ends_with(",\"kind\":\"events_dropped\",\"count\":2}"), "{n}");
     }
 }

@@ -75,7 +75,6 @@ dependencies = [
  "libc",
  "memmap2",
  "tempfile",
- "windows 0.101.0",
 ]
 
 [[package]]
@@ -177,6 +176,8 @@ dependencies = [
  "aired-proc",
  "aired-ring",
  "clap",
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

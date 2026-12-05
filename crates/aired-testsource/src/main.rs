@@ -1,12 +1,18 @@
-use aired_ring::{Geometry, PlayheadWatcher, RingWriter, Role, ring_path};
-use aired_testsource::{Signal, blocks_to_render, render_block};
+//! `aired-testsource`: a stand-in engine that renders deterministic test tones ahead of the
+//! output's playhead. It reads the playhead through [`aired_ring::Playheads`] (never blocking its
+//! loop), logs through aired-proc's logger (never the std print macros), stops cleanly on the
+//! shared stop signals, and opens its ring again when the path names another file.
+
+use aired_ring::{
+    Geometry, MAX_LOOKAHEAD_BLOCKS, MIN_LOOKAHEAD_BLOCKS, Playheads, RingWriter, Role, plan_render, ring_path,
+};
+use aired_proc::say;
+use aired_testsource::{Signal, render_block};
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
-
-/// Upper limit for `--lookahead-blocks` (500 ms).
-const MAX_LOOKAHEAD_BLOCKS: u64 = 50;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum RoleArg {
@@ -29,8 +35,15 @@ struct Args {
     signal: Signal,
     #[arg(long, default_value_t = 48_000)]
     sample_rate: u32,
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = aired_ring::DEFAULT_LOOKAHEAD_BLOCKS)]
     lookahead_blocks: u64,
+}
+
+/// Says `line`, gives the logger a moment to write it, and returns `code`.
+fn exit_with(code: u8, line: std::fmt::Arguments<'_>) -> ExitCode {
+    say(line);
+    aired_proc::log::flush(Duration::from_secs(1));
+    ExitCode::from(code)
 }
 
 fn main() -> ExitCode {
@@ -43,55 +56,62 @@ fn main() -> ExitCode {
         RoleArg::Live => Role::Live,
     };
     if args.sample_rate < 100 {
-        eprintln!("aired-testsource: --sample-rate must be at least 100");
-        return ExitCode::from(2);
+        return exit_with(2, format_args!("aired-testsource: --sample-rate must be at least 100"));
     }
     let g = Geometry::program(args.sample_rate);
-    let max_lookahead = MAX_LOOKAHEAD_BLOCKS.min(u64::from(g.slots) - 1);
-    if args.lookahead_blocks == 0 || args.lookahead_blocks > max_lookahead {
-        eprintln!("aired-testsource: --lookahead-blocks must be between 1 and {max_lookahead}");
-        return ExitCode::from(2);
+    if !(MIN_LOOKAHEAD_BLOCKS..=MAX_LOOKAHEAD_BLOCKS).contains(&args.lookahead_blocks) {
+        return exit_with(
+            2,
+            format_args!("aired-testsource: --lookahead-blocks must be between {MIN_LOOKAHEAD_BLOCKS} and {MAX_LOOKAHEAD_BLOCKS}"),
+        );
     }
-    eprintln!("aired-testsource: priority {}", aired_proc::raise_priority().describe());
     let path = match ring_path(&args.runtime_dir, &args.station, role) {
         Ok(p) => p,
-        Err(e) => {
-            eprintln!("aired-testsource: {e}");
-            return ExitCode::from(2);
-        }
+        Err(e) => return exit_with(2, format_args!("aired-testsource: {e}")),
     };
-    let mut watcher = match PlayheadWatcher::new(&args.runtime_dir, &args.station) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("aired-testsource: {e}");
-            return ExitCode::from(2);
-        }
+    let mut playheads = match Playheads::new(&args.runtime_dir, &args.station) {
+        Ok(p) => p,
+        Err(e) => return exit_with(2, format_args!("aired-testsource: {e}")),
     };
-    if let Some(dir) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            eprintln!("aired-testsource: cannot create {}: {e}", dir.display());
-            return ExitCode::FAILURE;
+    let stop = aired_proc::install_stop_handlers();
+    say(format_args!("aired-testsource: priority {}", aired_proc::raise_priority().describe()));
+    let open = |path: &std::path::Path| -> Result<RingWriter, String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
-    }
-    let mut writer = match RingWriter::open(&path, g) {
+        RingWriter::open(path, g).map_err(|e| format!("cannot open ring {}: {e}", path.display()))
+    };
+    let mut writer = match open(&path) {
         Ok(w) => w,
-        Err(e) => {
-            eprintln!("aired-testsource: cannot open ring {}: {e}", path.display());
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return exit_with(1, format_args!("aired-testsource: {e}")),
     };
 
     let mut buf = vec![0.0f32; g.block_samples()];
     let mut playhead: Option<u64> = None;
     let mut next_unrendered = 0u64;
-    loop {
+    let mut checked_at = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
         writer.heartbeat();
         // None means no new information (no output yet, or momentarily busy): keep the last one.
-        if let Some(s) = watcher.max_playhead() {
-            playhead = Some(s.playhead_block);
+        if let Some(p) = playheads.latest() {
+            playhead = Some(p);
+        }
+        if checked_at.elapsed() >= Duration::from_secs(1) {
+            checked_at = Instant::now();
+            if !writer.still_at(&path) {
+                match open(&path) {
+                    Ok(w) => {
+                        writer = w;
+                        next_unrendered = 0;
+                        say(format_args!("aired-testsource: mapping_reopened {}", path.display()));
+                    }
+                    Err(e) => say(format_args!("aired-testsource: {e}")),
+                }
+            }
         }
         if let Some(p) = playhead {
-            for index in blocks_to_render(p, next_unrendered, args.lookahead_blocks) {
+            let plan = plan_render(p, next_unrendered, args.lookahead_blocks, g.slots);
+            for index in plan.blocks {
                 render_block(args.signal, index, g, &mut buf);
                 writer.write_block(index, &buf);
                 next_unrendered = index + 1;
@@ -99,4 +119,7 @@ fn main() -> ExitCode {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    aired_proc::log::flush(Duration::from_secs(1));
+    aired_proc::stop_finished();
+    ExitCode::SUCCESS
 }

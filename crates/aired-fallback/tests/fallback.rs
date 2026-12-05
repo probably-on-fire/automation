@@ -460,20 +460,7 @@ fn process_reports_stall_and_resets_when_playhead_is_behind_the_ring() {
     assert!(wait_for(10, || events_text(&r).contains("\"playhead_reset\"").then_some(())).is_some());
 }
 
-// --- fix round 1b --------------------------------------------------------------------------------
-
-/// A playhead source whose every read takes 800 ms, like a watcher waiting on a control file.
-struct SlowSource {
-    reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
-}
-
-impl aired_fallback::PlayheadSource for SlowSource {
-    fn playhead_block(&mut self) -> Option<u64> {
-        std::thread::sleep(Duration::from_millis(800));
-        let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(1_000 + n * 10)
-    }
-}
+// --- fix round 1b, reworked in the fix wave: the shared playhead reader ----------------------
 
 /// The writer heartbeat (ms since the epoch) as stored in the ring file header (offset 32).
 fn ring_heartbeat_ms(path: &Path) -> u64 {
@@ -481,34 +468,67 @@ fn ring_heartbeat_ms(path: &Path) -> u64 {
     bytes.get(32..40).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
 }
 
-#[test]
-fn keeps_writing_ahead_when_playhead_reads_are_slow() {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    let r = rig();
-    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
-    let expect = Loop::open(&r.audio);
+use aired_ring::ControlOpener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Runs the player in-process (control files opened with `open`) until `body` returns; the
+/// state folder exists, so events can be read back.
+fn run_in_process(r: &Rig, open: ControlOpener, timing: aired_fallback::Timing, body: impl FnOnce()) {
+    std::fs::create_dir_all(r.audio.parent().unwrap().join("state")).unwrap();
     let cfg = aired_fallback::Config {
         runtime_dir: r.runtime.clone(),
         station: "wtst".into(),
         audio_dir: r.audio.clone(),
         lookahead_blocks: 30,
         rescan: Duration::from_secs(30),
-        timing: aired_fallback::Timing::default(),
+        timing,
     };
     let stop = AtomicBool::new(false);
-    let reads = std::sync::Arc::new(AtomicU64::new(0));
     std::thread::scope(|s| {
-        s.spawn(|| aired_fallback::run_with_source(&cfg, &stop, Box::new({ let reads = reads.clone(); move || Some(Box::new(SlowSource { reads: reads.clone() }) as Box<dyn aired_fallback::PlayheadSource>) })));
-        // The first (slow) read lands after ~800 ms; blocks follow promptly after it.
-        let got = wait_for(5, || read_ring(&r, 1_029)).expect("ring was not filled ahead of the playhead");
-        assert_eq!(got, block_of(&expect, 1_029));
-        // While the next reads are still pending, the heartbeat keeps moving (every ~2 ms).
+        s.spawn(|| aired_fallback::run_with_opener(&cfg, &stop, open));
+        // Stops the player even if `body` panics.
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _stop = StopOnDrop(&stop);
+        body();
+    });
+}
+
+fn plain_opener() -> ControlOpener {
+    Arc::new(|p: &Path| ControlBlock::open(p).ok())
+}
+
+/// Opening one output's control file takes 1.5 s (as when another process is still setting it
+/// up); the loop keeps heartbeating and writing ahead of the other output all the while.
+#[test]
+fn keeps_writing_ahead_while_a_control_file_is_slow_to_open() {
+    let r = rig();
+    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
+    let expect = Loop::open(&r.audio);
+    let opener: ControlOpener = Arc::new(|p: &Path| {
+        if p.file_name().is_some_and(|n| n == "output-slow.ctl") {
+            std::thread::sleep(Duration::from_millis(1_500));
+        }
+        ControlBlock::open(p).ok()
+    });
+    r.ctl.publish(1_000, wall_ns());
+    run_in_process(&r, opener, aired_fallback::Timing::default(), || {
+        wait_for(5, || read_ring(&r, 1_029)).expect("ring was not filled ahead of the playhead");
+        let slow = ControlBlock::open(&ctl_path(&r.runtime, "wtst", "slow").unwrap()).unwrap();
+        slow.publish(900, wall_ns());
         let ring = ring_path(&r.runtime, "wtst", Role::Fallback).unwrap();
         let t0 = Instant::now();
-        let mut stalls = 0;
+        let (mut moved, mut stalls) = (0, 0);
         let mut last = ring_heartbeat_ms(&ring);
-        let mut moved = 0;
+        let mut playhead = 1_000;
         while t0.elapsed() < Duration::from_millis(2_000) {
+            playhead += 5;
+            r.ctl.publish(playhead, wall_ns());
             std::thread::sleep(Duration::from_millis(50));
             let hb = ring_heartbeat_ms(&ring);
             if hb > last {
@@ -517,150 +537,90 @@ fn keeps_writing_ahead_when_playhead_reads_are_slow() {
                 stalls += 1;
             }
             last = hb;
+            // Never more than a moment behind the moving playhead.
+            assert!(wait_for(1, || read_ring(&r, playhead + 20)).is_some(), "fell behind at {playhead}");
         }
         assert!(moved >= 30 && stalls <= 4, "heartbeat moved {moved} times, stalled {stalls}");
-        // Later playheads (1010, 1020, ...) were picked up without the loop ever waiting.
-        assert!(reads.load(Ordering::Relaxed) >= 2);
-        let later = wait_for(5, || read_ring(&r, 1_039)).expect("later playhead not followed");
-        assert_eq!(later, block_of(&expect, 1_039));
-        stop.store(true, Ordering::SeqCst);
+        assert_eq!(read_ring(&r, playhead + 29), Some(block_of(&expect, playhead + 29)));
     });
 }
 
-// --- fix round 2 ---------------------------------------------------------------------------------
-
-use aired_fallback::PlayheadSource;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-fn fast_timing() -> aired_fallback::Timing {
-    aired_fallback::Timing {
-        stall_after: Duration::from_millis(300),
-        respawn_every: Duration::from_millis(150),
-        no_playhead_after: Duration::from_millis(400),
-    }
-}
-
-/// Runs the player in-process with `factory` until `body` returns; the state folder exists, so
-/// events can be read back.
-fn run_supervised(r: &Rig, factory: aired_fallback::SourceFactory, body: impl FnOnce()) {
-    std::fs::create_dir_all(r.audio.parent().unwrap().join("state")).unwrap();
-    let cfg = aired_fallback::Config {
-        runtime_dir: r.runtime.clone(),
-        station: "wtst".into(),
-        audio_dir: r.audio.clone(),
-        lookahead_blocks: 30,
-        rescan: Duration::from_secs(30),
-        timing: fast_timing(),
-    };
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        s.spawn(|| aired_fallback::run_with_source(&cfg, &stop, factory));
-        body();
-        stop.store(true, Ordering::SeqCst);
-    });
-}
-
-struct PanicsOnThird {
-    reads: u64,
-}
-impl PlayheadSource for PanicsOnThird {
-    fn playhead_block(&mut self) -> Option<u64> {
-        self.reads += 1;
-        if self.reads == 3 {
-            panic!("test: the watcher blew up");
-        }
-        Some(if self.reads < 3 { 1_000 } else { 2_000 })
-    }
-}
-
+/// An opener that panics ends the helper thread; the reader starts another and carries on.
 #[test]
-fn playhead_read_panic_is_survived_and_reported() {
-    let r = rig();
-    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
-    let expect = Loop::open(&r.audio);
-    run_supervised(&r, Box::new(|| Some(Box::new(PanicsOnThird { reads: 0 }) as Box<dyn PlayheadSource>)), || {
-        let got = wait_for(10, || read_ring(&r, 2_029)).expect("playhead after the panic was not followed");
-        assert_eq!(got, block_of(&expect, 2_029));
-        assert!(wait_for(10, || events_text(&r).contains("playhead_read_panicked").then_some(())).is_some());
-    });
-}
-
-struct Fixed(u64);
-impl PlayheadSource for Fixed {
-    fn playhead_block(&mut self) -> Option<u64> {
-        Some(self.0)
-    }
-}
-
-#[test]
-fn source_that_cannot_be_built_is_retried() {
+fn helper_thread_that_dies_is_replaced_and_reported() {
     let r = rig();
     write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
     let expect = Loop::open(&r.audio);
     let calls = Arc::new(AtomicU64::new(0));
     let c = calls.clone();
-    let factory: aired_fallback::SourceFactory = Box::new(move || {
-        (c.fetch_add(1, Ordering::SeqCst) >= 3).then(|| Box::new(Fixed(700)) as Box<dyn PlayheadSource>)
-    });
-    run_supervised(&r, factory, || {
-        let got = wait_for(10, || read_ring(&r, 729)).expect("source was never picked up");
-        assert_eq!(got, block_of(&expect, 729));
-        assert!(wait_for(10, || events_text(&r).contains("playhead_thread_recovered").then_some(())).is_some());
-    });
-    assert!(events_text(&r).contains("playhead_thread_stalled"));
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
-}
-
-/// A source whose first read never returns. The thread stuck in it cannot be killed, so it is
-/// deliberately leaked for the rest of the test process.
-struct Hangs;
-impl PlayheadSource for Hangs {
-    fn playhead_block(&mut self) -> Option<u64> {
-        loop {
-            std::thread::sleep(Duration::from_secs(3600));
+    let opener: ControlOpener = Arc::new(move |p: &Path| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("test: the opener blew up");
         }
-    }
-}
-
-#[test]
-fn hung_playhead_thread_is_replaced() {
-    let r = rig();
-    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
-    let expect = Loop::open(&r.audio);
-    let calls = Arc::new(AtomicU64::new(0));
-    let c = calls.clone();
-    let factory: aired_fallback::SourceFactory = Box::new(move || {
-        Some(if c.fetch_add(1, Ordering::SeqCst) == 0 {
-            Box::new(Hangs) as Box<dyn PlayheadSource>
-        } else {
-            Box::new(Fixed(500))
-        })
+        ControlBlock::open(p).ok()
     });
-    run_supervised(&r, factory, || {
-        let got = wait_for(10, || read_ring(&r, 529)).expect("fresh source was not used");
-        assert_eq!(got, block_of(&expect, 529));
-        assert!(wait_for(10, || events_text(&r).contains("playhead_thread_stalled").then_some(())).is_some());
+    r.ctl.publish(2_000, wall_ns());
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    run_in_process(&r, opener, aired_fallback::Timing::default(), || {
+        let got = wait_for(10, || read_ring(&r, 2_029));
+        let reported = wait_for(10, || events_text(&r).contains("playhead_helper_restarted").then_some(()));
+        std::panic::set_hook(hook);
+        assert_eq!(got.expect("playhead after the panic was not followed"), block_of(&expect, 2_029));
+        assert!(reported.is_some(), "{}", events_text(&r));
     });
-    assert!(calls.load(Ordering::SeqCst) >= 2);
 }
 
 #[test]
 fn no_playhead_is_reported_and_clears() {
     let r = rig();
     write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
-    let go = Arc::new(AtomicU64::new(0));
-    struct Moving(Arc<AtomicU64>);
-    impl PlayheadSource for Moving {
-        fn playhead_block(&mut self) -> Option<u64> {
-            let v = self.0.load(Ordering::SeqCst);
-            (v > 0).then_some(v)
-        }
-    }
-    let g = go.clone();
-    run_supervised(&r, Box::new(move || Some(Box::new(Moving(g.clone())) as Box<dyn PlayheadSource>)), || {
+    let timing = aired_fallback::Timing { no_playhead_after: Duration::from_millis(400) };
+    run_in_process(&r, plain_opener(), timing, || {
         assert!(wait_for(10, || events_text(&r).contains("\"no_playhead\"").then_some(())).is_some());
-        go.store(300, Ordering::SeqCst);
+        r.ctl.publish(300, wall_ns());
         assert!(wait_for(10, || events_text(&r).contains("playhead_back").then_some(())).is_some());
     });
+}
+
+/// The runtime folder is removed and made again under the running player (a service manager or
+/// tmp cleaner): within about a second it writes into a new ring at the path again, following
+/// the new control file.
+#[test]
+fn removed_runtime_folder_is_followed() {
+    let r = rig();
+    std::fs::create_dir_all(r.audio.parent().unwrap().join("state")).unwrap();
+    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
+    let expect = Loop::open(&r.audio);
+    let _child = spawn(&r, &[]);
+    r.ctl.publish(1_000, wall_ns());
+    wait_for(10, || read_ring(&r, 1_029)).expect("first window");
+    std::fs::remove_dir_all(&r.runtime).unwrap();
+    let t0 = Instant::now();
+    let fresh = ControlBlock::open(&ctl_path(&r.runtime, "wtst", "main").unwrap()).unwrap();
+    fresh.publish(5_000, wall_ns());
+    let got = wait_for(8, || read_ring(&r, 5_029)).expect("the new ring was never written");
+    assert!(t0.elapsed() < Duration::from_secs(4), "took {:?}", t0.elapsed());
+    assert_eq!(got, block_of(&expect, 5_029));
+    let text = wait_for(5, || {
+        let t = events_text(&r);
+        (t.contains("\"file\":\"ring\"") && t.contains("\"file\":\"control\"")).then_some(t)
+    });
+    assert!(text.is_some(), "{}", events_text(&r));
+}
+
+/// SIGHUP (the terminal closed), like SIGTERM and Ctrl-C, is a clean stop.
+#[cfg(unix)]
+#[test]
+fn sighup_is_a_clean_stop() {
+    let r = rig();
+    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
+    let mut child = spawn(&r, &[]);
+    r.ctl.publish(1_000, wall_ns());
+    wait_for(10, || read_ring(&r, 1_029)).expect("never started writing");
+    let pid = child.0.id() as libc::pid_t;
+    // SAFETY: sends a signal to our own child, which is still running (not yet reaped).
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    let status = wait_for(4, || child.0.try_wait().unwrap()).expect("did not stop");
+    assert_eq!(status.code(), Some(0));
 }
