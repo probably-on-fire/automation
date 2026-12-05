@@ -62,6 +62,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aired-fallback"
+version = "0.1.0"
+dependencies = [
+ "aired-proc",
+ "aired-ring",
+ "clap",
+ "libc",
+ "memmap2",
+ "tempfile",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "aired-library"
 version = "0.1.0"
 dependencies = [
