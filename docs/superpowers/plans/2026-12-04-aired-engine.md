@@ -22,7 +22,9 @@ files into the fallback ring.
 5.1 needs 1.87; the first text said 1.85; never built with 1.87 itself, only with 1.100), the
 Plan 1 workspace. New dependencies, all
 permissive: `symphonia` 0.5 (MPL-2.0; features `mp3`, `aac`, `isomp4`, `flac`, `vorbis`, `ogg`,
-`wav`, `pcm`), `rubato` (MIT), `ebur128` (MIT), `rusqlite` 0.32 with `bundled` (MIT; SQLite is
+`wav`, `pcm`; amended 2026-12-05, Task 13: also `mp1`, `mp2`, `alac`, `adpcm`, `caf`, `aiff`), `opus`
+0.3 with `audiopus_sys` 0.2 (MIT OR Apache-2.0 and ISC; libopus 1.3.1 vendored and built from
+source, BSD-3-Clause; added 2026-12-05, Task 13), `rubato` (MIT), `ebur128` (MIT), `rusqlite` 0.32 with `bundled` (MIT; SQLite is
 public domain), `time` 0.3 with `parsing`, `formatting`, `macros` (MIT/Apache-2.0). Already in
 the workspace: `memmap2`, `clap`, `serde`, `serde_json`, `windows`, `libc`, `tempfile`.
 
@@ -51,6 +53,10 @@ Claude's calls, for Chris to overrule when he reads this plan:
 1. **OGG/Opus is not in this plan.** Symphonia 0.5 has no Opus decoder. The permissive route is
    the C library libopus (BSD), which means another vendored C build. Left out until Chris says
    he wants it. OGG/Vorbis is in.
+   (Amended 2026-12-05, Task 13: Chris said "yes add opus too". Ogg Opus is now supported,
+   mono and stereo (channel mapping family 0); surround and other mapping families are refused
+   as unsupported. libopus 1.3.1, vendored by `audiopus_sys`, is built from source and linked
+   statically on Linux and in the Windows cross-build; no system libopus is used.)
 2. **A file must be in the library 60 seconds before the hard event that starts its segment**
    (usually the top of the hour) to play; later than that, a stand-in plays. This is what lets
    two engines agree without talking to each other. (Amended during the build: the first text
@@ -139,6 +145,10 @@ overrule each):
 - Look-ahead: engines and the fallback player render `--lookahead-blocks` ahead, default 30,
   allowed 10 to 50 (the ring has 64 slots).
 - Audio formats: WAV (including broadcast WAV with a cart chunk), MP3, FLAC, M4A/AAC, OGG/Vorbis.
+  (Amended 2026-12-05, Task 13, at Chris's request, "we want to support everything we can": also
+  MPEG layer II/III inside WAV (with cart chunks), plain MP1/MP2, AIFF and AIFF-C, Apple
+  Lossless in M4A and CAF, CAF with PCM or AAC, Microsoft and IMA ADPCM WAV, and Ogg Opus mono
+  and stereo. The list, and what is read from each, is `docs/engine/formats.md`.)
 - Loudness: "measured once (ITU-R BS.1770 / EBU R128) and evened out at play time to a
   station-wide target, -18 LUFS by default and adjustable. Gain is never raised far enough to
   clip; there is no compression."
@@ -365,6 +375,8 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   - `truncated_file_errors_not_panics` — `decode_all("truncated.mp3")` returns `Err` or a short
     `Ok`; it must not panic or hang (run under a 10 s test timeout).
   - `opus_is_reported_unsupported` — a `.opus` name with Ogg bytes → `MediaError::Unsupported`.
+    (Replaced 2026-12-05, Task 13, when Opus came in: `surround_opus_is_unsupported` in
+    `tests/decode.rs`, and the Opus tests in `tests/formats.rs`.)
 - [ ] **Step 4–5:** Fail, implement. **Step 6:** Pass on Linux; `cargo check` for Windows passes.
 - [ ] **Step 7:** Commit: `aired-media: deterministic decoding to 48 kHz stereo`.
 
@@ -854,5 +866,5 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   detection inside program audio, reloading a log that is on air, card-clock drift, several
   stations, live mix, MCP and the `aired` command (Plan 3).
 - Installers, running as a service, the 72-hour soak, the low-end PC (Plan 4).
-- OGG/Opus (Claude's call 1), importers for other automation systems' logs, tags beyond title
+- OGG/Opus (Claude's call 1; added after all on 2026-12-05, Task 13), importers for other automation systems' logs, tags beyond title
   and artist, cue points stored in MP3 or FLAC tags.

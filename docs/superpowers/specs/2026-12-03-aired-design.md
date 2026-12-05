@@ -327,6 +327,9 @@ required:
 - Plays WAV (including broadcast WAV with cart chunks), MP3, FLAC, M4A/AAC and OGG/Opus.
   (Note from the engine build, 2026-12-04: OGG/Vorbis is in; OGG/Opus is not, by the engine
   plan's Claude's call 1, until Chris wants the libopus build.)
+  (Note, 2026-12-05: OGG/Opus is in (mono and stereo), and so are MPEG layer II/III inside WAV
+  with cart chunks, MP1/MP2, AIFF/AIFF-C, Apple Lossless (M4A, CAF), CAF and ADPCM WAV;
+  see `docs/engine/formats.md`.)
 - **Cue points** come from the file's own markers where present (cart chunk, broadcast WAV
   markers, tags). (Note from the engine build, 2026-12-04: only the cart chunk is read so far;
   broadcast WAV cue-chunk markers and tag cue points are not.) Otherwise they are worked out from the audio: start trimmed past leading

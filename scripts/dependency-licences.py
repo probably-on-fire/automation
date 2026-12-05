@@ -20,6 +20,15 @@ DECIDED = {
     "r-efi": "An OR choice; Aired takes it under MIT OR Apache-2.0. Only compiled for UEFI "
              "targets (through getrandom), never for Linux or Windows.",
 }
+# C libraries a package vendors and builds from source: their own licences, which Cargo's
+# metadata does not show (read from the bundled source's COPYING or header).
+BUNDLED = {
+    "libsqlite3-sys": "SQLite (bundled feature): public domain.",
+    "audiopus_sys": "libopus 1.3.1 (static feature): BSD-3-Clause (opus/COPYING; Xiph.Org, "
+                    "Skype Limited, Octasic, Jean-Marc Valin and others), subject to the "
+                    "royalty-free patent licences of Xiph.Org, Microsoft and Broadcom that "
+                    "COPYING names (IETF IPR disclosures 1524, 1914, 1526).",
+}
 # Exceptions that only widen what a licence allows.
 EXCEPTIONS = {"LLVM-exception"}
 
@@ -73,6 +82,11 @@ def main():
                          + (f". {note}" if note else ". Not yet looked at."))
     else:
         lines.append("None.")
+    bundled = [(p, BUNDLED[p["name"]]) for p in third if p["name"] in BUNDLED]
+    if bundled:
+        lines += ["", "## C libraries built from source", ""]
+        for p, note in bundled:
+            lines.append(f"- {p['name']} {p['version']}: {note}")
     lines += ["", f"## All third-party packages ({len(third)})", "", "| Package | Version | Licence |", "|---|---|---|"]
     for p in third:
         lic = p.get("license") or "(none)"

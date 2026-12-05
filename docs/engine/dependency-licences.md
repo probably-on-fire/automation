@@ -1,6 +1,6 @@
 # Dependency licences
 
-Generated 2026-12-04 by `python3 scripts/dependency-licences.py`, which reads `cargo metadata --format-version 1 --offline --locked` for the current `Cargo.lock`. Every package Cargo resolves is listed, for every target (Linux and Windows), including build and dev dependencies; some are never compiled on a given host. Run the script again after any change to `Cargo.lock`.
+Generated 2026-12-05 by `python3 scripts/dependency-licences.py`, which reads `cargo metadata --format-version 1 --offline --locked` for the current `Cargo.lock`. Every package Cargo resolves is listed, for every target (Linux and Windows), including build and dev dependencies; some are never compiled on a given host. Run the script again after any change to `Cargo.lock`.
 
 Accepted without asking: 0BSD, Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, CC0-1.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0, Unicode-DFS-2016, Unlicense, Zlib (with LLVM-exception). A package is flagged when its licence expression names anything else, even on the side of an OR that we do not use.
 
@@ -10,7 +10,12 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 
 - r-efi 6.0.0: `MIT OR Apache-2.0 OR LGPL-2.1-or-later` (flagged: LGPL-2.1-or-later). An OR choice; Aired takes it under MIT OR Apache-2.0. Only compiled for UEFI targets (through getrandom), never for Linux or Windows.
 
-## All third-party packages (200)
+## C libraries built from source
+
+- audiopus_sys 0.2.2: libopus 1.3.1 (static feature): BSD-3-Clause (opus/COPYING; Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin and others), subject to the royalty-free patent licences of Xiph.Org, Microsoft and Broadcom that COPYING names (IETF IPR disclosures 1524, 1914, 1526).
+- libsqlite3-sys 0.30.1: SQLite (bundled feature): public domain.
+
+## All third-party packages (205)
 
 | Package | Version | Licence |
 |---|---|---|
@@ -28,6 +33,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | audioadapter | 5.0.0 | MIT OR Apache-2.0 |
 | audioadapter-buffers | 5.2.0 | MIT OR Apache-2.0 |
 | audioadapter-sample | 5.2.0 | MIT OR Apache-2.0 |
+| audiopus_sys | 0.2.2 | ISC |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
 | bindgen | 0.73.2 | BSD-3-Clause |
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
@@ -114,6 +120,7 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | objc2-foundation | 0.3.2 | MIT |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 |
+| opus | 0.3.1 | MIT/Apache-2.0 |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 |
@@ -148,9 +155,12 @@ Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | symphonia-bundle-flac | 0.5.5 | MPL-2.0 |
 | symphonia-bundle-mp3 | 0.5.5 | MPL-2.0 |
 | symphonia-codec-aac | 0.5.5 | MPL-2.0 |
+| symphonia-codec-adpcm | 0.5.5 | MPL-2.0 |
+| symphonia-codec-alac | 0.5.5 | MPL-2.0 |
 | symphonia-codec-pcm | 0.5.5 | MPL-2.0 |
 | symphonia-codec-vorbis | 0.5.5 | MPL-2.0 |
 | symphonia-core | 0.5.5 | MPL-2.0 |
+| symphonia-format-caf | 0.5.5 | MPL-2.0 |
 | symphonia-format-isomp4 | 0.5.5 | MPL-2.0 |
 | symphonia-format-ogg | 0.5.5 | MPL-2.0 |
 | symphonia-format-riff | 0.5.5 | MPL-2.0 |
