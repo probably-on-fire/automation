@@ -159,7 +159,7 @@ fn header_variants_are_accepted() {
     let d = tempfile::tempdir().unwrap();
     let samples = ramp(2, 8);
     let data = pcm_bytes(&samples);
-    // Extra chunks (one with an odd size, so padded) before `data`.
+    // Extra chunks (one with an odd size, so padded, and a cart chunk) before `data`.
     let mut extra = Vec::new();
     extra.extend(b"LIST");
     extra.extend(3u32.to_le_bytes());
@@ -167,6 +167,17 @@ fn header_variants_are_accepted() {
     extra.extend(b"bext");
     extra.extend(4u32.to_le_bytes());
     extra.extend([9, 9, 9, 9]);
+    // An AES46 cart chunk (2 048 bytes: version, title, post timers), as aired-library's
+    // prepare-fallback writes: Aired's standard file.
+    let mut cart = vec![0u8; 2048];
+    cart[..4].copy_from_slice(b"0101");
+    cart[4..12].copy_from_slice(b"Some ID\0");
+    cart[684..688].copy_from_slice(b"AUDs");
+    cart[692..696].copy_from_slice(b"AUDe");
+    cart[696..700].copy_from_slice(&(BLOCK_SAMPLES as u32).to_le_bytes());
+    extra.extend(b"cart");
+    extra.extend((cart.len() as u32).to_le_bytes());
+    extra.extend(cart);
     write(d.path(), "0001.wav", &wav_with(fmt_chunk(1, 2, 48_000, 16), extra, &data, None));
     // `data` size larger than the file means "to end of file".
     write(d.path(), "0002.wav", &wav_with(fmt_chunk(1, 2, 48_000, 16), vec![], &data, Some(u32::MAX)));
@@ -196,6 +207,9 @@ fn header_variants_are_accepted() {
     let names: Vec<&str> = l.skipped().iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["0004.wav", "0005.wav"]);
     assert_eq!(block_of(&l, 5), as_f32(&samples[BLOCK_SAMPLES..]));
+    // The file with the cart chunk plays its own audio, whole.
+    assert_eq!(block_of(&l, 0), as_f32(&samples[..BLOCK_SAMPLES]));
+    assert_eq!(block_of(&l, 1), as_f32(&samples[BLOCK_SAMPLES..]));
 }
 
 #[test]

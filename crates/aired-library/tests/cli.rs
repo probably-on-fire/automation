@@ -313,6 +313,26 @@ fn names(dir: &Path) -> Vec<String> {
     v
 }
 
+/// The cart chunk of a WAV file: its Title field and its post timers (usage id, value).
+fn cart_of(path: &Path) -> (String, Vec<([u8; 4], u32)>) {
+    let bytes = fs::read(path).unwrap();
+    let mut pos = 12;
+    while &bytes[pos..pos + 4] != b"cart" {
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        assert_ne!(&bytes[pos..pos + 4], b"data", "{}: no cart chunk before data", path.display());
+        pos += 8 + size + (size & 1);
+    }
+    let cart = &bytes[pos + 8..pos + 8 + 2048];
+    assert_eq!(&cart[..4], b"0101");
+    let title = String::from_utf8(cart[4..68].iter().copied().take_while(|&b| b != 0).collect()).unwrap();
+    let timers = cart[684..748]
+        .chunks_exact(8)
+        .filter(|t| t[..4] != [0; 4])
+        .map(|t| (t[..4].try_into().unwrap(), u32::from_le_bytes(t[4..].try_into().unwrap())))
+        .collect();
+    (title, timers)
+}
+
 #[test]
 fn prepare_fallback_writes_pcm16_48k() {
     let (_tmp, dir) = common::station();
@@ -334,6 +354,13 @@ fn prepare_fallback_writes_pcm16_48k() {
         assert!(gain < 1.0, "{file}: the test wants a gain that lowers the level");
         let peak = samples.iter().map(|s| f32::from(s.unsigned_abs())).fold(0.0, f32::max) / 32767.0;
         assert!((peak - a.peak * gain).abs() < 2.0 / 32767.0, "{file}: peak {peak} vs {}", a.peak * gain);
+        // Aired's standard file: a cart chunk with the title (the file's name here: the tones
+        // carry no tags) and the audio's start and end, in samples at 48 kHz.
+        let (title, timers) = cart_of(&fb.join(file));
+        let stem = Path::new(src).file_stem().unwrap().to_str().unwrap();
+        assert_eq!(title, stem, "{file}");
+        let frames = a.frames as u32;
+        assert_eq!(timers, [(*b"AUDs", 0), (*b"AUDe", frames), (*b"EOD ", frames)], "{file}");
     }
 
     // A second run replaces the whole set, leaving no temporary folders behind.

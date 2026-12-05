@@ -145,6 +145,8 @@ fn cmd_scan(dir: &Path, effective_ns: Option<u64>, apply_removals: bool) -> Resu
 /// Scans every `interval_seconds` until a stop signal. Long-running, so it writes through the
 /// shared logger (stderr, never blocking, never panicking on a closed pipe), not print macros.
 fn cmd_watch(dir: &Path, interval_seconds: u64) -> Result<(), String> {
+    // Panics (caught ones too) become one non-blocking log line, never a stderr write.
+    aired_proc::install_panic_hook();
     let stop = aired_proc::install_stop_handlers();
     let stopping = || stop.load(Ordering::SeqCst);
     let result = watch_loop(dir, interval_seconds, &stopping);
@@ -336,7 +338,14 @@ fn write_fallback_set(dir: &Path, out: &Path, rows: &[Row], target_lufs: f64) ->
             *s *= gain;
         }
         let name = out.join(format!("{:04}.wav", n + 1));
-        aired_media::write_wav_i16(&name, PROGRAM_RATE, 2, &samples)
+        // Aired's standard file: WAV with a cart chunk. Its title is the file's own, or its
+        // name; its timers say where the audio starts and ends, in samples at 48 kHz.
+        let title = a.tags.title.clone().unwrap_or_else(|| {
+            Path::new(&row.path).file_stem().map_or_else(|| row.path.clone(), |s| s.to_string_lossy().into_owned())
+        });
+        let frames = u32::try_from(samples.len() / 2).map_err(|_| format!("{}: too long for a WAV file", row.path))?;
+        let timers = [(*b"AUDs", 0), (*b"AUDe", frames), (*b"EOD ", frames)];
+        aired_media::write_wav_with_cart_title(&name, PROGRAM_RATE, 2, &samples, &title, &timers)
             .map_err(|e| format!("{}: {e}", name.display()))?;
     }
     Ok(())

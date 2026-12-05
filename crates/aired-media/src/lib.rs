@@ -23,4 +23,4 @@ pub use cue::{SEGUE_BELOW_LOUDNESS_DB, SEGUE_MAX_BEFORE_END_MS, SILENCE_DBFS};
 pub use decode::{Decoder, MediaError, PROGRAM_RATE, Tags, decode_all, read_tags};
 pub use loudness::play_gain;
 pub use synth::{Shape, tone};
-pub use wav_write::{write_wav_i16, write_wav_with_cart};
+pub use wav_write::{CART_TITLE_BYTES, write_wav_i16, write_wav_with_cart, write_wav_with_cart_title};

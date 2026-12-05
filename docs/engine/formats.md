@@ -16,10 +16,12 @@ What Aired plays, what it reads from each kind of file, and what it refuses. Wri
   file has no timer for it, or the timer is out of range or out of order (see "Cart chunk
   timers" below).
 - **Anything Aired itself writes is WAV with a cart chunk**: any file a later plan has Aired
-  record, convert or prepare. (Not yet so for the one file Aired writes today: the fallback set
-  from `aired-library prepare-fallback` is plain 48 kHz 16-bit WAV with no cart chunk. The
-  fallback player reads only the audio, so nothing on air depends on it; bringing it in line
-  is a change to aired-library, still to do.)
+  record, convert or prepare. The one file Aired writes today, the fallback set from
+  `aired-library prepare-fallback`, is 48 kHz 16-bit stereo WAV with a cart chunk before
+  `data`: its title is the source file's title tag (or its file name without the extension,
+  cut to the 64 bytes the field holds), and its timers are `AUDs` = 0 and `AUDe` = `EOD ` =
+  the length, in samples at 48 kHz. The fallback player reads only the audio and skips the
+  cart chunk like any other chunk before `data`.
 - **Other formats still play as they are.** Everything in "Supported" below is decoded
   directly from the station's own files; nothing is converted on import.
 

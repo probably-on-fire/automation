@@ -1,4 +1,4 @@
-use aired_media::{Shape, tone, write_wav_i16, write_wav_with_cart};
+use aired_media::{Shape, tone, write_wav_i16, write_wav_with_cart, write_wav_with_cart_title};
 
 const RATE: u32 = 48_000;
 
@@ -145,4 +145,28 @@ fn cart_rejects_too_many_timers() {
     let p = dir.path().join("x.wav");
     let nine = [(*b"AAAA", 1u32); 9];
     assert!(write_wav_with_cart(&p, 8000, 1, &[0.0], &nine).is_err());
+}
+
+/// The Title field (AES46: 64 bytes from offset 4, NUL-padded); a longer title is cut at a
+/// character boundary. The rest of the chunk is laid out as without a title.
+#[test]
+fn cart_title_is_at_its_aes46_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("titled.wav");
+    write_wav_with_cart_title(&p, 48_000, 2, &[0.0, 0.0], "Morning ID", &[(*b"AUDs", 0), (*b"AUDe", 1)]).unwrap();
+    let b = std::fs::read(&p).unwrap();
+    let (cart, size) = find_chunk(&b, b"cart").expect("cart chunk");
+    assert_eq!(size, 2048);
+    assert_eq!(&b[cart + 4..cart + 14], b"Morning ID");
+    assert!(b[cart + 14..cart + 68].iter().all(|&x| x == 0));
+    assert_eq!(&b[cart + 68..cart + 684], &[0u8; 616][..], "artist to user-defined fields stay empty");
+    assert_eq!(&b[cart + 684..cart + 688], b"AUDs");
+
+    // 63 ASCII bytes and a two-byte character: the character does not fit, and is left out.
+    let long = format!("{}é and more", "a".repeat(63));
+    write_wav_with_cart_title(&p, 48_000, 2, &[0.0, 0.0], &long, &[]).unwrap();
+    let b = std::fs::read(&p).unwrap();
+    let (cart, _) = find_chunk(&b, b"cart").unwrap();
+    assert_eq!(&b[cart + 4..cart + 67], "a".repeat(63).as_bytes());
+    assert_eq!(b[cart + 67], 0);
 }
