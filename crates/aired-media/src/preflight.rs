@@ -11,9 +11,7 @@
 //! size is checked against the real file length with checked arithmetic, every step moves
 //! strictly forward, and nothing larger than the file (and never more than 64 MiB) is read.
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
 
 use crate::decode::MediaError;
 
@@ -24,28 +22,24 @@ const MAX_MOOV: u64 = 64 << 20;
 /// Containers walked on the way from `moov` to the sample tables.
 const CONTAINERS: [&[u8; 4]; 4] = [b"trak", b"mdia", b"minf", b"stbl"];
 
-/// `Ok(())` when the file may be handed to Symphonia; `Rejected` when its structure would make
-/// Symphonia allocate more than the file could hold. Files that are not MP4 (`ftyp` box
-/// first), RIFF/WAVE or CAF ([`crate::caf::check`]) pass untouched.
-pub(crate) fn check(path: &Path) -> Result<(), MediaError> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    check_stream(&mut file, len)
-}
-
-fn check_stream<R: Read + Seek>(r: &mut R, len: u64) -> Result<(), MediaError> {
+/// `Ok` when the stream (`len` bytes) may be handed to Symphonia; `Rejected` when its
+/// structure would make Symphonia allocate more than the file could hold. Streams that are not
+/// MP4 (`ftyp` box first), RIFF/WAVE or CAF ([`crate::caf::check`]) pass untouched. For an MP4
+/// file the checked `moov` body comes back, so nothing reads it twice.
+pub(crate) fn check_stream<R: Read + Seek>(r: &mut R, len: u64) -> Result<Option<Vec<u8>>, MediaError> {
+    r.seek(SeekFrom::Start(0))?;
     let mut head = [0u8; 12];
     if !read_full(r, &mut head)? {
-        return Ok(());
+        return Ok(None);
     }
     if &head[4..8] == b"ftyp" {
         check_mp4(r, len)
     } else if &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
-        check_riff(r, len)
+        check_riff(r, len).map(|()| None)
     } else if &head[..4] == b"caff" {
-        crate::caf::check(r, len)
+        crate::caf::check(r, len).map(|()| None)
     } else {
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -95,14 +89,15 @@ fn check_riff<R: Read + Seek>(r: &mut R, len: u64) -> Result<(), MediaError> {
 
 /// MP4: the first `moov` box must fit the file and the 64 MiB limit, every box on the way to
 /// the sample tables must fit its parent, and each sample table's entries must fit its box.
-/// A file with no readable `moov` passes (Symphonia reports it).
-fn check_mp4<R: Read + Seek>(r: &mut R, len: u64) -> Result<(), MediaError> {
+/// A file with no readable `moov` passes (Symphonia reports it). The checked `moov` body comes
+/// back.
+fn check_mp4<R: Read + Seek>(r: &mut R, len: u64) -> Result<Option<Vec<u8>>, MediaError> {
     let mut at = 0u64;
     while let Some(after_header) = at.checked_add(8).filter(|&h| h <= len) {
         r.seek(SeekFrom::Start(at))?;
         let mut head = [0u8; 16];
         if !read_full(r, &mut head[..8])? {
-            return Ok(());
+            return Ok(None);
         }
         let mut size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
         let mut header = 8;
@@ -122,7 +117,7 @@ fn check_mp4<R: Read + Seek>(r: &mut R, len: u64) -> Result<(), MediaError> {
                 return Err(reject("the moov box runs past the end of the file"));
             }
             // Symphonia stops at (or fails on) a box running past the end; no moov follows.
-            return Ok(());
+            return Ok(None);
         };
         if is_moov {
             let body_len = size - header;
@@ -133,12 +128,13 @@ fn check_mp4<R: Read + Seek>(r: &mut R, len: u64) -> Result<(), MediaError> {
             if !read_full(r, &mut body)? {
                 return Err(reject("the moov box is cut short"));
             }
-            return check_moov(&body);
+            check_moov(&body)?;
+            return Ok(Some(body));
         }
         // size >= header >= 8, so `at` strictly moves forward.
         at = end;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Walks `moov` down to every `stbl` and checks the sample tables there.
@@ -230,7 +226,7 @@ mod tests {
     use std::io::Cursor;
 
     fn run(bytes: &[u8]) -> Result<(), MediaError> {
-        check_stream(&mut Cursor::new(bytes), bytes.len() as u64)
+        check_stream(&mut Cursor::new(bytes), bytes.len() as u64).map(drop)
     }
 
     fn is_rejected(bytes: &[u8]) -> bool {

@@ -20,7 +20,6 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
 
 use symphonia::core::io::MediaSource;
 
@@ -46,20 +45,6 @@ pub(crate) struct WavChunks {
     pub data_cut: Option<(u64, u64)>,
 }
 
-/// `Ok(None)` when the file is not a RIFF/WAVE file whose `fmt` chunk names MPEG audio (it is
-/// then Symphonia's to read). `Rejected` when it is one but its chunk list is malformed before
-/// the `data` chunk.
-pub(crate) fn find(path: &Path) -> Result<Option<WavChunks>, MediaError> {
-    Ok(read(path)?.filter(|w| is_mpeg(w.tag)))
-}
-
-/// The chunks of any RIFF/WAVE file; `Ok(None)` when it is not one, or (not being MPEG) its
-/// chunk list is malformed before `data`: Symphonia and the pre-flight checks then decide.
-pub(crate) fn read(path: &Path) -> Result<Option<WavChunks>, MediaError> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    find_in(&mut file, len)
-}
 
 fn reject(why: &str) -> MediaError {
     MediaError::Rejected(format!("malformed MPEG-in-WAV file: {why}"))
@@ -73,6 +58,10 @@ fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, MediaError> {
     }
 }
 
+/// The chunks of a RIFF/WAVE stream of `len` bytes. `Ok(None)` when it is not one, or (not
+/// being MPEG) its chunk list is malformed before `data`: Symphonia and the pre-flight checks
+/// then decide. `Rejected` when its `fmt` chunk names MPEG audio but its chunk list is
+/// malformed before the `data` chunk.
 pub(crate) fn find_in<R: Read + Seek>(r: &mut R, len: u64) -> Result<Option<WavChunks>, MediaError> {
     let mut head = [0u8; 12];
     r.seek(SeekFrom::Start(0))?;
@@ -148,7 +137,7 @@ pub(crate) fn find_in<R: Read + Seek>(r: &mut R, len: u64) -> Result<Option<WavC
     }
 }
 
-fn is_mpeg(tag: u16) -> bool {
+pub(crate) fn is_mpeg(tag: u16) -> bool {
     tag == WAVE_FORMAT_MPEG || tag == WAVE_FORMAT_MPEGLAYER3
 }
 
@@ -161,8 +150,8 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    pub(crate) fn open(path: &Path, (start, end): (u64, u64)) -> io::Result<Window> {
-        let mut file = File::open(path)?;
+    /// The window `[start, end)` of `file` (already open; its position is taken over).
+    pub(crate) fn new(mut file: File, (start, end): (u64, u64)) -> io::Result<Window> {
         file.seek(SeekFrom::Start(start))?;
         Ok(Window { file, start, len: end.saturating_sub(start), pos: 0 })
     }
@@ -306,7 +295,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("w.bin");
         std::fs::write(&path, (0u8..100).collect::<Vec<u8>>()).unwrap();
-        let mut w = Window::open(&path, (10, 20)).unwrap();
+        let mut w = Window::new(File::open(&path).unwrap(), (10, 20)).unwrap();
         let mut all = Vec::new();
         w.read_to_end(&mut all).unwrap();
         assert_eq!(all, (10u8..20).collect::<Vec<u8>>());

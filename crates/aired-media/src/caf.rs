@@ -4,23 +4,28 @@
 //! Symphonia 0.5's CAF reader allocates from sizes it reads from the file: a magic cookie
 //! (`kuki`) chunk's size goes to one allocation, and a packet table's (`pakt`) packet count to
 //! `Vec::with_capacity`. [`check`] refuses a file whose `kuki` or `pakt` runs past the end of the
-//! file, or whose packet count could not fit its own table (each entry takes at least a byte) or
-//! exceeds [`MAX_PACKETS`].
+//! file, or whose packet count could not fit its own table (each entry takes at least a byte),
+//! would have Symphonia reserve more than [`MAX_RESERVE_PER_FILE_BYTE`] times the file's size,
+//! or exceeds [`MAX_PACKETS`].
 //!
 //! A packet table also says how many frames the encoder put in front (`priming`, an AAC
 //! encoder's delay) and how many frames are real (`valid`); the decoder drops the first and
 //! keeps the second. Like the other chunk walks: seeks only, checked arithmetic, strictly
 //! forward.
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
 
 use crate::decode::MediaError;
 
 /// The most packets a packet table may list. Symphonia keeps 32 bytes per packet, so this is
 /// at most 128 MiB; it is a day of AAC at 48 kHz (1 024 frames a packet), four of ALAC.
 pub(crate) const MAX_PACKETS: u64 = 4 << 20;
+/// Symphonia reserves 32 bytes per listed packet; a real packet takes several bytes of the file
+/// (its table entry and its audio), so this many bytes of reservation per byte of file is
+/// already generous. Above it the count is a lie, and the file is refused.
+pub(crate) const MAX_RESERVE_PER_FILE_BYTE: u64 = 8;
+/// Bytes Symphonia keeps per listed packet.
+const RESERVE_PER_PACKET: u64 = 32;
 /// The packet table's fixed part: packet count, valid frames, priming and remainder frames.
 const PAKT_HEADER: u64 = 24;
 
@@ -52,14 +57,8 @@ pub(crate) fn check<R: Read + Seek>(r: &mut R, len: u64) -> Result<(), MediaErro
     walk(r, len).map(|_| ())
 }
 
-/// The packet table of the CAF file at `path`; `None` when it is not a CAF file or has none.
-pub(crate) fn packet_table(path: &Path) -> Option<PacketTable> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    walk(&mut file, len).ok().flatten()
-}
-
-fn walk<R: Read + Seek>(r: &mut R, len: u64) -> Result<Option<PacketTable>, MediaError> {
+/// [`check`], and the packet table when there is one (`None` too when the stream is not CAF).
+pub(crate) fn walk<R: Read + Seek>(r: &mut R, len: u64) -> Result<Option<PacketTable>, MediaError> {
     let mut head = [0u8; 8];
     r.seek(SeekFrom::Start(0))?;
     if !read_full(r, &mut head)? || &head[..4] != b"caff" {
@@ -101,6 +100,13 @@ fn walk<R: Read + Seek>(r: &mut R, len: u64) -> Result<Option<PacketTable>, Medi
                 let room = size - PAKT_HEADER;
                 if u64::try_from(packets).is_ok_and(|p| p > room || p > MAX_PACKETS) {
                     return Err(reject(&format!("the CAF packet table lists {packets} packets in {room} bytes")));
+                }
+                if u64::try_from(packets).is_ok_and(|p| {
+                    p.saturating_mul(RESERVE_PER_PACKET) > len.saturating_mul(MAX_RESERVE_PER_FILE_BYTE)
+                }) {
+                    return Err(reject(&format!(
+                        "the CAF packet table lists {packets} packets, more than a {len}-byte file can hold"
+                    )));
                 }
                 if let (Ok(valid_frames), Ok(priming), Ok(remainder)) =
                     (u64::try_from(valid), u64::try_from(priming), u64::try_from(remainder))
@@ -165,6 +171,11 @@ mod tests {
         // More packets than the table has bytes for.
         assert!(matches!(run(&caf(&[pakt(i64::MAX, 0, 0, &[4])])), Err(MediaError::Rejected(_))));
         assert!(matches!(run(&caf(&[pakt(3, 0, 0, &[4, 4])])), Err(MediaError::Rejected(_))));
+        // A table whose every entry is one byte fits itself, but not the file: 2 000 packets
+        // (64 000 bytes reserved) in a file of about 2 100 bytes.
+        let crowded = caf(&[pakt(2_000, 0, 0, &[1; 2_000])]);
+        assert!(2_000 * RESERVE_PER_PACKET > crowded.len() as u64 * MAX_RESERVE_PER_FILE_BYTE);
+        assert!(matches!(run(&crowded), Err(MediaError::Rejected(m)) if m.contains("more than")));
         // A cookie that fits passes.
         assert!(run(&caf(&[chunk(b"kuki", 4, &[0; 4])])).is_ok());
     }

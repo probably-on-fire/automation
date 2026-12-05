@@ -27,7 +27,7 @@ use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
 use symphonia::core::probe::{Hint, ProbeResult};
 use symphonia::default::formats::MpaReader;
 
-use crate::mp4_edit::edit_window;
+use crate::mp4_edit::{EditWindow, window_in};
 use crate::opus::{OpusCodec, parse_head};
 use crate::resample::ChunkResampler;
 use crate::wav_mpeg::{self, WAVE_FORMAT_MPEGLAYER3, WavChunks, Window};
@@ -72,6 +72,18 @@ impl fmt::Display for MediaError {
     }
 }
 
+impl MediaError {
+    /// The same error again (an I/O error keeps its kind and text).
+    fn repeat(&self) -> MediaError {
+        match self {
+            MediaError::Io(e) => MediaError::Io(io::Error::new(e.kind(), e.to_string())),
+            MediaError::Unsupported(s) => MediaError::Unsupported(s.clone()),
+            MediaError::Decode(s) => MediaError::Decode(s.clone()),
+            MediaError::Rejected(s) => MediaError::Rejected(s.clone()),
+        }
+    }
+}
+
 impl std::error::Error for MediaError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -102,17 +114,97 @@ pub struct Tags {
     pub artist: Option<String>,
 }
 
-fn probe(path: &Path) -> Result<ProbeResult, MediaError> {
+/// Runs a call into Symphonia, turning a panic into a decode error. Symphonia 0.5's readers
+/// and codecs index slices with sizes read from the file (ALAC slices its output to a
+/// partial frame's sample count, for one), so a hostile file can make them panic; that must
+/// reject the file, not take the process down. Whatever panicked is not used again: the
+/// caller ends the stream on the error.
+///
+/// The default panic hook still prints the panic's message to stderr; the error carries it too.
+pub(crate) fn guarded<T>(what: &str, call: impl FnOnce() -> Result<T, MediaError>) -> Result<T, MediaError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "no message".into());
+            Err(MediaError::Decode(format!("the {what} panicked on this file: {message}")))
+        }
+    }
+}
+
+/// What one walk of a file's structure found. Every open reads the file's chunk or box list
+/// once, here, and hands the same open file on to Symphonia.
+struct Layout {
+    file: File,
+    /// A RIFF/WAVE file's chunks (when its chunk list is readable up to `data`).
+    wav: Option<WavChunks>,
+    /// An AIFF file's sound chunk size ([`crate::aiff::sound_bytes_in`]).
+    sound_bytes: Option<u64>,
+    /// A CAF file's packet table.
+    caf: Option<crate::caf::PacketTable>,
+    /// An MP4 file's `moov` body, already checked by the pre-flight.
+    moov: Option<Vec<u8>>,
+    /// An Ogg Opus file whose first audio page's granule position is short of its samples
+    /// ([`crate::opus::first_page_short`]).
+    opus_short: Option<(u64, bool)>,
+}
+
+impl Layout {
+    /// Opens the file and runs the pre-flight checks ([`crate::preflight`]) and the format's
+    /// own chunk walk on the one handle, which comes back at the start of the file.
+    fn read(path: &Path) -> Result<Layout, MediaError> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut head = [0u8; 12];
+        let whole_head = match io::Read::read_exact(&mut file, &mut head) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+            Err(e) => return Err(e.into()),
+        };
+        let mut layout = Layout { file, wav: None, sound_bytes: None, caf: None, moov: None, opus_short: None };
+        let file = &mut layout.file;
+        if whole_head && &head[..4] == b"caff" {
+            // The pre-flight check of a CAF file is this same walk.
+            layout.caf = crate::caf::walk(file, len)?;
+        } else if whole_head && &head[..4] == b"RIFF" && &head[8..] == b"WAVE" {
+            layout.wav = wav_mpeg::find_in(file, len)?;
+            // MPEG in WAV is read by our own window, not Symphonia's RIFF reader.
+            if !layout.wav.is_some_and(|w| wav_mpeg::is_mpeg(w.tag)) {
+                crate::preflight::check_stream(file, len)?;
+            }
+        } else {
+            layout.moov = crate::preflight::check_stream(file, len)?;
+            if whole_head && &head[..4] == b"FORM" {
+                layout.sound_bytes = crate::aiff::sound_bytes_in(file, len);
+            } else if whole_head && &head[..4] == b"OggS" {
+                layout.opus_short = crate::opus::first_page_short(file, len);
+            }
+        }
+        io::Seek::seek(file, io::SeekFrom::Start(0))?;
+        Ok(layout)
+    }
+
+    /// The MPEG-in-WAV chunks, when that is what the file is.
+    fn wav_mpeg(&self) -> Option<WavChunks> {
+        self.wav.filter(|w| wav_mpeg::is_mpeg(w.tag))
+    }
+}
+
+/// Symphonia's probe of an open file (positioned at its start).
+fn probe(path: &Path, file: File) -> Result<ProbeResult, MediaError> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    crate::preflight::check(path)?;
-    let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     hint.with_extension(ext);
     let options = FormatOptions { enable_gapless: true, ..Default::default() };
-    symphonia::default::get_probe()
-        .format(&hint, mss, &options, &MetadataOptions::default())
-        .map_err(from_symphonia)
+    guarded("format reader", || {
+        symphonia::default::get_probe()
+            .format(&hint, mss, &options, &MetadataOptions::default())
+            .map_err(from_symphonia)
+    })
 }
 
 /// What decodes the track's packets.
@@ -140,35 +232,37 @@ struct Source {
     /// Why the file is known to be cut short, or its end cannot be known (an Ogg stream
     /// without its last page, a WAV data chunk that says more than the file holds).
     cut: Option<String>,
+    /// An MP4 track's edit list window (encoder delay and padding), when it has one.
+    edit: Option<EditWindow>,
 }
 
 impl Source {
     fn open(path: &Path) -> Result<Source, MediaError> {
-        if let Some(wav) = wav_mpeg::find(path)? {
-            return Source::open_wav_mpeg(path, wav);
+        let layout = Layout::read(path)?;
+        if let Some(wav) = layout.wav_mpeg() {
+            return Source::open_wav_mpeg(layout.file, wav);
         }
-        let format = probe(path)?.format;
+        let format = probe(path, layout.file)?.format;
         let mut source = Source::from_format(format)?;
+        source.edit = layout.moov.as_deref().and_then(|moov| window_in(moov, source.rate, source.track_id as usize));
         let params = source.params().clone();
         let codec = params.codec;
         match codec {
             // A layer I or II file carries no gapless tag: its decoder delay is dropped here.
-            CODEC_TYPE_MP1 | CODEC_TYPE_MP2
-                if params.delay.is_none() && edit_window(path, source.rate, source.track_id as usize).is_none() =>
-            {
+            CODEC_TYPE_MP1 | CODEC_TYPE_MP2 if params.delay.is_none() && source.edit.is_none() => {
                 source.skip = MPEG_L12_DECODER_DELAY;
             }
             // Symphonia counts an ADPCM WAV file in whole blocks; the fact chunk says how many
             // samples are real.
             CODEC_TYPE_ADPCM_MS | CODEC_TYPE_ADPCM_IMA_WAV => {
-                if let Some(fact) = wav_mpeg::read(path).ok().flatten().and_then(|w| w.fact) {
+                if let Some(fact) = layout.wav.and_then(|w| w.fact) {
                     source.keep = Some(u64::from(fact));
                     source.declared_frames = source.keep;
                 }
             }
             _ => {}
         }
-        if let Some(bytes) = crate::aiff::sound_bytes(path) {
+        if let Some(bytes) = layout.sound_bytes {
             // Symphonia reads the sound chunk's 8-byte header as samples' room (see aiff.rs).
             let bits = params.bits_per_coded_sample.or(params.bits_per_sample);
             let bytes_per_sample = match (codec, bits) {
@@ -182,7 +276,15 @@ impl Source {
                 source.declared_frames = Some(frames);
             }
         }
-        if let Some(table) = crate::caf::packet_table(path) {
+        if let (Codec::Opus(_), Some((short, ends))) = (&source.codec, layout.opus_short) {
+            // RFC 7845 §4.5: a start trimmed this way is only valid on a page that ends the
+            // stream (libopusfile refuses any other). The audio plays, but is not accepted.
+            let page = if ends { "the only audio page" } else { "the first audio page, which does not end the stream," };
+            source.cut.get_or_insert(format!(
+                "{page} says its audio starts {short} samples in (a start trim Aired does not apply)"
+            ));
+        }
+        if let Some(table) = layout.caf {
             // Symphonia counts the packet table's valid frames but plays the priming too.
             source.skip = table.priming;
             source.keep = Some(table.valid_frames);
@@ -195,14 +297,17 @@ impl Source {
 
     /// MPEG audio in a WAV file: the `data` chunk read as an MPEG audio stream, which must be
     /// what the `fmt` chunk says (layer, rate, channels).
-    fn open_wav_mpeg(path: &Path, wav: WavChunks) -> Result<Source, MediaError> {
-        let window = Window::open(path, wav.data)?;
+    fn open_wav_mpeg(file: File, wav: WavChunks) -> Result<Source, MediaError> {
+        let window = Window::new(file, wav.data)?;
         let mss = MediaSourceStream::new(Box::new(window), Default::default());
         let options = FormatOptions { enable_gapless: true, ..Default::default() };
-        let format: Box<dyn FormatReader> = Box::new(MpaReader::try_new(mss, &options).map_err(|e| match e {
-            SymError::IoError(e) if e.kind() != io::ErrorKind::UnexpectedEof => MediaError::Io(e),
-            other => MediaError::Rejected(format!("the WAV file's data chunk is not MPEG audio: {other}")),
-        })?);
+        let reader = guarded("MPEG reader", || {
+            MpaReader::try_new(mss, &options).map_err(|e| match e {
+                SymError::IoError(e) if e.kind() != io::ErrorKind::UnexpectedEof => MediaError::Io(e),
+                other => MediaError::Rejected(format!("the WAV file's data chunk is not MPEG audio: {other}")),
+            })
+        })?;
+        let format: Box<dyn FormatReader> = Box::new(reader);
         let mut source = Source::from_format(format)?;
         let params = source.params();
         let layer3 = params.codec == CODEC_TYPE_MP3;
@@ -264,6 +369,7 @@ impl Source {
                 declared_frames,
                 skip,
                 keep: None,
+                edit: None,
             });
         }
         let mut params = params.clone();
@@ -271,7 +377,9 @@ impl Source {
             params.extra_data = Some(alac_config(&params)?);
         }
         let params = &params;
-        let codec = symphonia::default::get_codecs().make(params, &DecoderOptions::default()).map_err(from_symphonia)?;
+        let codec = guarded("codec", || {
+            symphonia::default::get_codecs().make(params, &DecoderOptions::default()).map_err(from_symphonia)
+        })?;
         // MP4 leaves the channel count to the codec's own configuration (AAC), which the
         // codec reports through the spec of its (still empty) output buffer.
         let channels = params
@@ -297,6 +405,7 @@ impl Source {
             skip: 0,
             keep: None,
             cut: None,
+            edit: None,
         })
     }
 
@@ -349,9 +458,10 @@ pub struct Decoder {
     ready_pos: usize,
     ended: bool,
     /// A decode error not yet handed to the caller: frames decoded before it are handed out
-    /// first. Once handed out, its text, repeated for every later read.
+    /// first. Once handed out, it is kept and repeated, of the same kind and text, for every
+    /// later read.
     error: Option<MediaError>,
-    failed: Option<String>,
+    failed: Option<MediaError>,
     /// Packets decoded, and packets dropped as damaged.
     good_packets: u64,
     damaged_packets: u64,
@@ -371,7 +481,7 @@ impl Decoder {
         } else {
             Some(ChunkResampler::new(source.rate).map_err(MediaError::Unsupported)?)
         };
-        let window = edit_window(path, source.rate, source.track_id as usize);
+        let window = source.edit;
         let declared_source_frames = match window {
             // An edit's length is in the movie's timescale (often milliseconds), so it can round
             // past what the track holds; what the track holds is the most that can come out.
@@ -459,11 +569,11 @@ impl Decoder {
         let n = ((self.ready.len() - self.ready_pos) / 2).min(want);
         if n == 0 {
             if let Some(e) = self.error.take() {
-                self.failed = Some(e.to_string());
+                self.failed = Some(e.repeat());
                 return Err(e);
             }
-            if let Some(msg) = &self.failed {
-                return Err(MediaError::Decode(msg.clone()));
+            if let Some(e) = &self.failed {
+                return Err(e.repeat());
             }
         }
         Ok(n)
@@ -481,7 +591,8 @@ impl Decoder {
     }
 
     fn decode_packet(&mut self) -> Result<(), MediaError> {
-        let packet = match self.source.format.next_packet() {
+        let format = &mut self.source.format;
+        let packet = match guarded("format reader", || Ok(format.next_packet()))? {
             Ok(p) => p,
             Err(SymError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return self.finish(),
             Err(SymError::ResetRequired) => {
@@ -494,7 +605,7 @@ impl Decoder {
         }
         let (samples, channels): (&[f32], usize) = match &mut self.source.codec {
             Codec::Symphonia(codec) => {
-                let decoded = match codec.decode(&packet) {
+                let decoded = match guarded("codec", || Ok(codec.decode(&packet)))? {
                     Ok(d) => d,
                     // A damaged packet is dropped; which packets are damaged never changes, so
                     // the output stays the same on every decode.
@@ -605,7 +716,7 @@ pub fn decode_all(path: &Path) -> Result<Vec<f32>, MediaError> {
 
 /// Title and artist from the file's tags; empty when there are none or the file cannot be read.
 pub fn read_tags(path: &Path) -> Tags {
-    let Ok(mut probed) = probe(path) else {
+    let Ok(mut probed) = Layout::read(path).and_then(|layout| probe(path, layout.file)) else {
         return Tags::default();
     };
     let mut tags = Tags::default();
@@ -635,5 +746,80 @@ fn take_tags(rev: &MetadataRevision, tags: &mut Tags) {
         if slot.is_none() && !value.is_empty() {
             *slot = Some(value.to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia::core::audio::AudioBufferRef;
+    use symphonia::core::codecs::{CodecDescriptor, FinalizeResult};
+    use symphonia::core::formats::Packet;
+
+    #[test]
+    fn a_panic_inside_guarded_is_an_error() {
+        let r: Result<(), MediaError> = guarded("codec", || panic!("bad slice"));
+        assert!(matches!(r, Err(MediaError::Decode(ref m)) if m.contains("panicked") && m.contains("bad slice")), "{r:?}");
+        let r: Result<(), MediaError> = guarded("codec", || panic!("{}", String::from("owned")));
+        assert!(matches!(r, Err(MediaError::Decode(ref m)) if m.contains("owned")), "{r:?}");
+        assert_eq!(guarded("codec", || Ok(7)).unwrap(), 7);
+    }
+
+    /// A codec that decodes `left` packets with the real one, then panics.
+    struct PanicsAfter {
+        inner: Box<dyn codecs::Decoder>,
+        left: u32,
+    }
+
+    impl codecs::Decoder for PanicsAfter {
+        fn try_new(_: &CodecParameters, _: &DecoderOptions) -> symphonia::core::errors::Result<Self> {
+            Err(SymError::Unsupported("test codec"))
+        }
+        fn supported_codecs() -> &'static [CodecDescriptor] {
+            &[]
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn codec_params(&self) -> &CodecParameters {
+            self.inner.codec_params()
+        }
+        fn decode(&mut self, packet: &Packet) -> symphonia::core::errors::Result<AudioBufferRef<'_>> {
+            if self.left == 0 {
+                panic!("test codec panic");
+            }
+            self.left -= 1;
+            self.inner.decode(packet)
+        }
+        fn finalize(&mut self) -> FinalizeResult {
+            self.inner.finalize()
+        }
+        fn last_decoded(&self) -> AudioBufferRef<'_> {
+            self.inner.last_decoded()
+        }
+    }
+
+    /// A codec that panics mid-file: what it decoded before comes out, then the panic is a
+    /// decode error at that frame, on that read and every later one (the codec is not called
+    /// again). The process goes on.
+    #[test]
+    fn a_codec_that_panics_fails_the_decoder_at_that_frame() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/audio/tone-48k-stereo.flac");
+        let whole = decode_all(&path).unwrap();
+        let mut d = Decoder::open(&path).unwrap();
+        let inner = symphonia::default::get_codecs().make(d.source.params(), &DecoderOptions::default()).unwrap();
+        d.source.codec = Codec::Symphonia(Box::new(PanicsAfter { inner, left: 3 }));
+        let mut out = Vec::new();
+        let error = loop {
+            match d.read(&mut out, 1000) {
+                Ok(0) => panic!("the decoder ended without the codec's panic"),
+                Ok(_) => {}
+                Err(e) => break e.to_string(),
+            }
+        };
+        assert!(error.contains("panicked") && error.contains("test codec panic"), "{error}");
+        assert!(!out.is_empty() && out.len() < whole.len(), "{} of {} samples", out.len(), whole.len());
+        assert!(out[..] == whole[..out.len()], "what came out before the panic differs");
+        assert_eq!(d.read(&mut out, 1000).unwrap_err().to_string(), error);
     }
 }

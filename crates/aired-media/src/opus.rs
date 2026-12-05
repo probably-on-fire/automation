@@ -87,9 +87,108 @@ impl OpusCodec {
     }
 }
 
+/// The most pages read looking for the first audio page (the comment header may span a few).
+const MAX_HEADER_PAGES: usize = 64;
+
+/// Samples (48 kHz) in one Opus packet, from its TOC byte (RFC 6716 §3.1); `None` when the
+/// packet is too short to say.
+fn packet_samples(packet: &[u8]) -> Option<u64> {
+    let toc = *packet.first()?;
+    let config = toc >> 3;
+    let frame: u64 = match config {
+        0..=11 => [480, 960, 1920, 2880][usize::from(config % 4)],
+        12..=15 => [480, 960][usize::from(config % 2)],
+        _ => [120, 240, 480, 960][usize::from(config % 4)],
+    };
+    let frames = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => u64::from(*packet.get(1)? & 0x3f),
+    };
+    Some(frame * frames)
+}
+
+/// For an Ogg Opus stream (`len` bytes): by how many samples the first audio page's granule
+/// position falls short of the samples its packets hold, and whether that page ends the
+/// stream. RFC 7845 §4.5 allows such a start (it trims the beginning) only on a page that
+/// ends the stream; libopusfile refuses it on any other. `None` when the stream is not Ogg
+/// Opus, the page's granule is not short, or the walk cannot tell (a page or packet cut
+/// short, a first audio packet that continues from an earlier page): Symphonia then decides.
+/// Seeks and bounded reads only; nothing here allocates more than one page.
+pub(crate) fn first_page_short<R: std::io::Read + std::io::Seek>(r: &mut R, len: u64) -> Option<(u64, bool)> {
+    use std::io::SeekFrom;
+    let mut at = 0u64;
+    let mut serial = None;
+    for page_index in 0..MAX_HEADER_PAGES {
+        if at.checked_add(27)? > len {
+            return None;
+        }
+        r.seek(SeekFrom::Start(at)).ok()?;
+        let mut head = [0u8; 27];
+        r.read_exact(&mut head).ok()?;
+        if &head[..4] != b"OggS" {
+            return None;
+        }
+        let flags = head[5];
+        let granule = u64::from_le_bytes(head[6..14].try_into().ok()?);
+        let page_serial = u32::from_le_bytes(head[14..18].try_into().ok()?);
+        let mut lacing = vec![0u8; usize::from(head[26])];
+        r.read_exact(&mut lacing).ok()?;
+        let body_len: u64 = lacing.iter().map(|&l| u64::from(l)).sum();
+        let mut body = vec![0u8; usize::try_from(body_len).ok()?];
+        r.read_exact(&mut body).ok()?;
+        at = at.checked_add(27 + lacing.len() as u64 + body_len)?;
+        if page_index == 0 {
+            // The identification header, alone on the first page.
+            if !body.starts_with(b"OpusHead") {
+                return None;
+            }
+            serial = Some(page_serial);
+            continue;
+        }
+        // Another stream's pages, header pages (granule 0) and pages on which no packet ends.
+        if Some(page_serial) != serial || granule == 0 || granule == u64::MAX {
+            continue;
+        }
+        if flags & 0x01 != 0 {
+            return None; // The first audio packet began on an earlier page.
+        }
+        let (mut samples, mut start, mut size) = (0u64, 0usize, 0usize);
+        for &l in &lacing {
+            size += usize::from(l);
+            if l < 255 {
+                samples += packet_samples(&body[start..start + size])?;
+                start += size;
+                size = 0;
+            }
+        }
+        return (granule < samples).then_some((samples - granule, flags & 0x04 != 0));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decoder is the libopus that audiopus_sys vendors and builds (see
+    /// docs/engine/building.md), never a system copy found some other way. The vendored source
+    /// is libopus 1.3.1 but ships without its `package_version` file or git history, so its
+    /// CMake build names no version: it reports "libopus unknown". Any packaged libopus (a
+    /// distribution's, Homebrew's, vcpkg's) reports its real version, so this tells them apart.
+    #[test]
+    fn packet_sample_counts_follow_the_toc() {
+        assert_eq!(packet_samples(&[0b11111_0_00]), Some(960)); // CELT 20 ms, one frame
+        assert_eq!(packet_samples(&[0b00011_0_01]), Some(2 * 2880)); // SILK 60 ms, two frames
+        assert_eq!(packet_samples(&[0b01101_0_11, 3]), Some(3 * 960)); // hybrid 20 ms, three
+        assert_eq!(packet_samples(&[0b10000_0_11]), None); // code 3 without its count byte
+        assert_eq!(packet_samples(&[]), None);
+    }
+
+    #[test]
+    fn the_vendored_libopus_is_linked() {
+        assert_eq!(::opus::version(), "libopus unknown", "a libopus other than the vendored one is linked");
+    }
 
     fn head(channels: u8, pre_skip: u16, gain: i16, family: u8) -> Vec<u8> {
         let mut h = b"OpusHead".to_vec();

@@ -516,3 +516,197 @@ fn caf_with_hostile_chunk_sizes_is_rejected() {
     std::fs::write(&path, &b).unwrap();
     assert!(matches!(Decoder::open(&path), Err(MediaError::Rejected(_))));
 }
+
+/// Writes `bytes` to `name` in `dir` and gives the path.
+fn write_in(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// An ALAC element header claiming a partial frame of 2³² - 1 samples, stored uncompressed:
+/// Symphonia's ALAC decoder slices its 4 096-sample output to that count and panics. The panic
+/// is caught: the decoder fails at that frame (here the first), the error repeats on every
+/// later read, and analysis rejects the file.
+#[test]
+fn alac_partial_frame_longer_than_the_frame_fails_the_decoder_without_a_panic() {
+    let mut bytes = std::fs::read(committed("tone-22k-mono-alac.caf")).unwrap();
+    // 'data', its i64 size and the 4-byte edit count, then the first packet.
+    let first = bytes.windows(4).position(|w| w == b"data").unwrap() + 16;
+    // Bits, most significant first: element tag SCE (3 bits, 0), instance (4), unused (12),
+    // partial frame 1, shift 00, uncompressed 1, then the partial frame's 32-bit sample count.
+    let element = [0x00, 0x00, 0b0001_0011, 0xff, 0xff, 0xff, 0xfe];
+    bytes[first..first + element.len()].copy_from_slice(&element);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_in(&dir, "partial.caf", &bytes);
+
+    let p = path.clone();
+    let (first_read, second_read, samples) = within_10s(move || {
+        let mut d = Decoder::open(&p).unwrap();
+        let mut out = Vec::new();
+        let first = d.read(&mut out, 4096);
+        let second = d.read(&mut out, 4096);
+        (first.map_err(|e| e.to_string()), second.map_err(|e| e.to_string()), out.len())
+    });
+    assert_eq!(samples, 0, "samples came out of a packet that failed");
+    let why = first_read.unwrap_err();
+    assert!(why.contains("panicked"), "{why}");
+    assert_eq!(second_read.unwrap_err(), why, "the failure does not repeat");
+    let p = path.clone();
+    let analysed = within_10s(move || analyze(&p)).map_err(|e| e.to_string());
+    assert!(analysed.as_ref().is_err_and(|m| m.contains("panicked")), "{analysed:?}");
+}
+
+/// Every audio page of an Opus file overwritten with garbage, its checksum made valid again,
+/// so the Ogg reader hands the garbage to libopus: no crash, the same result on every decode,
+/// and analysis does not accept the file.
+#[test]
+fn opus_garbage_with_valid_page_checksums_is_handled_the_same_every_time() {
+    let mut bytes = std::fs::read(committed("tone-48k-stereo.opus")).unwrap();
+    let mut pages = vec![0];
+    while let Some(&at) = pages.last().filter(|&&at| at < bytes.len()) {
+        pages.push(at + ogg_page_len(&bytes, at));
+    }
+    pages.pop();
+    // Pages 0 and 1 are the OpusHead and OpusTags headers.
+    for &at in &pages[2..] {
+        let segments = bytes[at + 26] as usize;
+        let body = at + 27 + segments;
+        let end = at + ogg_page_len(&bytes, at);
+        for (i, b) in bytes[body..end].iter_mut().enumerate() {
+            *b = (i * 7 % 251) as u8 ^ 0x5a;
+        }
+        refresh_crc(&mut bytes, at);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_in(&dir, "garbage.opus", &bytes);
+    let run = |path: PathBuf| within_10s(move || format!("{:?}", decode_all(&path).map(|s| s.iter().map(|x| x.to_bits()).collect::<Vec<_>>())));
+    let first = run(path.clone());
+    assert_eq!(run(path.clone()), first, "two decodes of the same garbage differ");
+    let p = path.clone();
+    let analysed = within_10s(move || analyze(&p));
+    assert!(analysed.is_err(), "garbage Opus was accepted: {analysed:?}");
+}
+
+/// MPEG audio in a WAV file whose data chunk starts with a LAME/Xing tag (a converter that
+/// kept the MP3 file whole): Symphonia trims the encoder delay and padding from the tag, so
+/// it plays exactly as the MP3 file does.
+#[test]
+fn mpeg_in_wav_with_a_lame_tag_plays_as_the_mp3_file() {
+    let mp3 = std::fs::read(committed("tone-44k-stereo.mp3")).unwrap();
+    // Leave out the ID3v2 tag in front (size: four 7-bit bytes, then the 10-byte header).
+    let id3 = if &mp3[..3] == b"ID3" {
+        10 + mp3[6..10].iter().fold(0usize, |n, &b| (n << 7) | usize::from(b & 0x7f))
+    } else {
+        0
+    };
+    let frames = &mp3[id3..];
+    assert_eq!(frames[0], 0xff, "no frame sync after the ID3 tag");
+    assert!(frames[..512].windows(4).any(|w| w == b"Xing" || w == b"Info"), "the fixture has no Xing/LAME tag");
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&0x55u16.to_le_bytes()); // MPEGLAYER3
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&44_100u32.to_le_bytes());
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&0u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    wav.extend_from_slice(frames);
+    if frames.len() % 2 == 1 {
+        wav.push(0);
+    }
+    let riff = (wav.len() - 8) as u32;
+    set_u32(&mut wav, 4, riff);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_in(&dir, "lame.wav", &wav);
+    let want = decode(committed("tone-44k-stereo.mp3"));
+    let got = decode(path.clone());
+    assert_eq!(got.len(), want.len());
+    assert!(got == want, "MPEG in WAV with a LAME tag decodes differently from the MP3 file");
+    assert_eq!(analyze(&path).unwrap().frames, (want.len() / 2) as u64);
+}
+
+/// An ADPCM WAV file whose fact chunk says more samples than its blocks hold: what the blocks
+/// hold plays (the last block's padding too, as nothing says where it ends; the resampler's
+/// last few milliseconds differ, as more input follows them), and the file is not accepted,
+/// since it is shorter than it says.
+#[test]
+fn adpcm_with_a_fact_larger_than_its_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["tone-22k-stereo-msadpcm.wav", "tone-22k-stereo-imaadpcm.wav"] {
+        let good = std::fs::read(committed(name)).unwrap();
+        let whole = decode(committed(name));
+        let fact = chunk_at(&good, b"fact");
+        let says = u32::from_le_bytes(good[fact + 8..fact + 12].try_into().unwrap());
+        let mut b = good.clone();
+        set_u32(&mut b, fact + 8, says + 100_000);
+        let path = write_in(&dir, name, &b);
+        let got = decode(path.clone());
+        let same = whole.len() - 480 * 2;
+        assert!(got.len() >= whole.len() && got[..same] == whole[..same], "{name}: the real samples changed");
+        assert!(got.len() - whole.len() < 48 * 2 * 100, "{name}: {} frames more than the fact said", (got.len() - whole.len()) / 2);
+        let p = path.clone();
+        let analysed = within_10s(move || analyze(&p));
+        assert!(analysed.is_err(), "{name}: a file shorter than its fact was accepted: {analysed:?}");
+    }
+}
+
+/// Hostile AIFF headers through the decoder (pre-flight does not look at AIFF): sizes past the
+/// end of the file, a chunk size of 0xFFFFFFFF, no channels. Never a panic or a hang, and
+/// never accepted. A sample count of 2³² - 1 in the COMM chunk is not used: the sound chunk's
+/// size says how much there is, so that file plays as the good one.
+#[test]
+fn hostile_aiff_through_the_decoder() {
+    let good = std::fs::read(committed("tone-22k-mono.aiff")).unwrap();
+    let at = |id: &[u8; 4]| good.windows(4).position(|w| w == id).unwrap();
+    let (comm, ssnd) = (at(b"COMM"), at(b"SSND"));
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&str, usize, Vec<u8>); 4] = [
+        ("SSND size past the end", ssnd + 4, 0x7fff_fff0u32.to_be_bytes().to_vec()),
+        ("SSND size 0xFFFFFFFF", ssnd + 4, u32::MAX.to_be_bytes().to_vec()),
+        ("COMM size 0xFFFFFFFF", comm + 4, u32::MAX.to_be_bytes().to_vec()),
+        ("COMM channels 0", comm + 8, 0u16.to_be_bytes().to_vec()),
+    ];
+    for (what, offset, value) in cases {
+        let mut b = good.clone();
+        b[offset..offset + value.len()].copy_from_slice(&value);
+        let path = write_in(&dir, "hostile.aiff", &b);
+        let p = path.clone();
+        let _ = within_10s(move || decode_all(&p));
+        let p = path.clone();
+        let analysed = within_10s(move || analyze(&p));
+        assert!(analysed.is_err(), "{what}: accepted: {analysed:?}");
+    }
+    let mut b = good.clone();
+    b[comm + 10..comm + 14].copy_from_slice(&u32::MAX.to_be_bytes());
+    let path = write_in(&dir, "count.aiff", &b);
+    assert!(decode(path) == decode(committed("tone-22k-mono.aiff")));
+}
+
+/// RFC 7845 §4.5: a first audio page whose granule position is less than the samples it holds
+/// says the stream starts that many samples into them, which is only valid on a page that ends
+/// the stream (libopusfile refuses it on any other). Aired does not apply such a trim: the
+/// audio plays as it is, the same every time, and the file is not accepted.
+#[test]
+fn opus_first_page_granule_short_of_its_samples_is_not_accepted() {
+    let mut bytes = std::fs::read(committed("tone-48k-stereo.opus")).unwrap();
+    let mut pages = vec![0];
+    while let Some(&at) = pages.last().filter(|&&at| at < bytes.len()) {
+        pages.push(at + ogg_page_len(&bytes, at));
+    }
+    pages.pop();
+    let first_audio = pages[2];
+    let granule = u64::from_le_bytes(bytes[first_audio + 6..first_audio + 14].try_into().unwrap());
+    assert!(granule > 480);
+    bytes[first_audio + 6..first_audio + 14].copy_from_slice(&(granule - 480).to_le_bytes());
+    refresh_crc(&mut bytes, first_audio);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_in(&dir, "trimmed.opus", &bytes);
+    assert!(decode(path.clone()) == decode(committed("tone-48k-stereo.opus")));
+    let why = analyze(&path).unwrap_err().to_string();
+    assert!(why.contains("starts 480 samples in"), "{why}");
+    // The untouched file has no such start.
+    analyze(&committed("tone-48k-stereo.opus")).unwrap();
+}

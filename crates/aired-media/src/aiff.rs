@@ -8,23 +8,15 @@
 //! Like the other chunk walks: seeks only, every size checked with checked arithmetic, every
 //! step strictly forward, anything malformed is "not known" (`None`).
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
 /// The `SSND` chunk's header before the samples: offset and block size, both `u32`.
 const SSND_HEADER: u64 = 8;
 
 /// Bytes of sound data the `SSND` chunk says it holds (its size less its header), or `None`
-/// when the file is not AIFF/AIFF-C or has no readable `SSND` chunk. The size is the header's:
-/// a file cut short still says how much it should hold.
-pub(crate) fn sound_bytes(path: &Path) -> Option<u64> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    sound_bytes_in(&mut file, len)
-}
-
-fn sound_bytes_in<R: Read + Seek>(r: &mut R, len: u64) -> Option<u64> {
+/// when the stream (`len` bytes) is not AIFF/AIFF-C or has no readable `SSND` chunk. The size
+/// is the header's: a file cut short still says how much it should hold.
+pub(crate) fn sound_bytes_in<R: Read + Seek>(r: &mut R, len: u64) -> Option<u64> {
     let mut head = [0u8; 12];
     r.seek(SeekFrom::Start(0)).ok()?;
     r.read_exact(&mut head).ok()?;

@@ -7,10 +7,6 @@
 //! The box sizes come from the file and are not trusted: every malformed box means "no edit
 //! list" (`None`), never a panic, an endless loop or an allocation larger than the file.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-
 /// Source frames to keep: drop `skip` from the front, then keep at most `frames` (if known).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EditWindow {
@@ -18,27 +14,13 @@ pub(crate) struct EditWindow {
     pub frames: Option<u64>,
 }
 
-/// The `moov` box is metadata only; one larger than this is not worth reading for an edit list.
-const MAX_MOOV: u64 = 64 << 20;
-
 /// The window from the edit list of track `track_index` (the position of its `trak` in `moov`,
-/// which is Symphonia's track id for MP4), or `None` when the file is not MP4, the track has
-/// no edit list, uses edits beyond a single delay-and-length window, or anything is malformed.
-pub(crate) fn edit_window(path: &Path, sample_rate: u32, track_index: usize) -> Option<EditWindow> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    window_from(&mut file, len, sample_rate, track_index)
-}
-
-fn window_from<R: Read + Seek>(r: &mut R, len: u64, sample_rate: u32, track_index: usize) -> Option<EditWindow> {
-    let mut head = [0u8; 8];
-    r.read_exact(&mut head).ok()?;
-    if &head[4..8] != b"ftyp" {
-        return None;
-    }
-    let moov = find_top_level(r, len, b"moov")?;
-    let movie_timescale = timescale(child(&moov, b"mvhd")?)?;
-    let trak = children(&moov, b"trak").nth(track_index)?;
+/// which is Symphonia's track id for MP4) in the `moov` body given, or `None` when the track
+/// has no edit list, uses edits beyond a single delay-and-length window, or anything is
+/// malformed.
+pub(crate) fn window_in(moov: &[u8], sample_rate: u32, track_index: usize) -> Option<EditWindow> {
+    let movie_timescale = timescale(child(moov, b"mvhd")?)?;
+    let trak = children(moov, b"trak").nth(track_index)?;
     let media_timescale = timescale(child(child(trak, b"mdia")?, b"mdhd")?)?;
     let (segment, media_time) = single_edit(child(child(trak, b"edts")?, b"elst")?)?;
     let to_frames = |t: u64, scale: u64| -> Option<u64> {
@@ -48,42 +30,6 @@ fn window_from<R: Read + Seek>(r: &mut R, len: u64, sample_rate: u32, track_inde
         skip: to_frames(media_time, media_timescale)?,
         frames: if segment == 0 { None } else { Some(to_frames(segment, movie_timescale)?) },
     })
-}
-
-/// Reads the body of the first top-level box of type `kind` in a stream of `len` bytes,
-/// seeking over the others (`mdat` can be large).
-fn find_top_level<R: Read + Seek>(r: &mut R, len: u64, kind: &[u8; 4]) -> Option<Vec<u8>> {
-    let mut at = 0u64;
-    while at.checked_add(8)? <= len {
-        r.seek(SeekFrom::Start(at)).ok()?;
-        let mut head = [0u8; 16];
-        r.read_exact(&mut head[..8]).ok()?;
-        let mut size = u64::from(u32::from_be_bytes(head[..4].try_into().ok()?));
-        let mut header = 8;
-        if size == 1 {
-            r.read_exact(&mut head[8..16]).ok()?;
-            size = u64::from_be_bytes(head[8..16].try_into().ok()?);
-            header = 16;
-        } else if size == 0 {
-            size = len - at;
-        }
-        let end = at.checked_add(size)?;
-        if size < header || end > len {
-            return None;
-        }
-        if &head[4..8] == kind {
-            let body_len = size - header;
-            if body_len > MAX_MOOV {
-                return None;
-            }
-            let mut body = vec![0u8; usize::try_from(body_len).ok()?];
-            r.read_exact(&mut body).ok()?;
-            return Some(body);
-        }
-        // size >= header >= 8, so `at` strictly moves forward.
-        at = end;
-    }
-    None
 }
 
 /// The direct child boxes of a box body: (type, body). 64-bit and to-end sizes are handled;
@@ -148,6 +94,51 @@ fn single_edit(body: &[u8]) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_MOOV: u64 = 64 << 20;
+
+    /// What the decoder does: the `moov` body (pre-flight hands it over), then its window.
+    fn window_from<R: Read + Seek>(r: &mut R, len: u64, sample_rate: u32, track_index: usize) -> Option<EditWindow> {
+        window_in(&find_top_level(r, len, b"moov")?, sample_rate, track_index)
+    }
+
+    /// Reads the body of the first top-level box of type `kind` in a stream of `len` bytes,
+    /// seeking over the others (`mdat` can be large).
+    fn find_top_level<R: Read + Seek>(r: &mut R, len: u64, kind: &[u8; 4]) -> Option<Vec<u8>> {
+        let mut at = 0u64;
+        while at.checked_add(8)? <= len {
+            r.seek(SeekFrom::Start(at)).ok()?;
+            let mut head = [0u8; 16];
+            r.read_exact(&mut head[..8]).ok()?;
+            let mut size = u64::from(u32::from_be_bytes(head[..4].try_into().ok()?));
+            let mut header = 8;
+            if size == 1 {
+                r.read_exact(&mut head[8..16]).ok()?;
+                size = u64::from_be_bytes(head[8..16].try_into().ok()?);
+                header = 16;
+            } else if size == 0 {
+                size = len - at;
+            }
+            let end = at.checked_add(size)?;
+            if size < header || end > len {
+                return None;
+            }
+            if &head[4..8] == kind {
+                let body_len = size - header;
+                if body_len > MAX_MOOV {
+                    return None;
+                }
+                let mut body = vec![0u8; usize::try_from(body_len).ok()?];
+                r.read_exact(&mut body).ok()?;
+                return Some(body);
+            }
+            // size >= header >= 8, so `at` strictly moves forward.
+            at = end;
+        }
+        None
+    }
+
     use std::io::Cursor;
 
     fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
