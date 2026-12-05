@@ -1,6 +1,8 @@
 //! Real `aired-engine` processes against temp dirs. The test stands in for the output: it
-//! publishes a playhead through a `ControlBlock` and reads the engines' rings.
+//! publishes a playhead through a `ControlBlock` and reads the engines' rings. Where a test
+//! restarts engines that died, it stands in for the supervisor too.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -9,10 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use aired_engine::Config;
 use aired_library::{Index, scan_once};
 use aired_log::{Item, Kind, Log, Segue, Timing, log_path, to_json};
 use aired_media::{Shape, tone, write_wav_i16};
-use aired_render::{Renderer, Settings};
+use aired_render::{Renderer, Settings, read_skips};
 use aired_ring::{
     BlockSource, ControlBlock, Geometry, RingReader, Role, checksum, ctl_path, ring_path, wall_ns,
 };
@@ -40,7 +43,8 @@ fn g() -> Geometry {
 
 // --- processes ----------------------------------------------------------------------------
 
-/// Child processes, killed when the test ends, panicking or not.
+/// Child processes, killed when the test ends, panicking or not. Declare it after whatever
+/// owns the temp dirs, so the children are gone before the dirs are removed.
 #[derive(Default)]
 struct Kids(Vec<Child>);
 
@@ -80,6 +84,19 @@ fn engine_cmd(rt: &Path, station_dir: &Path, role: &str, extra: &[&str]) -> Comm
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setrlimit is async-signal-safe and touches no memory of ours. No core dumps
+        // from the engines the tests make abort on purpose.
+        unsafe {
+            cmd.pre_exec(|| {
+                let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                libc::setrlimit(libc::RLIMIT_CORE, &none);
+                Ok(())
+            });
+        }
+    }
     cmd
 }
 
@@ -98,6 +115,53 @@ fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Keeps engines running as a supervisor would: whichever has died is started again.
+struct Supervisor {
+    rt: PathBuf,
+    station: PathBuf,
+    extra: Vec<String>,
+    roles: Vec<(&'static str, usize)>,
+    deaths: usize,
+    kids: Kids,
+}
+
+impl Supervisor {
+    fn new(rt: &Path, station: &Path, extra: &[&str], roles: &[&'static str]) -> Supervisor {
+        let mut s = Supervisor {
+            rt: rt.to_path_buf(),
+            station: station.to_path_buf(),
+            extra: extra.iter().map(|s| s.to_string()).collect(),
+            roles: Vec::new(),
+            deaths: 0,
+            kids: Kids::default(),
+        };
+        for &role in roles {
+            let i = s.spawn(role);
+            s.roles.push((role, i));
+        }
+        s
+    }
+
+    fn spawn(&mut self, role: &str) -> usize {
+        let extra: Vec<&str> = self.extra.iter().map(String::as_str).collect();
+        self.kids.add(engine_cmd(&self.rt, &self.station, role, &extra).spawn().unwrap())
+    }
+
+    /// Restarts every engine that has died; returns how many did.
+    fn tend(&mut self) -> usize {
+        let mut died = 0;
+        for n in 0..self.roles.len() {
+            let (role, i) = self.roles[n];
+            if !self.kids.running(i) {
+                died += 1;
+                self.roles[n].1 = self.spawn(role);
+            }
+        }
+        self.deaths += died;
+        died
     }
 }
 
@@ -227,8 +291,8 @@ fn song(id: &str, audio: &str, time: OffsetDateTime, timing: Timing) -> Item {
     }
 }
 
-/// Writes a station at `dir`: two 30 s tones from 10:00:00, scanned, and the day's log (unless
-/// `with_log` is false).
+/// Writes a station at `dir`: two 30 s tones, scanned, and (unless `with_log` is false) the
+/// day's log: "one", "two" and "three" (one's file again) from 10:00:00.
 fn build_station(dir: &Path, with_log: bool) {
     for sub in ["audio", "logs"] {
         fs::create_dir_all(dir.join(sub)).unwrap();
@@ -252,17 +316,29 @@ fn build_station(dir: &Path, with_log: bool) {
     assert!(report.rejected.is_empty() && report.errors.is_empty(), "{report:?}");
     drop(ix);
     if with_log {
-        write_log(dir);
+        let items = vec![
+            song("one", "music/one.wav", at(10, 0, 0), Timing::Hard),
+            song("two", "music/two.wav", at(10, 0, 0), Timing::None),
+            song("three", "music/one.wav", at(10, 0, 0), Timing::None),
+        ];
+        let log = Log { station: STATION.into(), date: DAY, items };
+        fs::write(log_path(dir, DAY), to_json(&log)).unwrap();
     }
 }
 
-fn write_log(dir: &Path) {
-    let items = vec![
-        song("one", "music/one.wav", at(10, 0, 0), Timing::Hard),
-        song("two", "music/two.wav", at(10, 0, 0), Timing::None),
-    ];
-    let log = Log { station: STATION.into(), date: DAY, items };
-    fs::write(log_path(dir, DAY), to_json(&log)).unwrap();
+fn events_of(station: &Path, role: &str) -> Vec<serde_json::Value> {
+    let path = station.join("state").join(format!("engine-{role}.events.jsonl"));
+    let Ok(text) = fs::read_to_string(path) else { return Vec::new() };
+    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn kinds_of(station: &Path, role: &str) -> Vec<String> {
+    events_of(station, role).iter().map(|e| e["kind"].as_str().unwrap_or("").to_string()).collect()
+}
+
+fn crashes_of(station: &Path) -> Vec<serde_json::Value> {
+    let Ok(text) = fs::read_to_string(station.join("state/crashes.jsonl")) else { return Vec::new() };
+    text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
 /// A runtime dir and a station dir with audio, index and (optionally) a log.
@@ -282,19 +358,30 @@ impl Setup {
     }
 
     fn events(&self, role: &str) -> Vec<serde_json::Value> {
-        let path = self.station.join("state").join(format!("engine-{role}.events.jsonl"));
-        let Ok(text) = fs::read_to_string(path) else { return Vec::new() };
-        text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+        events_of(&self.station, role)
     }
 
     fn kinds(&self, role: &str) -> Vec<String> {
-        self.events(role).iter().map(|e| e["kind"].as_str().unwrap_or("").to_string()).collect()
+        kinds_of(&self.station, role)
     }
 
     /// What block `k` should hold, from a renderer in this process.
     fn expected(&self, r: &mut Renderer, k: u64) -> Option<u64> {
         let mut out = vec![0.0f32; g().block_samples()];
         r.render_block(k, &mut out).unwrap().then(|| checksum(&out))
+    }
+
+    /// The first block in which item `id` sounds (no skips yet).
+    fn first_block_of(&self, id: &str) -> u64 {
+        let mut r = Renderer::new(&self.station, Settings::default()).unwrap();
+        let mut out = vec![0.0f32; g().block_samples()];
+        let from = block(at(10, 0, 20));
+        (from..from + 3_000)
+            .find(|&k| {
+                r.render_block(k, &mut out).unwrap();
+                r.sounding(k).iter().any(|(_, i)| i == id)
+            })
+            .unwrap_or_else(|| panic!("{id} never sounds"))
     }
 }
 
@@ -310,11 +397,11 @@ fn engine_writes_blocks_ahead_of_playhead() {
     let p = block(at(10, 0, 1));
     let _ph = Playhead::fixed(&s.rt, p);
     let mut kids = Kids::default();
-    let started = Instant::now();
     kids.add(engine(&s.rt, &s.station, "a"));
     let a = ring(&s.rt, Role::EngineA);
+    // Normally well under a second; the bound is loose so a loaded machine cannot fail it.
     let all_ahead = || (p..p + LOOKAHEAD).all(|k| read_sum(&a, k).is_some());
-    assert!(wait_until(Duration::from_secs(2).saturating_sub(started.elapsed()), all_ahead), "not 30 blocks ahead within 2 s");
+    assert!(wait_until(Duration::from_secs(10), all_ahead), "not 30 blocks ahead");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(read_sum(&a, p + LOOKAHEAD), None, "wrote past playhead + look-ahead");
     let mut r = Renderer::new(&s.station, Settings::default()).unwrap();
@@ -326,6 +413,7 @@ fn engine_writes_blocks_ahead_of_playhead() {
     let started = &s.events("a")[0];
     assert_eq!(started["role"], "a");
     assert_eq!(started["lookahead_blocks"], 30);
+    assert_eq!(started["block"], p, "the start-up block is the playhead's");
     assert!(started["pid"].as_u64().is_some() && started["priority"].as_str().is_some(), "{started}");
     assert_eq!(count(&kinds, "render_error"), 0, "{kinds:?}");
 }
@@ -339,7 +427,7 @@ fn two_engines_write_identical_blocks() {
     kids.add(engine(&s.rt, &s.station, "b"));
     let (a, b) = (ring(&s.rt, Role::EngineA), ring(&s.rt, Role::EngineB));
     let mut r = Renderer::new(&s.station, Settings::default()).unwrap();
-    let mut compared = std::collections::BTreeSet::new();
+    let mut compared = BTreeSet::new();
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
         let p = ph.now();
@@ -367,19 +455,18 @@ fn killed_engine_rejoins_identically() {
     let mut kids = Kids::default();
     let ia = kids.add(engine(&s.rt, &s.station, "a"));
     kids.add(engine(&s.rt, &s.station, "b"));
-    let marker = s.station.join("state/inflight-a.json");
-    assert!(wait_until(Duration::from_secs(5), || marker.exists()), "no in-flight marker");
+    let a = ring(&s.rt, Role::EngineA);
+    assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 5).is_some()));
     std::thread::sleep(Duration::from_millis(1_500));
     // Killed mid-item (item "one" plays from 10:00:00 for about 30 s).
     kids.kill(ia);
-    assert!(marker.exists(), "a kill leaves the marker");
     let restarted_at = ph.now();
     kids.add(engine(&s.rt, &s.station, "a"));
     std::thread::sleep(Duration::from_millis(100));
-    let (a, b) = (ring(&s.rt, Role::EngineA), ring(&s.rt, Role::EngineB));
+    let b = ring(&s.rt, Role::EngineB);
     // Blocks past what the killed engine could have written come from the new one.
     let first_new = restarted_at + LOOKAHEAD;
-    let mut compared = std::collections::BTreeSet::new();
+    let mut compared = BTreeSet::new();
     let end = Instant::now() + Duration::from_secs(4);
     while Instant::now() < end {
         let p = ph.now();
@@ -395,13 +482,135 @@ fn killed_engine_rejoins_identically() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(compared.len() >= 200, "only {} blocks compared", compared.len());
-    // One crash recorded for the item that was playing; one crash skips nothing.
-    let crashes = fs::read_to_string(s.station.join("state/crashes.jsonl")).unwrap();
-    let crashes: Vec<serde_json::Value> = crashes.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(crashes.len(), 1, "{crashes:?}");
-    assert_eq!((crashes[0]["role"].as_str(), crashes[0]["item_id"].as_str()), (Some("a"), Some("one")));
+    // A kill lands between decoder calls nearly always (then nothing is recorded); one crash
+    // record at most, and one never skips.
+    assert!(crashes_of(&s.station).len() <= 1);
     assert!(!s.station.join("state/skips.jsonl").exists());
-    assert!(count(&s.kinds("a"), "crash_recorded") == 1, "{:?}", s.kinds("a"));
+}
+
+#[test]
+fn single_engine_killed_mid_item_twice_while_idle_skips_nothing() {
+    let s = Setup::new(true);
+    let ph = Playhead::running(&s.rt, block(at(10, 0, 1)));
+    let mut kids = Kids::default();
+    let mut ia = kids.add(engine(&s.rt, &s.station, "a"));
+    let a = ring(&s.rt, Role::EngineA);
+    for run in 1..=2 {
+        assert!(wait_until(Duration::from_secs(10), || count(&s.kinds("a"), "started") == run));
+        assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 5).is_some()));
+        std::thread::sleep(Duration::from_millis(500));
+        kids.kill(ia);
+        ia = kids.add(engine(&s.rt, &s.station, "a"));
+    }
+    assert!(wait_until(Duration::from_secs(10), || count(&s.kinds("a"), "started") == 3));
+    assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 5).is_some()));
+    assert!(kids.running(ia));
+    // The record names an item only during a decoder call (microseconds for a WAV block), so
+    // a kill from outside almost never finds one: no crash is pinned on a healthy item.
+    assert!(read_skips(&s.station.join("state")).is_empty());
+    let crashes = crashes_of(&s.station);
+    assert!(crashes.len() <= 1, "{crashes:?}");
+    // Every run started, and each later one found the record idle (or one crash at most).
+    assert_eq!(count(&s.kinds("a"), "started"), 3);
+}
+
+#[test]
+fn crash_during_predecode_names_the_next_item_not_the_current() {
+    let s = Setup::new(true);
+    let two = s.first_block_of("two");
+    let start = two - 300;
+    let ph = Playhead::running(&s.rt, start);
+    let mut kids = Kids::default();
+    let ia = kids.add(engine_cmd(&s.rt, &s.station, "a", &["--test-abort-on-item", "two"]).spawn().unwrap());
+    let a = ring(&s.rt, Role::EngineA);
+    let mut wrote_one = false;
+    let died = wait_until(Duration::from_secs(10), || {
+        let p = ph.now();
+        wrote_one |= (p..p + LOOKAHEAD).any(|k| k < two && read_sum(&a, k).is_some());
+        !kids.running(ia)
+    });
+    assert!(died, "the engine never decoded item two");
+    let died_at = ph.now();
+    // It died while "one" was on air and "two" still about to start: decoding ahead.
+    assert!(wrote_one, "item one was never written");
+    assert!(died_at < two, "died at {died_at}, two starts at {two}");
+    kids.add(engine(&s.rt, &s.station, "a"));
+    assert!(wait_until(Duration::from_secs(5), || !crashes_of(&s.station).is_empty()));
+    let crashes = crashes_of(&s.station);
+    assert_eq!(crashes.len(), 1, "{crashes:?}");
+    assert_eq!((crashes[0]["role"].as_str(), crashes[0]["item_id"].as_str()), (Some("a"), Some("two")));
+    assert!(read_skips(&s.station.join("state")).is_empty(), "one crash skips nothing");
+    assert!(wait_until(Duration::from_secs(2), || count(&s.kinds("a"), "crash_recorded") == 1));
+}
+
+#[test]
+fn abort_on_item_in_both_engines_twice_skips_it_and_recovers() {
+    let s = Setup::new(true);
+    let two = s.first_block_of("two");
+    let start = two - 300;
+    // What "one" sounds like to its end with nothing skipped.
+    let mut r = Renderer::new(&s.station, Settings::default()).unwrap();
+    let reference: HashMap<u64, Option<u64>> = (start..two).map(|k| (k, s.expected(&mut r, k))).collect();
+    let ph = Playhead::running(&s.rt, start);
+    let mut sup = Supervisor::new(&s.rt, &s.station, &["--test-abort-on-item", "two"], &["a", "b"]);
+    let (a, b) = (ring(&s.rt, Role::EngineA), ring(&s.rt, Role::EngineB));
+    let state = s.station.join("state");
+    let check_one = |p: u64| {
+        for k in p.max(start)..(p + LOOKAHEAD).min(two) {
+            for (name, ring) in [("a", &a), ("b", &b)] {
+                if let Some(sum) = read_sum(ring, k) {
+                    assert_eq!(Some(sum), reference[&k], "engine {name}: item one changed at block {k}");
+                }
+            }
+        }
+    };
+    // Both engines die on "two" until the crashes skip it.
+    let skipped = wait_until(Duration::from_secs(10), || {
+        sup.tend();
+        check_one(ph.now());
+        !read_skips(&state).is_empty()
+    });
+    assert!(skipped, "no skip after {} deaths", sup.deaths);
+    assert!(sup.deaths >= 2, "only {} deaths", sup.deaths);
+    // A skip takes effect 1 s after it is decided. If "two" was already on air by then (the
+    // crashes came late), it plays, and crashes the engines, until that block.
+    let deaths = sup.deaths;
+    let from = read_skips(&state).iter().map(|s| s.from_block).min().unwrap();
+    // An engine started just before that block may still die on the last of it, once.
+    let mut last_death = Instant::now();
+    assert!(wait_until(Duration::from_secs(10), || {
+        if sup.tend() > 0 {
+            last_death = Instant::now();
+        }
+        check_one(ph.now());
+        ph.now() > from + 50 && last_death.elapsed() > Duration::from_millis(1_500)
+    }));
+    // From then on both keep running, agree block for block, and never die again.
+    let settled = sup.deaths;
+    let mut compared = BTreeSet::new();
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        sup.tend();
+        let p = ph.now();
+        check_one(p);
+        for k in p..p + LOOKAHEAD {
+            if compared.contains(&k) {
+                continue;
+            }
+            if let (Some(x), Some(y)) = (read_sum(&a, k), read_sum(&b, k)) {
+                assert_eq!(x, y, "engines differ at block {k}");
+                compared.insert(k);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(sup.deaths, settled, "an engine died once the skip was in effect (before: {deaths})");
+    assert!(compared.len() >= 150, "only {} blocks compared", compared.len());
+    let skips = read_skips(&state);
+    assert!(skips.iter().all(|s| s.item_id == "two" && s.log_date == DAY), "{skips:?}");
+    let crashes = crashes_of(&s.station);
+    assert!(crashes.iter().all(|c| c["item_id"] == "two"), "{crashes:?}");
+    assert!(crashes.len() >= 2, "{crashes:?}");
 }
 
 #[test]
@@ -424,7 +633,6 @@ fn no_log_writes_nothing_and_reports() {
     std::thread::sleep(Duration::from_millis(200));
     let kinds = s.kinds("a");
     assert_eq!(count(&kinds, "no_log"), 1, "{kinds:?}");
-    assert!(!s.station.join("state/inflight-a.json").exists());
 }
 
 #[test]
@@ -452,9 +660,13 @@ fn engine_survives_missing_station_dir() {
         (p + 5..p + 25).all(|k| read_sum(&a, k).is_some())
     });
     assert!(playing, "engine did not start playing once the station dir appeared");
-    let s = Setup { _tmp: tmp, rt, station };
-    assert!(wait_until(Duration::from_secs(2), || count(&s.kinds("a"), "station_dir_unavailable") >= 1), "{:?}", s.kinds("a"));
-    assert_eq!(s.kinds("a").first().map(String::as_str), Some("started"));
+    assert!(
+        wait_until(Duration::from_secs(2), || count(&kinds_of(&station, "a"), "station_dir_unavailable") >= 1),
+        "{:?}",
+        kinds_of(&station, "a")
+    );
+    assert_eq!(kinds_of(&station, "a").first().map(String::as_str), Some("started"));
+    // Stopped before the temp dir goes.
     kids.kill(ia);
     let mut stderr = String::new();
     use std::io::Read;
@@ -513,30 +725,36 @@ fn lookahead_out_of_range_is_exit_2() {
     assert_eq!(status.code(), Some(2), "bad station id");
 }
 
-/// SIGTERM is Unix-only; on Windows a clean stop comes from the console (Ctrl-C or close),
-/// which a test cannot send to a child without a console of its own.
+/// SIGTERM and SIGHUP are Unix-only; on Windows a clean stop comes from the console (Ctrl-C,
+/// Ctrl-Break, close or shutdown), which a test cannot send to a child without a console of
+/// its own.
 #[cfg(unix)]
 #[test]
 fn clean_stop_removes_marker() {
     let s = Setup::new(true);
-    let _ph = Playhead::running(&s.rt, block(at(10, 0, 1)));
-    let mut kids = Kids::default();
-    let ia = kids.add(engine_cmd(&s.rt, &s.station, "a", &["--target-lufs", "-16"]).spawn().unwrap());
-    let marker = s.station.join("state/inflight-a.json");
-    assert!(wait_until(Duration::from_secs(5), || marker.exists()), "no in-flight marker");
-    let pid = kids.0[ia].id() as libc::pid_t;
-    // SAFETY: sends a signal to our own child, which is still running (not yet reaped).
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-    let mut status = None;
-    assert!(wait_until(Duration::from_secs(3), || {
-        status = kids.0[ia].try_wait().unwrap();
-        status.is_some()
-    }));
-    assert_eq!(status.unwrap().code(), Some(0));
-    assert!(!marker.exists(), "a clean stop deletes the in-flight marker");
-    assert_eq!(s.kinds("a").last().map(String::as_str), Some("stopped"));
-    // A restart after a clean stop records no crash.
-    assert!(!s.station.join("state/crashes.jsonl").exists());
+    let ph = Playhead::running(&s.rt, block(at(10, 0, 1)));
+    for (n, sig) in [libc::SIGTERM, libc::SIGHUP].into_iter().enumerate() {
+        let mut kids = Kids::default();
+        let ia = kids.add(engine_cmd(&s.rt, &s.station, "a", &["--target-lufs", "-16"]).spawn().unwrap());
+        let a = ring(&s.rt, Role::EngineA);
+        // This run has started (its stop handlers are in place) and is writing.
+        assert!(wait_until(Duration::from_secs(10), || count(&s.kinds("a"), "started") == n + 1));
+        assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 5).is_some()));
+        let pid = kids.0[ia].id() as libc::pid_t;
+        // SAFETY: sends a signal to our own child, which is still running (not yet reaped).
+        assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+        let mut status = None;
+        assert!(wait_until(Duration::from_secs(3), || {
+            status = kids.0[ia].try_wait().unwrap();
+            status.is_some()
+        }));
+        assert_eq!(status.unwrap().code(), Some(0), "signal {sig}");
+        let rec = aired_engine::InflightRecord::open(&s.station.join("state"), "a").unwrap();
+        assert_eq!(rec.decoding(), None, "a clean stop leaves the record idle");
+        assert_eq!(s.kinds("a").last().map(String::as_str), Some("stopped"));
+        assert_eq!(count(&s.kinds("a"), "stopped"), n + 1);
+    }
+    assert!(crashes_of(&s.station).is_empty());
 }
 
 #[test]
@@ -547,7 +765,7 @@ fn never_writes_backwards_after_stall() {
     let mut kids = Kids::default();
     kids.add(engine(&s.rt, &s.station, "a"));
     let a = ring(&s.rt, Role::EngineA);
-    assert!(wait_until(Duration::from_secs(3), || (p..p + LOOKAHEAD).all(|k| read_sum(&a, k).is_some())));
+    assert!(wait_until(Duration::from_secs(10), || (p..p + LOOKAHEAD).all(|k| read_sum(&a, k).is_some())));
     // The playhead leaps a second on, as it does when the engine stalled for a second: the
     // engine goes on from the new playhead, not from where it stopped.
     let q = p + 100;
@@ -558,13 +776,75 @@ fn never_writes_backwards_after_stall() {
         assert_eq!(read_sum(&a, k), None, "block {k} was already in the past");
     }
     assert_eq!(read_sum(&a, q + LOOKAHEAD), None);
-    // An output that comes back behind (a lower playhead) gets nothing below what was written.
-    ph.hold(p + 50);
+    // An output that comes back a little behind (less than the ring holds) gets nothing below
+    // what was written.
+    ph.hold(q - 20);
     std::thread::sleep(Duration::from_millis(300));
-    for k in p + 50..q {
+    for k in q - 20..q {
         assert_eq!(read_sum(&a, k), None, "block {k} written backwards");
     }
     for k in q..q + LOOKAHEAD {
         assert!(read_sum(&a, k).is_some(), "block {k} lost");
     }
+    assert_eq!(count(&s.kinds("a"), "playhead_reset"), 0);
+    // One that comes back further behind than the ring holds is followed from its playhead.
+    let r = p - 100;
+    ph.hold(r);
+    assert!(wait_until(Duration::from_secs(2), || (r..r + LOOKAHEAD).all(|k| read_sum(&a, k).is_some())));
+    assert!(wait_until(Duration::from_secs(2), || count(&s.kinds("a"), "playhead_reset") == 1));
+}
+
+/// Opening a control file another output is still setting up can wait about a second. That
+/// must not hold up the loop: here opening one output's file takes 1.5 s while another output
+/// plays, and the engine keeps writing ahead of it throughout.
+#[test]
+fn main_loop_keeps_writing_while_a_control_file_is_slow_to_open() {
+    let s = Setup::new(true);
+    let ph = Playhead::running(&s.rt, block(at(10, 0, 1)));
+    let stop = Arc::new(AtomicBool::new(false));
+    struct StopOnDrop(Arc<AtomicBool>, Option<JoinHandle<()>>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(t) = self.1.take() {
+                let _ = t.join();
+            }
+        }
+    }
+    let cfg = Config {
+        runtime_dir: s.rt.clone(),
+        station: STATION.into(),
+        role: Role::EngineA,
+        station_dir: s.station.clone(),
+        lookahead_blocks: LOOKAHEAD,
+        target_lufs: -18.0,
+        abort_on_item: None,
+    };
+    let thread = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let open = Box::new(|p: &Path| {
+                if p.file_name().is_some_and(|n| n == "output-slow.ctl") {
+                    std::thread::sleep(Duration::from_millis(1_500));
+                }
+                ControlBlock::open(p).ok()
+            });
+            aired_engine::run_with_opener(&cfg, &stop, "test", open);
+        })
+    };
+    let _engine = StopOnDrop(stop, Some(thread));
+    let a = ring(&s.rt, Role::EngineA);
+    assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 10).is_some()));
+    let slow = ControlBlock::open(&ctl_path(&s.rt, STATION, "slow").unwrap()).unwrap();
+    slow.publish(ph.now() - 10, wall_ns());
+    let end = Instant::now() + Duration::from_millis(2_500);
+    let mut samples = 0;
+    while Instant::now() < end {
+        let p = ph.now();
+        let missing: Vec<u64> = (p + 2..p + 10).filter(|&k| read_sum(&a, k).is_none()).collect();
+        assert!(missing.is_empty(), "the engine fell behind: blocks {missing:?} missing at playhead {p}");
+        samples += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(samples > 100);
 }

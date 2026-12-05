@@ -10,6 +10,7 @@ mod timeline;
 mod voice;
 
 pub use renderer::{RenderEvent, Renderer};
+pub use voice::{DecodeObserver, DecodePhase};
 pub use skips::{SKIPS_FILE, Skip, append_skip, read_skips};
 pub use timeline::{
     DropReason, Dropped, FRAMES_PER_BLOCK, Outcome, Placed, RenderError, Settings, Timeline,

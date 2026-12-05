@@ -18,6 +18,18 @@ use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
 use aired_media::Decoder;
+use time::Date;
+
+/// Whether a call into the decoder is about to start or has just returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodePhase {
+    Begin,
+    End,
+}
+
+/// Told about every call into the decoder for an item: `Begin` just before it, `End` just
+/// after it returns (whether it succeeded or not). A call that panics gets no `End`.
+pub type DecodeObserver = Box<dyn FnMut(DecodePhase, Date, &str)>;
 
 /// Frames per read while a voice decodes towards the frames it needs.
 const STEP_FRAMES: u64 = 4_096;
@@ -39,6 +51,9 @@ pub(crate) enum Failure {
 
 pub(crate) struct Voice {
     path: PathBuf,
+    /// The placed item this voice plays, as the decode observer names it.
+    log_date: Date,
+    item_id: String,
     size: u64,
     mtime_ns: u64,
     decoder: Option<Decoder>,
@@ -63,9 +78,11 @@ pub(crate) struct Voice {
 impl Voice {
     /// A voice for the file at `path`, which must still have the indexed `size` and
     /// `mtime_ns` when it is opened. Nothing is opened yet.
-    pub(crate) fn new(path: PathBuf, size: u64, mtime_ns: u64) -> Voice {
+    pub(crate) fn new(path: PathBuf, size: u64, mtime_ns: u64, log_date: Date, item_id: String) -> Voice {
         Voice {
             path,
+            log_date,
+            item_id,
             size,
             mtime_ns,
             decoder: None,
@@ -83,7 +100,13 @@ impl Voice {
 
     /// File frames `[n0, n1)` as interleaved stereo, for a render of block time `second`;
     /// decodes as far as needed. Err when the voice cannot give them all.
-    pub(crate) fn frames(&mut self, n0: u64, n1: u64, second: u64) -> Result<&[f32], Failure> {
+    pub(crate) fn frames(
+        &mut self,
+        n0: u64,
+        n1: u64,
+        second: u64,
+        obs: &mut Option<DecodeObserver>,
+    ) -> Result<&[f32], Failure> {
         self.check_broken(n1)?;
         // Within the second a render's open failed in, the voice stays unavailable even if
         // `prepare` has opened the file since: what a render gets never depends on `prepare`.
@@ -93,14 +116,14 @@ impl Voice {
             }
         }
         if self.decoder.is_none() || n0 < self.buf_from {
-            if let Err(why) = self.open() {
+            if let Err(why) = self.open(obs) {
                 self.unavailable = Some((second, why.clone()));
                 return Err(why);
             }
             self.unavailable = None;
         }
         self.rendered_from = Some(n0);
-        self.advance(n0, n1, u64::MAX);
+        self.advance(n0, n1, u64::MAX, obs);
         self.check_broken(n1)?;
         let a = self.head + ((n0 - self.buf_from) * 2) as usize;
         let b = self.head + ((n1 - self.buf_from) * 2) as usize;
@@ -112,13 +135,20 @@ impl Voice {
     /// never lets go of a frame the latest render asked for, never re-opens a voice that holds
     /// frames, and decodes at most about 2 s past the oldest frame it keeps, so it changes
     /// only how much decoding is left for the render.
-    pub(crate) fn prepare(&mut self, n0: u64, n1: u64, budget: u64, second: u64) -> u64 {
+    pub(crate) fn prepare(
+        &mut self,
+        n0: u64,
+        n1: u64,
+        budget: u64,
+        second: u64,
+        obs: &mut Option<DecodeObserver>,
+    ) -> u64 {
         if self.decoder.is_none() {
             let tried = |t: Option<u64>| t == Some(second);
             if tried(self.prepare_tried) || tried(self.unavailable.as_ref().map(|u| u.0)) {
                 return 0;
             }
-            if self.open().is_err() {
+            if self.open(obs).is_err() {
                 self.prepare_tried = Some(second);
                 return 0;
             }
@@ -127,7 +157,7 @@ impl Voice {
         if keep < self.buf_from {
             return 0;
         }
-        self.advance(keep, n1.min(keep.saturating_add(AHEAD_FRAMES)), budget)
+        self.advance(keep, n1.min(keep.saturating_add(AHEAD_FRAMES)), budget, obs)
     }
 
     fn check_broken(&self, n1: u64) -> Result<(), Failure> {
@@ -141,7 +171,7 @@ impl Voice {
     /// fails at, or `budget` frames spent, passing over (not keeping) frames before `keep`.
     /// A failure inside the file marks the voice broken from that exact frame. Returns the
     /// frames decoded.
-    fn advance(&mut self, keep: u64, goal: u64, budget: u64) -> u64 {
+    fn advance(&mut self, keep: u64, goal: u64, budget: u64, obs: &mut Option<DecodeObserver>) -> u64 {
         self.let_go_before(keep);
         let goal = self.broken.as_ref().map_or(goal, |(at, _)| goal.min(*at));
         let mut spent = 0;
@@ -149,7 +179,7 @@ impl Voice {
             let passing = self.pos < keep;
             let to = if passing { keep } else { goal };
             let want = (to - self.pos).min(STEP_FRAMES).min(budget - spent);
-            let Some(n) = self.read_step(want, passing) else {
+            let Some(n) = self.read_step(want, passing, obs) else {
                 break;
             };
             spent += n;
@@ -160,9 +190,12 @@ impl Voice {
     /// One read of up to `want` frames; frames passed over are dropped at once. Returns the
     /// frames read, or None when the file fails (the voice is then broken from the frame
     /// reached).
-    fn read_step(&mut self, want: u64, passing: bool) -> Option<u64> {
+    fn read_step(&mut self, want: u64, passing: bool, obs: &mut Option<DecodeObserver>) -> Option<u64> {
         let decoder = self.decoder.as_mut().expect("an open voice has a decoder");
-        let why = match decoder.read(&mut self.buf, want as usize) {
+        tell(obs, DecodePhase::Begin, self.log_date, &self.item_id);
+        let read = decoder.read(&mut self.buf, want as usize);
+        tell(obs, DecodePhase::End, self.log_date, &self.item_id);
+        let why = match read {
             Ok(0) => "the file ends before the item does".to_string(),
             Ok(n) => {
                 self.pos += n as u64;
@@ -180,7 +213,7 @@ impl Voice {
     }
 
     /// Opens the file afresh after checking it is still the indexed one.
-    fn open(&mut self) -> Result<(), Failure> {
+    fn open(&mut self, obs: &mut Option<DecodeObserver>) -> Result<(), Failure> {
         self.decoder = None;
         self.buf.clear();
         self.head = 0;
@@ -195,7 +228,10 @@ impl Voice {
             return Err(Failure::Mismatch);
         }
         self.opens += 1;
-        self.decoder = Some(Decoder::open(&self.path).map_err(|e| Failure::Open(e.to_string()))?);
+        tell(obs, DecodePhase::Begin, self.log_date, &self.item_id);
+        let opened = Decoder::open(&self.path);
+        tell(obs, DecodePhase::End, self.log_date, &self.item_id);
+        self.decoder = Some(opened.map_err(|e| Failure::Open(e.to_string()))?);
         Ok(())
     }
 
@@ -213,5 +249,13 @@ impl Voice {
                 self.head = 0;
             }
         }
+    }
+}
+
+/// Calls the observer, if there is one. No guard sends `End` on unwinding: a decoder call that
+/// panics leaves the observer at `Begin`, which is what a crash record needs.
+fn tell(obs: &mut Option<DecodeObserver>, phase: DecodePhase, log_date: Date, item_id: &str) {
+    if let Some(f) = obs {
+        f(phase, log_date, item_id);
     }
 }

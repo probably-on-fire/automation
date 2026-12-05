@@ -53,6 +53,7 @@ dependencies = [
  "aired-ring",
  "clap",
  "libc",
+ "memmap2",
  "rusqlite",
  "serde",
  "serde_json",

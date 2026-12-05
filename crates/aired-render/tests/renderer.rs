@@ -10,7 +10,7 @@ use aired_library::{Index, Row, Status, scan_once};
 use aired_log::{Item, Kind, Log, Segue, Timing, log_path, to_json};
 use aired_media::{Analysis, CueSource, Decoder, Shape, Tags, decode_all, play_gain, tone, write_wav_i16, write_wav_with_cart};
 use aired_render::{
-    FRAMES_PER_BLOCK, Placed, RenderEvent, Renderer, Settings, Skip, Timeline, append_skip, read_skips,
+    DecodePhase, FRAMES_PER_BLOCK, Placed, RenderEvent, Renderer, Settings, Skip, Timeline, append_skip, read_skips,
     segment_containing,
 };
 use aired_ring::checksum;
@@ -514,6 +514,41 @@ fn prepare_never_changes_output() {
         }
         assert_eq!(sum(&mut prepared, k), want[i], "block {k}");
     }
+}
+
+#[test]
+fn decode_observer_sees_every_decoder_call_and_changes_nothing() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let tm = ten_minutes();
+    let range = tm.hard_at / FPB - 1_500..tm.hard_at / FPB + 1_500;
+    let mut plain = tm.st.renderer();
+    let want: Vec<u64> = range.clone().map(|k| sum(&mut plain, k)).collect();
+    let seen: Rc<RefCell<Vec<(DecodePhase, Date, String)>>> = Rc::default();
+    let mut observed = tm.st.renderer();
+    let log = seen.clone();
+    observed.set_decode_observer(Box::new(move |phase, date, id| {
+        log.borrow_mut().push((phase, date, id.to_string()));
+    }));
+    for (i, k) in range.clone().enumerate() {
+        if i % 3 == 0 {
+            observed.prepare(k, 100);
+        }
+        assert_eq!(sum(&mut observed, k), want[i], "block {k}");
+    }
+    let seen = seen.borrow();
+    assert!(seen.len() > 100, "only {} calls seen", seen.len());
+    // Strict Begin, End pairs, each pair naming one item of the log's day.
+    for pair in seen.chunks(2) {
+        assert_eq!(pair.len(), 2);
+        assert_eq!((pair[0].0, pair[1].0), (DecodePhase::Begin, DecodePhase::End));
+        assert_eq!((pair[0].1, &pair[0].2), (pair[1].1, &pair[1].2));
+        assert_eq!(pair[0].1, DAY);
+    }
+    // Items on both sides of the hard event at 10:05 were decoded.
+    let ids: std::collections::BTreeSet<&str> = seen.iter().map(|s| s.2.as_str()).collect();
+    assert!(ids.contains("h2"), "{ids:?}");
+    assert!(ids.iter().any(|id| id.starts_with('a')), "{ids:?}");
 }
 
 #[test]

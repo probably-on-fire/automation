@@ -63,7 +63,7 @@ use crate::skips::{SKIPS_FILE, Skip, read_skips};
 use crate::timeline::{
     FRAMES_PER_BLOCK, Outcome, Placed, RenderError, Settings, Timeline, segment_containing,
 };
-use crate::voice::{Failure, Voice};
+use crate::voice::{DecodeObserver, Failure, Voice};
 
 /// Interleaved stereo samples in one block.
 const BLOCK_SAMPLES: usize = 2 * FRAMES_PER_BLOCK as usize;
@@ -173,6 +173,8 @@ pub struct Renderer {
     /// (item, kind of failure) already reported, and log file states reported unreadable.
     reported_items: HashSet<(VoiceKey, u8)>,
     reported_logs: HashSet<(Date, FileState)>,
+    /// Told about every call into the decoder (see [`Renderer::set_decode_observer`]).
+    observer: Option<DecodeObserver>,
     /// The latest block that produced run and item events, and the latest block of the
     /// current no-log run and gap run.
     events_through: Option<u64>,
@@ -199,6 +201,7 @@ impl Renderer {
             events: Vec::new(),
             reported_items: HashSet::new(),
             reported_logs: HashSet::new(),
+            observer: None,
             events_through: None,
             nolog_through: None,
             gap_through: None,
@@ -257,7 +260,8 @@ impl Renderer {
         for &(p, lo, hi) in &sounding {
             let key = VoiceKey::of(p);
             let n0 = p.file_from + (lo - p.start_frame);
-            let samples = match self.voice(&key, p).frames(n0, n0 + (hi - lo), second) {
+            let (voice, obs) = self.voice(&key, p);
+            let samples = match voice.frames(n0, n0 + (hi - lo), second, obs) {
                 Ok(samples) => samples,
                 Err(why) => {
                     self.report_failure(&key, why, block);
@@ -318,8 +322,8 @@ impl Renderer {
                 let key = VoiceKey::of(p);
                 let n0 = p.file_from + (from - p.start_frame);
                 let second = block / BLOCKS_PER_SECOND;
-                let voice = self.voice(&key, p);
-                budget -= voice.prepare(n0, n0 + (to - from), budget, second).min(budget);
+                let (voice, obs) = self.voice(&key, p);
+                budget -= voice.prepare(n0, n0 + (to - from), budget, second, obs).min(budget);
             }
             f = tl.to_frame;
         }
@@ -359,6 +363,18 @@ impl Renderer {
             f = hi;
         }
         found
+    }
+
+    /// Has `obs` told about every call into the decoder for an item: [`DecodePhase::Begin`]
+    /// just before it (opening the file, or reading from it) and [`DecodePhase::End`] just after
+    /// it returns, whether it succeeded or not, with the item's log date and id (a stand-in or
+    /// fill item's own id). A call that panics gets no `End`. An engine uses this to record which
+    /// item it was decoding if it dies. The observer never changes what is rendered.
+    ///
+    /// [`DecodePhase::Begin`]: crate::DecodePhase::Begin
+    /// [`DecodePhase::End`]: crate::DecodePhase::End
+    pub fn set_decode_observer(&mut self, obs: Box<dyn FnMut(crate::DecodePhase, Date, &str)>) {
+        self.observer = Some(obs);
     }
 
     /// Events since the last call, oldest first.
@@ -530,9 +546,13 @@ impl Renderer {
 
     // --- voices and events -------------------------------------------------------------
 
-    fn voice(&mut self, key: &VoiceKey, p: &Placed) -> &mut Voice {
+    /// The voice for a placed item (made when first needed), and the decode observer.
+    fn voice(&mut self, key: &VoiceKey, p: &Placed) -> (&mut Voice, &mut Option<DecodeObserver>) {
         let path = self.station_dir.join("audio").join(&p.path);
-        self.voices.entry(key.clone()).or_insert_with(|| Voice::new(path, p.size, p.mtime_ns))
+        let voice = self.voices.entry(key.clone()).or_insert_with(|| {
+            Voice::new(path, p.size, p.mtime_ns, p.log_date, p.item_id.clone())
+        });
+        (voice, &mut self.observer)
     }
 
     /// Reports why a voice failed a rendered block, once per item and kind of failure.
