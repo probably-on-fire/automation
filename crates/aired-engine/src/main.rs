@@ -42,6 +42,10 @@ struct Args {
     /// that crashes both engines. Never set in production.
     #[arg(long, hide = true)]
     test_abort_on_item: Option<String>,
+    /// TEST ONLY: make every decoder call this many microseconds slower, as on a slow machine.
+    /// Changes timing, never samples. Never set in production.
+    #[arg(long, hide = true)]
+    test_decode_delay_us: Option<u64>,
 }
 
 fn main() -> ExitCode {
@@ -79,6 +83,7 @@ fn main() -> ExitCode {
         lookahead_blocks: args.lookahead_blocks,
         target_lufs: args.target_lufs,
         abort_on_item: args.test_abort_on_item,
+        decode_delay: args.test_decode_delay_us.map(Duration::from_micros),
     };
     aired_engine::run(&cfg, stop, &priority);
     // The last events (`stopped`) reach the disk before the process ends.

@@ -18,14 +18,18 @@
 //!    path now names another file or none (the runtime or state folder was removed and made
 //!    again), open it again (`mapping_reopened`) and render the look-ahead again from the
 //!    playhead into the new ring.
-//! 3. Render and write the blocks [`aired_ring::plan_render`] names: from `max(playhead, next
+//! 3. Decode one slice for the window (`prepare(first block, look-ahead)`), then render and
+//!    write the blocks [`aired_ring::plan_render`] names: from `max(playhead, next
 //!    unrendered)` to playhead + look-ahead, so never a block below one already written, and
 //!    after a stall straight from the playhead, not from blocks already in the past. Only when
 //!    the ring no longer holds the playhead's block (an output restarted far back) does the
 //!    engine start again from the playhead (`playhead_reset`). A block the renderer declines
 //!    (`Ok(false)`) or fails (`Err`) is not written, never filled with silence; the output then
-//!    takes the other engine or the fallback player.
-//! 4. Call `prepare(playhead, 1000)` so files are decoded ahead.
+//!    takes the other engine or the fallback player. A block declined only because a voice is
+//!    still catching up ([`aired_render::Renderer::waiting`]) ends the pass's rendering and is
+//!    rendered again next pass.
+//! 4. When the window needed no more decoding, one slice of `prepare(playhead, 1000)` so files
+//!    are decoded ahead.
 //! 5. Hand what happened to the logger ([`aired_proc::log`]), whose own thread appends it to
 //!    `state/engine-<role>.events.jsonl`: the loop never waits on stderr or on the disk.
 //!
@@ -34,17 +38,20 @@
 //! the item being decoded, whether that is the one on air, one being caught up after a restart,
 //! or the next one being decoded ahead.
 //!
-//! **Catch-up.** An engine (re)started in the middle of an item must decode that file from its
-//! first frame before it can give the frame it needs (seconds of work for a long MP3). Before
-//! rendering, the loop calls `prepare` for the first block it is about to write; `prepare` does
-//! at most about 2 s of audio's worth of decoding per call and says whether it has more to do.
-//! While it has, the loop does no rendering but goes round again after a 1 ms pause:
-//! heartbeat, playhead, another slice. So no single call does the whole catch-up, and the
-//! heartbeat goes out between slices. A slice is bounded by `prepare`'s budget (96 000 frames
-//! decoded or passed over, 2 s of audio): well under 100 ms for WAV, more for compressed files
-//! on a slow machine or in an unoptimised build, where the 100 ms heartbeat aim can be missed
-//! during catch-up. No thread other than the main one touches the renderer, and there is no
-//! separate heartbeat thread: a heartbeat must mean the loop itself is alive.
+//! **Catch-up and decoding ahead are sliced by time.** Every `prepare` call stops after about
+//! 5 ms of wall-clock work (checked between decoder reads of 1 024 frames) and says whether it
+//! has more to do; a render never does a long catch-up itself (it decodes at most 0.2 s of a
+//! voice, [`aired_render::DEFAULT_RENDER_DECODE_LIMIT`], and otherwise leaves the block for
+//! later). An engine (re)started in the middle of an item must decode that file from its first
+//! frame before it can give the frame it needs (seconds of work for a long MP3): the loop then
+//! goes round every 1 ms or so, heartbeat, playhead, a slice, and renders whatever blocks it can
+//! between slices. So neither catch-up nor decoding ahead can hold the loop for longer than a
+//! slice and the blocks of one window: on a slow machine or with an unoptimised build the
+//! engine falls behind gracefully (blocks unwritten, the other engine or the fallback covers)
+//! instead of starving its ring inside one long call. The clock decides only how much is
+//! decoded per call, never what a block holds. No thread other than the main one touches the
+//! renderer, and there is no separate heartbeat thread: a heartbeat must mean the loop itself
+//! is alive.
 //!
 //! **Disk trouble.** The state directory is `<station-dir>/state/`, created when missing, but
 //! only inside a station directory that exists (a missing station directory may be a share or
@@ -98,7 +105,8 @@ const REPORT_EVERY: Duration = Duration::from_secs(60);
 const FIRST_PLAYHEAD_WAIT: Duration = Duration::from_secs(1);
 /// How often the mapped files are checked against their paths.
 const MAPPING_CHECK_EVERY: Duration = Duration::from_secs(1);
-/// How far ahead `prepare` is asked to decode (it caps this at 2 s itself).
+/// How far ahead `prepare` is asked to decode (it caps this at 2 s itself; each call is a
+/// slice of about 5 ms of work, [`aired_render::DEFAULT_PREPARE_BUDGET`]).
 const PREPARE_AHEAD_BLOCKS: u64 = 1_000;
 const SAMPLE_RATE: u32 = 48_000;
 
@@ -117,6 +125,9 @@ pub struct Config {
     /// Test only (`--test-abort-on-item`): abort the process as a decoder crash would, the
     /// moment a decoder call for this item id begins (after the in-flight record names it).
     pub abort_on_item: Option<String>,
+    /// Test only (`--test-decode-delay-us`): every decoder call (an open or a read) is made
+    /// this much slower, as on a slow machine. It changes timing, never samples.
+    pub decode_delay: Option<Duration>,
 }
 
 impl Config {
@@ -294,7 +305,7 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
         return;
     };
     let record: RecordSlot = Rc::new(RefCell::new(None));
-    renderer.set_decode_observer(decode_observer(record.clone(), cfg.abort_on_item.clone()));
+    renderer.set_decode_observer(decode_observer(record.clone(), cfg.abort_on_item.clone(), cfg.decode_delay));
     let state_dir = cfg.state_dir();
     let events_path = state_dir.join(format!("engine-{}.events.jsonl", cfg.role_name()));
     let mut engine = Engine {
@@ -338,10 +349,12 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
 }
 
 /// The renderer's decode observer: keeps the in-flight record (once this run has it), and for
-/// the test hook aborts the process when a decoder call for that item begins.
+/// the test hooks aborts the process when a decoder call for that item begins, or makes every
+/// decoder call slower.
 fn decode_observer(
     record: RecordSlot,
     abort_on_item: Option<String>,
+    delay: Option<Duration>,
 ) -> Box<dyn FnMut(DecodePhase, Date, &str)> {
     Box::new(move |phase, log_date, item_id| {
         if let Some(rec) = record.borrow_mut().as_mut() {
@@ -353,6 +366,10 @@ fn decode_observer(
         if phase == DecodePhase::Begin && abort_on_item.as_deref() == Some(item_id) {
             // Test hook: stands in for a decoder that crashes on this item's file.
             abort_now();
+        }
+        if let (DecodePhase::Begin, Some(d)) = (phase, delay) {
+            // Test hook: a slow machine's decoder.
+            std::thread::sleep(d);
         }
     })
 }
@@ -501,7 +518,10 @@ impl Engine<'_> {
             self.read_playhead();
             self.maintain_state();
             self.check_mappings(writer);
-            let mut catching_up = false;
+            // `busy`: a `prepare` slice stopped for its time budget with more to do; `waiting`:
+            // a block was left for a voice still catching up. Either way the loop comes round
+            // again after a short pause instead of the usual 5 ms.
+            let (mut busy, mut waiting) = (false, false);
             if let Some(p) = self.playhead {
                 let plan = plan_render(p, self.next, self.cfg.lookahead_blocks, self.g.slots);
                 if let Some(from_block) = plan.reset_from {
@@ -513,33 +533,40 @@ impl Engine<'_> {
                 }
                 let window = plan.blocks;
                 if !window.is_empty() {
-                    // A slice of catch-up decoding; render only once there is none left.
-                    catching_up = self.renderer.prepare(window.start, self.cfg.lookahead_blocks);
-                }
-                if !catching_up {
+                    // A slice (about 5 ms) of decoding for the window, then every block of it
+                    // that can be given now, in order, up to the first a voice is still behind
+                    // for: that one is rendered again next pass, after another slice.
+                    busy = self.renderer.prepare(window.start, self.cfg.lookahead_blocks);
                     for k in window {
                         writer.heartbeat();
-                        self.render_one(writer, k, &mut buf);
+                        if !self.render_one(writer, k, &mut buf) {
+                            waiting = true;
+                            break;
+                        }
                     }
+                }
+                if !busy && !waiting {
                     // Decoding ahead starts from the playhead as it is now, not as it was
-                    // before the renders.
+                    // before the renders; one slice per pass.
                     self.read_playhead();
                     let now = self.playhead.map_or(p, |q| q.max(p));
-                    self.renderer.prepare(now, PREPARE_AHEAD_BLOCKS);
+                    busy = self.renderer.prepare(now, PREPARE_AHEAD_BLOCKS);
                 }
             }
             for e in self.renderer.take_events() {
                 let (block, kind, fields) = render_event(&e);
                 self.events.push(block, kind, fields);
             }
-            std::thread::sleep(if catching_up { CATCH_UP_PAUSE } else { LOOP_EVERY });
+            std::thread::sleep(if busy || waiting { CATCH_UP_PAUSE } else { LOOP_EVERY });
         }
     }
 
-    /// Renders block `k` and writes it if the renderer gave it.
-    fn render_one(&mut self, writer: &mut RingWriter, k: u64, buf: &mut [f32]) {
+    /// Renders block `k` and writes it if the renderer gave it. Returns false, and leaves `k`
+    /// to be rendered again, when the block waits for a voice still catching up.
+    fn render_one(&mut self, writer: &mut RingWriter, k: u64, buf: &mut [f32]) -> bool {
         match self.renderer.render_block(k, buf) {
             Ok(true) => writer.write_block(k, buf),
+            Ok(false) if self.renderer.waiting() => return false,
             Ok(false) => {}
             Err(e) => {
                 let text = e.to_string();
@@ -550,6 +577,7 @@ impl Engine<'_> {
             }
         }
         self.next = k + 1;
+        true
     }
 
     /// Once a second: is there a station directory, and a state directory inside it? Runs the

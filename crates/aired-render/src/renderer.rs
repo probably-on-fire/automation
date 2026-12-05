@@ -57,7 +57,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use aired_library::Index;
 use aired_log::{Log, log_path};
@@ -77,8 +77,12 @@ const FRAMES_PER_SECOND: u64 = 48_000;
 const AHEAD_LIMIT_FRAMES: u64 = 30 * FRAMES_PER_SECOND;
 /// `prepare` looks at most this many blocks ahead, so a voice holds about 2 s decoded ahead.
 const MAX_PREPARE_BLOCKS: u64 = 200;
-/// Decoding one `prepare` call may do, in frames (frames passed over count too).
-const PREPARE_BUDGET_FRAMES: u64 = 96_000;
+/// The wall-clock time one `prepare` call may spend decoding, unless set otherwise.
+pub const DEFAULT_PREPARE_BUDGET: Duration = Duration::from_millis(5);
+/// The most frames a render decodes for one voice, unless set otherwise: more than that is a
+/// catch-up, which `prepare` does in slices (0.2 s of audio; a render that keeps up with its
+/// blocks decodes one read of 4 096 frames at a time).
+pub const DEFAULT_RENDER_DECODE_LIMIT: u64 = 9_600;
 /// Built segments kept.
 const CACHED_SEGMENTS: usize = 8;
 
@@ -198,6 +202,11 @@ pub struct Renderer {
     observer: Option<DecodeObserver>,
     /// A test hook: the item whose voice's next read fails with an I/O error.
     read_fault: Option<String>,
+    /// Wall-clock time per `prepare` call; frames a render may decode per voice (None: any).
+    prepare_budget: Duration,
+    render_decode_limit: Option<u64>,
+    /// The latest render left its block unwritten only because a voice was still behind.
+    waiting: bool,
     /// The latest block that produced run and item events, and the latest block of the
     /// current no-log run and gap run.
     events_through: Option<u64>,
@@ -228,6 +237,9 @@ impl Renderer {
             reported_unanchored: HashSet::new(),
             observer: None,
             read_fault: None,
+            prepare_budget: DEFAULT_PREPARE_BUDGET,
+            render_decode_limit: Some(DEFAULT_RENDER_DECODE_LIMIT),
+            waiting: false,
             events_through: None,
             nolog_through: None,
             gap_through: None,
@@ -236,9 +248,12 @@ impl Renderer {
 
     /// Fills `out` (960 samples: 480 stereo frames) with block `block` and returns true; or
     /// returns false and leaves `out` untouched when the block is not to be written: no log,
-    /// a gap longer than the tolerance, or an item whose file cannot give its frames.
+    /// a gap longer than the tolerance, an item whose file cannot give its frames, or (see
+    /// [`Renderer::set_render_decode_limit`]) an item whose voice is not caught up yet
+    /// ([`Renderer::waiting`] then says so). A written block is the same whatever came before.
     pub fn render_block(&mut self, block: u64, out: &mut [f32]) -> Result<bool, RenderError> {
         assert_eq!(out.len(), BLOCK_SAMPLES, "render_block: a block is {BLOCK_SAMPLES} samples");
+        self.waiting = false;
         self.refresh(block);
         let fresh = self.events_through.is_none_or(|t| block > t);
         if fresh {
@@ -282,13 +297,19 @@ impl Renderer {
             .collect();
         let keep: HashSet<VoiceKey> = sounding.iter().map(|(p, _, _)| VoiceKey::of(p)).collect();
         let second = block / BLOCKS_PER_SECOND;
+        let limit = self.render_decode_limit;
         let mut acc = [0.0f32; BLOCK_SAMPLES];
         for &(p, lo, hi) in &sounding {
             let key = VoiceKey::of(p);
             let n0 = p.file_from + (lo - p.start_frame);
             let (voice, obs) = self.voice(&key, p);
-            let samples = match voice.frames(n0, n0 + (hi - lo), second, obs) {
+            let samples = match voice.frames(n0, n0 + (hi - lo), second, limit, obs) {
                 Ok(samples) => samples,
+                Err(Failure::Behind) => {
+                    self.waiting = true;
+                    self.drop_voices(&keep, b1);
+                    return Ok(false);
+                }
                 Err(why) => {
                     self.report_failure(&key, why, block);
                     self.drop_voices(&keep, b1);
@@ -316,23 +337,27 @@ impl Renderer {
     }
 
     /// Opens and decodes ahead what blocks `block ..= block + ahead` (at most 200 blocks
-    /// ahead) will need, doing a bounded amount of work per call (about 2 s of audio decoded).
-    /// It changes only how soon [`Renderer::render_block`] can answer, never its answer.
+    /// ahead) will need, for at most about the prepare budget of wall-clock time
+    /// ([`Renderer::set_prepare_budget`], 5 ms by default; checked between decoder reads, which
+    /// are small, and after at least one read, so every call makes progress). It changes only
+    /// how soon [`Renderer::render_block`] can answer, never its answer: the clock decides how
+    /// much is decoded ahead in this call, never what any frame is.
     ///
-    /// Returns true when it stopped because that bound was reached, so a further call has more
-    /// to do (an engine restarted in the middle of a long item catches up this way, a slice at
-    /// a time, instead of in one long `render_block`); false when everything it could do for
-    /// these blocks is done.
+    /// Returns true when it stopped for the budget with more to do (an engine restarted in the
+    /// middle of a long item catches up this way, a slice at a time, between renders and
+    /// heartbeats); false when everything it could do for these blocks is done.
     pub fn prepare(&mut self, block: u64, ahead: u64) -> bool {
+        let deadline = Instant::now() + self.prepare_budget;
         self.refresh(block);
         if self.logs.logs.is_empty() || self.index.is_none() {
             return false;
         }
         let (lo, _) = block_frames(block);
         let (_, hi) = block_frames(block.saturating_add(ahead.min(MAX_PREPARE_BLOCKS)));
-        let mut budget = PREPARE_BUDGET_FRAMES;
+        let second = block / BLOCKS_PER_SECOND;
+        let mut worked = false;
         let mut f = lo;
-        while f < hi && budget > 0 {
+        while f < hi {
             if f > lo.saturating_add(AHEAD_LIMIT_FRAMES) {
                 break;
             }
@@ -342,18 +367,48 @@ impl Renderer {
             let seg_hi = hi.min(tl.to_frame);
             for p in &tl.placed {
                 let (from, to) = (f.max(p.start_frame), seg_hi.min(end_frame(p)));
-                if from >= to || budget == 0 {
+                if from >= to {
                     continue;
+                }
+                // Every call does some work (one open or read) before it looks at the clock.
+                if worked && Instant::now() >= deadline {
+                    return true;
                 }
                 let key = VoiceKey::of(p);
                 let n0 = p.file_from + (from - p.start_frame);
-                let second = block / BLOCKS_PER_SECOND;
                 let (voice, obs) = self.voice(&key, p);
-                budget -= voice.prepare(n0, n0 + (to - from), budget, second, obs).min(budget);
+                let (did, more) = voice.prepare(n0, n0 + (to - from), deadline, second, obs);
+                worked |= did;
+                if more {
+                    return true;
+                }
             }
             f = tl.to_frame;
         }
-        budget == 0
+        false
+    }
+
+    /// Sets the wall-clock time one [`Renderer::prepare`] call may spend (see there). It
+    /// changes only how much is decoded ahead per call, never what a block holds.
+    pub fn set_prepare_budget(&mut self, budget: Duration) {
+        self.prepare_budget = budget;
+    }
+
+    /// Sets how many frames a render may decode for one voice (default
+    /// [`DEFAULT_RENDER_DECODE_LIMIT`]). A voice further behind than that (an engine restarted
+    /// in the middle of an item, a file reopened) leaves the block unwritten, with
+    /// [`Renderer::waiting`] true, while `prepare` catches it up in slices: a render never does
+    /// a long catch-up in one call. None lets a render decode as far as it needs, which an
+    /// offline render (a reference, a test) wants and a real-time engine does not.
+    pub fn set_render_decode_limit(&mut self, frames: Option<u64>) {
+        self.render_decode_limit = frames;
+    }
+
+    /// Whether the latest [`Renderer::render_block`] left its block unwritten only because a
+    /// voice was not caught up yet: calling `prepare` and rendering the block again may write
+    /// it (and then writes exactly what it always would have).
+    pub fn waiting(&self) -> bool {
+        self.waiting
     }
 
     /// The items with at least one frame in `block`, in mix order: (log date, item id).
@@ -623,6 +678,7 @@ impl Renderer {
             Failure::Open(_) => 1,
             Failure::Decode(_) => 2,
             Failure::Io(_) => 3,
+            Failure::Behind => return,
         };
         if !self.reported_items.insert((key.clone(), kind)) {
             return;
@@ -633,6 +689,7 @@ impl Renderer {
             Failure::Open(reason) | Failure::Decode(reason) | Failure::Io(reason) => {
                 RenderEvent::DecodeFailed { block, log_date, item_id, path, reason }
             }
+            Failure::Behind => return,
         });
     }
 

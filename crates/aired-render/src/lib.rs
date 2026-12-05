@@ -9,7 +9,7 @@ mod skips;
 mod timeline;
 mod voice;
 
-pub use renderer::{RenderEvent, Renderer};
+pub use renderer::{DEFAULT_PREPARE_BUDGET, DEFAULT_RENDER_DECODE_LIMIT, RenderEvent, Renderer};
 pub use voice::{DecodeObserver, DecodePhase};
 pub use skips::{SKIPS_FILE, Skip, append_skip, read_skips};
 pub use timeline::{

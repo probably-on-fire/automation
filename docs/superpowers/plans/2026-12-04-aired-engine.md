@@ -600,6 +600,11 @@ A station's files on disk (one root per station, passed as `--station-dir`):
       /// (Amended during the build: Ok(false) also when a voice the block needs has failed.)
       pub fn render_block(&mut self, block: u64, out: &mut [f32]) -> Result<bool, RenderError>;
       /// Opens and pre-decodes what blocks `block..block + ahead` will need. Bounded work per call.
+      /// (Amended during the build, 2026-12-05, Task 13: bounded by wall-clock time, about 5 ms
+      /// per call (`set_prepare_budget`), never by audio; returns true when it has more to do.
+      /// A render decodes at most 0.2 s of a voice (`set_render_decode_limit`; None for offline
+      /// renders): a voice further behind leaves the block unwritten, `waiting()` true, while
+      /// `prepare` catches it up in slices. Written blocks never change.)
       pub fn prepare(&mut self, block: u64, ahead: u64);
       /// Items sounding in `block`: (log_date, item_id).
       pub fn sounding(&self, block: u64) -> Vec<(time::Date, String)>;
@@ -674,7 +679,9 @@ A station's files on disk (one root per station, passed as `--station-dir`):
   `now_block + SKIP_DELAY_BLOCKS`. Main loop, every 5 ms: heartbeat; read the playhead; render
   and write blocks up to playhead + look-ahead (a `false` from `render_block` writes nothing);
   rewrite `inflight-<role>.json` (write to a temporary file, then rename) whenever the set from
-  `sounding` changes; call `prepare(playhead, 1000)`; append renderer events to
+  `sounding` changes; call `prepare(playhead, 1000)` (amended 2026-12-05, Task 13: one ~5 ms
+  slice for the window first, then the renders up to the first block still waiting for a
+  catch-up, then one decode-ahead slice; 1 ms pauses while there is more); append renderer events to
   `engine-<role>.events.jsonl`. A clean stop (Ctrl-C, SIGTERM, console close) deletes the
   in-flight marker. A `RenderError` on one block is logged and that block is not written; the
   process does not exit. Events file is capped at 10 MB, then rotated once to `.1`.

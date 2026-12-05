@@ -26,7 +26,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use aired_media::{Decoder, MediaError};
 use time::Date;
@@ -42,8 +42,11 @@ pub enum DecodePhase {
 /// after it returns (whether it succeeded or not). A call that panics gets no `End`.
 pub type DecodeObserver = Box<dyn FnMut(DecodePhase, Date, &str)>;
 
-/// Frames per read while a voice decodes towards the frames it needs.
+/// Frames per read while a render decodes towards the frames it needs.
 const STEP_FRAMES: u64 = 4_096;
+/// Frames per read while `prepare` decodes ahead: small, so the wall-clock budget it checks
+/// between reads is overrun by little (one read of 1 024 frames is a few ms of work at worst).
+const PREPARE_STEP_FRAMES: u64 = 1_024;
 /// Handed-out samples kept before the buffer is compacted.
 const COMPACT_SAMPLES: usize = 96_000;
 /// `prepare` decodes at most this far past the oldest frame it must keep (2 s).
@@ -60,6 +63,9 @@ pub(crate) enum Failure {
     Decode(String),
     /// Reading it failed with an I/O error (not its content): tried again next second.
     Io(String),
+    /// The voice is further behind the frames asked for than a render may decode
+    /// (a catch-up after a restart or a reopen): `prepare` catches it up, a slice at a time.
+    Behind,
 }
 
 pub(crate) struct Voice {
@@ -125,12 +131,14 @@ impl Voice {
     }
 
     /// File frames `[n0, n1)` as interleaved stereo, for a render of block time `second`;
-    /// decodes as far as needed. Err when the voice cannot give them all.
+    /// decodes as far as needed, or, with `limit`, refuses ([`Failure::Behind`]) when that
+    /// would mean decoding more than `limit` frames. Err when the voice cannot give them all.
     pub(crate) fn frames(
         &mut self,
         n0: u64,
         n1: u64,
         second: u64,
+        limit: Option<u64>,
         obs: &mut Option<DecodeObserver>,
     ) -> Result<&[f32], Failure> {
         self.check_broken(n1)?;
@@ -171,10 +179,17 @@ impl Voice {
             self.checked_second = Some(second);
             self.unavailable = None;
         }
+        // A long catch-up (a restart mid-item, a reopen) is `prepare`'s, in slices: a render
+        // only says the voice is not there yet. The limit is in frames, so whether a render
+        // refuses depends on what was decoded before, never on how long anything took.
         self.rendered_from = Some(n0);
+        if limit.is_some_and(|limit| n1.saturating_sub(self.pos) > limit) {
+            // `prepare` then decodes towards these frames, not towards an older render's.
+            return Err(Failure::Behind);
+        }
         if self.decoder.is_some() {
             self.reading_second = second;
-            self.advance(n0, n1, u64::MAX, obs);
+            self.advance(n0, n1, None, obs);
         }
         self.check_broken(n1)?;
         if self.pos < n1 {
@@ -188,36 +203,45 @@ impl Voice {
         Ok(&self.buf[a..b])
     }
 
-    /// Decodes ahead towards file frames `[n0, n1)` for `prepare` at block time `second`, at
-    /// most `budget` frames (frames passed over count too); returns the frames decoded. It
-    /// never lets go of a frame the latest render asked for, never re-opens a voice that holds
-    /// frames, and decodes at most about 2 s past the oldest frame it keeps, so it changes
-    /// only how much decoding is left for the render.
+    /// Decodes ahead towards file frames `[n0, n1)` for `prepare` at block time `second`,
+    /// stopping once the wall clock passes `deadline` (checked between reads, after at least
+    /// one). Returns whether it did any work (opened the file or read from it), and whether it
+    /// stopped for the deadline with more to do. It never lets go
+    /// of a frame the latest render asked for, never re-opens a voice that holds frames, and
+    /// decodes at most about 2 s past the oldest frame it keeps, so it changes only how much
+    /// decoding is left for the render.
     pub(crate) fn prepare(
         &mut self,
         n0: u64,
         n1: u64,
-        budget: u64,
+        deadline: Instant,
         second: u64,
         obs: &mut Option<DecodeObserver>,
-    ) -> u64 {
+    ) -> (bool, bool) {
+        let mut worked = false;
         if self.decoder.is_none() {
             let tried = |t: Option<u64>| t == Some(second);
             let failed_in = [self.prepare_tried, self.unavailable.as_ref().map(|u| u.0), self.read_error.as_ref().map(|e| e.0)];
             if failed_in.into_iter().any(tried) {
-                return 0;
+                return (false, false);
             }
+            worked = true;
             if self.open(obs).is_err() {
                 self.prepare_tried = Some(second);
-                return 0;
+                return (true, false);
             }
         }
         let keep = self.rendered_from.map_or(n0, |r| r.min(n0));
         if keep < self.buf_from {
-            return 0;
+            return (worked, false);
         }
         self.reading_second = second;
-        self.advance(keep, n1.min(keep.saturating_add(AHEAD_FRAMES)), budget, obs)
+        let goal = n1.min(keep.saturating_add(AHEAD_FRAMES));
+        let before = (self.pos, self.broken.is_some(), self.decoder.is_some());
+        self.advance(keep, goal, Some(deadline), obs);
+        worked |= before != (self.pos, self.broken.is_some(), self.decoder.is_some());
+        let goal = self.broken.as_ref().map_or(goal, |(at, _)| goal.min(*at));
+        (worked, self.decoder.is_some() && self.pos < goal)
     }
 
     fn check_broken(&self, n1: u64) -> Result<(), Failure> {
@@ -228,23 +252,24 @@ impl Voice {
     }
 
     /// Lets go of frames before `keep`, then decodes until frame `goal`, the frame the file
-    /// fails at, or `budget` frames spent, passing over (not keeping) frames before `keep`.
-    /// A failure inside the file marks the voice broken from that exact frame. Returns the
-    /// frames decoded.
-    fn advance(&mut self, keep: u64, goal: u64, budget: u64, obs: &mut Option<DecodeObserver>) -> u64 {
+    /// fails at, or (with a `deadline`, checked after each read) the wall clock passing
+    /// `deadline`, passing over (not keeping) frames before `keep`. A failure inside the file
+    /// marks the voice broken from that exact frame. The read sizes never change the samples.
+    fn advance(&mut self, keep: u64, goal: u64, deadline: Option<Instant>, obs: &mut Option<DecodeObserver>) {
         self.let_go_before(keep);
         let goal = self.broken.as_ref().map_or(goal, |(at, _)| goal.min(*at));
-        let mut spent = 0;
-        while self.pos < goal && spent < budget {
+        let step = if deadline.is_some() { PREPARE_STEP_FRAMES } else { STEP_FRAMES };
+        while self.pos < goal {
             let passing = self.pos < keep;
             let to = if passing { keep } else { goal };
-            let want = (to - self.pos).min(STEP_FRAMES).min(budget - spent);
-            let Some(n) = self.read_step(want, passing, obs) else {
+            let want = (to - self.pos).min(step);
+            if self.read_step(want, passing, obs).is_none() {
                 break;
-            };
-            spent += n;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
         }
-        spent
     }
 
     /// One read of up to `want` frames; frames passed over are dropped at once. Returns the
@@ -296,6 +321,7 @@ impl Voice {
     /// Closes the decoder and throws away every decoded frame.
     fn close(&mut self) {
         self.decoder = None;
+        self.rendered_from = None;
         self.buf.clear();
         self.head = 0;
         self.buf_from = 0;

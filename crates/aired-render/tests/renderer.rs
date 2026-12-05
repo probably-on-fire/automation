@@ -157,7 +157,17 @@ impl Station {
         self.row(rel).analysis.unwrap()
     }
 
+    /// A renderer as an offline tool runs it: a render decodes as far as it needs, so every
+    /// block it can give is written whatever came before (what most tests compare).
     fn renderer(&self) -> Renderer {
+        let mut r = self.engine_renderer();
+        r.set_render_decode_limit(None);
+        r
+    }
+
+    /// A renderer with the defaults an engine runs with: a render refuses a long catch-up and
+    /// `prepare` works in 5 ms slices.
+    fn engine_renderer(&self) -> Renderer {
         Renderer::new(&self.dir, Settings::default()).unwrap()
     }
 }
@@ -516,6 +526,49 @@ fn prepare_never_changes_output() {
     }
 }
 
+/// The prepare budget decides only how much is decoded ahead per call: with a budget so small
+/// that each call does one read, and one so large that each does everything, every block is the
+/// same as without `prepare`.
+#[test]
+fn prepare_budget_never_changes_output() {
+    let tm = ten_minutes();
+    let range = tm.hard_at / FPB - 3_000..tm.hard_at / FPB + 3_000;
+    let mut plain = tm.st.renderer();
+    let want: Vec<u64> = range.clone().map(|k| sum(&mut plain, k)).collect();
+    for budget in [Duration::ZERO, Duration::from_secs(3_600)] {
+        // Offline renders, prepared in the pattern of `prepare_never_changes_output`.
+        let mut prepared = tm.st.renderer();
+        prepared.set_prepare_budget(budget);
+        for (i, k) in range.clone().enumerate() {
+            match i % 4 {
+                0 => _ = prepared.prepare(k, 50),
+                1 => _ = prepared.prepare(k + 1, 10),
+                2 => _ = prepared.prepare(k + 2_000, 30),
+                _ => {}
+            }
+            assert_eq!(sum(&mut prepared, k), want[i], "budget {budget:?}, block {k}");
+        }
+        // Engine renders: a block a voice is still behind for is rendered again after another
+        // slice, until written or declined for good; it is then what it always is.
+        let mut engine = tm.st.engine_renderer();
+        engine.set_prepare_budget(budget);
+        let mut slices = 0u64;
+        for (i, k) in range.clone().enumerate() {
+            let got = loop {
+                let more = engine.prepare(k, 30);
+                slices += 1;
+                let got = sum(&mut engine, k);
+                if !engine.waiting() {
+                    break got;
+                }
+                assert!(more, "budget {budget:?}, block {k}: waiting with nothing left to prepare");
+            };
+            assert_eq!(got, want[i], "budget {budget:?}, engine, block {k}");
+        }
+        println!("budget {budget:?}: {slices} prepare calls");
+    }
+}
+
 #[test]
 fn decode_observer_sees_every_decoder_call_and_changes_nothing() {
     use std::cell::RefCell;
@@ -579,17 +632,105 @@ fn prepare_catches_up_in_bounded_slices() {
     // 15 s into the item: catching up means passing over 720 000 frames.
     let k = block(at(10, 0, 15));
     let want = sum(&mut st.renderer(), k);
-    let mut r = st.renderer();
+    let mut r = st.engine_renderer();
+    // A render does not catch up itself: the block is left unwritten, waiting for `prepare`.
+    assert_eq!(render(&mut r, k), None);
+    assert!(r.waiting());
+    // Slices of `prepare` until the block is written; until then each render waits.
     let mut calls = 0;
-    while r.prepare(k, 30) {
+    let got = loop {
+        r.prepare(k, 30);
         calls += 1;
-        assert!(calls < 100, "prepare never finished");
-    }
-    // Each call does at most about 2 s of decoding, so 15 s takes several.
-    assert!(calls >= 5, "caught up in {calls} calls");
-    assert!(!r.prepare(k, 30), "nothing left to do");
+        if let Some(out) = render(&mut r, k) {
+            break checksum(&out);
+        }
+        assert!(r.waiting());
+        assert!(calls < 100_000, "never caught up");
+    };
+    assert!(calls >= 2, "caught up in {calls} calls");
+    assert_eq!(got, want);
+    while r.prepare(k, 30) {}
     assert_eq!(sum(&mut r, k), want);
+    assert!(!r.waiting());
     assert_eq!(r.files_opened(), 1);
+}
+
+/// `file`: the 2 s MP3 fixture's audio frames `copies` times over, with a hand-made index row
+/// (analysing a long MP3 is not what is tested). Returns the frames the row says it has.
+fn long_mp3(st: &Station, rel: &str, copies: usize) -> u64 {
+    let frames = mp3_audio_frames(&fs::read(fixture("tone-44k-stereo.mp3")).unwrap());
+    let path = st.audio(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut long = Vec::with_capacity(frames.len() * copies);
+    for _ in 0..copies {
+        long.extend_from_slice(&frames);
+    }
+    fs::write(&path, &long).unwrap();
+    backdate(&path);
+    // Each copy is a little under 2 s; the row stays inside what the file holds.
+    let n = copies as u64 * 95_000;
+    let mut ix = Index::open_rw(&st.dir).unwrap();
+    let row = Row {
+        path: rel.into(),
+        version: 0,
+        effective_ns: 0,
+        status: Status::Ok,
+        size: fs::metadata(&path).unwrap().len(),
+        mtime_ns: mtime_ns(&path),
+        category: "music".into(),
+        analysis: Some(Analysis {
+            frames: n,
+            cue_in: 0,
+            segue_at: n - 48_000,
+            cue_out: n - 48_000,
+            intro_end: None,
+            cue_source: CueSource::Detected,
+            loudness_lufs: -18.0,
+            peak: 0.5,
+            tags: Tags::default(),
+        }),
+    };
+    ix.commit(&row, Some(EARLY_NS)).unwrap();
+    n
+}
+
+/// The decode-ahead is bounded by wall-clock time, not by audio: with a 5 ms budget each
+/// `prepare` call returns within about 20 ms even when the voice needs minutes of MP3 decoded
+/// to catch up (an engine restarted 3 min into an item), and a render meanwhile refuses at
+/// once. (Bounds hold in an unoptimised build too; a render that is let decode, up to 0.2 s
+/// of audio, can take longer there, which is why it is not timed once it may.)
+#[test]
+fn prepare_slice_returns_within_its_budget_during_a_long_catch_up() {
+    let st = Station::new();
+    long_mp3(&st, "music/long.mp3", 100);
+    st.write_log(vec![hard("L", "music/long.mp3", at(10, 0, 0))]);
+    let k = block(at(10, 3, 0));
+    let want = sum(&mut st.renderer(), k);
+    assert_ne!(want, 0);
+    let mut r = st.engine_renderer();
+    // The first render opens the file and finds the voice 3 minutes behind.
+    assert_eq!(render(&mut r, k), None);
+    assert!(r.waiting());
+    let (mut calls, mut longest_prepare, mut longest_refusal) = (0u32, Duration::ZERO, Duration::ZERO);
+    loop {
+        let t = Instant::now();
+        r.prepare(k, 30);
+        longest_prepare = longest_prepare.max(t.elapsed());
+        calls += 1;
+        let t = Instant::now();
+        let written = render(&mut r, k);
+        if let Some(out) = written {
+            assert_eq!(checksum(&out), want);
+            break;
+        }
+        longest_refusal = longest_refusal.max(t.elapsed());
+        assert!(r.waiting(), "call {calls}: not written, not waiting");
+        assert!(calls < 1_000_000, "never caught up");
+    }
+    println!("{calls} slices; longest prepare {longest_prepare:?}, longest refusing render {longest_refusal:?}");
+    assert!(calls >= 10, "a 3-minute catch-up done in {calls} slices");
+    assert!(longest_prepare < Duration::from_millis(20), "a prepare call took {longest_prepare:?}");
+    assert!(longest_refusal < Duration::from_millis(5), "a refusing render took {longest_refusal:?}");
 }
 
 #[test]
@@ -683,6 +824,8 @@ fn no_log_returns_false_and_emits_once() {
     let dir = tmp.path().join("test-station");
     // Nothing exists yet: not even the station directory.
     let mut r = Renderer::new(&dir, Settings::default()).unwrap();
+    // The item is found 3 s in: let a render catch up (offline), as this is about the logs.
+    r.set_render_decode_limit(None);
     let b0 = block(at(10, 0, 0));
     for k in b0..b0 + 300 {
         assert!(render(&mut r, k).is_none());
@@ -876,11 +1019,17 @@ fn run_like_an_engine(r: &mut Renderer, p0: u64, until: u64, step: u64) -> Vec<(
     while playhead.get() < until {
         let p = playhead.get();
         let window = p.max(next)..p + 30;
-        if !r.prepare(window.start, 30) {
-            for k in window {
-                r.render_block(k, &mut out).unwrap();
-                next = k + 1;
+        let busy = r.prepare(window.start, 30);
+        let mut waiting = false;
+        for k in window {
+            r.render_block(k, &mut out).unwrap();
+            if r.waiting() {
+                waiting = true;
+                break;
             }
+            next = k + 1;
+        }
+        if !busy && !waiting {
             r.prepare(p, 1_000);
         }
         playhead.set(p + step);
@@ -922,7 +1071,7 @@ fn skip_passing_during_start_up_never_decodes_the_item_after_it() {
 
     // Started 50 blocks before the skip: catching B up from its first frame takes several
     // passes, during which the playhead goes past the skip.
-    let began = run_like_an_engine(&mut st.renderer(), from - 50, from + 500, 20);
+    let began = run_like_an_engine(&mut st.engine_renderer(), from - 50, from + 500, 20);
     let b_at: Vec<u64> = began.iter().filter(|(id, _)| id == "B").map(|&(_, p)| p).collect();
     assert!(!b_at.is_empty(), "B was never decoded while it sounded");
     assert!(b_at.iter().all(|&p| p <= last_b), "B decoded at playheads {b_at:?}; it sounds to {last_b}");
@@ -930,7 +1079,7 @@ fn skip_passing_during_start_up_never_decodes_the_item_after_it() {
 
     // Started once the skip has passed: B is never touched.
     for p0 in [last_b + 1, from + 40] {
-        let began = run_like_an_engine(&mut st.renderer(), p0, from + 500, 5);
+        let began = run_like_an_engine(&mut st.engine_renderer(), p0, from + 500, 5);
         assert!(began.iter().all(|(id, _)| id != "B"), "started at {p0}: B decoded");
     }
 }

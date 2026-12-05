@@ -38,12 +38,13 @@ rusqlite = { version = "0.32.1", features = ["bundled"] }
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
 
-# Decoding is optimised in test builds too. Unoptimised, the sinc resampler makes the decode
-# tests ten times slower, and an engine's decode-ahead call (up to 2 s of audio) took up to
-# about 285 ms on rvc-125: nearly all of the 300 ms the bake-off's engines write ahead, so a
-# real-engine run with one engine killed played 1 or 2 fallback blocks in 5 runs of 12
-# (fix wave C, 2026-12-04). With these, the same call takes about 100 ms. Rust does no
-# fast-math, so this changes speed, not samples; debug assertions and overflow checks stay on.
+# Decoding is optimised in test builds too, for test speed only: unoptimised, the sinc
+# resampler makes the decode tests ten times slower, and the renderer tests take about 160 s
+# instead of 45 s. Nothing depends on it any more: the engine's decode-ahead is sliced by
+# time (5 ms per `prepare` call, Task 13), and with these overrides removed the real-engine
+# kill run played 0 fallback blocks in 5 of 5 runs (it played 1 or 2 in 5 of 12 before the
+# fix, fix wave C). Rust does no fast-math, so this changes speed, not samples; debug
+# assertions and overflow checks stay on.
 [profile.dev.package.rubato]
 opt-level = 3
 

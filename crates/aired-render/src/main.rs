@@ -70,6 +70,8 @@ fn run(args: &Args) -> Result<(), String> {
     };
     let mut renderer =
         Renderer::new(&args.station_dir, Settings::default()).map_err(|e| e.to_string())?;
+    // Offline: every block a render can give is written, however far a voice has to catch up.
+    renderer.set_render_decode_limit(None);
     let mut out = vec![0.0f32; BLOCK_SAMPLES];
     let mut unwritten = 0u64;
     for k in first..end {

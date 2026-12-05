@@ -373,7 +373,7 @@ impl Setup {
 
     /// The first block in which item `id` sounds (no skips yet).
     fn first_block_of(&self, id: &str) -> u64 {
-        let mut r = Renderer::new(&self.station, Settings::default()).unwrap();
+        let mut r = reference_renderer(&self.station);
         let mut out = vec![0.0f32; g().block_samples()];
         let from = block(at(10, 0, 20));
         (from..from + 3_000)
@@ -404,7 +404,7 @@ fn engine_writes_blocks_ahead_of_playhead() {
     assert!(wait_until(Duration::from_secs(10), all_ahead), "not 30 blocks ahead");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(read_sum(&a, p + LOOKAHEAD), None, "wrote past playhead + look-ahead");
-    let mut r = Renderer::new(&s.station, Settings::default()).unwrap();
+    let mut r = reference_renderer(&s.station);
     for k in p..p + LOOKAHEAD {
         assert_eq!(read_sum(&a, k), s.expected(&mut r, k), "block {k}");
     }
@@ -426,7 +426,7 @@ fn two_engines_write_identical_blocks() {
     kids.add(engine(&s.rt, &s.station, "a"));
     kids.add(engine(&s.rt, &s.station, "b"));
     let (a, b) = (ring(&s.rt, Role::EngineA), ring(&s.rt, Role::EngineB));
-    let mut r = Renderer::new(&s.station, Settings::default()).unwrap();
+    let mut r = reference_renderer(&s.station);
     let mut compared = BTreeSet::new();
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
@@ -549,7 +549,7 @@ fn abort_on_item_in_both_engines_twice_skips_it_and_recovers() {
     let two = s.first_block_of("two");
     let start = two - 300;
     // What "one" sounds like to its end with nothing skipped.
-    let mut r = Renderer::new(&s.station, Settings::default()).unwrap();
+    let mut r = reference_renderer(&s.station);
     let reference: HashMap<u64, Option<u64>> = (start..two).map(|k| (k, s.expected(&mut r, k))).collect();
     let ph = Playhead::running(&s.rt, start);
     let mut sup = Supervisor::new(&s.rt, &s.station, &["--test-abort-on-item", "two"], &["a", "b"]);
@@ -631,7 +631,7 @@ fn engines_started_just_before_a_skip_never_die_after_its_from_block() {
     fs::create_dir_all(&state).unwrap();
     append_skip(&state, &Skip { log_date: DAY, item_id: "two".into(), from_block: from }).unwrap();
     // The last block "two" sounds in: its 20 ms fade-out starts at the skip.
-    let mut r = Renderer::new(&s.station, Settings::default()).unwrap();
+    let mut r = reference_renderer(&s.station);
     let mut out = vec![0.0f32; g().block_samples()];
     let last = (from - 10..from + 10)
         .filter(|&k| {
@@ -842,6 +842,69 @@ fn never_writes_backwards_after_stall() {
     assert!(wait_until(Duration::from_secs(2), || count(&s.kinds("a"), "playhead_reset") == 1));
 }
 
+/// A slow machine: every decoder call takes 8 ms longer (`--test-decode-delay-us`), so one
+/// read of a few thousand frames costs more than the engine may spend between blocks. The
+/// engine's decoding ahead is sliced by time, so the ring never runs dry while it is the only
+/// engine, across several item changes (each opens and decodes a new file ahead), and what it
+/// writes is still exactly the reference. (With the decode-ahead bounded by audio, 2 s per
+/// call, one call at an item change took the whole look-ahead.)
+#[test]
+fn slow_decoder_never_starves_the_ring() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, station) = (tmp.path().join("run"), tmp.path().join("station"));
+    for sub in ["audio/music", "logs"] {
+        fs::create_dir_all(station.join(sub)).unwrap();
+    }
+    let mut items = Vec::new();
+    for i in 0..8 {
+        let path = station.join(format!("audio/music/s{i}.wav"));
+        let shape = Shape {
+            lead_silence_ms: 0,
+            body_ms: 1_500,
+            fade_out_ms: 100,
+            tail_silence_ms: 0,
+            freq_hz: 300.0 + 50.0 * i as f32,
+            level_dbfs: -12.0,
+        };
+        write_wav_i16(&path, 48_000, 2, &tone(48_000, 2, shape)).unwrap();
+        backdate(&path);
+        let timing = if i == 0 { Timing::Hard } else { Timing::None };
+        items.push(song(&format!("s{i}"), &format!("music/s{i}.wav"), at(10, 0, 0), timing));
+    }
+    let mut ix = Index::open_rw(&station).unwrap();
+    let report = scan_once(&station, &mut ix, Some(EARLY_NS));
+    assert!(report.rejected.is_empty() && report.errors.is_empty(), "{report:?}");
+    drop(ix);
+    fs::write(log_path(&station, DAY), to_json(&Log { station: STATION.into(), date: DAY, items })).unwrap();
+
+    let first = block(at(10, 0, 0));
+    let ph = Playhead::running(&rt, first);
+    let mut kids = Kids::default();
+    kids.add(engine_cmd(&rt, &station, "a", &["--test-decode-delay-us", "8000"]).spawn().unwrap());
+    let a = ring(&rt, Role::EngineA);
+    // Start-up (opening the first file) may miss the first blocks; from 1 s on, the block about
+    // to play is always there.
+    assert!(wait_until(Duration::from_secs(5), || ph.now() >= first + 100));
+    let mut reference = reference_renderer(&station);
+    let (mut checked, mut missing) = (BTreeSet::new(), Vec::new());
+    while ph.now() < first + 1_000 {
+        let k = ph.now() + 2;
+        if checked.insert(k) {
+            match read_sum(&a, k) {
+                Some(sum) => {
+                    let mut out = vec![0.0f32; g().block_samples()];
+                    assert!(reference.render_block(k, &mut out).unwrap(), "block {k}: the reference has none");
+                    assert_eq!(sum, checksum(&out), "block {k}");
+                }
+                None => missing.push(k - first),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(checked.len() > 500, "only {} blocks checked", checked.len());
+    assert!(missing.is_empty(), "blocks (from 10:00:00) not in the ring when due: {missing:?}");
+}
+
 /// Opening a control file another output is still setting up can wait about a second. That
 /// must not hold up the loop: here opening one output's file takes 1.5 s while another output
 /// plays, and the engine keeps writing ahead of it throughout.
@@ -867,6 +930,7 @@ fn main_loop_keeps_writing_while_a_control_file_is_slow_to_open() {
         lookahead_blocks: LOOKAHEAD,
         target_lufs: -18.0,
         abort_on_item: None,
+        decode_delay: None,
     };
     let thread = {
         let stop = stop.clone();
@@ -928,7 +992,7 @@ fn removed_runtime_and_state_folders_are_followed() {
     assert!(kids.running(ia));
     // The new ring holds what the engine renders, and the record is back in the new state folder.
     let r = RingReader::open(&path, g()).unwrap();
-    let mut renderer = Renderer::new(&s.station, Settings::default()).unwrap();
+    let mut renderer = reference_renderer(&s.station);
     let p = ph.now();
     for k in p + 2..p + 10 {
         if let Some(sum) = read_sum(&r, k) {
@@ -975,4 +1039,11 @@ fn sigint_stops_cleanly_with_an_unread_stderr_pipe() {
     }));
     assert_eq!(status.unwrap().code(), Some(0));
     assert_eq!(s.kinds("a").last().map(String::as_str), Some("stopped"));
+}
+
+/// A renderer as the offline reference runs it: a render decodes as far as it needs.
+fn reference_renderer(station: &Path) -> Renderer {
+    let mut r = Renderer::new(station, Settings::default()).unwrap();
+    r.set_render_decode_limit(None);
+    r
 }
