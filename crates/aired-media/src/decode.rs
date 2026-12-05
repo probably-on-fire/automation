@@ -628,8 +628,12 @@ fn take_tags(rev: &MetadataRevision, tags: &mut Tags) {
             Some(StandardTagKey::Artist) => &mut tags.artist,
             _ => continue,
         };
-        if slot.is_none() {
-            *slot = Some(tag.value.to_string());
+        // RIFF INFO strings keep their terminating NUL, ID3v1 pads with spaces: neither is
+        // part of the name. A tag that is nothing else counts as absent.
+        let value = tag.value.to_string();
+        let value = value.trim_end_matches(|c: char| c == '\0' || c.is_whitespace());
+        if slot.is_none() && !value.is_empty() {
+            *slot = Some(value.to_string());
         }
     }
 }

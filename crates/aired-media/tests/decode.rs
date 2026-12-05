@@ -371,3 +371,35 @@ fn frames_before_a_decode_error_do_not_depend_on_read_size() {
     assert!(decode_all(&path).is_err());
     assert!(Decoder::open(&path).unwrap().skip_to(90_000).is_err());
 }
+
+/// RIFF INFO strings keep their terminating NUL and may be padded: tag strings come back with
+/// trailing NULs and whitespace trimmed, and a tag that is nothing else counts as absent.
+#[test]
+fn tag_strings_are_trimmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.wav");
+    write_wav_i16(&plain, 44_100, 1, &tone(44_100, 1, SHAPE)).unwrap();
+    let wav = std::fs::read(&plain).unwrap();
+    let info_entry = |id: &[u8; 4], text: &[u8]| {
+        let mut e = id.to_vec();
+        e.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        e.extend_from_slice(text);
+        if text.len() % 2 == 1 {
+            e.push(0);
+        }
+        e
+    };
+    let body = [b"INFO".to_vec(), info_entry(b"INAM", b"Aired Test Tone \0\0"), info_entry(b"IART", b"Aired\0")].concat();
+    let list = [b"LIST".to_vec(), (body.len() as u32).to_le_bytes().to_vec(), body].concat();
+    let data = wav.windows(4).position(|w| w == b"data").unwrap();
+    let mut tagged = [&wav[..data], &list, &wav[data..]].concat();
+    let riff = (tagged.len() - 8) as u32;
+    tagged[4..8].copy_from_slice(&riff.to_le_bytes());
+    let path = dir.path().join("tagged.wav");
+    std::fs::write(&path, &tagged).unwrap();
+    let tags = read_tags(&path);
+    assert_eq!(tags.title.as_deref(), Some("Aired Test Tone"));
+    assert_eq!(tags.artist.as_deref(), Some("Aired"));
+    // The tags change nothing in the audio.
+    assert!(decode(path) == decode(plain));
+}

@@ -143,7 +143,8 @@ fn check_mp4<R: Read + Seek>(r: &mut R, len: u64) -> Result<(), MediaError> {
 
 /// Walks `moov` down to every `stbl` and checks the sample tables there.
 fn check_moov(moov: &[u8]) -> Result<(), MediaError> {
-    for (kind, body) in boxes(moov)? {
+    for child in boxes(moov) {
+        let (kind, body) = child?;
         if kind == b"trak" {
             check_container(body, 1)?;
         }
@@ -154,7 +155,8 @@ fn check_moov(moov: &[u8]) -> Result<(), MediaError> {
 /// `body` is the body of `CONTAINERS[depth - 1]`; its children are checked, and the next
 /// container on the way to `stbl` is walked into.
 fn check_container(body: &[u8], depth: usize) -> Result<(), MediaError> {
-    for (kind, child) in boxes(body)? {
+    for item in boxes(body) {
+        let (kind, child) = item?;
         if depth == CONTAINERS.len() {
             check_sample_table(kind, child)?;
         } else if kind == CONTAINERS[depth] {
@@ -189,29 +191,37 @@ fn check_sample_table(kind: &[u8; 4], body: &[u8]) -> Result<(), MediaError> {
     Ok(())
 }
 
-/// The direct child boxes of a box body: (type, body). A child running past its parent's end
-/// (or smaller than its own header) is an error: Symphonia would read on past the parent.
-fn boxes(body: &[u8]) -> Result<Vec<(&[u8; 4], &[u8])>, MediaError> {
-    let mut out = Vec::new();
+/// The direct child boxes of a box body, one at a time: (type, body). A child running past
+/// its parent's end (or smaller than its own header) is an error, and ends the walk: Symphonia
+/// would read on past the parent. Lazy, so a `moov` of millions of tiny boxes costs time in
+/// proportion to its size and no memory.
+fn boxes(body: &[u8]) -> impl Iterator<Item = Result<(&[u8; 4], &[u8]), MediaError>> {
     let mut rest = body;
-    while rest.len() >= 8 {
+    std::iter::from_fn(move || {
+        if rest.len() < 8 {
+            return None;
+        }
         let kind: &[u8; 4] = rest[4..8].try_into().expect("4 bytes");
         let (size, header) = match u32::from_be_bytes(rest[..4].try_into().expect("4 bytes")) {
             0 => (rest.len() as u64, 8u64),
-            1 => {
-                let large = rest.get(8..16).ok_or_else(|| reject("a box header is cut short"))?;
-                (u64::from_be_bytes(large.try_into().expect("8 bytes")), 16)
-            }
+            1 => match rest.get(8..16) {
+                Some(large) => (u64::from_be_bytes(large.try_into().expect("8 bytes")), 16),
+                None => {
+                    rest = &[];
+                    return Some(Err(reject("a box header is cut short")));
+                }
+            },
             n => (u64::from(n), 8),
         };
         if size < header || size > rest.len() as u64 {
-            return Err(reject(&format!("the {} box runs past its parent", String::from_utf8_lossy(kind))));
+            rest = &[];
+            return Some(Err(reject(&format!("the {} box runs past its parent", String::from_utf8_lossy(kind)))));
         }
         let (size, header) = (size as usize, header as usize);
-        out.push((kind, &rest[header..size]));
+        let item = (kind, &rest[header..size]);
         rest = &rest[size..];
-    }
-    Ok(out)
+        Some(Ok(item))
+    })
 }
 
 #[cfg(test)]
@@ -299,6 +309,30 @@ mod tests {
         big[at..at + 4].copy_from_slice(&1u32.to_be_bytes());
         big[at + 8..at + 16].copy_from_slice(&u64::MAX.to_be_bytes());
         assert!(is_rejected(&big));
+    }
+
+    /// A `moov` of two million 8-byte boxes: walked one box at a time (it used to be collected
+    /// into a Vec of every child first, hundreds of MB for a 64 MiB `moov`), and the tables
+    /// after them are still checked.
+    #[test]
+    fn a_moov_of_millions_of_tiny_boxes_is_walked_lazily() {
+        let tiny: Vec<u8> = bx(b"free", &[]).repeat(2_000_000);
+        let file = |stsz_count: u32| {
+            let stbl = bx(b"stbl", &bx(b"stsz", &table(&[0, 0, 0, 0], stsz_count, 4)));
+            let trak = bx(b"trak", &bx(b"mdia", &[tiny.as_slice(), &bx(b"minf", &stbl)].concat()));
+            let moov = bx(b"moov", &[tiny.as_slice(), &trak].concat());
+            [bx(b"ftyp", b"M4A \0\0\0\0"), moov].concat()
+        };
+        let started = std::time::Instant::now();
+        run(&file(1)).unwrap();
+        assert!(is_rejected(&file(u32::MAX)), "the table after the tiny boxes was not checked");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        // The walk yields one box at a time, and stops at the first bad one.
+        let bytes = [bx(b"free", &[]), vec![0, 0, 0, 99, b'x', b'x', b'x', b'x']].concat();
+        let mut it = boxes(&bytes);
+        assert!(it.next().unwrap().is_ok());
+        assert!(it.next().unwrap().is_err());
+        assert!(it.next().is_none());
     }
 
     #[test]
