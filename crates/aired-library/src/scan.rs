@@ -24,8 +24,10 @@ use aired_media::{Analysis, MediaError};
 
 use crate::index::{Index, Row, Status, system_time_ns, wall_clock_ns};
 
-/// File extensions (compared without regard to case) the scanner treats as audio.
-pub const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "mp3", "flac", "m4a", "aac", "ogg"];
+/// File extensions (compared without regard to case) the scanner treats as audio. What each
+/// may hold is in `docs/engine/formats.md`; the decoder goes by a file's content, not its name.
+pub const AUDIO_EXTENSIONS: [&str; 15] =
+    ["wav", "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "mp2", "mp1", "mpa", "aif", "aiff", "aifc", "caf"];
 /// A one-shot scan leaves a file modified closer to now than this: it may still be arriving.
 pub const SETTLE_NS: u64 = 5_000_000_000;
 /// More than this many files vanishing in one pass (and more than half the live ones) holds

@@ -196,6 +196,42 @@ fn ignores_hidden_and_non_audio_files() {
     assert!(ix.lookup("songs/A.WAV", NOW).unwrap().is_some());
 }
 
+/// Every format the decoder plays is picked up by the scanner, whatever the case of its
+/// extension (added 2026-12-05 with MPEG-in-WAV, MP2, AIFF, CAF/ALAC, ADPCM and Opus).
+#[test]
+fn every_supported_extension_is_scanned() {
+    let (_tmp, dir) = common::station();
+    let songs = dir.join("audio/songs");
+    fs::create_dir_all(&songs).unwrap();
+    let files = [
+        ("tone-48k-stereo-mp2.wav", "a.wav"),
+        ("tone-48k-stereo.mp2", "b.MP2"),
+        ("tone-48k-stereo.mp2", "c.mpa"),
+        ("tone-48k-stereo.mp2", "d.Mp1"),
+        ("tone-22k-mono.aiff", "e.AIFF"),
+        ("tone-22k-mono.aiff", "f.aif"),
+        ("tone-16k-mono-sowt.aifc", "g.aifc"),
+        ("tone-22k-mono-alac.caf", "h.CAF"),
+        ("tone-48k-stereo.opus", "i.opus"),
+        ("tone-48k-stereo.ogg", "j.OGA"),
+        ("tone-22k-stereo-alac.m4a", "k.m4a"),
+    ];
+    for (from, to) in files {
+        let path = songs.join(to);
+        fs::copy(common::committed(from), &path).unwrap();
+        common::backdate(&path, 60);
+    }
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let report = scan_once(&dir, &mut ix, Some(NOW));
+    assert_eq!(report.added as usize, files.len(), "{report:?}");
+    // c.mpa and d.Mp1 hold layer II: the decoder reads what is in the file, not its name.
+    assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+    for (_, to) in files {
+        let row = ix.lookup(&format!("songs/{to}"), u64::MAX).unwrap().unwrap_or_else(|| panic!("{to}: no row"));
+        assert_eq!(row.status, Status::Ok, "{to}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_name_is_reported_without_row() {
