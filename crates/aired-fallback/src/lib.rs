@@ -20,6 +20,7 @@
 
 use aired_ring::{Geometry, PlayheadWatcher, RingWriter, Role, blocks_to_render, ring_path, wall_ns};
 use memmap2::Mmap;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -357,6 +358,28 @@ pub struct Config {
     pub audio_dir: PathBuf,
     pub lookahead_blocks: u64,
     pub rescan: Duration,
+    pub timing: Timing,
+}
+
+/// How long the main loop waits before it decides the playhead thread is in trouble.
+#[derive(Clone, Copy)]
+pub struct Timing {
+    /// No completed playhead read for this long: report and respawn the thread.
+    pub stall_after: Duration,
+    /// Between attempts to build a new playhead source.
+    pub respawn_every: Duration,
+    /// Reads complete but the playhead does not move for this long: report (diagnosis only).
+    pub no_playhead_after: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            stall_after: Duration::from_secs(5),
+            respawn_every: Duration::from_secs(5),
+            no_playhead_after: Duration::from_secs(10),
+        }
+    }
 }
 
 fn json_str(s: &str) -> String {
@@ -378,12 +401,14 @@ fn json_str(s: &str) -> String {
 struct Events {
     file: Option<PathBuf>,
     cap: u64,
+    /// After a failed rotation, the file just keeps growing until this moment.
+    rotate_retry_at: Cell<Option<Instant>>,
 }
 
 impl Events {
     fn new(audio_dir: &Path, cap: u64) -> Events {
         let state = audio_dir.join("..").join("state");
-        Events { file: state.is_dir().then(|| state.join("fallback.events.jsonl")), cap }
+        Events { file: state.is_dir().then(|| state.join("fallback.events.jsonl")), cap, rotate_retry_at: Cell::new(None) }
     }
 
     /// `fields` is already-formatted JSON members (may be empty).
@@ -393,14 +418,20 @@ impl Events {
         say(&format!("aired-fallback: {line}"));
         let Some(path) = &self.file else { return };
         let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if len > 0 && len.saturating_add(line.len() as u64 + 1) > self.cap {
+        let may_rotate = self.rotate_retry_at.get().is_none_or(|t| Instant::now() >= t);
+        if may_rotate && len > 0 && len.saturating_add(line.len() as u64 + 1) > self.cap {
             let mut old = path.as_os_str().to_owned();
             old.push(".1");
             let old = PathBuf::from(old);
             // Windows cannot rename over an existing file.
             let _ = std::fs::remove_file(&old);
-            if let Err(e) = std::fs::rename(path, &old) {
-                say(&format!("aired-fallback: cannot rotate {}: {e}", path.display()));
+            match std::fs::rename(path, &old) {
+                Ok(()) => self.rotate_retry_at.set(None),
+                Err(e) => {
+                    // Keep appending (never lose the ability to write) and try again in a minute.
+                    self.rotate_retry_at.set(Some(Instant::now() + Duration::from_secs(60)));
+                    say(&format!("aired-fallback: cannot rotate {}: {e}", path.display()));
+                }
             }
         }
         let r = std::fs::OpenOptions::new()
@@ -439,55 +470,82 @@ pub trait PlayheadSource: Send {
     fn playhead_block(&mut self) -> Option<u64>;
 }
 
-/// The real source: made on first use and re-tried until it can be (never fails the thread).
-struct RealSource {
-    runtime_dir: PathBuf,
-    station: String,
-    watcher: Option<PlayheadWatcher>,
-}
-
-impl PlayheadSource for RealSource {
+impl PlayheadSource for PlayheadWatcher {
     fn playhead_block(&mut self) -> Option<u64> {
-        if self.watcher.is_none() {
-            self.watcher = PlayheadWatcher::new(&self.runtime_dir, &self.station).ok();
-            if self.watcher.is_none() {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
-        self.watcher.as_mut()?.max_playhead().map(|s| s.playhead_block)
+        self.max_playhead().map(|s| s.playhead_block)
     }
 }
 
-/// The latest playhead, as published by the watcher thread.
+/// Builds a fresh playhead source; None if it cannot be built right now. Called from the main
+/// loop at start-up and whenever the playhead thread has to be replaced.
+pub type SourceFactory = Box<dyn FnMut() -> Option<Box<dyn PlayheadSource>> + Send>;
+
+/// What one watcher thread publishes. A replaced thread keeps its own (abandoned) copy.
 #[derive(Default)]
 struct SharedPlayhead {
     block: AtomicU64,
     have: AtomicBool,
+    /// Incremented on every completed read, whether or not it returned a playhead.
+    ticks: AtomicU64,
+    /// Reads that panicked (the thread carries on).
+    panics: AtomicU64,
 }
 
-fn spawn_watcher(mut source: Box<dyn PlayheadSource>, shared: Arc<SharedPlayhead>, done: Arc<AtomicBool>) -> bool {
+struct Watcher {
+    shared: Arc<SharedPlayhead>,
+    done: Arc<AtomicBool>,
+}
+
+impl Watcher {
+    fn stop(&self) {
+        self.done.store(true, Ordering::Relaxed);
+    }
+}
+
+fn spawn_watcher(mut source: Box<dyn PlayheadSource>) -> Option<Watcher> {
+    let shared = Arc::new(SharedPlayhead::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let (sh, dn) = (Arc::clone(&shared), Arc::clone(&done));
     std::thread::Builder::new()
         .name("aired-fallback-playhead".into())
         .spawn(move || {
-            while !done.load(Ordering::Relaxed) {
-                if let Some(b) = source.playhead_block() {
-                    shared.block.store(b, Ordering::Relaxed);
-                    shared.have.store(true, Ordering::Release);
+            while !dn.load(Ordering::Relaxed) {
+                // A panic inside the source must not end the thread.
+                let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.playhead_block()));
+                match read {
+                    Ok(Some(b)) => {
+                        sh.block.store(b, Ordering::Relaxed);
+                        sh.have.store(true, Ordering::Release);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        sh.panics.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
+                sh.ticks.fetch_add(1, Ordering::Release);
                 std::thread::sleep(Duration::from_millis(2));
             }
         })
-        .is_ok()
+        .ok()?;
+    Some(Watcher { shared, done })
 }
 
 /// Runs until `stop` is set. Never returns early on runtime errors.
 pub fn run(cfg: &Config, stop: &AtomicBool) {
-    let source = RealSource { runtime_dir: cfg.runtime_dir.clone(), station: cfg.station.clone(), watcher: None };
-    run_with_source(cfg, stop, Box::new(source));
+    let (dir, station) = (cfg.runtime_dir.clone(), cfg.station.clone());
+    let factory: SourceFactory = Box::new(move || {
+        let w = PlayheadWatcher::new(&dir, &station).ok()?;
+        Some(Box::new(w) as Box<dyn PlayheadSource>)
+    });
+    run_with_source(cfg, stop, factory);
 }
 
-/// [`run`] with the playhead source supplied.
-pub fn run_with_source(cfg: &Config, stop: &AtomicBool, source: Box<dyn PlayheadSource>) {
+/// [`run`] with the way to make a playhead source supplied.
+///
+/// The playhead thread is supervised: if its reads stop completing (a hang, or the source cannot
+/// be built) the main loop reports `playhead_thread_stalled` and builds a new source and thread.
+/// A hung thread cannot be killed, so it is abandoned (leaked) with its own shared state.
+pub fn run_with_source(cfg: &Config, stop: &AtomicBool, mut factory: SourceFactory) {
     let g = Geometry::program(48_000);
     let events = Events::new(&cfg.audio_dir, EVENTS_CAP_BYTES);
     let mut reported = HashSet::new();
@@ -496,12 +554,17 @@ pub fn run_with_source(cfg: &Config, stop: &AtomicBool, source: Box<dyn Playhead
     let mut last_scan = Instant::now();
     let mut gate = StabilityGate::default();
 
-    let shared = Arc::new(SharedPlayhead::default());
-    let done = Arc::new(AtomicBool::new(false));
-    if !spawn_watcher(source, Arc::clone(&shared), Arc::clone(&done)) {
-        // Without the thread there is no playhead; the ring still gets its heartbeat.
-        events.emit("watcher_unavailable", "\"detail\":\"cannot start the playhead thread\"");
-    }
+    let t = cfg.timing;
+    let mut watcher: Option<Watcher> = factory().and_then(spawn_watcher);
+    let mut last_ticks = 0u64;
+    let mut ticks_moved_at = Instant::now();
+    let mut next_respawn = Instant::now() + t.respawn_every;
+    let mut stalled = false;
+    let mut panics_seen = 0u64;
+    // The last playhead heard from any thread, and when it last changed.
+    let mut playhead: Option<u64> = None;
+    let mut playhead_moved_at = Instant::now();
+    let mut no_playhead = false;
 
     let mut writer: Option<RingWriter> = None;
     let mut buf = vec![0.0f32; g.block_samples()];
@@ -509,6 +572,57 @@ pub fn run_with_source(cfg: &Config, stop: &AtomicBool, source: Box<dyn Playhead
     let mut trouble_at: Option<Instant> = None;
 
     while !stop.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        // --- supervise the playhead thread ---
+        if let Some(w) = &watcher {
+            let ticks = w.shared.ticks.load(Ordering::Acquire);
+            if ticks != last_ticks {
+                last_ticks = ticks;
+                ticks_moved_at = now;
+                if stalled {
+                    stalled = false;
+                    events.emit("playhead_thread_recovered", "");
+                }
+            }
+            let panics = w.shared.panics.load(Ordering::Relaxed);
+            if panics != panics_seen {
+                panics_seen = panics;
+                events.emit("playhead_read_panicked", &format!("\"count\":{panics}"));
+            }
+            if w.shared.have.load(Ordering::Acquire) {
+                let b = w.shared.block.load(Ordering::Relaxed);
+                if playhead != Some(b) {
+                    playhead = Some(b);
+                    playhead_moved_at = now;
+                    if no_playhead {
+                        no_playhead = false;
+                        events.emit("playhead_back", &format!("\"playhead\":{b}"));
+                    }
+                }
+            }
+        }
+        if now.saturating_duration_since(ticks_moved_at) >= t.stall_after {
+            if !stalled {
+                stalled = true;
+                events.emit("playhead_thread_stalled", &format!("\"seconds\":{}", t.stall_after.as_secs()));
+            }
+            if now >= next_respawn {
+                next_respawn = now + t.respawn_every;
+                if let Some(fresh) = factory().and_then(spawn_watcher) {
+                    if let Some(old) = watcher.replace(fresh) {
+                        old.stop();
+                    }
+                    last_ticks = 0;
+                    panics_seen = 0;
+                    ticks_moved_at = now;
+                }
+            }
+        } else if !no_playhead && now.saturating_duration_since(playhead_moved_at) >= t.no_playhead_after {
+            // Reads complete, but the playhead is absent or not moving: for diagnosis only.
+            no_playhead = true;
+            events.emit("no_playhead", &format!("\"last\":{}", playhead.map_or(-1, |p| i64::try_from(p).unwrap_or(i64::MAX))));
+        }
+
         if writer.is_none() {
             // Retry (at most once a second) whatever could not be opened; report once per outage.
             if trouble_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
@@ -531,7 +645,6 @@ pub fn run_with_source(cfg: &Config, stop: &AtomicBool, source: Box<dyn Playhead
         }
         if let Some(w) = writer.as_mut() {
             w.heartbeat();
-            let playhead = shared.have.load(Ordering::Acquire).then(|| shared.block.load(Ordering::Relaxed));
             if let Some(ph) = playhead.filter(|_| lp.total_blocks() > 0) {
                 if next_unrendered > ph.saturating_add(u64::from(g.slots)) {
                     // The playhead is further behind than the ring remembers (the output
@@ -551,7 +664,9 @@ pub fn run_with_source(cfg: &Config, stop: &AtomicBool, source: Box<dyn Playhead
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    done.store(true, Ordering::Relaxed);
+    if let Some(w) = &watcher {
+        w.stop();
+    }
 }
 
 fn open_ring(cfg: &Config, g: Geometry) -> Result<RingWriter, String> {
@@ -583,5 +698,23 @@ mod tests {
         assert!(!dir.path().join("state/fallback.events.jsonl.1.1").exists());
         // The newest event is in the live file.
         assert!(std::fs::read_to_string(&main).unwrap().contains("\"n\":11"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_rotation_keeps_appending() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("audio");
+        std::fs::create_dir_all(&audio).unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("fallback.events.jsonl.1")).unwrap();
+        std::fs::write(state.join("fallback.events.jsonl.1/keep"), b"x").unwrap();
+        let ev = Events::new(&audio, 100);
+        for i in 0..10 {
+            ev.emit("tick", &format!("\"n\":{i}"));
+        }
+        let text = std::fs::read_to_string(state.join("fallback.events.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 10, "nothing lost, nothing truncated");
+        assert!(ev.rotate_retry_at.get().is_some());
     }
 }

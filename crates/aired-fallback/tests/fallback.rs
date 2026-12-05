@@ -493,11 +493,12 @@ fn keeps_writing_ahead_when_playhead_reads_are_slow() {
         audio_dir: r.audio.clone(),
         lookahead_blocks: 30,
         rescan: Duration::from_secs(30),
+        timing: aired_fallback::Timing::default(),
     };
     let stop = AtomicBool::new(false);
     let reads = std::sync::Arc::new(AtomicU64::new(0));
     std::thread::scope(|s| {
-        s.spawn(|| aired_fallback::run_with_source(&cfg, &stop, Box::new(SlowSource { reads: reads.clone() })));
+        s.spawn(|| aired_fallback::run_with_source(&cfg, &stop, Box::new({ let reads = reads.clone(); move || Some(Box::new(SlowSource { reads: reads.clone() }) as Box<dyn aired_fallback::PlayheadSource>) })));
         // The first (slow) read lands after ~800 ms; blocks follow promptly after it.
         let got = wait_for(5, || read_ring(&r, 1_029)).expect("ring was not filled ahead of the playhead");
         assert_eq!(got, block_of(&expect, 1_029));
@@ -523,5 +524,143 @@ fn keeps_writing_ahead_when_playhead_reads_are_slow() {
         let later = wait_for(5, || read_ring(&r, 1_039)).expect("later playhead not followed");
         assert_eq!(later, block_of(&expect, 1_039));
         stop.store(true, Ordering::SeqCst);
+    });
+}
+
+// --- fix round 2 ---------------------------------------------------------------------------------
+
+use aired_fallback::PlayheadSource;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+fn fast_timing() -> aired_fallback::Timing {
+    aired_fallback::Timing {
+        stall_after: Duration::from_millis(300),
+        respawn_every: Duration::from_millis(150),
+        no_playhead_after: Duration::from_millis(400),
+    }
+}
+
+/// Runs the player in-process with `factory` until `body` returns; the state folder exists, so
+/// events can be read back.
+fn run_supervised(r: &Rig, factory: aired_fallback::SourceFactory, body: impl FnOnce()) {
+    std::fs::create_dir_all(r.audio.parent().unwrap().join("state")).unwrap();
+    let cfg = aired_fallback::Config {
+        runtime_dir: r.runtime.clone(),
+        station: "wtst".into(),
+        audio_dir: r.audio.clone(),
+        lookahead_blocks: 30,
+        rescan: Duration::from_secs(30),
+        timing: fast_timing(),
+    };
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| aired_fallback::run_with_source(&cfg, &stop, factory));
+        body();
+        stop.store(true, Ordering::SeqCst);
+    });
+}
+
+struct PanicsOnThird {
+    reads: u64,
+}
+impl PlayheadSource for PanicsOnThird {
+    fn playhead_block(&mut self) -> Option<u64> {
+        self.reads += 1;
+        if self.reads == 3 {
+            panic!("test: the watcher blew up");
+        }
+        Some(if self.reads < 3 { 1_000 } else { 2_000 })
+    }
+}
+
+#[test]
+fn playhead_read_panic_is_survived_and_reported() {
+    let r = rig();
+    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
+    let expect = Loop::open(&r.audio);
+    run_supervised(&r, Box::new(|| Some(Box::new(PanicsOnThird { reads: 0 }) as Box<dyn PlayheadSource>)), || {
+        let got = wait_for(10, || read_ring(&r, 2_029)).expect("playhead after the panic was not followed");
+        assert_eq!(got, block_of(&expect, 2_029));
+        assert!(wait_for(10, || events_text(&r).contains("playhead_read_panicked").then_some(())).is_some());
+    });
+}
+
+struct Fixed(u64);
+impl PlayheadSource for Fixed {
+    fn playhead_block(&mut self) -> Option<u64> {
+        Some(self.0)
+    }
+}
+
+#[test]
+fn source_that_cannot_be_built_is_retried() {
+    let r = rig();
+    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
+    let expect = Loop::open(&r.audio);
+    let calls = Arc::new(AtomicU64::new(0));
+    let c = calls.clone();
+    let factory: aired_fallback::SourceFactory = Box::new(move || {
+        (c.fetch_add(1, Ordering::SeqCst) >= 3).then(|| Box::new(Fixed(700)) as Box<dyn PlayheadSource>)
+    });
+    run_supervised(&r, factory, || {
+        let got = wait_for(10, || read_ring(&r, 729)).expect("source was never picked up");
+        assert_eq!(got, block_of(&expect, 729));
+        assert!(wait_for(10, || events_text(&r).contains("playhead_thread_recovered").then_some(())).is_some());
+    });
+    assert!(events_text(&r).contains("playhead_thread_stalled"));
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+/// A source whose first read never returns. The thread stuck in it cannot be killed, so it is
+/// deliberately leaked for the rest of the test process.
+struct Hangs;
+impl PlayheadSource for Hangs {
+    fn playhead_block(&mut self) -> Option<u64> {
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+}
+
+#[test]
+fn hung_playhead_thread_is_replaced() {
+    let r = rig();
+    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
+    let expect = Loop::open(&r.audio);
+    let calls = Arc::new(AtomicU64::new(0));
+    let c = calls.clone();
+    let factory: aired_fallback::SourceFactory = Box::new(move || {
+        Some(if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            Box::new(Hangs) as Box<dyn PlayheadSource>
+        } else {
+            Box::new(Fixed(500))
+        })
+    });
+    run_supervised(&r, factory, || {
+        let got = wait_for(10, || read_ring(&r, 529)).expect("fresh source was not used");
+        assert_eq!(got, block_of(&expect, 529));
+        assert!(wait_for(10, || events_text(&r).contains("playhead_thread_stalled").then_some(())).is_some());
+    });
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn no_playhead_is_reported_and_clears() {
+    let r = rig();
+    write(&r.audio, "0001.wav", &good_wav(&ramp(9, 1)));
+    let go = Arc::new(AtomicU64::new(0));
+    struct Moving(Arc<AtomicU64>);
+    impl PlayheadSource for Moving {
+        fn playhead_block(&mut self) -> Option<u64> {
+            let v = self.0.load(Ordering::SeqCst);
+            (v > 0).then_some(v)
+        }
+    }
+    let g = go.clone();
+    run_supervised(&r, Box::new(move || Some(Box::new(Moving(g.clone())) as Box<dyn PlayheadSource>)), || {
+        assert!(wait_for(10, || events_text(&r).contains("\"no_playhead\"").then_some(())).is_some());
+        go.store(300, Ordering::SeqCst);
+        assert!(wait_for(10, || events_text(&r).contains("playhead_back").then_some(())).is_some());
     });
 }

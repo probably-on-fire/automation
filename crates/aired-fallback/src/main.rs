@@ -2,7 +2,7 @@
 //! bad arguments, 0 for a clean stop (Ctrl-C, SIGTERM, console close). Trouble while running is
 //! reported, never a reason to exit.
 
-use aired_fallback::{Config, say, DEFAULT_LOOKAHEAD_BLOCKS, DEFAULT_RESCAN_SECONDS, MAX_LOOKAHEAD_BLOCKS, MIN_LOOKAHEAD_BLOCKS};
+use aired_fallback::{Config, Timing, say, DEFAULT_LOOKAHEAD_BLOCKS, DEFAULT_RESCAN_SECONDS, MAX_LOOKAHEAD_BLOCKS, MIN_LOOKAHEAD_BLOCKS};
 use aired_ring::{Role, ring_path};
 use clap::Parser;
 use std::path::PathBuf;
@@ -57,6 +57,7 @@ fn main() -> ExitCode {
         audio_dir: args.audio_dir,
         lookahead_blocks: args.lookahead_blocks,
         rescan: Duration::from_secs(args.rescan_seconds),
+        timing: Timing::default(),
     };
     aired_fallback::run(&cfg, &STOP);
     ExitCode::SUCCESS
