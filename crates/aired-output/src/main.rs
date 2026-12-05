@@ -7,11 +7,20 @@
 //! time a device takes to open and start is skipped, not added as lasting lag. The audio
 //! callback never allocates, locks, does I/O or panics; everything else (tap file, events file,
 //! heartbeat) happens on the main thread.
+//!
+//! Once a second the main thread checks that the control file, the four rings, the tap file
+//! and the events file are still the files at their paths, and opens a ring that is missing
+//! again. When a path names another file or none (the runtime folder was removed and made
+//! again), it opens it anew (`mapping_reopened`) and hands the new mapping to the audio
+//! callback through [`aired_output::Live`], which swaps it without a lock on the audio path.
+//! It prints only through aired-proc's logger (never the std print macros, which panic on a
+//! closed pipe), and stops cleanly on the shared stop signals (a Windows log-off is ignored).
 
-use aired_output::{Cursor, TAP_RECORD_BYTES, TapRecord, checksum, select_block, start_block};
+use aired_output::{Cursor, Live, TAP_RECORD_BYTES, TapRecord, checksum, select_block, start_block};
+use aired_proc::say;
 use aired_ring::{
-    BlockSource, ControlBlock, Geometry, RingError, RingReader, Role, ctl_path, events_path, ring_path,
-    tap_path, wall_ns,
+    BlockSource, ControlBlock, FileId, Geometry, RingError, RingReader, Role, ctl_path, events_path, ring_path,
+    still_at, tap_path, wall_ns,
 };
 use aired_sound::{
     Backend, BackendKind, NullOptions, OutputStream, SoundError, StreamConfig, StreamEvent,
@@ -23,7 +32,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -38,11 +47,14 @@ const FAILURES_PER_BACKEND: u32 = 3;
 /// At most one `stream_error` event this often; the ones in between are counted in the next.
 const STREAM_ERROR_EVERY: Duration = Duration::from_secs(1);
 
-/// Set by Ctrl-C / SIGTERM.
-static STOP: AtomicBool = AtomicBool::new(false);
+/// How often the mapped and appended files are checked against their paths.
+const FILE_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// The sources, in `Live` slot order.
+const ROLES: [Role; 4] = [Role::EngineA, Role::EngineB, Role::Fallback, Role::Live];
 
+/// Set by a stop signal or console event (see `aired_proc::install_stop_handlers`).
 fn stopping() -> bool {
-    STOP.load(Ordering::SeqCst)
+    aired_proc::install_stop_handlers().load(Ordering::SeqCst)
 }
 
 #[derive(Parser)]
@@ -105,13 +117,15 @@ fn main() -> ExitCode {
     let (ctl, tap, events) = match paths {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("aired-output: {e}");
+            say(format_args!("aired-output: {e}"));
+            aired_proc::log::flush(Duration::from_secs(1));
             return ExitCode::from(2);
         }
     };
 
+    aired_proc::suppress_crash_dialogs();
     let priority = aired_proc::raise_priority();
-    install_stop_handlers();
+    aired_proc::install_stop_handlers();
 
     // Losing the events or tap file must not stop the audio: warn and carry on without it.
     if let Some(dir) = events.parent() {
@@ -121,14 +135,16 @@ fn main() -> ExitCode {
     events.log("priority", &priority.describe());
     let Some(control) = open_control(&ctl, &mut events) else {
         events.log("stopped", "stop requested before the control block was open");
+        finish_process();
         return ExitCode::SUCCESS;
     };
-    let control = Arc::new(control);
     control.set_pid(std::process::id());
     control.heartbeat();
 
     let geometry = Geometry::program(args.sample_rate);
-    let sources = open_sources(&args, geometry, &mut events);
+    let ring_paths = ROLES.map(|role| ring_path(&args.runtime_dir, &args.station, role).ok());
+    let (sources, down) = open_sources(&ring_paths, geometry, &mut events);
+    let live = Arc::new(Live::new(sources, control));
     let mut out = Output {
         null: NullOptions {
             rates: args.null_rates.clone(),
@@ -139,8 +155,12 @@ fn main() -> ExitCode {
         },
         args,
         geometry,
-        control,
-        sources,
+        live,
+        ctl_path: ctl,
+        ring_paths,
+        sources_down: down,
+        control_down: false,
+        files_checked_at: Instant::now(),
         events,
         tap: TapFile::open(tap),
         taps: Vec::new(),
@@ -154,7 +174,15 @@ fn main() -> ExitCode {
         stream_errors: StreamErrors::default(),
     };
     out.run();
+    finish_process();
     ExitCode::SUCCESS
+}
+
+/// The last lines reach stderr before the process ends; then a waiting Windows close or
+/// shutdown handler may let it go.
+fn finish_process() {
+    aired_proc::log::flush(Duration::from_secs(2));
+    aired_proc::stop_finished();
 }
 
 fn open_append(path: &Path) -> std::io::Result<File> {
@@ -274,22 +302,25 @@ fn open_control(path: &Path, events: &mut Events) -> Option<ControlBlock> {
     }
 }
 
-/// Opens the four rings once. A ring that fails is absent for the life of the process.
-fn open_sources(args: &Args, g: Geometry, events: &mut Events) -> [Option<Arc<RingReader>>; 4] {
-    [Role::EngineA, Role::EngineB, Role::Fallback, Role::Live].map(|role| {
-        let opened = ring_path(&args.runtime_dir, &args.station, role)
-            .map_err(|e| e.to_string())
-            .and_then(|path| {
-                RingReader::open(&path, g).map_err(|e| format!("{e} ({})", path.display()))
-            });
-        match opened {
-            Ok(r) => Some(Arc::new(r)),
-            Err(e) => {
-                events.log("source_unavailable", &format!("{}: {e}", role.file_stem()));
-                None
-            }
+/// Opens one ring for reading.
+fn open_ring(path: Option<&Path>, g: Geometry) -> Result<RingReader, String> {
+    let path = path.ok_or_else(|| "bad station id".to_string())?;
+    RingReader::open(path, g).map_err(|e| format!("{e} ({})", path.display()))
+}
+
+/// Opens the four rings. One that fails is absent (and marked down) until a later try opens it
+/// (`Output::check_files`, once a second).
+fn open_sources(paths: &[Option<PathBuf>; 4], g: Geometry, events: &mut Events) -> ([Option<RingReader>; 4], [bool; 4]) {
+    let mut down = [false; 4];
+    let sources = std::array::from_fn(|i| match open_ring(paths[i].as_deref(), g) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            events.log("source_unavailable", &format!("{}: {e}", ROLES[i].file_stem()));
+            down[i] = true;
+            None
         }
-    })
+    });
+    (sources, down)
 }
 
 /// Appends one JSON object per line to the events file. Main thread only.
@@ -301,6 +332,8 @@ fn open_sources(args: &Args, g: Geometry, events: &mut Events) -> [Option<Arc<Ri
 struct Events {
     path: PathBuf,
     file: Option<File>,
+    /// Which file `file` is, to notice the path naming another one.
+    id: Option<FileId>,
     /// Bytes known to be complete lines (None until the file has been opened once).
     good_len: Option<u64>,
     /// A write failed: cut the file back to `good_len` before the next append.
@@ -310,16 +343,27 @@ struct Events {
 
 impl Events {
     fn open(path: PathBuf) -> Events {
-        let mut ev = Events { path, file: None, good_len: None, dirty: false, warned: false };
+        let mut ev = Events { path, file: None, id: None, good_len: None, dirty: false, warned: false };
         ev.ensure_open();
         ev
     }
 
     fn warn(&mut self, what: &str, e: &std::io::Error) {
         if !self.warned {
-            eprintln!("aired-output: events file {}: {what}: {e}; will keep retrying", self.path.display());
+            say(format_args!("aired-output: events file {}: {what}: {e}; will keep retrying", self.path.display()));
             self.warned = true;
         }
+    }
+
+    /// If the path names another file now (or none), start a fresh file there. True if so.
+    fn check_path(&mut self) -> bool {
+        if self.file.is_some() && !still_at(self.id, &self.path) {
+            self.file = None;
+            self.good_len = None;
+            self.dirty = true;
+            return true;
+        }
+        false
     }
 
     /// True when the file is open and ends on a complete line.
@@ -348,6 +392,7 @@ impl Events {
         });
         match opened {
             Ok((f, len)) => {
+                self.id = FileId::of_file(&f).ok();
                 self.file = Some(f);
                 self.good_len = Some(len);
                 true
@@ -398,6 +443,8 @@ impl Events {
 struct TapFile {
     path: PathBuf,
     file: Option<File>,
+    /// Which file `file` is, to notice the path naming another one.
+    id: Option<FileId>,
     /// Bytes known to be whole records (None until the first cut).
     good_len: Option<u64>,
     dirty: bool,
@@ -410,6 +457,7 @@ impl TapFile {
         let mut t = TapFile {
             path,
             file: None,
+            id: None,
             good_len: None,
             dirty: true, // align a file left with a partial record by an earlier run
             pending: Vec::with_capacity(TAP_CAPACITY * TAP_RECORD_BYTES),
@@ -421,9 +469,20 @@ impl TapFile {
 
     fn warn(&mut self, what: &str, e: &std::io::Error) {
         if !self.warned {
-            eprintln!("aired-output: tap file {}: {what}: {e}; will keep retrying", self.path.display());
+            say(format_args!("aired-output: tap file {}: {what}: {e}; will keep retrying", self.path.display()));
             self.warned = true;
         }
+    }
+
+    /// If the path names another file now (or none), start a fresh file there. True if so.
+    fn check_path(&mut self) -> bool {
+        if self.file.is_some() && !still_at(self.id, &self.path) {
+            self.file = None;
+            self.good_len = None;
+            self.dirty = true;
+            return true;
+        }
+        false
     }
 
     fn ensure_open(&mut self) -> bool {
@@ -441,7 +500,10 @@ impl TapFile {
         }
         if self.file.is_none() {
             match open_append(&self.path) {
-                Ok(f) => self.file = Some(f),
+                Ok(f) => {
+                    self.id = FileId::of_file(&f).ok();
+                    self.file = Some(f);
+                }
                 Err(e) => {
                     self.warn("cannot open", &e);
                     return false;
@@ -513,25 +575,26 @@ struct Render {
     pending_start: bool,
     block_ns: u64,
     first: Arc<FirstCallback>,
-    /// Engine A, engine B, fallback, live.
-    sources: [Option<Arc<RingReader>>; 4],
+    /// Engine A, engine B, fallback, live, and the control block.
+    live: Arc<Live>,
     scratch: Vec<f32>,
     tap: rtrb::Producer<TapRecord>,
     overflow: Arc<AtomicU64>,
-    control: Arc<ControlBlock>,
 }
 
 impl Render {
     /// The audio callback. No allocation, no locks, no I/O, no panics: `Cursor::fill`,
     /// `select_block` and `checksum` are allocation-free, the ring reads and the control-block
-    /// publish are plain atomics on mapped memory, and the tap push is wait-free.
+    /// publish are plain atomics on mapped memory, `Live::enter` is two atomic counts, and the
+    /// tap push is wait-free.
     ///
     /// The first call chooses the start block from the last published playhead and the wall
     /// clock now (`start_block`: one bounded snapshot of the control block and a clock read), so
     /// the time spent opening and starting the device is skipped rather than played late.
     fn render(&mut self, out: &mut [f32]) {
-        let Render { cursor, pending_start, block_ns, first, sources, scratch, tap, overflow, control } =
-            self;
+        let Render { cursor, pending_start, block_ns, first, live, scratch, tap, overflow } = self;
+        let live = live.enter();
+        let control = live.control();
         if *pending_start {
             *pending_start = false;
             let now = wall_ns();
@@ -539,10 +602,9 @@ impl Render {
             cursor.restart_at(start);
             first.set(start, now);
         }
-        let [a, b, fallback, live] = sources;
+        let [a, b, fallback, live_src] = [0, 1, 2, 3].map(|i| src(live.source(i)));
         cursor.fill(out, &mut |index, block| {
-            let source =
-                select_block(index, src(a), src(b), src(fallback), src(live), block, scratch);
+            let source = select_block(index, a, b, fallback, live_src, block, scratch);
             let now = wall_ns();
             let rec = TapRecord { block_index: index, source, checksum: checksum(block), wall_ns: now };
             if tap.push(rec).is_err() {
@@ -555,8 +617,8 @@ impl Render {
     }
 }
 
-fn src(s: &Option<Arc<RingReader>>) -> Option<&dyn BlockSource> {
-    s.as_deref().map(|r| r as &dyn BlockSource)
+fn src(s: Option<&RingReader>) -> Option<&dyn BlockSource> {
+    s.map(|r| r as &dyn BlockSource)
 }
 
 /// Main-loop ticks without the playhead moving before a stream counts as stalled (3 s).
@@ -619,8 +681,15 @@ struct Output {
     args: Args,
     null: NullOptions,
     geometry: Geometry,
-    control: Arc<ControlBlock>,
-    sources: [Option<Arc<RingReader>>; 4],
+    /// The rings and control block the audio callback reads.
+    live: Arc<Live>,
+    ctl_path: PathBuf,
+    ring_paths: [Option<PathBuf>; 4],
+    /// Sources that could not be opened (reported once per outage).
+    sources_down: [bool; 4],
+    /// The control file could not be opened again (reported once per outage).
+    control_down: bool,
+    files_checked_at: Instant,
     events: Events,
     tap: TapFile,
     /// One tap queue per opened stream, oldest first; a queue is dropped once its producer
@@ -738,11 +807,10 @@ impl Output {
                 pending_start: true,
                 block_ns: self.geometry.block_ns(),
                 first: first.clone(),
-                sources: self.sources.clone(),
+                live: self.live.clone(),
                 scratch: vec![0.0; self.geometry.block_samples()],
                 tap: producer,
                 overflow: self.overflow.clone(),
-                control: self.control.clone(),
             };
             let (tx, rx) = mpsc::channel();
             let opened = backend.open_output(
@@ -836,7 +904,7 @@ impl Output {
     }
 
     fn playhead(&self) -> Option<u64> {
-        self.control.snapshot().map(|s| s.playhead_block)
+        self.live.control().snapshot().map(|s| s.playhead_block)
     }
 
     /// Waits `d` in small slices, doing housekeeping; returns early on stop.
@@ -856,6 +924,11 @@ impl Output {
     }
 
     fn housekeeping(&mut self) {
+        if self.files_checked_at.elapsed() >= FILE_CHECK_EVERY {
+            self.files_checked_at = Instant::now();
+            self.check_files();
+        }
+        self.live.reclaim();
         self.drain_taps();
         if let Some((block, at)) = self.first.as_ref().and_then(|f| f.get()) {
             self.first = None;
@@ -873,7 +946,65 @@ impl Output {
             self.events.log("tap_overflow", &format!("{{\"delta\":{d},\"total\":{o}}}"));
             self.last_overflow = o;
         }
-        self.control.heartbeat();
+        self.live.control().heartbeat();
+    }
+
+    /// Once a second: the control file and the rings still at their paths (else opened anew
+    /// and handed to the audio callback), missing rings tried again, and the tap and events
+    /// files started afresh where their path names another file now.
+    fn check_files(&mut self) {
+        // The events file first, so what follows is logged to the file now at its path.
+        if self.events.check_path() | self.tap.check_path() {
+            if let Some(dir) = self.ctl_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+        }
+        if !self.live.control().still_at(&self.ctl_path) {
+            match ControlBlock::open(&self.ctl_path) {
+                Ok(c) => {
+                    c.set_pid(std::process::id());
+                    // Carry the playhead over, so readers of the new file see it at once.
+                    if let Some(s) = self.live.control().snapshot() {
+                        c.publish(s.playhead_block, s.playhead_wall_ns);
+                    }
+                    c.heartbeat();
+                    self.live.set_control(c);
+                    self.control_down = false;
+                    self.events.log("mapping_reopened", &format!("control block: {}", self.ctl_path.display()));
+                }
+                Err(e) => {
+                    if !self.control_down {
+                        self.control_down = true;
+                        self.events.log("open_failed", &format!("control block: {}: {e}", self.ctl_path.display()));
+                    }
+                }
+            }
+        }
+        for i in 0..ROLES.len() {
+            let path = self.ring_paths[i].clone();
+            let stale = match self.live.source(i) {
+                None => false,
+                Some(r) => path.as_deref().is_some_and(|p| !r.still_at(p)),
+            };
+            let missing = self.live.source(i).is_none();
+            if !(stale || missing) {
+                continue;
+            }
+            match open_ring(path.as_deref(), self.geometry) {
+                Ok(r) => {
+                    self.live.set_source(i, Some(r));
+                    let what = if stale { "mapping_reopened" } else { "source_available" };
+                    self.events.log(what, &format!("{} ring: {}", ROLES[i].file_stem(), path.map(|p| p.display().to_string()).unwrap_or_default()));
+                    self.sources_down[i] = false;
+                }
+                Err(e) => {
+                    if !self.sources_down[i] {
+                        self.sources_down[i] = true;
+                        self.events.log("source_unavailable", &format!("{}: {e}", ROLES[i].file_stem()));
+                    }
+                }
+            }
+        }
     }
 
     fn drain_taps(&mut self) {
@@ -927,47 +1058,6 @@ fn backend_for<'a>(
     };
     Ok(cache[i].1.as_ref())
 }
-
-#[cfg(unix)]
-fn install_stop_handlers() {
-    extern "C" fn on_signal(_sig: libc::c_int) {
-        // Async-signal-safe: a single atomic store.
-        STOP.store(true, Ordering::SeqCst);
-    }
-    for sig in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: an all-zero sigaction is a valid value (no flags, default mask) that we then
-        // fill in; sigemptyset initialises the mask it is given; the handler only stores to a
-        // static atomic and lives for the whole program.
-        let rc = unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            libc::sigemptyset(&mut sa.sa_mask);
-            sa.sa_flags = libc::SA_RESTART;
-            libc::sigaction(sig, &sa, std::ptr::null_mut())
-        };
-        if rc != 0 {
-            eprintln!("aired-output: cannot install handler for signal {sig}");
-        }
-    }
-}
-
-#[cfg(windows)]
-fn install_stop_handlers() {
-    use windows::Win32::System::Console::SetConsoleCtrlHandler;
-    use windows::core::BOOL;
-    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> BOOL {
-        STOP.store(true, Ordering::SeqCst);
-        BOOL(1)
-    }
-    // SAFETY: registers a handler that only stores to a static atomic and lives for the whole
-    // program.
-    if let Err(e) = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) } {
-        eprintln!("aired-output: cannot install the Ctrl-C handler: {e}");
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn install_stop_handlers() {}
 
 #[cfg(test)]
 mod tests {

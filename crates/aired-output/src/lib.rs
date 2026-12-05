@@ -2,7 +2,9 @@
 //! and tap records. Everything on the audio path here is allocation-free.
 
 pub use aired_ring::checksum;
-use aired_ring::{BlockSource, Geometry, PlayheadSnapshot};
+use aired_ring::{BlockSource, ControlBlock, Geometry, PlayheadSnapshot, RingReader};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 /// Where the output took a block from. The discriminant is the byte stored in tap records.
 #[repr(u8)]
@@ -216,6 +218,236 @@ impl Cursor {
     pub fn restart_at(&mut self, index: u64) {
         self.next_index = index;
         self.pos = self.block_frames;
+    }
+}
+
+// --- what the audio callback reads, swappable while it runs --------------------------------
+
+/// The four rings and the control block the audio callback uses, each replaceable by the main
+/// thread while the stream plays (a file removed and made again is opened anew) without a lock
+/// on the audio path.
+///
+/// Each slot is an atomic pointer to a value the main thread owns. The callback brackets its
+/// use with [`Live::enter`], which counts it in `active`; [`Live::set_source`] and
+/// [`Live::set_control`] swap a pointer and keep the old value in `retired`, and
+/// [`Live::reclaim`] frees retired values only after seeing `active == 0` at a moment after the
+/// swap. Every operation on `ptrs`/`active` is `SeqCst`, so a callback that loaded an old
+/// pointer did its increment before the swap and its decrement before that zero was seen.
+pub struct Live {
+    /// Engine A, engine B, fallback, live; null = absent.
+    sources: [AtomicPtr<RingReader>; 4],
+    /// Never null.
+    control: AtomicPtr<ControlBlock>,
+    active: AtomicUsize,
+    /// Swapped out, waiting until no callback can hold them. Main thread only.
+    retired: Mutex<Vec<Retired>>,
+}
+
+enum Retired {
+    Source(*mut RingReader),
+    Control(*mut ControlBlock),
+}
+
+// SAFETY: the raw pointers are owned boxes, freed only by `reclaim` (once no callback can be
+// using them) or `Drop`; RingReader and ControlBlock are themselves Send + Sync.
+unsafe impl Send for Retired {}
+
+fn into_ptr<T>(v: Option<T>) -> *mut T {
+    v.map_or(std::ptr::null_mut(), |v| Box::into_raw(Box::new(v)))
+}
+
+/// What one audio callback sees. Valid until dropped.
+pub struct LiveGuard<'a> {
+    live: &'a Live,
+}
+
+impl Live {
+    pub fn new(sources: [Option<RingReader>; 4], control: ControlBlock) -> Live {
+        Live {
+            sources: sources.map(|s| AtomicPtr::new(into_ptr(s))),
+            control: AtomicPtr::new(into_ptr(Some(control))),
+            active: AtomicUsize::new(0),
+            retired: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Audio thread: wait-free, no allocation.
+    pub fn enter(&self) -> LiveGuard<'_> {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        LiveGuard { live: self }
+    }
+
+    /// Main thread: puts `reader` (or nothing) in source slot `i` (0..4).
+    pub fn set_source(&self, i: usize, reader: Option<RingReader>) {
+        let Some(slot) = self.sources.get(i) else { return };
+        let old = slot.swap(into_ptr(reader), Ordering::SeqCst);
+        if !old.is_null() {
+            self.retire(Retired::Source(old));
+        }
+    }
+
+    /// Main thread: replaces the control block.
+    pub fn set_control(&self, control: ControlBlock) {
+        let old = self.control.swap(into_ptr(Some(control)), Ordering::SeqCst);
+        self.retire(Retired::Control(old));
+    }
+
+    fn retire(&self, r: Retired) {
+        if let Ok(mut v) = self.retired.lock() {
+            v.push(r);
+        }
+    }
+
+    /// Main thread: frees what was swapped out, if no callback is running right now. Returns
+    /// how many values are still waiting.
+    pub fn reclaim(&self) -> usize {
+        let Ok(mut v) = self.retired.lock() else { return 0 };
+        if v.is_empty() || self.active.load(Ordering::SeqCst) != 0 {
+            return v.len();
+        }
+        for r in v.drain(..) {
+            // SAFETY: each pointer came from Box::into_raw, was swapped out of its slot before
+            // `active` was seen at 0, so no callback holds it, and it is freed only here.
+            unsafe {
+                match r {
+                    Retired::Source(p) => drop(Box::from_raw(p)),
+                    Retired::Control(p) => drop(Box::from_raw(p)),
+                }
+            }
+        }
+        0
+    }
+
+    /// Main thread: the current reader in slot `i`, to check it against its path. The
+    /// reference is valid until the slot is next replaced (only the main thread replaces).
+    pub fn source(&self, i: usize) -> Option<&RingReader> {
+        let p = self.sources.get(i)?.load(Ordering::SeqCst);
+        // SAFETY: only the main thread swaps or frees, and it is the caller.
+        unsafe { p.as_ref() }
+    }
+
+    /// Main thread: the current control block (see [`Live::source`]).
+    pub fn control(&self) -> &ControlBlock {
+        let p = self.control.load(Ordering::SeqCst);
+        // SAFETY: never null (set from a box in `new`/`set_control`); only the main thread
+        // swaps or frees, and it is the caller.
+        unsafe { &*p }
+    }
+}
+
+impl LiveGuard<'_> {
+    /// Source slot `i` for this callback.
+    pub fn source(&self, i: usize) -> Option<&RingReader> {
+        let p = self.live.sources.get(i)?.load(Ordering::SeqCst);
+        // SAFETY: the guard is counted in `active`, so nothing loaded now is freed before it
+        // is dropped (see the type docs).
+        unsafe { p.as_ref() }
+    }
+
+    /// The control block for this callback.
+    pub fn control(&self) -> &ControlBlock {
+        let p = self.live.control.load(Ordering::SeqCst);
+        // SAFETY: never null; protected by the guard as above.
+        unsafe { &*p }
+    }
+}
+
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        self.live.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // Nobody else holds `self` now: free everything.
+        for slot in &self.sources {
+            let p = slot.swap(std::ptr::null_mut(), Ordering::SeqCst);
+            if !p.is_null() {
+                // SAFETY: from Box::into_raw, and no guard can exist (we are being dropped).
+                unsafe { drop(Box::from_raw(p)) };
+            }
+        }
+        let p = self.control.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        if !p.is_null() {
+            // SAFETY: as above.
+            unsafe { drop(Box::from_raw(p)) };
+        }
+        self.active.store(0, Ordering::SeqCst);
+        self.reclaim();
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use aired_ring::{Role, RingWriter, ctl_path, ring_path};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    fn files(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        (ring_path(dir, "s1", Role::EngineA).unwrap(), ctl_path(dir, "s1", "main").unwrap())
+    }
+
+    #[test]
+    fn retired_values_wait_for_the_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ring, ctl) = files(dir.path());
+        let g = Geometry::program(48_000);
+        let mut w = RingWriter::open(&ring, g).unwrap();
+        w.write_block(5, &vec![0.5; g.block_samples()]);
+        let live = Live::new([Some(RingReader::open(&ring, g).unwrap()), None, None, None], ControlBlock::open(&ctl).unwrap());
+        let guard = live.enter();
+        let held = guard.source(0).unwrap();
+        live.set_source(0, None);
+        live.set_control(ControlBlock::open(&ctl).unwrap());
+        // The callback still holds the old reader: nothing is freed yet, and it still reads.
+        assert_eq!(live.reclaim(), 2);
+        let mut out = vec![0.0; g.block_samples()];
+        assert!(held.read_block(5, &mut out));
+        drop(guard);
+        assert_eq!(live.reclaim(), 0);
+        // A new callback sees the new state.
+        assert!(live.enter().source(0).is_none());
+        assert!(live.source(0).is_none());
+    }
+
+    #[test]
+    fn swapping_while_callbacks_run_is_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ring, ctl) = files(dir.path());
+        let g = Geometry::program(48_000);
+        let mut w = RingWriter::open(&ring, g).unwrap();
+        for k in 0..64 {
+            w.write_block(k, &vec![k as f32 / 100.0; g.block_samples()]);
+        }
+        let live = Arc::new(Live::new([None, None, None, None], ControlBlock::open(&ctl).unwrap()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (live, stop) = (live.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut out = vec![0.0; g.block_samples()];
+                let mut reads = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let guard = live.enter();
+                    if let Some(r) = guard.source(0) {
+                        if r.read_block(reads % 64, &mut out) {
+                            reads += 1;
+                        }
+                    }
+                    guard.control().publish(reads, 1);
+                }
+                reads
+            })
+        };
+        for _ in 0..300 {
+            live.set_source(0, Some(RingReader::open(&ring, g).unwrap()));
+            live.set_control(ControlBlock::open(&ctl).unwrap());
+            live.reclaim();
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(reader.join().unwrap() > 0);
+        assert_eq!(live.reclaim(), 0);
     }
 }
 

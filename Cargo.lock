@@ -122,7 +122,7 @@ dependencies = [
  "libc",
  "rtrb",
  "serde_json",
- "windows 0.101.0",
+ "tempfile",
 ]
 
 [[package]]
