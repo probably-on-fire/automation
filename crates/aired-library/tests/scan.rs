@@ -35,6 +35,8 @@ fn new_file_is_added() {
 #[test]
 fn changed_file_gets_version_2() {
     let (_tmp, dir) = common::station();
+    // Another file stays: a folder left with no audio file at all removes nothing.
+    common::write_tone(&dir, "keep/k.wav", 300);
     let path = common::write_tone(&dir, "songs/a.wav", 1_000);
     let mut ix = Index::open_rw(&dir).unwrap();
     scan_once(&dir, &mut ix, Some(NOW));
@@ -42,7 +44,7 @@ fn changed_file_gets_version_2() {
     common::write_tone(&dir, "songs/a.wav", 2_000);
     common::backdate(&path, 30);
     let report = scan_once(&dir, &mut ix, Some(NOW + 10));
-    assert_eq!((report.added, report.updated, report.unchanged), (0, 1, 0));
+    assert_eq!((report.added, report.updated, report.unchanged), (0, 1, 1));
 
     let v1 = ix.lookup("songs/a.wav", NOW + 9).unwrap().unwrap();
     let v2 = ix.lookup("songs/a.wav", NOW + 10).unwrap().unwrap();
@@ -120,6 +122,8 @@ fn panicking_analysis_is_rejected_not_fatal() {
 #[test]
 fn deleted_file_gets_removed_row() {
     let (_tmp, dir) = common::station();
+    // Another file stays: a folder left with no audio file at all removes nothing.
+    common::write_tone(&dir, "keep/k.wav", 300);
     let path = common::write_tone(&dir, "songs/a.wav", 1_000);
     let mut ix = Index::open_rw(&dir).unwrap();
     scan_once(&dir, &mut ix, Some(NOW));
@@ -431,6 +435,41 @@ fn an_empty_audio_folder_never_removes_the_library() {
     }
 }
 
+/// The empty-folder guard holds a small library too (3 files, far below the mass-removal size):
+/// a one-shot scan and every watch pass hold them while the folder is empty, and when it comes
+/// back they are all there, untouched. Only `--apply-removals` marks them removed.
+#[test]
+fn an_empty_audio_folder_never_removes_a_small_library_either() {
+    let (_tmp, dir) = common::station();
+    library_of(&dir, 3);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    assert_eq!(scan_once(&dir, &mut ix, Some(NOW)).added, 3);
+
+    unmount(&dir);
+    let r = scan_once(&dir, &mut ix, Some(NOW + 1));
+    assert_eq!((r.removed, r.held), (0, 3), "{r:?}");
+    assert!(r.errors.iter().any(|e| e.contains("holds no audio file")), "{r:?}");
+    let mut memory = WatchMemory::default();
+    for pass in 2..=6 {
+        let r = watch(&dir, &mut ix, &mut memory, NOW + pass);
+        assert_eq!((r.removed, r.held), (0, 3), "pass {pass}: {r:?}");
+    }
+    assert_eq!(live_count(&ix), 3);
+
+    remount(&dir);
+    let r = watch(&dir, &mut ix, &mut memory, NOW + 7);
+    assert_eq!((r.removed, r.held, r.unchanged), (0, 0, 3), "{r:?}");
+    for i in 0..3 {
+        assert_eq!(ix.lookup(&format!("songs/{i:02}.wav"), u64::MAX).unwrap().unwrap().version, 1);
+    }
+
+    // Asked to, a one-shot scan removes them from an empty folder.
+    unmount(&dir);
+    let r = scan_applying_removals(&dir, &mut ix, Some(NOW + 8), &mut aired_media::analyze, &|| false);
+    assert_eq!((r.removed, r.held), (3, 0), "{r:?}");
+    assert_eq!(live_count(&ix), 0);
+}
+
 #[test]
 fn a_folder_emptied_but_for_a_few_files_is_removed_after_two_confirming_passes() {
     let n = MASS_REMOVAL_MIN + 8;
@@ -545,6 +584,8 @@ fn one_shot_scan_never_applies_a_mass_removal_but_small_ones_go_through() {
 fn ten_or_fewer_or_under_half_vanishing_is_removed_at_once() {
     let (_tmp, dir) = common::station();
     library_of(&dir, MASS_REMOVAL_MIN);
+    // Another file stays: a folder left with no audio file at all removes nothing.
+    common::write_tone(&dir, "keep/k.wav", 300);
     let mut ix = Index::open_rw(&dir).unwrap();
     scan_once(&dir, &mut ix, Some(NOW));
     fs::remove_dir_all(dir.join("audio/songs")).unwrap();
@@ -555,6 +596,8 @@ fn ten_or_fewer_or_under_half_vanishing_is_removed_at_once() {
 #[test]
 fn file_back_unchanged_reuses_its_last_analysis() {
     let (_tmp, dir) = common::station();
+    // Another file stays: a folder left with no audio file at all removes nothing.
+    common::write_tone(&dir, "keep/k.wav", 300);
     common::write_tone(&dir, "songs/a.wav", 800);
     let mut ix = Index::open_rw(&dir).unwrap();
     scan_once(&dir, &mut ix, Some(NOW));

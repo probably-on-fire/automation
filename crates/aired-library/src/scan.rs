@@ -9,12 +9,14 @@
 //!   a device error): it is reported as an error, no row is written, and the next pass tries
 //!   again. But a file that ends too early to be read (an unexpected end of file) or holds
 //!   data that cannot be read as what it says is the file's fault: a rejected row;
-//! - when a pass finds more than half of the live files (and more than 10) gone at once, as an
-//!   unmounted or emptied audio folder looks, their removal is held back and reported as an
-//!   error (by a watch, at most once a minute). While the audio folder is missing, unreadable
-//!   or holds no audio file at all, it is never applied. Otherwise a watch applies it once two
-//!   more passes in a row find the same files gone. A one-shot scan applies it only when asked
-//!   to (`aired-library scan --apply-removals`, [`scan_applying_removals`]);
+//! - while the audio folder is missing, unreadable or holds no audio file at all (an unmounted
+//!   share), no removal is applied, however few files vanished: it is held back and reported
+//!   as an error (by a watch, at most once a minute). When a pass finds more than half of the
+//!   live files (and more than 10) gone at once with audio still there, their removal is held
+//!   back too, and a watch applies it once two more passes in a row find the same files gone.
+//!   Either way a one-shot scan applies it when asked to (`aired-library scan
+//!   --apply-removals`, [`scan_applying_removals`]); nothing is removed under a folder that
+//!   could not be read;
 //! - a file that comes back with the size and modification time of its last ok row gets that
 //!   analysis again without being decoded.
 
@@ -257,10 +259,12 @@ fn pass(
         .map(|(path, _)| path)
         .collect();
     let mass = vanished.len() > MASS_REMOVAL_MIN && vanished.len() * 2 > live_before;
-    // An unmounted share leaves the folder missing or empty: never a reason to remove.
+    // An unmounted share leaves the folder missing or empty: never a reason to remove, however
+    // few files vanished.
     let no_audio = walk.unread.iter().any(String::is_empty) || walk.seen.is_empty();
+    let held_back = !vanished.is_empty() && (mass || no_audio);
     let vanished_set: HashSet<String> = vanished.iter().map(|p| (*p).clone()).collect();
-    let apply = !mass
+    let apply = !held_back
         || apply_removals
         || match memory.as_deref_mut() {
             None => false,
