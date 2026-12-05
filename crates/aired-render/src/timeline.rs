@@ -164,6 +164,9 @@ pub struct Timeline {
     /// The closing item's scheduled frame; without one, the latest end of a placed item (the
     /// anchor's frame if nothing is placed).
     pub to_frame: u64,
+    /// Whether the anchor is a hard item. When it is not (the first item of the loaded logs
+    /// stands in), the anchor moves with the set of loaded logs: a scheduling error.
+    pub hard_anchor: bool,
 }
 
 #[derive(Debug)]
@@ -258,7 +261,8 @@ pub fn segment_containing(
     let closing = flat[anchor + 1..].iter().position(|(_, i)| is_hard(i)).map(|j| anchor + 1 + j);
     let items = &flat[anchor..closing.unwrap_or(flat.len())];
     let seg = Segment::resolve(items, closing.map(|j| flat[j].1), index, settings)?;
-    let tl = seg.build(skips);
+    let mut tl = seg.build(skips);
+    tl.hard_anchor = is_hard(flat[anchor].1);
     if closing.is_none() && frame >= tl.to_frame {
         return Ok(None);
     }
@@ -533,7 +537,7 @@ impl<'a> Segment<'a> {
         let placed: Vec<Placed> = st.slots.into_iter().map(|s| s.placed).collect();
         let natural_end = || placed.iter().map(Placed::end_frame).max().unwrap_or(self.from_frame);
         let to_frame = self.closing.unwrap_or_else(natural_end);
-        Timeline { placed, dropped: st.dropped, from_frame: self.from_frame, to_frame }
+        Timeline { placed, dropped: st.dropped, from_frame: self.from_frame, to_frame, hard_anchor: false }
     }
 
     /// Skips that could touch this segment, in the order they are applied: by frame, then

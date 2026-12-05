@@ -1333,3 +1333,196 @@ fn item_and_stand_in_events_fire_once_at_their_blocks() {
     want.sort();
     assert_eq!(got, want);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Files and logs that change under a running renderer. Two engines may then differ only in
+// that one writes a block the other leaves unwritten; a block both write is the same.
+
+/// Every block both renderers wrote is the same, and the reference's.
+fn only_written_or_not(k: u64, a: &Option<Vec<f32>>, b: &Option<Vec<f32>>, reference: &[f32]) {
+    for out in [a, b].into_iter().flatten() {
+        assert_eq!(out.as_slice(), reference, "block {k}: written, but not the programme");
+    }
+}
+
+#[test]
+fn file_replaced_under_an_open_voice_stops_at_the_next_block_second() {
+    let st = Station::new();
+    let path = st.tone("music/a.wav", 10_000, 440.0);
+    st.scan();
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
+    let b0 = block(at(10, 0, 0));
+    assert_eq!(b0 % 100, 0);
+    let mut reference = Reference::new(&st);
+    let want: Vec<Vec<f32>> = (b0..b0 + 600).map(|k| reference.block(k)).collect();
+
+    let mut long = st.renderer();
+    for k in b0..b0 + 250 {
+        assert_eq!(render(&mut long, k).unwrap(), want[(k - b0) as usize], "block {k}");
+    }
+    // Replaced (copied in beside it, then renamed over it, as a sync tool does) half-way
+    // through 10:00:02: a different file now has the indexed name.
+    let fresh = st.dir.join("a.wav.new");
+    write_wav_i16(&fresh, 48_000, 2, &tone(48_000, 2, Shape { body_ms: 12_000, ..shape_440() })).unwrap();
+    fs::rename(&fresh, &path).unwrap();
+
+    let mut late = st.renderer();
+    for k in b0 + 250..b0 + 600 {
+        // As an engine does: decoded ahead before each render (from the file it has open).
+        long.prepare(k, 30);
+        let (a, b) = (render(&mut long, k), render(&mut late, k));
+        only_written_or_not(k, &a, &b, &want[(k - b0) as usize]);
+        // The running voice still reads the file it opened until 10:00:03, its next check;
+        // from then on neither renderer writes the item.
+        assert_eq!(a.is_some(), k < b0 + 300, "block {k}");
+        assert!(b.is_none(), "block {k}");
+    }
+    let mismatches =
+        long.take_events().into_iter().filter(|e| matches!(e, RenderEvent::FileMismatch { .. })).count();
+    assert_eq!(mismatches, 1);
+}
+
+fn shape_440() -> Shape {
+    Shape { lead_silence_ms: 100, body_ms: 10_000, fade_out_ms: 200, tail_silence_ms: 100, freq_hz: 440.0, level_dbfs: -12.0 }
+}
+
+#[test]
+fn read_error_mid_item_is_retried_at_the_next_block_second() {
+    let st = Station::new();
+    st.tone("music/a.wav", 10_000, 660.0);
+    st.scan();
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
+    let b0 = block(at(10, 0, 0));
+    let mut reference = Reference::new(&st);
+    let want: Vec<Vec<f32>> = (b0..b0 + 700).map(|k| reference.block(k)).collect();
+
+    // `a` reads straight through; its read fails once in the middle of 10:00:02.
+    // `b` starts later, reads without trouble, and decodes ahead with `prepare` as an engine.
+    let mut a = st.renderer();
+    let mut b = st.renderer();
+    for k in b0..b0 + 700 {
+        if k == b0 + 250 {
+            a.inject_read_error("A");
+        }
+        let out_a = render(&mut a, k);
+        let out_b = if k >= b0 + 120 {
+            b.prepare(k, 30);
+            render(&mut b, k)
+        } else {
+            None
+        };
+        only_written_or_not(k, &out_a, &out_b, &want[(k - b0) as usize]);
+        if k >= b0 + 120 {
+            assert!(out_b.is_some(), "block {k}");
+        }
+        // `a` reads only what each block needs, so the failed read is block 250's own: from
+        // there through the end of that second its blocks are unwritten (no reopen within the
+        // second); from 10:00:03 the file is reopened and decoded from its first frame, and
+        // gives the same frames as ever.
+        assert_eq!(out_a.is_some(), !(b0 + 250..b0 + 300).contains(&k), "block {k}");
+    }
+    let failed: Vec<_> = a.take_events().into_iter().filter(|e| matches!(e, RenderEvent::DecodeFailed { .. })).collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(matches!(&failed[0], RenderEvent::DecodeFailed { reason, .. } if reason.contains("i/o error")), "{failed:?}");
+    // Opened once, then once more at 10:00:03 (decoding from the start).
+    assert_eq!(a.files_opened(), 2);
+}
+
+#[test]
+fn read_error_while_preparing_holds_the_voice_until_the_next_second() {
+    let st = Station::new();
+    st.tone("music/a.wav", 10_000, 440.0);
+    st.scan();
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
+    let b0 = block(at(10, 0, 0));
+    let mut reference = Reference::new(&st);
+    let mut r = st.renderer();
+    let mut written = Vec::new();
+    let mut reopened_at = None;
+    for k in b0..b0 + 500 {
+        if k == b0 + 230 {
+            r.inject_read_error("A");
+        }
+        r.prepare(k, 30);
+        let out = render(&mut r, k);
+        if let Some(out) = &out {
+            assert_eq!(out, &reference.block(k), "block {k}");
+        }
+        written.push(out.is_some());
+        if reopened_at.is_none() && r.files_opened() == 2 {
+            reopened_at = Some(k);
+        }
+    }
+    // The failed read was `prepare`'s, decoding ahead: the frames it had decoded before it are
+    // still handed out; once they run out, blocks go unwritten, but only within that second of
+    // block time: the file is reopened (and decoded from its start) from the next second on.
+    let w = |k: u64| written[(k - b0) as usize];
+    assert!((b0..b0 + 240).all(w), "{written:?}");
+    assert!((b0 + 300..b0 + 500).all(w), "{written:?}");
+    assert!((b0 + 240..b0 + 300).any(|k| !w(k)), "{written:?}");
+    let reopened_at = reopened_at.expect("reopened");
+    assert!(reopened_at >= b0 + 300, "reopened at block {reopened_at}");
+}
+
+#[test]
+fn changed_log_is_reported_but_not_reloaded() {
+    let st = Station::new();
+    st.tone("music/a.wav", 10_000, 440.0);
+    st.tone("music/b.wav", 10_000, 660.0);
+    st.scan();
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
+    let b0 = block(at(10, 0, 0));
+    let mut reference = Reference::new(&st);
+    let want: Vec<Vec<f32>> = (b0..b0 + 400).map(|k| reference.block(k)).collect();
+    let mut r = st.renderer();
+    for k in b0..b0 + 400 {
+        if k == b0 + 150 || k == b0 + 250 {
+            // Replaced by a log naming another file (twice: each change is one event).
+            let other = if k == b0 + 150 { "music/b.wav" } else { "music/a.wav" };
+            st.write_log(vec![hard("A", other, at(10, 0, 0)), none("X", "music/b.wav", at(10, 0, 9))]);
+        }
+        assert_eq!(render(&mut r, k).unwrap(), want[(k - b0) as usize], "block {k}: the loaded log stays");
+    }
+    let changed: Vec<u64> = r
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            RenderEvent::LogChanged { block, log_date } if log_date == DAY => Some(block),
+            _ => None,
+        })
+        .collect();
+    // Looked at once per second of block time: at the first block of the next second.
+    assert_eq!(changed, vec![b0 + 200, b0 + 300]);
+}
+
+#[test]
+fn segment_without_a_hard_anchor_is_reported_once() {
+    let st = Station::new();
+    st.tone("music/a.wav", 3_000, 440.0);
+    st.tone("music/b.wav", 3_000, 660.0);
+    st.scan();
+    st.write_log(vec![none("A", "music/a.wav", at(10, 0, 0)), none("B", "music/b.wav", at(10, 0, 3))]);
+    let b0 = block(at(10, 0, 0));
+    let mut r = st.renderer();
+    for k in b0..b0 + 500 {
+        r.prepare(k, 30);
+        render(&mut r, k);
+    }
+    let unanchored: Vec<u64> = r
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            RenderEvent::NoHardAnchor { block } => Some(block),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unanchored, vec![b0]);
+
+    // With a hard first item: nothing to report.
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0)), none("B", "music/b.wav", at(10, 0, 3))]);
+    let mut r = st.renderer();
+    for k in b0..b0 + 500 {
+        render(&mut r, k);
+    }
+    assert!(!r.take_events().iter().any(|e| matches!(e, RenderEvent::NoHardAnchor { .. })));
+}

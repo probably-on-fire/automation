@@ -202,6 +202,8 @@ fn render_event(e: &RenderEvent) -> (u64, &'static str, Value) {
             (*block, "log_unreadable", json!({ "log_date": d(log_date), "reason": reason }))
         }
         RenderEvent::SkipsUnreadable { block, reason } => (*block, "skips_unreadable", json!({ "reason": reason })),
+        RenderEvent::LogChanged { block, log_date } => (*block, "log_changed", json!({ "log_date": d(log_date) })),
+        RenderEvent::NoHardAnchor { block } => (*block, "no_hard_anchor", json!({})),
     }
 }
 

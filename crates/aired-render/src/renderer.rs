@@ -24,8 +24,10 @@
 //!    a voice cannot give every frame the block needs from it (file missing or changed since
 //!    it was indexed, a decode error, the file ending early), the block is not written either:
 //!    silence is never written in place of programme. Nor is a block whose mix is not finite.
-//!    A file that cannot be opened as the indexed one is tried again at most once per second
-//!    of block time; a failure inside a file holds from its exact frame, whatever the reads.
+//!    A file that cannot be opened or read as the indexed one (including an I/O error part-way)
+//!    is tried again at most once per second of block time, from its first frame; a failure
+//!    inside a file holds from its exact frame, whatever the reads. An open file is checked
+//!    once per second of block time against the indexed size and modification time.
 //! 4. **Mix.** For each frame, starting from 0.0, `sample × gain × fade` of every item sounding
 //!    there is added in (start frame, item id) order, in `f32`, then the sum is clamped to
 //!    ±1.0. The fade factor for `fade_out = (f0, len)` at frame `f` is 1 before `f0`,
@@ -38,7 +40,9 @@
 //!   unreadable) is looked at again at most once per second of block time, and the set is
 //!   reloaded when that file appears (or changes). A log that fails to parse, or whose date is
 //!   not its file name's, counts as absent and is reported once per file state
-//!   ([`RenderEvent::LogUnreadable`]). Replacing a log already loaded is not supported here.
+//!   ([`RenderEvent::LogUnreadable`]). Replacing a log already loaded is not supported here: a
+//!   loaded log's file is looked at once per second of block time, and a change of its size or
+//!   modification time is reported ([`RenderEvent::LogChanged`]) but not loaded.
 //! - The index is opened read-only when first needed, retried at most once per second of block
 //!   time until it exists.
 //! - `state/skips.jsonl` is looked at on every call and re-read when its size changes; the
@@ -110,6 +114,14 @@ pub enum RenderEvent {
     /// The skip list could not be read: the previous list stays in force and the read is tried
     /// again at the next refresh. Once per outage.
     SkipsUnreadable { block: u64, reason: String },
+    /// The file of a loaded log changed (size or modification time; or it is gone). The log as
+    /// loaded stays in use until the set of logs is next loaded (the UTC date changes): engines
+    /// started before and after the change may play different logs. Once per change.
+    LogChanged { block: u64, log_date: Date },
+    /// A segment has no hard item to anchor it: it is anchored on the first item of the loaded
+    /// logs, which moves when the set of loaded logs changes. Once per segment; `block` holds
+    /// the segment's first frame.
+    NoHardAnchor { block: u64 },
 }
 
 /// Which placed item a voice plays.
@@ -144,6 +156,8 @@ struct LogSet {
     logs: Vec<Log>,
     /// Dates of the set with no usable log, and what their file looked like.
     missing: Vec<(Date, FileState)>,
+    /// Dates of the loaded logs, and what their file looked like when last looked at.
+    loaded: Vec<(Date, FileState)>,
     /// The second of block time the missing files were last looked at.
     checked_second: u64,
     /// The earliest item frame of the set.
@@ -178,8 +192,12 @@ pub struct Renderer {
     /// (item, kind of failure) already reported, and log file states reported unreadable.
     reported_items: HashSet<(VoiceKey, u8)>,
     reported_logs: HashSet<(Date, FileState)>,
+    /// First frames of the segments reported as having no hard anchor.
+    reported_unanchored: HashSet<u64>,
     /// Told about every call into the decoder (see [`Renderer::set_decode_observer`]).
     observer: Option<DecodeObserver>,
+    /// A test hook: the item whose voice's next read fails with an I/O error.
+    read_fault: Option<String>,
     /// The latest block that produced run and item events, and the latest block of the
     /// current no-log run and gap run.
     events_through: Option<u64>,
@@ -207,7 +225,9 @@ impl Renderer {
             events: Vec::new(),
             reported_items: HashSet::new(),
             reported_logs: HashSet::new(),
+            reported_unanchored: HashSet::new(),
             observer: None,
+            read_fault: None,
             events_through: None,
             nolog_through: None,
             gap_through: None,
@@ -388,6 +408,13 @@ impl Renderer {
         std::mem::take(&mut self.events)
     }
 
+    /// Makes the next read from the file of item `item_id` (by a render or by `prepare`) fail
+    /// with an I/O error, as a network share's hiccup would (a test hook).
+    #[doc(hidden)]
+    pub fn inject_read_error(&mut self, item_id: &str) {
+        self.read_fault = Some(item_id.to_string());
+    }
+
     /// How many times audio files were opened for decoding (a test hook).
     #[doc(hidden)]
     pub fn files_opened(&self) -> u64 {
@@ -402,13 +429,21 @@ impl Renderer {
         let day = day_of(block);
         if self.logs.day != Some(day) {
             self.load_logs(day, block);
-        } else if !self.logs.missing.is_empty() && self.logs.checked_second != second {
+        } else if self.logs.checked_second != second {
             self.logs.checked_second = second;
             let dir = &self.station_dir;
             let changed =
                 self.logs.missing.iter().any(|(d, was)| file_state(&log_path(dir, *d)) != *was);
             if changed {
                 self.load_logs(day, block);
+            } else {
+                for (date, was) in &mut self.logs.loaded {
+                    let now = file_state(&log_path(dir, *date));
+                    if now != *was {
+                        *was = now;
+                        self.events.push(RenderEvent::LogChanged { block, log_date: *date });
+                    }
+                }
             }
         }
         if self.index.is_none() && self.index_tried_second != Some(second) {
@@ -438,7 +473,7 @@ impl Renderer {
     }
 
     fn load_logs(&mut self, day: Date, block: u64) {
-        let (logs, missing, unreadable) = read_log_set(&self.station_dir, day);
+        let (logs, missing, unreadable, loaded) = read_log_set(&self.station_dir, day);
         for (date, state, reason) in unreadable {
             if self.reported_logs.insert((date, state)) {
                 self.events.push(RenderEvent::LogUnreadable { block, log_date: date, reason });
@@ -447,7 +482,7 @@ impl Renderer {
         let first_frame =
             logs.iter().flat_map(|l| l.items.iter()).map(|i| time_frame(i.time)).min();
         let checked_second = block / BLOCKS_PER_SECOND;
-        self.logs = LogSet { day: Some(day), logs, missing, checked_second, first_frame };
+        self.logs = LogSet { day: Some(day), logs, missing, loaded, checked_second, first_frame };
         self.forget_segments();
     }
 
@@ -474,6 +509,9 @@ impl Renderer {
         }
         match segment_containing(f, &self.logs.logs, index, &self.skips, &self.settings)? {
             Some(tl) => {
+                if !tl.hard_anchor && self.reported_unanchored.insert(tl.from_frame) {
+                    self.events.push(RenderEvent::NoHardAnchor { block: tl.from_frame / FRAMES_PER_BLOCK });
+                }
                 let tl = Arc::new(sorted(tl));
                 if self.segments.len() == CACHED_SEGMENTS {
                     self.segments.remove(0);
@@ -571,6 +609,10 @@ impl Renderer {
         let voice = self.voices.entry(key.clone()).or_insert_with(|| {
             Voice::new(path, p.size, p.mtime_ns, p.log_date, p.item_id.clone())
         });
+        if self.read_fault.as_deref() == Some(p.item_id.as_str()) {
+            self.read_fault = None;
+            voice.fail_next_read = true;
+        }
         (voice, &mut self.observer)
     }
 
@@ -580,6 +622,7 @@ impl Renderer {
             Failure::Mismatch => 0,
             Failure::Open(_) => 1,
             Failure::Decode(_) => 2,
+            Failure::Io(_) => 3,
         };
         if !self.reported_items.insert((key.clone(), kind)) {
             return;
@@ -587,7 +630,7 @@ impl Renderer {
         let (log_date, item_id, path) = (key.log_date, key.item_id.clone(), key.path.clone());
         self.events.push(match why {
             Failure::Mismatch => RenderEvent::FileMismatch { block, log_date, item_id, path },
-            Failure::Open(reason) | Failure::Decode(reason) => {
+            Failure::Open(reason) | Failure::Decode(reason) | Failure::Io(reason) => {
                 RenderEvent::DecodeFailed { block, log_date, item_id, path, reason }
             }
         });
@@ -713,12 +756,18 @@ fn file_state(path: &Path) -> FileState {
 /// A log date without a usable log, with what its file looked like and why it is unusable.
 type Unreadable = (Date, FileState, String);
 
+/// What [`read_log_set`] found: the logs, the dates without one and what their file looked
+/// like, the unreadable files among those, and the dates of the logs with their file's state.
+type LogSetRead = (Vec<Log>, Vec<(Date, FileState)>, Vec<Unreadable>, Vec<(Date, FileState)>);
+
 /// The logs dated `day` − 1, `day` and `day` + 1 that exist and parse; the dates without one
-/// and what their file looked like; and the unreadable files among those.
-fn read_log_set(station_dir: &Path, day: Date) -> (Vec<Log>, Vec<(Date, FileState)>, Vec<Unreadable>) {
+/// and what their file looked like; the unreadable files among those; and what the files of
+/// the logs read looked like.
+fn read_log_set(station_dir: &Path, day: Date) -> LogSetRead {
     let mut logs = Vec::new();
     let mut missing = Vec::new();
     let mut unreadable = Vec::new();
+    let mut loaded = Vec::new();
     for date in [day.previous_day(), Some(day), day.next_day()].into_iter().flatten() {
         let path = log_path(station_dir, date);
         let state = file_state(&path);
@@ -737,12 +786,15 @@ fn read_log_set(station_dir: &Path, day: Date) -> (Vec<Log>, Vec<(Date, FileStat
                 }
             });
         match parsed {
-            Ok(log) => logs.push(log),
+            Ok(log) => {
+                loaded.push((date, state));
+                logs.push(log);
+            }
             Err(reason) => {
                 missing.push((date, state));
                 unreadable.push((date, state, reason));
             }
         }
     }
-    (logs, missing, unreadable)
+    (logs, missing, unreadable, loaded)
 }

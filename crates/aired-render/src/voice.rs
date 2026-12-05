@@ -3,21 +3,32 @@
 //!
 //! Two kinds of trouble, treated differently:
 //!
-//! - **The file cannot be opened as the indexed one** (missing, its size or modification time
-//!   changed, or opening it fails). That may pass, so the voice is only *unavailable*: a render
-//!   that needs it tries again at most once per second of block time, and once the file opens
-//!   and matches, frames come out as always. A failed try made for `prepare` is not
-//!   remembered, so `prepare` never decides what a render gets.
+//! - **The file cannot be read as the indexed one** (missing, its size or modification time
+//!   changed, opening it fails, or reading it fails with an I/O error). That may pass, so the
+//!   voice is only *unavailable*: a render that needs it tries again at most once per second of
+//!   block time (from the next second on), reopening the file and decoding from its first
+//!   frame, so once the file opens and matches, frames come out exactly as always. A failed
+//!   open made for `prepare` is not remembered, so `prepare` never decides what a render gets.
+//!   An I/O error closes the decoder whoever was reading (a render, or `prepare` reading
+//!   ahead): the frames decoded before it are still handed out, and the file is not reopened
+//!   within that second of block time. The error is a fact about the disk at that moment, not
+//!   a choice of `prepare`'s: it can only turn a block from written into not written.
 //! - **The file fails inside**: a decode error, or the file ending before the item does. The
 //!   decoder hands out every frame before the failure whatever the read sizes, so the first
 //!   frame the voice cannot give depends on the file alone; the voice fails from exactly there,
 //!   for good.
+//!
+//! An open voice checks once per second of block time (at the first frames a render asks of
+//! it in that second) that its file still has the indexed size and modification time. If not,
+//! the file was replaced or rewritten since it was indexed: everything decoded is thrown away
+//! and the voice is unavailable, as above, so audio from a file that no longer matches is
+//! never handed out after that check.
 
 use std::fs;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
-use aired_media::Decoder;
+use aired_media::{Decoder, MediaError};
 use time::Date;
 
 /// Whether a call into the decoder is about to start or has just returned.
@@ -47,6 +58,8 @@ pub(crate) enum Failure {
     Open(String),
     /// It failed to decode, or ended before the frames it was placed for.
     Decode(String),
+    /// Reading it failed with an I/O error (not its content): tried again next second.
+    Io(String),
 }
 
 pub(crate) struct Voice {
@@ -69,10 +82,19 @@ pub(crate) struct Voice {
     unavailable: Option<(u64, Failure)>,
     /// The second of block time of `prepare`'s last failed open.
     prepare_tried: Option<u64>,
+    /// The second of block time an I/O error closed the decoder (whether a render or `prepare`
+    /// was reading), and why: no reopen before the next second.
+    read_error: Option<(u64, String)>,
+    /// The second of block time of the call now reading, for `read_step`.
+    reading_second: u64,
+    /// The second of block time a render last checked the file still matches.
+    checked_second: Option<u64>,
     /// The first frame of the latest render's request: `prepare` never lets go of it.
     rendered_from: Option<u64>,
     /// How many times the file was opened for decoding.
     pub(crate) opens: u64,
+    /// A test hook: the next read fails with an I/O error (see `Renderer::inject_read_error`).
+    pub(crate) fail_next_read: bool,
 }
 
 impl Voice {
@@ -93,8 +115,12 @@ impl Voice {
             broken: None,
             unavailable: None,
             prepare_tried: None,
+            read_error: None,
+            reading_second: 0,
+            checked_second: None,
             rendered_from: None,
             opens: 0,
+            fail_next_read: false,
         }
     }
 
@@ -115,16 +141,48 @@ impl Voice {
                 return Err(why.clone());
             }
         }
-        if self.decoder.is_none() || n0 < self.buf_from {
+        // Once per second: is the file still the indexed one? Keyed on the render's second of
+        // block time, never on the clock or on how many calls came before.
+        let holds_frames = self.decoder.is_some() || self.pos > self.buf_from;
+        if holds_frames && self.checked_second != Some(second) {
+            self.checked_second = Some(second);
+            if !self.file_matches() {
+                self.close();
+                self.unavailable = Some((second, Failure::Mismatch));
+                return Err(Failure::Mismatch);
+            }
+        }
+        let buffered = n0 >= self.buf_from && n1 <= self.pos;
+        if n0 < self.buf_from || (self.decoder.is_none() && !buffered) {
+            // Within the second an I/O error closed the decoder (even while `prepare` read
+            // ahead), the file is not reopened: from the next second on it is, and `prepare`
+            // gets to decode it from the start in slices rather than one render doing it all.
+            if let Some((at, why)) = &self.read_error {
+                if *at == second {
+                    let why = Failure::Io(why.clone());
+                    self.unavailable = Some((second, why.clone()));
+                    return Err(why);
+                }
+            }
             if let Err(why) = self.open(obs) {
                 self.unavailable = Some((second, why.clone()));
                 return Err(why);
             }
+            self.checked_second = Some(second);
             self.unavailable = None;
         }
         self.rendered_from = Some(n0);
-        self.advance(n0, n1, u64::MAX, obs);
+        if self.decoder.is_some() {
+            self.reading_second = second;
+            self.advance(n0, n1, u64::MAX, obs);
+        }
         self.check_broken(n1)?;
+        if self.pos < n1 {
+            // An I/O error closed the decoder short of the frames asked for.
+            let why = Failure::Io(self.read_error.as_ref().map(|e| e.1.clone()).unwrap_or_default());
+            self.unavailable = Some((second, why.clone()));
+            return Err(why);
+        }
         let a = self.head + ((n0 - self.buf_from) * 2) as usize;
         let b = self.head + ((n1 - self.buf_from) * 2) as usize;
         Ok(&self.buf[a..b])
@@ -145,7 +203,8 @@ impl Voice {
     ) -> u64 {
         if self.decoder.is_none() {
             let tried = |t: Option<u64>| t == Some(second);
-            if tried(self.prepare_tried) || tried(self.unavailable.as_ref().map(|u| u.0)) {
+            let failed_in = [self.prepare_tried, self.unavailable.as_ref().map(|u| u.0), self.read_error.as_ref().map(|e| e.0)];
+            if failed_in.into_iter().any(tried) {
                 return 0;
             }
             if self.open(obs).is_err() {
@@ -157,6 +216,7 @@ impl Voice {
         if keep < self.buf_from {
             return 0;
         }
+        self.reading_second = second;
         self.advance(keep, n1.min(keep.saturating_add(AHEAD_FRAMES)), budget, obs)
     }
 
@@ -189,11 +249,18 @@ impl Voice {
 
     /// One read of up to `want` frames; frames passed over are dropped at once. Returns the
     /// frames read, or None when the file fails (the voice is then broken from the frame
-    /// reached).
+    /// reached) or reading it fails with an I/O error (the decoder is then closed; the frames
+    /// decoded so far stay, and a later open decodes from the file's first frame again).
     fn read_step(&mut self, want: u64, passing: bool, obs: &mut Option<DecodeObserver>) -> Option<u64> {
-        let decoder = self.decoder.as_mut().expect("an open voice has a decoder");
+        let Some(decoder) = self.decoder.as_mut() else {
+            return None;
+        };
         tell(obs, DecodePhase::Begin, self.log_date, &self.item_id);
-        let read = decoder.read(&mut self.buf, want as usize);
+        let read = if std::mem::take(&mut self.fail_next_read) {
+            Err(MediaError::Io(std::io::Error::other("injected read error")))
+        } else {
+            decoder.read(&mut self.buf, want as usize)
+        };
         tell(obs, DecodePhase::End, self.log_date, &self.item_id);
         let why = match read {
             Ok(0) => "the file ends before the item does".to_string(),
@@ -206,27 +273,42 @@ impl Voice {
                 }
                 return Some(n as u64);
             }
+            Err(MediaError::Io(e)) => {
+                self.decoder = None;
+                self.read_error = Some((self.reading_second, format!("i/o error: {e}")));
+                return None;
+            }
             Err(e) => e.to_string(),
         };
         self.broken = Some((self.pos, why));
         None
     }
 
-    /// Opens the file afresh after checking it is still the indexed one.
-    fn open(&mut self, obs: &mut Option<DecodeObserver>) -> Result<(), Failure> {
+    /// Whether the file still has the indexed size and modification time.
+    fn file_matches(&self) -> bool {
+        fs::metadata(&self.path).is_ok_and(|m| {
+            let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            let mtime_ns = mtime.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+            m.len() == self.size && mtime_ns == self.mtime_ns
+        })
+    }
+
+    /// Closes the decoder and throws away every decoded frame.
+    fn close(&mut self) {
         self.decoder = None;
         self.buf.clear();
         self.head = 0;
         self.buf_from = 0;
         self.pos = 0;
-        let same = fs::metadata(&self.path).is_ok_and(|m| {
-            let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-            let mtime_ns = mtime.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-            m.len() == self.size && mtime_ns == self.mtime_ns
-        });
-        if !same {
+    }
+
+    /// Opens the file afresh after checking it is still the indexed one.
+    fn open(&mut self, obs: &mut Option<DecodeObserver>) -> Result<(), Failure> {
+        self.close();
+        if !self.file_matches() {
             return Err(Failure::Mismatch);
         }
+        self.read_error = None;
         self.opens += 1;
         tell(obs, DecodePhase::Begin, self.log_date, &self.item_id);
         let opened = Decoder::open(&self.path);
