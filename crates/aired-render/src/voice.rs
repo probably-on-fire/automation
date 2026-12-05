@@ -23,6 +23,14 @@
 //! the file was replaced or rewritten since it was indexed: everything decoded is thrown away
 //! and the voice is unavailable, as above, so audio from a file that no longer matches is
 //! never handed out after that check.
+//!
+//! It also checks after every read from the decoder, before any frame of that read is kept:
+//! a file rewritten in place shows a new size or modification time by then, so on a local
+//! disk no frame decoded from rewritten bytes is ever handed out (a network share caching file
+//! attributes can still show the old ones for a while). On a mismatch the voice closes and
+//! drops everything decoded, as for the per-second check, and is not reopened within that
+//! second of block time. One `stat` per read: a render reads 4 096 frames at a time and
+//! `prepare` 1 024, so about 50 a second per playing voice.
 
 use std::fs;
 use std::path::PathBuf;
@@ -88,9 +96,10 @@ pub(crate) struct Voice {
     unavailable: Option<(u64, Failure)>,
     /// The second of block time of `prepare`'s last failed open.
     prepare_tried: Option<u64>,
-    /// The second of block time an I/O error closed the decoder (whether a render or `prepare`
-    /// was reading), and why: no reopen before the next second.
-    read_error: Option<(u64, String)>,
+    /// The second of block time an I/O error, or the file changing under a read, closed the
+    /// decoder (whether a render or `prepare` was reading), and why: no reopen before the next
+    /// second.
+    read_error: Option<(u64, Failure)>,
     /// The second of block time of the call now reading, for `read_step`.
     reading_second: u64,
     /// The second of block time a render last checked the file still matches.
@@ -167,7 +176,7 @@ impl Voice {
             // gets to decode it from the start in slices rather than one render doing it all.
             if let Some((at, why)) = &self.read_error {
                 if *at == second {
-                    let why = Failure::Io(why.clone());
+                    let why = why.clone();
                     self.unavailable = Some((second, why.clone()));
                     return Err(why);
                 }
@@ -193,8 +202,8 @@ impl Voice {
         }
         self.check_broken(n1)?;
         if self.pos < n1 {
-            // An I/O error closed the decoder short of the frames asked for.
-            let why = Failure::Io(self.read_error.as_ref().map(|e| e.1.clone()).unwrap_or_default());
+            // An I/O error, or the file changing, closed the decoder short of the frames asked for.
+            let why = self.read_error.as_ref().map_or(Failure::Io(String::new()), |e| e.1.clone());
             self.unavailable = Some((second, why.clone()));
             return Err(why);
         }
@@ -287,6 +296,14 @@ impl Voice {
             decoder.read(&mut self.buf, want as usize)
         };
         tell(obs, DecodePhase::End, self.log_date, &self.item_id);
+        // Before anything from this read is kept: is the file still the indexed one? A rewrite
+        // in place that landed before the read shows here, whatever the read returned (a
+        // rewritten file may fail to decode, which must not count against the file).
+        if !self.file_matches() {
+            self.close();
+            self.read_error = Some((self.reading_second, Failure::Mismatch));
+            return None;
+        }
         let why = match read {
             Ok(0) => "the file ends before the item does".to_string(),
             Ok(n) => {
@@ -300,7 +317,7 @@ impl Voice {
             }
             Err(MediaError::Io(e)) => {
                 self.decoder = None;
-                self.read_error = Some((self.reading_second, format!("i/o error: {e}")));
+                self.read_error = Some((self.reading_second, Failure::Io(format!("i/o error: {e}"))));
                 return None;
             }
             Err(e) => e.to_string(),

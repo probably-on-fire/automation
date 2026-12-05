@@ -1521,14 +1521,66 @@ fn file_replaced_under_an_open_voice_stops_at_the_next_block_second() {
         long.prepare(k, 30);
         let (a, b) = (render(&mut long, k), render(&mut late, k));
         only_written_or_not(k, &a, &b, &want[(k - b0) as usize]);
-        // The running voice still reads the file it opened until 10:00:03, its next check;
-        // from then on neither renderer writes the item.
-        assert_eq!(a.is_some(), k < b0 + 300, "block {k}");
+        // The running voice stops at its first read after the rename (it stats the path after
+        // every read; amended 2026-12-05), at the latest at 10:00:03, its next once-a-second
+        // check; from then on neither renderer writes the item.
+        if k >= b0 + 300 {
+            assert!(a.is_none(), "block {k}");
+        }
         assert!(b.is_none(), "block {k}");
     }
     let mismatches =
         long.take_events().into_iter().filter(|e| matches!(e, RenderEvent::FileMismatch { .. })).count();
     assert_eq!(mismatches, 1);
+}
+
+/// A file rewritten in place (same path, same inode, same size, new bytes) while a voice has
+/// it open: the voice stats the file after every read, so no block is ever written from the
+/// rewritten bytes, even before the next once-a-second check. Blocks decoded before the
+/// rewrite may still go out; they hold the indexed audio.
+#[test]
+fn file_rewritten_in_place_is_never_played_from_its_new_bytes() {
+    let st = Station::new();
+    let path = st.tone("music/a.wav", 10_000, 440.0);
+    st.scan();
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
+    let b0 = block(at(10, 0, 0));
+    let mut reference = Reference::new(&st);
+    let want: Vec<Vec<f32>> = (b0..b0 + 400).map(|k| reference.block(k)).collect();
+
+    let mut r = st.renderer();
+    for k in b0..b0 + 205 {
+        assert_eq!(render(&mut r, k).unwrap(), want[(k - b0) as usize], "block {k}");
+    }
+    // Just after 10:00:02's check: the same file is rewritten in place with other audio of the
+    // same length (so the same size), as an editor saving over it does.
+    let other = tone(48_000, 2, Shape { freq_hz: 880.0, ..shape_440() });
+    let rewritten = st.dir.join("other.wav");
+    write_wav_i16(&rewritten, 48_000, 2, &other).unwrap();
+    let bytes = fs::read(&rewritten).unwrap();
+    assert_eq!(bytes.len() as u64, fs::metadata(&path).unwrap().len(), "the rewrite must keep the size");
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.write_all(&bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let mut unwritten_before_next_check = 0;
+    for k in b0 + 205..b0 + 400 {
+        r.prepare(k, 30);
+        let out = render(&mut r, k);
+        if let Some(out) = &out {
+            assert_eq!(out, &want[(k - b0) as usize], "block {k}: written from the rewritten bytes");
+        } else if k < b0 + 300 {
+            unwritten_before_next_check += 1;
+        }
+        if k >= b0 + 300 {
+            assert!(out.is_none(), "block {k}");
+        }
+    }
+    // The rewrite was seen at a read, before the once-a-second check at 10:00:03.
+    assert!(unwritten_before_next_check > 0, "the rewrite was only seen by the per-second check");
 }
 
 fn shape_440() -> Shape {
