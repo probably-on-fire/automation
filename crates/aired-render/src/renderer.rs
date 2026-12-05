@@ -23,7 +23,9 @@
 //! 3. **Voices.** Each sounding item's file frames come from its voice ([`crate::voice`]). When
 //!    a voice cannot give every frame the block needs from it (file missing or changed since
 //!    it was indexed, a decode error, the file ending early), the block is not written either:
-//!    silence is never written in place of programme.
+//!    silence is never written in place of programme. Nor is a block whose mix is not finite.
+//!    A file that cannot be opened as the indexed one is tried again at most once per second
+//!    of block time; a failure inside a file holds from its exact frame, whatever the reads.
 //! 4. **Mix.** For each frame, starting from 0.0, `sample × gain × fade` of every item sounding
 //!    there is added in (start frame, item id) order, in `f32`, then the sum is clamped to
 //!    ±1.0. The fade factor for `fade_out = (f0, len)` at frame `f` is 1 before `f0`,
@@ -78,8 +80,10 @@ const CACHED_SEGMENTS: usize = 8;
 
 /// Something the renderer noticed. Events never change what is rendered. Run events (`NoLog`,
 /// `Gap`) and item events (`ItemStart`, `ItemEnd`, `StandIn`) come from blocks rendered in
-/// rising order (a block at or before one already rendered adds none); failures are reported
-/// once per item, unreadable logs once per file state.
+/// rising order (a block at or before one already rendered adds none); item events follow the
+/// timeline, whether the block was written or not; a voice failure is
+/// reported by the first rendered block it leaves unwritten, once per item and kind of failure;
+/// unreadable logs once per file state.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderEvent {
     /// Nothing to play from: no log for the block's date or the days either side, or no
@@ -94,11 +98,12 @@ pub enum RenderEvent {
     ItemEnd { block: u64, log_date: Date, item_id: String },
     /// A stand-in for `item_id` (whose own file was missing) starts in the block.
     StandIn { block: u64, log_date: Date, item_id: String, path: String },
-    /// The item's file could not be opened or decoded, or ended early; blocks needing it from
-    /// there on are not written.
+    /// The item's file could not be opened (blocks needing it are not written until a later
+    /// try, at most once per second of block time, opens it), or it failed to decode or ended
+    /// early (blocks needing it from that exact frame on are not written).
     DecodeFailed { block: u64, log_date: Date, item_id: String, path: String, reason: String },
     /// The item's file is missing or no longer the one indexed; blocks needing it are not
-    /// written.
+    /// written until a later try (at most once per second of block time) finds it matching.
     FileMismatch { block: u64, log_date: Date, item_id: String, path: String },
     /// The log file for `log_date` could not be read; it counts as absent.
     LogUnreadable { block: u64, log_date: Date, reason: String },
@@ -165,8 +170,8 @@ pub struct Renderer {
     /// Opens done by voices since dropped.
     retired_opens: u64,
     events: Vec<RenderEvent>,
-    /// Items whose failure was reported, and log file states reported unreadable.
-    reported_items: HashSet<VoiceKey>,
+    /// (item, kind of failure) already reported, and log file states reported unreadable.
+    reported_items: HashSet<(VoiceKey, u8)>,
     reported_logs: HashSet<(Date, FileState)>,
     /// The latest block that produced run and item events, and the latest block of the
     /// current no-log run and gap run.
@@ -217,14 +222,15 @@ impl Renderer {
                 }
                 self.nolog_through = Some(block);
             }
+            self.drop_voices(&HashSet::new(), block_frames(block).1);
             return Ok(false);
         }
         let (b0, b1) = block_frames(block);
-        let pieces = self.pieces(b0, b1)?;
-        let gap = match &pieces {
-            None => Some(true),
-            Some(pieces) => self.gap_in(b0, pieces)?,
-        };
+        let (pieces, complete) = self.pieces(b0, b1)?;
+        if fresh {
+            self.item_events(block, &pieces);
+        }
+        let gap = if complete { self.gap_in(b0, &pieces)? } else { Some(true) };
         if let Some(long) = gap {
             if fresh {
                 if self.gap_through.is_none_or(|t| t + 1 != block) {
@@ -233,42 +239,49 @@ impl Renderer {
                 self.gap_through = Some(block);
             }
         }
-        let Some(pieces) = pieces.filter(|_| gap != Some(true)) else {
+        if gap == Some(true) {
+            self.drop_voices(&HashSet::new(), b1);
             return Ok(false);
-        };
+        }
 
+        // Every item sounding in the block, in mix order, with its frames here.
+        let sounding: Vec<(&Placed, u64, u64)> = pieces
+            .iter()
+            .flat_map(|piece| piece.tl.placed.iter().map(move |p| (piece, p)))
+            .map(|(piece, p)| (p, piece.lo.max(p.start_frame), piece.hi.min(end_frame(p))))
+            .filter(|&(_, lo, hi)| lo < hi)
+            .collect();
+        let keep: HashSet<VoiceKey> = sounding.iter().map(|(p, _, _)| VoiceKey::of(p)).collect();
+        let second = block / BLOCKS_PER_SECOND;
         let mut acc = [0.0f32; BLOCK_SAMPLES];
-        let mut used = HashSet::new();
-        for piece in &pieces {
-            for p in &piece.tl.placed {
-                let lo = piece.lo.max(p.start_frame);
-                let hi = piece.hi.min(end_frame(p));
-                if lo >= hi {
-                    continue;
-                }
-                let key = VoiceKey::of(p);
-                let n0 = p.file_from + (lo - p.start_frame);
-                let Some(samples) = self.voice(&key, p).frames(n0, n0 + (hi - lo)) else {
-                    self.report_failure(&key, block);
+        for &(p, lo, hi) in &sounding {
+            let key = VoiceKey::of(p);
+            let n0 = p.file_from + (lo - p.start_frame);
+            let samples = match self.voice(&key, p).frames(n0, n0 + (hi - lo), second) {
+                Ok(samples) => samples,
+                Err(why) => {
+                    self.report_failure(&key, why, block);
+                    self.drop_voices(&keep, b1);
                     return Ok(false);
-                };
-                for (j, pair) in samples.chunks_exact(2).enumerate() {
-                    let f = lo + j as u64;
-                    let fade = fade_factor(p.fade_out, f);
-                    let i = ((f - b0) * 2) as usize;
-                    acc[i] += pair[0] * p.gain * fade;
-                    acc[i + 1] += pair[1] * p.gain * fade;
                 }
-                used.insert(key);
+            };
+            for (j, pair) in samples.chunks_exact(2).enumerate() {
+                let f = lo + j as u64;
+                let fade = fade_factor(p.fade_out, f);
+                let i = ((f - b0) * 2) as usize;
+                acc[i] += pair[0] * p.gain * fade;
+                acc[i + 1] += pair[1] * p.gain * fade;
             }
+        }
+        self.drop_voices(&keep, b1);
+        // The library rejects files with non-finite samples; should one get through anyway,
+        // the block is not written rather than carrying NaN or infinity.
+        if !acc.iter().all(|a| a.is_finite()) {
+            return Ok(false);
         }
         for (o, a) in out.iter_mut().zip(acc.iter()) {
             *o = a.clamp(-1.0, 1.0);
         }
-        if fresh {
-            self.item_events(block, &pieces);
-        }
-        self.drop_voices(&used, b1);
         Ok(true)
     }
 
@@ -299,8 +312,9 @@ impl Renderer {
                 }
                 let key = VoiceKey::of(p);
                 let n0 = p.file_from + (from - p.start_frame);
-                budget -= self.voice(&key, p).reach_ahead(n0, n0 + (to - from), budget).min(budget);
-                self.report_failure(&key, block);
+                let second = block / BLOCKS_PER_SECOND;
+                let voice = self.voice(&key, p);
+                budget -= voice.prepare(n0, n0 + (to - from), budget, second).min(budget);
             }
             f = tl.to_frame;
         }
@@ -434,19 +448,20 @@ impl Renderer {
         }
     }
 
-    /// The segments holding frames `[b0, b1)`, in order; None when some frame has none.
-    fn pieces(&mut self, b0: u64, b1: u64) -> Result<Option<Vec<Piece>>, RenderError> {
+    /// The segments holding frames `[b0, b1)`, in order, and whether they hold all of them
+    /// (false when, from some frame on, no segment does).
+    fn pieces(&mut self, b0: u64, b1: u64) -> Result<(Vec<Piece>, bool), RenderError> {
         let mut pieces = Vec::new();
         let mut f = b0;
         while f < b1 {
             let Some(tl) = self.segment_at(f)? else {
-                return Ok(None);
+                return Ok((pieces, false));
             };
             let hi = b1.min(tl.to_frame);
             pieces.push(Piece { tl, lo: f, hi });
             f = hi;
         }
-        Ok(Some(pieces))
+        Ok((pieces, true))
     }
 
     /// Whether the block has uncovered frames: None for none, Some(long) otherwise.
@@ -514,18 +529,20 @@ impl Renderer {
         self.voices.entry(key.clone()).or_insert_with(|| Voice::new(path, p.size, p.mtime_ns))
     }
 
-    /// Reports the voice's failure, once per item.
-    fn report_failure(&mut self, key: &VoiceKey, block: u64) {
-        let Some(why) = self.voices.get_mut(key).and_then(Voice::take_failure) else {
-            return;
+    /// Reports why a voice failed a rendered block, once per item and kind of failure.
+    fn report_failure(&mut self, key: &VoiceKey, why: Failure, block: u64) {
+        let kind = match why {
+            Failure::Mismatch => 0,
+            Failure::Open(_) => 1,
+            Failure::Decode(_) => 2,
         };
-        if !self.reported_items.insert(key.clone()) {
+        if !self.reported_items.insert((key.clone(), kind)) {
             return;
         }
         let (log_date, item_id, path) = (key.log_date, key.item_id.clone(), key.path.clone());
         self.events.push(match why {
             Failure::Mismatch => RenderEvent::FileMismatch { block, log_date, item_id, path },
-            Failure::Decode(reason) => {
+            Failure::Open(reason) | Failure::Decode(reason) => {
                 RenderEvent::DecodeFailed { block, log_date, item_id, path, reason }
             }
         });
@@ -552,7 +569,8 @@ impl Renderer {
         }
     }
 
-    /// Keeps the voices this block used and those of items starting within the next 2 s.
+    /// Keeps the voices of items sounding in this block and of those starting within the next
+    /// 2 s; runs after every block, written or not.
     fn drop_voices(&mut self, used: &HashSet<VoiceKey>, b1: u64) {
         let soon = b1.saturating_add(MAX_PREPARE_BLOCKS * FRAMES_PER_BLOCK);
         let mut retired = 0;

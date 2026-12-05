@@ -1,5 +1,17 @@
 //! One placed item's audio: its file's frames, always decoded in order from the file's first
 //! frame, so file frame *n* is the same sample whichever frame playing started at.
+//!
+//! Two kinds of trouble, treated differently:
+//!
+//! - **The file cannot be opened as the indexed one** (missing, its size or modification time
+//!   changed, or opening it fails). That may pass, so the voice is only *unavailable*: a render
+//!   that needs it tries again at most once per second of block time, and once the file opens
+//!   and matches, frames come out as always. A failed try made for `prepare` is not
+//!   remembered, so `prepare` never decides what a render gets.
+//! - **The file fails inside**: a decode error, or the file ending before the item does. The
+//!   decoder hands out every frame before the failure whatever the read sizes, so the first
+//!   frame the voice cannot give depends on the file alone; the voice fails from exactly there,
+//!   for good.
 
 use std::fs;
 use std::path::PathBuf;
@@ -11,15 +23,17 @@ use aired_media::Decoder;
 const STEP_FRAMES: u64 = 4_096;
 /// Handed-out samples kept before the buffer is compacted.
 const COMPACT_SAMPLES: usize = 96_000;
-/// Decoding ahead stops this many frames past the oldest frame still kept (2 s).
+/// `prepare` decodes at most this far past the oldest frame it must keep (2 s).
 const AHEAD_FRAMES: u64 = 96_000;
 
-/// Why a voice stopped.
+/// Why a voice gives no frames.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Failure {
     /// The file is missing, or its size or modification time is not the indexed row's.
     Mismatch,
-    /// It could not be opened, failed to decode, or ended before the frames it was placed for.
+    /// The file could not be opened.
+    Open(String),
+    /// It failed to decode, or ended before the frames it was placed for.
     Decode(String),
 }
 
@@ -34,10 +48,14 @@ pub(crate) struct Voice {
     buf: Vec<f32>,
     head: usize,
     buf_from: u64,
-    /// The voice cannot produce file frames at or after this one.
-    failed_from: Option<u64>,
-    /// Set when the voice fails; taken once to be reported.
-    failure: Option<Failure>,
+    /// The first file frame the file cannot give (a decode error or an early end), and why.
+    broken: Option<(u64, String)>,
+    /// The second of block time of a render's failed open, and why it failed.
+    unavailable: Option<(u64, Failure)>,
+    /// The second of block time of `prepare`'s last failed open.
+    prepare_tried: Option<u64>,
+    /// The first frame of the latest render's request: `prepare` never lets go of it.
+    rendered_from: Option<u64>,
     /// How many times the file was opened for decoding.
     pub(crate) opens: u64,
 }
@@ -55,106 +73,114 @@ impl Voice {
             buf: Vec::new(),
             head: 0,
             buf_from: 0,
-            failed_from: None,
-            failure: None,
+            broken: None,
+            unavailable: None,
+            prepare_tried: None,
+            rendered_from: None,
             opens: 0,
         }
     }
 
-    /// The failure not yet reported, if any.
-    pub(crate) fn take_failure(&mut self) -> Option<Failure> {
-        self.failure.take()
-    }
-
-    /// File frames `[n0, n1)` as interleaved stereo, or None when the voice cannot produce
-    /// them all. Decodes as far as needed.
-    pub(crate) fn frames(&mut self, n0: u64, n1: u64) -> Option<&[f32]> {
-        self.reach(n0, n1, u64::MAX);
-        if self.failed_from.is_some_and(|x| n1 > x) || self.pos < n1 || n0 < self.buf_from {
-            return None;
+    /// File frames `[n0, n1)` as interleaved stereo, for a render of block time `second`;
+    /// decodes as far as needed. Err when the voice cannot give them all.
+    pub(crate) fn frames(&mut self, n0: u64, n1: u64, second: u64) -> Result<&[f32], Failure> {
+        self.check_broken(n1)?;
+        // Within the second a render's open failed in, the voice stays unavailable even if
+        // `prepare` has opened the file since: what a render gets never depends on `prepare`.
+        if let Some((tried, why)) = &self.unavailable {
+            if *tried == second {
+                return Err(why.clone());
+            }
         }
+        if self.decoder.is_none() || n0 < self.buf_from {
+            if let Err(why) = self.open() {
+                self.unavailable = Some((second, why.clone()));
+                return Err(why);
+            }
+            self.unavailable = None;
+        }
+        self.rendered_from = Some(n0);
+        self.advance(n0, n1, u64::MAX);
+        self.check_broken(n1)?;
         let a = self.head + ((n0 - self.buf_from) * 2) as usize;
         let b = self.head + ((n1 - self.buf_from) * 2) as usize;
-        Some(&self.buf[a..b])
+        Ok(&self.buf[a..b])
     }
 
-    /// Works towards having file frames `[n0, n1)` decoded, decoding at most `budget` frames
-    /// (frames passed over on the way count too). Frames before `n0` are let go; a voice asked
-    /// for frames it has already let go starts again from the file's first frame. Returns the
-    /// frames decoded.
-    pub(crate) fn reach(&mut self, n0: u64, n1: u64, budget: u64) -> u64 {
-        if self.failed_from.is_some_and(|x| n1 > x) {
-            return 0;
-        }
-        if (self.decoder.is_none() || n0 < self.buf_from) && !self.open(n0) {
-            return 0;
-        }
-        self.let_go_before(n0);
-        let mut spent = 0;
-        while self.pos < n1 && spent < budget {
-            let passing = self.pos < n0;
-            let goal = if passing { n0 } else { n1 };
-            let want = (goal - self.pos).min(STEP_FRAMES).min(budget - spent);
-            let decoder = self.decoder.as_mut().expect("an open voice has a decoder");
-            match decoder.read(&mut self.buf, want as usize) {
-                Ok(0) => {
-                    self.fail(self.pos, Failure::Decode("the file ends before the item does".into()));
-                    break;
-                }
-                Ok(n) => {
-                    self.pos += n as u64;
-                    spent += n as u64;
-                    if passing {
-                        self.buf.clear();
-                        self.head = 0;
-                        self.buf_from = self.pos;
-                    }
-                }
-                Err(e) => {
-                    self.fail(self.pos, Failure::Decode(e.to_string()));
-                    break;
-                }
+    /// Decodes ahead towards file frames `[n0, n1)` for `prepare` at block time `second`, at
+    /// most `budget` frames (frames passed over count too); returns the frames decoded. It
+    /// never lets go of a frame the latest render asked for, never re-opens a voice that holds
+    /// frames, and decodes at most about 2 s past the oldest frame it keeps, so it changes
+    /// only how much decoding is left for the render.
+    pub(crate) fn prepare(&mut self, n0: u64, n1: u64, budget: u64, second: u64) -> u64 {
+        if self.decoder.is_none() {
+            let tried = |t: Option<u64>| t == Some(second);
+            if tried(self.prepare_tried) || tried(self.unavailable.as_ref().map(|u| u.0)) {
+                return 0;
+            }
+            if self.open().is_err() {
+                self.prepare_tried = Some(second);
+                return 0;
             }
         }
-        spent
-    }
-
-    /// Decoding ahead for `prepare`: like [`Voice::reach`] for a voice not yet opened; for an
-    /// open one, decodes on from where it is towards `n1`, never letting go of a frame, never
-    /// re-opening, and never holding more than about 2 s past the oldest frame kept.
-    pub(crate) fn reach_ahead(&mut self, n0: u64, n1: u64, budget: u64) -> u64 {
-        if self.decoder.is_none() {
-            return self.reach(n0, n1, budget);
-        }
-        if n0 < self.buf_from || self.failed_from.is_some_and(|x| self.pos >= x) {
+        let keep = self.rendered_from.map_or(n0, |r| r.min(n0));
+        if keep < self.buf_from {
             return 0;
         }
-        let goal = n1.min(self.buf_from + AHEAD_FRAMES);
+        self.advance(keep, n1.min(keep.saturating_add(AHEAD_FRAMES)), budget)
+    }
+
+    fn check_broken(&self, n1: u64) -> Result<(), Failure> {
+        match &self.broken {
+            Some((at, why)) if n1 > *at => Err(Failure::Decode(why.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Lets go of frames before `keep`, then decodes until frame `goal`, the frame the file
+    /// fails at, or `budget` frames spent, passing over (not keeping) frames before `keep`.
+    /// A failure inside the file marks the voice broken from that exact frame. Returns the
+    /// frames decoded.
+    fn advance(&mut self, keep: u64, goal: u64, budget: u64) -> u64 {
+        self.let_go_before(keep);
+        let goal = self.broken.as_ref().map_or(goal, |(at, _)| goal.min(*at));
         let mut spent = 0;
         while self.pos < goal && spent < budget {
-            let want = (goal - self.pos).min(STEP_FRAMES).min(budget - spent);
-            let decoder = self.decoder.as_mut().expect("an open voice has a decoder");
-            match decoder.read(&mut self.buf, want as usize) {
-                Ok(0) => {
-                    self.fail(self.pos, Failure::Decode("the file ends before the item does".into()));
-                    break;
-                }
-                Ok(n) => {
-                    self.pos += n as u64;
-                    spent += n as u64;
-                }
-                Err(e) => {
-                    self.fail(self.pos, Failure::Decode(e.to_string()));
-                    break;
-                }
-            }
+            let passing = self.pos < keep;
+            let to = if passing { keep } else { goal };
+            let want = (to - self.pos).min(STEP_FRAMES).min(budget - spent);
+            let Some(n) = self.read_step(want, passing) else {
+                break;
+            };
+            spent += n;
         }
         spent
     }
 
-    /// Opens the file afresh, after checking it is still the indexed one. False when it is
-    /// not, or cannot be opened (the voice then fails from `n0`).
-    fn open(&mut self, n0: u64) -> bool {
+    /// One read of up to `want` frames; frames passed over are dropped at once. Returns the
+    /// frames read, or None when the file fails (the voice is then broken from the frame
+    /// reached).
+    fn read_step(&mut self, want: u64, passing: bool) -> Option<u64> {
+        let decoder = self.decoder.as_mut().expect("an open voice has a decoder");
+        let why = match decoder.read(&mut self.buf, want as usize) {
+            Ok(0) => "the file ends before the item does".to_string(),
+            Ok(n) => {
+                self.pos += n as u64;
+                if passing {
+                    self.buf.clear();
+                    self.head = 0;
+                    self.buf_from = self.pos;
+                }
+                return Some(n as u64);
+            }
+            Err(e) => e.to_string(),
+        };
+        self.broken = Some((self.pos, why));
+        None
+    }
+
+    /// Opens the file afresh after checking it is still the indexed one.
+    fn open(&mut self) -> Result<(), Failure> {
         self.decoder = None;
         self.buf.clear();
         self.head = 0;
@@ -166,20 +192,11 @@ impl Voice {
             m.len() == self.size && mtime_ns == self.mtime_ns
         });
         if !same {
-            self.fail(n0, Failure::Mismatch);
-            return false;
+            return Err(Failure::Mismatch);
         }
         self.opens += 1;
-        match Decoder::open(&self.path) {
-            Ok(d) => {
-                self.decoder = Some(d);
-                true
-            }
-            Err(e) => {
-                self.fail(n0, Failure::Decode(e.to_string()));
-                false
-            }
-        }
+        self.decoder = Some(Decoder::open(&self.path).map_err(|e| Failure::Open(e.to_string()))?);
+        Ok(())
     }
 
     /// Drops decoded frames before `n0`.
@@ -195,15 +212,6 @@ impl Voice {
                 self.buf.drain(..self.head);
                 self.head = 0;
             }
-        }
-    }
-
-    fn fail(&mut self, from: u64, why: Failure) {
-        if self.failed_from.is_none_or(|x| from < x) {
-            self.failed_from = Some(from);
-        }
-        if self.failure.is_none() {
-            self.failure = Some(why);
         }
     }
 }

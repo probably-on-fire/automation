@@ -154,6 +154,10 @@ pub struct Decoder {
     ready: Vec<f32>,
     ready_pos: usize,
     ended: bool,
+    /// A decode error not yet handed to the caller: frames decoded before it are handed out
+    /// first. Once handed out, its text, repeated for every later read.
+    error: Option<MediaError>,
+    failed: Option<String>,
     /// Packets decoded, and packets dropped as damaged.
     good_packets: u64,
     damaged_packets: u64,
@@ -187,6 +191,8 @@ impl Decoder {
             ready: Vec::new(),
             ready_pos: 0,
             ended: false,
+            error: None,
+            failed: None,
             good_packets: 0,
             damaged_packets: 0,
             source_frames: 0,
@@ -204,6 +210,11 @@ impl Decoder {
 
     /// Appends up to `max_frames` stereo frames at 48 kHz to `out`. Ok(0) = end of file
     /// (so `max_frames` should be at least 1).
+    ///
+    /// When decoding fails part-way, every frame decoded before the failure is handed out
+    /// first (in as many calls as it takes); the call after the last of them returns the
+    /// error, and so does every later call. So the frames a file gives before its error are
+    /// the same whatever read sizes are used.
     pub fn read(&mut self, out: &mut Vec<f32>, max_frames: usize) -> Result<usize, MediaError> {
         let n = self.fill(max_frames)?;
         out.extend_from_slice(&self.ready[self.ready_pos..self.ready_pos + n * 2]);
@@ -228,12 +239,25 @@ impl Decoder {
     }
 
     /// Decodes until `want` frames are ready or the file ends; returns how many are ready, at
-    /// most `want`.
+    /// most `want`. A decode error ends decoding; it is returned once no frame is left ready.
     fn fill(&mut self, want: usize) -> Result<usize, MediaError> {
         while (self.ready.len() - self.ready_pos) / 2 < want && !self.ended {
-            self.decode_packet()?;
+            if let Err(e) = self.decode_packet() {
+                self.ended = true;
+                self.error = Some(e);
+            }
         }
-        Ok(((self.ready.len() - self.ready_pos) / 2).min(want))
+        let n = ((self.ready.len() - self.ready_pos) / 2).min(want);
+        if n == 0 {
+            if let Some(e) = self.error.take() {
+                self.failed = Some(e.to_string());
+                return Err(e);
+            }
+            if let Some(msg) = &self.failed {
+                return Err(MediaError::Decode(msg.clone()));
+            }
+        }
+        Ok(n)
     }
 
     fn consume(&mut self, frames: usize) {

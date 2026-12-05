@@ -58,6 +58,7 @@ fn run(args: &Args) -> Result<(), String> {
     let ns = args.from.unix_timestamp_nanos();
     let first = u64::try_from(ns.div_euclid(10_000_000)).map_err(|_| "--from is before 1970")?;
     let blocks = args.seconds.checked_mul(100).ok_or("--seconds is too large")?;
+    let end = first.checked_add(blocks).ok_or("--from + --seconds is too far in the future")?;
     let at = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
     let mut wav = match &args.wav {
         Some(path) => Some(WavWriter::create(path, blocks).map_err(|e| at(path, e))?),
@@ -71,7 +72,7 @@ fn run(args: &Args) -> Result<(), String> {
         Renderer::new(&args.station_dir, Settings::default()).map_err(|e| e.to_string())?;
     let mut out = vec![0.0f32; BLOCK_SAMPLES];
     let mut unwritten = 0u64;
-    for k in first..first + blocks {
+    for k in first..end {
         renderer.prepare(k, PREPARE_AHEAD);
         let written = renderer.render_block(k, &mut out).map_err(|e| format!("block {k}: {e}"))?;
         if !written {

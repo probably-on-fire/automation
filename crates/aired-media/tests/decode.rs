@@ -338,3 +338,40 @@ fn ogg_opus_under_an_ogg_name_is_unsupported() {
     let result = within_10s(move || decode_all(&path));
     assert!(matches!(result, Err(MediaError::Unsupported(_))), "got {result:?}");
 }
+
+/// Frames handed out before the first error, reading `size` frames at a time.
+fn frames_before_error(path: &Path, size: usize) -> (u64, bool) {
+    let mut d = Decoder::open(path).unwrap();
+    let (mut n, mut out) = (0u64, Vec::new());
+    loop {
+        out.clear();
+        match d.read(&mut out, size) {
+            Ok(0) => return (n, false),
+            Ok(k) => n += k as u64,
+            Err(_) => return (n, true),
+        }
+    }
+}
+
+#[test]
+fn frames_before_a_decode_error_do_not_depend_on_read_size() {
+    // 200 bytes of 0xff in the middle of the AAC stream: the codec fails there (it does not
+    // just drop a damaged packet).
+    let tmp = tempfile::tempdir().unwrap();
+    let mut bytes = std::fs::read(committed("tone-44k-stereo.m4a")).unwrap();
+    let at = bytes.len() * 2 / 5;
+    bytes[at..at + 200].fill(0xff);
+    let path = tmp.path().join("damaged.m4a");
+    std::fs::write(&path, &bytes).unwrap();
+    let counts: Vec<(u64, bool)> = [1, 480, 4096].iter().map(|&s| frames_before_error(&path, s)).collect();
+    assert!(counts.iter().all(|&(_, failed)| failed), "{counts:?}");
+    assert!(counts[0].0 > 0 && counts[0].0 < 96_000, "{counts:?}");
+    assert!(counts.iter().all(|c| c.0 == counts[0].0), "{counts:?}");
+    // The error repeats on later reads, and the whole file still counts as undecodable.
+    let mut d = Decoder::open(&path).unwrap();
+    let mut out = Vec::new();
+    while d.read(&mut out, 4096).is_ok_and(|n| n > 0) {}
+    assert!(d.read(&mut out, 4096).is_err());
+    assert!(decode_all(&path).is_err());
+    assert!(Decoder::open(&path).unwrap().skip_to(90_000).is_err());
+}
