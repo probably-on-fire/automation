@@ -817,6 +817,84 @@ fn skip_appended_while_running_is_applied() {
     assert_eq!(r.sounding(skip_block + 2), vec![(DAY, "B".to_string())]);
 }
 
+/// Runs `r` the way an engine does, from playhead `p0` to `until`, the playhead moving `step`
+/// blocks per pass (a slow machine): a slice of catch-up, else the 30-block window and decoding
+/// ahead. Returns, for each decoder call that began, its item and the playhead at the time.
+fn run_like_an_engine(r: &mut Renderer, p0: u64, until: u64, step: u64) -> Vec<(String, u64)> {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let playhead = Rc::new(Cell::new(p0));
+    let began: Rc<RefCell<Vec<(String, u64)>>> = Rc::default();
+    let (ph, log) = (playhead.clone(), began.clone());
+    r.set_decode_observer(Box::new(move |phase, _, id| {
+        if phase == DecodePhase::Begin {
+            log.borrow_mut().push((id.to_string(), ph.get()));
+        }
+    }));
+    let mut next = 0;
+    let mut out = vec![0.0f32; SAMPLES];
+    while playhead.get() < until {
+        let p = playhead.get();
+        let window = p.max(next)..p + 30;
+        if !r.prepare(window.start, 30) {
+            for k in window {
+                r.render_block(k, &mut out).unwrap();
+                next = k + 1;
+            }
+            r.prepare(p, 1_000);
+        }
+        playhead.set(p + step);
+    }
+    began.take()
+}
+
+/// Regression (found by the Task 11 harness): with a skip already appended whose `from_block`
+/// passes while a fresh renderer is still starting up (catching up the item from its first
+/// frame), the skipped item is decoded only while it still sounds at or after the playhead;
+/// and a renderer started after `from_block` never decodes it.
+#[test]
+fn skip_passing_during_start_up_never_decodes_the_item_after_it() {
+    let st = Station::new();
+    st.tone("music/a.wav", 20_000, 440.0);
+    st.tone("music/b.wav", 20_000, 660.0);
+    st.tone("music/c.wav", 20_000, 550.0);
+    st.scan();
+    st.write_log(vec![
+        hard("A", "music/a.wav", at(10, 0, 0)),
+        none("B", "music/b.wav", at(10, 0, 0)),
+        none("C", "music/c.wav", at(10, 0, 0)),
+    ]);
+    let b0 = block(at(10, 0, 0));
+    let mut plain = st.renderer();
+    let b_start = (b0..b0 + 3_000).find(|&k| sum(&mut plain, k) != 0 && plain.sounding(k).iter().any(|s| s.1 == "B")).unwrap();
+    // B is cut 15 s in, half a skip delay after the first renderer starts.
+    let from = b_start + 1_500;
+    append_skip(&st.dir.join("state"), &Skip { log_date: DAY, item_id: "B".into(), from_block: from }).unwrap();
+    let mut skipped = st.renderer();
+    let last_b = (from - 10..from + 10)
+        .filter(|&k| {
+            sum(&mut skipped, k);
+            skipped.sounding(k).iter().any(|s| s.1 == "B")
+        })
+        .max()
+        .unwrap();
+    assert!((from..from + 3).contains(&last_b), "B sounds to {last_b}, skip at {from}");
+
+    // Started 50 blocks before the skip: catching B up from its first frame takes several
+    // passes, during which the playhead goes past the skip.
+    let began = run_like_an_engine(&mut st.renderer(), from - 50, from + 500, 20);
+    let b_at: Vec<u64> = began.iter().filter(|(id, _)| id == "B").map(|&(_, p)| p).collect();
+    assert!(!b_at.is_empty(), "B was never decoded while it sounded");
+    assert!(b_at.iter().all(|&p| p <= last_b), "B decoded at playheads {b_at:?}; it sounds to {last_b}");
+    assert!(began.iter().any(|(id, _)| id == "C"), "C never decoded");
+
+    // Started once the skip has passed: B is never touched.
+    for p0 in [last_b + 1, from + 40] {
+        let began = run_like_an_engine(&mut st.renderer(), p0, from + 500, 5);
+        assert!(began.iter().all(|(id, _)| id != "B"), "started at {p0}: B decoded");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Measurements (run by hand: cargo test --release -p aired-render -- --ignored --nocapture).
 

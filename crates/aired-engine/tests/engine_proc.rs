@@ -15,7 +15,7 @@ use aired_engine::Config;
 use aired_library::{Index, scan_once};
 use aired_log::{Item, Kind, Log, Segue, Timing, log_path, to_json};
 use aired_media::{Shape, tone, write_wav_i16};
-use aired_render::{Renderer, Settings, read_skips};
+use aired_render::{Renderer, Settings, Skip, append_skip, read_skips};
 use aired_ring::{
     BlockSource, ControlBlock, Geometry, RingReader, Role, checksum, ctl_path, ring_path, wall_ns,
 };
@@ -611,6 +611,52 @@ fn abort_on_item_in_both_engines_twice_skips_it_and_recovers() {
     let crashes = crashes_of(&s.station);
     assert!(crashes.iter().all(|c| c["item_id"] == "two"), "{crashes:?}");
     assert!(crashes.len() >= 2, "{crashes:?}");
+}
+
+/// Regression (found by the Task 11 harness): engines started less than SKIP_DELAY before a
+/// skip's `from_block`, with the skipped item on the air, die on it only while it still sounds,
+/// and are seen dead then. They abort at once; before the fix the kernel's core-dump helper
+/// (apport) kept each aborted engine a zombie for 1 to 2 s, so its death was seen well after
+/// `from_block`, as if it had decoded the item there.
+#[test]
+fn engines_started_just_before_a_skip_never_die_after_its_from_block() {
+    let s = Setup::new(true);
+    let two = s.first_block_of("two");
+    // "two" is 2 s in when the engines start, and is cut half a SKIP_DELAY later.
+    let p0 = two + 200;
+    let from = p0 + 50;
+    let state = s.station.join("state");
+    fs::create_dir_all(&state).unwrap();
+    append_skip(&state, &Skip { log_date: DAY, item_id: "two".into(), from_block: from }).unwrap();
+    // The last block "two" sounds in: its 20 ms fade-out starts at the skip.
+    let mut r = Renderer::new(&s.station, Settings::default()).unwrap();
+    let mut out = vec![0.0f32; g().block_samples()];
+    let last = (from - 10..from + 10)
+        .filter(|&k| {
+            r.render_block(k, &mut out).unwrap();
+            r.sounding(k).iter().any(|(_, i)| i == "two")
+        })
+        .max()
+        .unwrap();
+    assert!((from..from + 3).contains(&last), "two sounds to {last}, skip at {from}");
+    let ph = Playhead::running(&s.rt, p0);
+    let mut sup = Supervisor::new(&s.rt, &s.station, &["--test-abort-on-item", "two"], &["a", "b"]);
+    let mut seen_dead_at = Vec::new();
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        let died = sup.tend();
+        seen_dead_at.extend(std::iter::repeat_n(ph.now(), died));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ph.now() > from + 300, "the playhead did not get past the skip");
+    assert!(!seen_dead_at.is_empty(), "no engine decoded two while it sounded");
+    // Seen dead within 200 ms of the last block two sounds in (polling and start-up time).
+    assert!(seen_dead_at.iter().all(|&k| k <= last + 20), "deaths seen at {seen_dead_at:?}, two ends at {last}");
+    // The engines then run on: both write ahead of the playhead.
+    let (a, b) = (ring(&s.rt, Role::EngineA), ring(&s.rt, Role::EngineB));
+    let p = ph.now();
+    assert!(wait_until(Duration::from_secs(2), || [&a, &b].iter().all(|x| read_sum(x, p + 5).is_some())));
+    assert_eq!(sup.tend(), 0, "an engine died long after the skip");
 }
 
 #[test]

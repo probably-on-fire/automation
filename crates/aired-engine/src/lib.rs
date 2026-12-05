@@ -477,9 +477,28 @@ fn decode_observer(
         }
         if phase == DecodePhase::Begin && abort_on_item.as_deref() == Some(item_id) {
             // Test hook: stands in for a decoder that crashes on this item's file.
-            std::process::abort();
+            abort_now();
         }
     })
+}
+
+/// Aborts so that the process is gone at once. A plain abort is not: where the kernel pipes
+/// core dumps to a helper (Ubuntu's apport), the process stays a zombie, its exit unseen by
+/// its supervisor, while the helper runs (1 to 2 s), whatever RLIMIT_CORE says. A run made to
+/// die on purpose leaves no core dump.
+fn abort_now() -> ! {
+    #[cfg(target_os = "linux")]
+    // SAFETY: only clears this process's dumpable flag.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+    #[cfg(unix)]
+    // SAFETY: only lowers this process's own core-size limit.
+    unsafe {
+        let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
+    }
+    std::process::abort();
 }
 
 impl Engine<'_> {
@@ -565,7 +584,11 @@ impl Engine<'_> {
                         writer.heartbeat();
                         self.render_one(writer, k, &mut buf);
                     }
-                    self.renderer.prepare(p, PREPARE_AHEAD_BLOCKS);
+                    // Decoding ahead starts from the playhead as it is now, not as it was
+                    // before the renders.
+                    self.read_playhead();
+                    let now = self.playhead.map_or(p, |q| q.max(p));
+                    self.renderer.prepare(now, PREPARE_AHEAD_BLOCKS);
                 }
             }
             for e in self.renderer.take_events() {
