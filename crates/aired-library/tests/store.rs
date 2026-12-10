@@ -123,7 +123,7 @@ fn sweep_deletes_old_orphans_only() {
 }
 
 #[test]
-fn sweep_never_deletes_the_newest_ok_file_however_old() {
+fn sweep_never_deletes_a_current_ok_files_however_old() {
     let (_tmp, dir) = common::station();
     common::write_tone(&dir, "songs/a.wav", 300);
     let mut ix = Index::open_rw(&dir).unwrap();
@@ -255,7 +255,7 @@ fn removed_then_back(same_content: bool) -> (tempfile::TempDir, PathBuf, Index, 
 }
 
 #[test]
-fn sweep_keeps_a_file_a_restored_row_reuses() {
+fn sweep_keeps_the_file_when_removed_then_restored_reusing_it() {
     let (_tmp, dir, ix, f, v3) = removed_then_back(true);
     assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().version, 3);
     assert_eq!(f, v3, "the restored file reuses the store file");
@@ -264,10 +264,28 @@ fn sweep_keeps_a_file_a_restored_row_reuses() {
 }
 
 #[test]
-fn sweep_deletes_the_old_file_when_the_restored_one_differs() {
+fn sweep_deletes_old_file_when_removed_then_restored_with_a_different_one() {
     let (_tmp, dir, ix, f, v3) = removed_then_back(false);
     assert_ne!(f, v3);
     assert_eq!(sweep(&dir, &ix, NOW + 20 + 49 * HOUR_NS).unwrap(), 1);
     assert!(!dir.join("store").join(&f).exists());
     assert!(dir.join("store").join(&v3).exists());
+}
+
+#[test]
+fn sweep_deletes_a_removed_paths_file_after_48_hours_not_before() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "keep/k.wav", 300);
+    let path = common::write_tone(&dir, "songs/a.wav", 1_000);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    let f = store_file_of(&ix, "songs/a.wav", u64::MAX);
+    fs::remove_file(&path).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW + 10));
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().version, 2);
+
+    assert_eq!(sweep(&dir, &ix, NOW + 10 + 47 * HOUR_NS).unwrap(), 0);
+    assert!(dir.join("store").join(&f).exists());
+    assert_eq!(sweep(&dir, &ix, NOW + 10 + 49 * HOUR_NS).unwrap(), 1);
+    assert!(!dir.join("store").join(&f).exists());
 }

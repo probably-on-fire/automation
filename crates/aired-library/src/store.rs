@@ -88,14 +88,15 @@ fn files_in(store: &Path) -> io::Result<Vec<(PathBuf, String)>> {
 /// Deletes the store files of rows superseded or removed more than [`KEEP_OLD_NS`] before
 /// `now_ns`, and any file in `store/` that no row names and is older than [`KEEP_OLD_NS`] (a
 /// conversion in progress is younger). A file is never deleted while a row that is not yet
-/// superseded for that long names it, nor if it is the newest OK row's file of its path. Returns the number of files deleted.
+/// superseded for that long names it, nor if it is the file of a path's newest row (when ok). Returns the number of files deleted.
 pub fn sweep(station_dir: &Path, index: &Index, now_ns: u64) -> io::Result<u64> {
     let store = station_dir.join(STORE_DIR);
     let rows = index.all_rows().map_err(io::Error::other)?;
 
     let mut named: HashSet<&str> = HashSet::new();
     // Files something may still look up as playable: named by a row not yet superseded for
-    // KEEP_OLD_NS, or by the newest OK row of a path (whatever came after it).
+    // KEEP_OLD_NS, or by a path's newest row when that row is ok. A removed path's last file
+    // is not alive once its "removed" row is old.
     let mut alive: HashSet<&str> = HashSet::new();
     let mut expired: Vec<&str> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
@@ -107,8 +108,9 @@ pub fn sweep(station_dir: &Path, index: &Index, now_ns: u64) -> io::Result<u64> 
         if !matches!(row.status, Status::Ok) {
             continue;
         }
-        let newest_ok = !rows[i + 1..].iter().take_while(|n| n.path == row.path).any(|n| matches!(n.status, Status::Ok));
-        if old && !newest_ok {
+        // The current playable version: the path's newest row, and ok.
+        let current = ended_by.is_none();
+        if old && !current {
             expired.push(file);
         } else {
             alive.insert(file);
