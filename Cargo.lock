@@ -28,6 +28,7 @@ dependencies = [
 name = "aired-bakeoff"
 version = "0.1.0"
 dependencies = [
+ "aired-library",
  "aired-log",
  "aired-media",
  "aired-output",

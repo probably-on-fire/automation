@@ -114,8 +114,8 @@ pub struct Placed {
     pub log_date: Date,
     pub path: String,
     pub version: u64,
-    pub size: u64,
-    pub mtime_ns: u64,
+    /// The row's store file, relative to `<station-dir>/store`: what the voice plays.
+    pub store_file: String,
     /// The program frame where file frame `file_from` (always the file's cue-in) plays.
     pub start_frame: u64,
     /// File frames played: `[file_from, file_to)`.
@@ -289,8 +289,7 @@ fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
 struct Clip {
     path: String,
     version: u64,
-    size: u64,
-    mtime_ns: u64,
+    store_file: String,
     cue_in: u64,
     /// `cue_out − cue_in`: how long it sounds.
     len: u64,
@@ -304,13 +303,14 @@ impl Clip {
     /// ≤ cue_out`.
     fn from_row(row: &Row, target_lufs: f64) -> Option<Clip> {
         let a = row.analysis.as_ref().filter(|_| row.status == Status::Ok)?;
+        // An ok row without a store file should not exist: it is not playable.
+        let store_file = row.store_file.clone()?;
         let cue_out = a.cue_out.max(a.cue_in);
         let segue_at = a.segue_at.clamp(a.cue_in, cue_out);
         Some(Clip {
             path: row.path.clone(),
             version: row.version,
-            size: row.size,
-            mtime_ns: row.mtime_ns,
+            store_file,
             cue_in: a.cue_in,
             len: cue_out - a.cue_in,
             cue_advance: segue_at - a.cue_in,
@@ -742,8 +742,7 @@ impl<'a> Segment<'a> {
             log_date,
             path: clip.path.clone(),
             version: clip.version,
-            size: clip.size,
-            mtime_ns: clip.mtime_ns,
+            store_file: clip.store_file.clone(),
             start_frame: start,
             file_from: clip.cue_in,
             file_to: clip.cue_in + clip.len,

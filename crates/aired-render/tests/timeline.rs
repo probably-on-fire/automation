@@ -48,8 +48,8 @@ fn t0(v: u64) -> u64 {
     frame(at(10, 0, 0)) + ms(v)
 }
 
-/// A real index in a temp dir, filled with hand-made analyses (no audio needed: the file
-/// check is a closure in these tests).
+/// A real index in a temp dir, filled with hand-made analyses (no audio needed: the timeline
+/// never looks at files, only at rows).
 struct Lib {
     _tmp: TempDir,
     ix: Index,
@@ -85,7 +85,8 @@ impl Lib {
                 peak,
                 tags: Tags::default(),
             }),
-            store_file: None,
+            // Size stands in for the store file's identity, so a test can tell versions apart.
+            store_file: Some(format!("{path}.{size}.wav")),
         }
     }
 
@@ -233,7 +234,7 @@ fn chains_on_segue_points() {
     assert!(tl.placed.iter().all(|p| p.outcome == Outcome::AsScheduled));
     assert_eq!(tl.placed[1].path, "songs/b.wav");
     assert_eq!(tl.placed[1].log_date, DAY);
-    assert_eq!((tl.placed[1].version, tl.placed[1].size, tl.placed[1].mtime_ns), (1, 1_000, 1));
+    assert_eq!((tl.placed[1].version, tl.placed[1].store_file.as_str()), (1, "songs/b.wav.1000.wav"));
     assert!(tl.dropped.is_empty());
     assert_eq!((tl.from_frame, tl.to_frame), (t0(0), t0(300_000)));
 }
@@ -506,6 +507,24 @@ fn missing_file_gets_standin() {
 }
 
 #[test]
+fn ok_row_without_a_store_file_is_not_playable() {
+    let mut lib = Lib::new();
+    lib.add("songs/a.wav", 100_000, 0);
+    lib.add("fill/x.wav", 50_000, 0);
+    let mut odd = Lib::row("songs/odd.wav", 60_000, 0, -20.0, 0.5, 1_000);
+    odd.store_file = None;
+    lib.ix.commit(&odd, Some(EARLY_NS + 5)).unwrap();
+    let logs = [log(DAY, vec![
+        hard("A", "songs/a.wav", at(10, 0, 0)),
+        none("B", "songs/odd.wav", at(10, 1, 0)),
+        hard("C", "songs/a.wav", at(10, 5, 0)),
+    ])];
+    let tl = render(block(at(10, 0, 0)), &logs, &lib).unwrap();
+    assert_eq!(tl.placed[1].path, "fill/x.wav");
+    assert_eq!(tl.placed[1].outcome, Outcome::StandIn { for_item: "B".into() });
+}
+
+#[test]
 fn missing_hard_item_plays_standin_on_time() {
     let mut lib = Lib::new();
     lib.add("songs/b.wav", 199_993, 0);
@@ -600,7 +619,7 @@ fn replaced_file_is_standin_until_new_row_effective() {
     // As of 11:59 the new file's row is in effect.
     let twelve = render(block(at(12, 0, 0)), &logs, &lib).unwrap();
     assert_eq!(twelve.placed[1].path, "songs/song.wav");
-    assert_eq!((twelve.placed[1].version, twelve.placed[1].size), (3, 2_000));
+    assert_eq!((twelve.placed[1].version, twelve.placed[1].store_file.as_str()), (3, "songs/song.wav.2000.wav"));
     assert_eq!(twelve.placed[1].outcome, Outcome::AsScheduled);
 }
 

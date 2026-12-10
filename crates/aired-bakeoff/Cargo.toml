@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+aired-library = { path = "../aired-library" }
 aired-log = { path = "../aired-log" }
 aired-media = { path = "../aired-media" }
 aired-output = { path = "../aired-output" }

@@ -22,21 +22,21 @@ What Aired plays, what it reads from each kind of file, and what it refuses. Wri
   cut to the 64 bytes the field holds), and its timers are `AUDs` = 0 and `AUDe` = `EOD ` =
   the length, in samples at 48 kHz. The fallback player reads only the audio and skips the
   cart chunk like any other chunk before `data`.
-- **Other formats still play as they are.** Everything in "Supported" below is decoded
-  directly from the station's own files; nothing is converted on import.
+- **Engines play Aired's own store files, never the station's source files.** The library
+  converts every source once, at import, to a store file (`<station>/store/<2 hex>/<16 hex>.wav`:
+  48 kHz stereo 16-bit WAV with a cart chunk, read by `aired-media`'s `StoreReader`), and the
+  renderer's voices read those at computed offsets with plain file reads. No codec (Symphonia,
+  rubato, libopus) is reachable from `aired-render` or `aired-engine`: a codec only runs when
+  the library imports a file. Starting 110 minutes into a 2-hour item is a seek, so a restarted
+  engine is on air at once; and a source that is overwritten, replaced or deleted after its
+  import changes nothing on air (a changed source is imported as a new version, with its own
+  store file). The index's frame numbers and cue points are frames of the store file. The cost
+  is disk space: about 45 MB per 4-minute song.
 
-### Open decisions for the owner
+## How files are decoded (at import)
 
-- Should the library convert other formats to cart-chunk WAV on import? For: every file then
-  behaves the same way, and a restarted engine can seek into a WAV instantly instead of
-  decoding from the start of a compressed file. Against: about 45 MB per 4-minute song at
-  48 kHz 16-bit stereo, roughly ten times an MP3. Not built; the library plays files as they
-  are until Chris decides.
-
-## How files are decoded
-
-Every file is decoded to 48 kHz stereo 32-bit float the same way every time (see
-`crates/aired-media/src/decode.rs`): mono goes to both channels, other rates are resampled in
+Every source file is decoded, once, when the library imports it, to 48 kHz stereo 32-bit
+float the same way every time (see `crates/aired-media/src/decode.rs`): mono goes to both channels, other rates are resampled in
 fixed chunks from the file's first frame, and output frame *n* is the same whatever read sizes
 were used or where reading started. The decoder goes by what is in the file, not by its name:
 Vorbis in a file named `.opus` plays as Vorbis, layer II in a `.mp3` file as layer II.

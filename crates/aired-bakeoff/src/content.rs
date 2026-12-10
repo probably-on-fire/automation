@@ -13,7 +13,7 @@
 //! | T+2 s  | `ogg`     | `formats/tone.ogg`       | Vorbis decoder                               |
 //! | T+4 s  | `mp3`     | `formats/tone.mp3`       | MP3 decoder; the designated *crasher*        |
 //! | T+6 s  | `flac`    | `formats/tone.flac`      | FLAC decoder                                 |
-//! | T+8 s  | `gap`     | `music/gap.wav` (5 s)    | indexed, then deleted: a 5 s hole            |
+//! | T+8 s  | `gap`     | `music/gap.wav` (5 s)    | indexed, then its store file deleted: a 5 s hole |
 //! | T+13 s | `missing` | `music/missing.wav`      | never written: a stand-in from `fill` plays  |
 //! | then   | `long-mp3-K` | `formats/long.mp3`    | 25 s, 44.1 kHz MP3: decoder and resampler    |
 //! | then   | `long-m4a-K` | `formats/long.m4a`    | 25 s, 44.1 kHz AAC: decoder and resampler    |
@@ -47,7 +47,7 @@
 //! gap of more than the 2 s tolerance from the fill category before a hard item (and before a
 //! soft one), so the engines would write fill there. A hole that the engines leave unwritten,
 //! and the fallback player covers, needs an item whose indexed file cannot be read: `gap` is a
-//! 5.000 s file (its cart timers say so exactly) that is scanned and then deleted, so both
+//! 5.000 s file (its cart timers say so exactly) that is scanned and then has its store file (and source) deleted, so both
 //! engines, and the reference render, leave its blocks unwritten.
 //!
 //! **The crasher.** The `mp3` item is the one a test names with the engines' hidden
@@ -440,9 +440,9 @@ impl Content {
 
 /// Makes a station in `station_dir` (which must not exist or be empty): [`plan`] and
 /// [`write_files`], then `aired-library scan` with the rows back-dated to 2 minutes before the
-/// start (or to now, if that is earlier, so `prepare-fallback` finds them), the gap file
-/// deleted, and `aired-library prepare-fallback` from two fill files. The child processes are
-/// killed if `stop` turns true.
+/// start (or to now, if that is earlier, so `prepare-fallback` finds them), the gap file's store
+/// file and source deleted, and `aired-library prepare-fallback` from two fill files. The child
+/// processes are killed if `stop` turns true.
 pub fn generate(
     station_dir: &Path,
     start: OffsetDateTime,
@@ -477,8 +477,16 @@ pub fn generate(
     if !scanned.lines().any(|l| l.starts_with("added ")) {
         return Err(format!("aired-library scan said nothing recognisable: {scanned}"));
     }
+    // The hole: engines play the library's store files, so it is the gap file's store file
+    // that goes (the source goes too, so nothing is left of it).
     let gap = station_dir.join("audio").join(&plan.gap_file);
     std::fs::remove_file(&gap).map_err(|e| format!("{}: {e}", gap.display()))?;
+    let row = aired_library::Index::open_ro(station_dir)
+        .and_then(|ix| ix.lookup(&plan.gap_file, u64::MAX))
+        .map_err(|e| format!("the gap file's index row: {e}"))?;
+    let stored = row.and_then(|r| r.store_file).ok_or_else(|| format!("the gap file {} has no store file", plan.gap_file))?;
+    let stored = station_dir.join(aired_library::STORE_DIR).join(stored);
+    std::fs::remove_file(&stored).map_err(|e| format!("{}: {e}", stored.display()))?;
     let mut fallback = vec!["prepare-fallback"];
     fallback.extend(plan.fallback_from.iter().map(String::as_str));
     library(&fallback)?;

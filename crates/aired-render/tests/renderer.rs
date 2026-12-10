@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use aired_library::{Index, Row, Status, scan_once};
 use aired_log::{Item, Kind, Log, Segue, Timing, log_path, to_json};
-use aired_media::{Analysis, CueSource, Decoder, Shape, Tags, decode_all, play_gain, tone, write_wav_i16, write_wav_with_cart};
+use aired_media::{Analysis, CueSource, Shape, Tags, decode_all, play_gain, tone, write_wav_i16, write_wav_with_cart};
 use aired_render::{
     DecodePhase, FRAMES_PER_BLOCK, Placed, RenderEvent, Renderer, Settings, Skip, Timeline, append_skip, read_skips,
     segment_containing,
@@ -70,11 +70,6 @@ fn cut(mut i: Item) -> Item {
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/audio").join(name)
-}
-
-fn mtime_ns(path: &Path) -> u64 {
-    let t = fs::metadata(path).unwrap().modified().unwrap();
-    t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
 }
 
 /// Sets a file's modification time a minute into the past, so a scan takes it.
@@ -152,23 +147,23 @@ impl Station {
         Index::open_ro(&self.dir).unwrap().lookup(rel, u64::MAX).unwrap().unwrap()
     }
 
+    /// The store file the scan made for a source.
+    fn store(&self, rel: &str) -> PathBuf {
+        self.dir.join("store").join(self.row(rel).store_file.expect("an ok row has a store file"))
+    }
+
     /// The analysis of a scanned file.
     fn analysis(&self, rel: &str) -> Analysis {
         self.row(rel).analysis.unwrap()
     }
 
-    /// A renderer as an offline tool runs it: a render decodes as far as it needs, so every
-    /// block it can give is written whatever came before (what most tests compare).
     fn renderer(&self) -> Renderer {
-        let mut r = self.engine_renderer();
-        r.set_render_decode_limit(None);
-        r
+        Renderer::new(&self.dir, Settings::default()).unwrap()
     }
 
-    /// A renderer with the defaults an engine runs with: a render refuses a long catch-up and
-    /// `prepare` works in 5 ms slices.
+    /// A renderer with the defaults an engine runs with.
     fn engine_renderer(&self) -> Renderer {
-        Renderer::new(&self.dir, Settings::default()).unwrap()
+        self.renderer()
     }
 }
 
@@ -229,7 +224,7 @@ impl<'a> Reference<'a> {
                 items.sort_by(|a, b| (a.start_frame, &a.item_id).cmp(&(b.start_frame, &b.item_id)));
                 for p in &items {
                     if !self.decoded.contains_key(&p.path) {
-                        let pcm = decode_all(&self.st.audio(&p.path)).unwrap();
+                        let pcm = decode_all(&self.st.store(&p.path)).unwrap();
                         self.decoded.insert(p.path.clone(), pcm);
                     }
                 }
@@ -624,115 +619,107 @@ fn increasing_blocks_do_not_reopen_files() {
 }
 
 #[test]
-fn prepare_catches_up_in_bounded_slices() {
+fn mid_item_start_needs_no_catch_up() {
     let st = Station::new();
     st.tone("music/a.wav", 20_000, 440.0);
     st.scan();
     st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
-    // 15 s into the item: catching up means passing over 720 000 frames.
+    // 15 s into the item: with a store file that is a seek, not 720 000 frames of decoding.
     let k = block(at(10, 0, 15));
     let want = sum(&mut st.renderer(), k);
     let mut r = st.engine_renderer();
-    // A render does not catch up itself: the block is left unwritten, waiting for `prepare`.
-    assert_eq!(render(&mut r, k), None);
-    assert!(r.waiting());
-    // Slices of `prepare` until the block is written; until then each render waits.
-    let mut calls = 0;
-    let got = loop {
-        r.prepare(k, 30);
-        calls += 1;
-        if let Some(out) = render(&mut r, k) {
-            break checksum(&out);
-        }
-        assert!(r.waiting());
-        assert!(calls < 100_000, "never caught up");
-    };
-    assert!(calls >= 2, "caught up in {calls} calls");
-    assert_eq!(got, want);
-    while r.prepare(k, 30) {}
     assert_eq!(sum(&mut r, k), want);
     assert!(!r.waiting());
+    assert!(!r.prepare(k, 30), "nothing left to prepare");
+    assert_eq!(sum(&mut r, k), want);
     assert_eq!(r.files_opened(), 1);
 }
 
-/// `file`: the 2 s MP3 fixture's audio frames `copies` times over, with a hand-made index row
-/// (analysing a long MP3 is not what is tested). Returns the frames the row says it has.
-fn long_mp3(st: &Station, rel: &str, copies: usize) -> u64 {
-    let frames = mp3_audio_frames(&fs::read(fixture("tone-44k-stereo.mp3")).unwrap());
-    let path = st.audio(rel);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut long = Vec::with_capacity(frames.len() * copies);
-    for _ in 0..copies {
-        long.extend_from_slice(&frames);
-    }
-    fs::write(&path, &long).unwrap();
-    backdate(&path);
-    // Each copy is a little under 2 s; the row stays inside what the file holds.
-    let n = copies as u64 * 95_000;
+/// A store file of `frames` frames of silence, made sparse (a hand-written WAV header, then
+/// the length set), so a 2-hour file costs no disk, with `marker` written at frame `at`.
+fn sparse_store_file(path: &Path, frames: u64, at: u64, marker: &[i16]) {
+    let data = frames * 4;
+    let mut head = b"RIFF".to_vec();
+    head.extend_from_slice(&((36 + data) as u32).to_le_bytes());
+    head.extend_from_slice(b"WAVEfmt ");
+    head.extend_from_slice(&16u32.to_le_bytes());
+    head.extend_from_slice(&1u16.to_le_bytes());
+    head.extend_from_slice(&2u16.to_le_bytes());
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    head.extend_from_slice(&4u16.to_le_bytes());
+    head.extend_from_slice(&16u16.to_le_bytes());
+    head.extend_from_slice(b"data");
+    head.extend_from_slice(&(data as u32).to_le_bytes());
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = File::create(path).unwrap();
+    f.set_len(head.len() as u64 + data).unwrap();
+    f.write_all(&head).unwrap();
+    f.seek(SeekFrom::Start(head.len() as u64 + at * 4)).unwrap();
+    f.write_all(&bytes_of(marker)).unwrap();
+}
+
+fn bytes_of(samples: &[i16]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+#[test]
+fn mid_file_start_is_instant() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let st = Station::new();
+    let frames = 7_150 * 48_000u64;
+    fs::create_dir_all(st.dir.join("store")).unwrap();
+    // A hand-made row for a 2-hour store file (analysing two hours is not what is tested).
+    let at_frame = 110 * 60 * 48_000u64;
+    let marker: Vec<i16> = (0..2 * FPB as usize).map(|i| (i as i16 % 2_000) * 7 - 3_000).collect();
+    sparse_store_file(&st.dir.join("store").join("long.wav"), frames, at_frame, &marker);
     let mut ix = Index::open_rw(&st.dir).unwrap();
     let row = Row {
-        path: rel.into(),
+        path: "music/long.mp3".into(),
         version: 0,
         effective_ns: 0,
         status: Status::Ok,
-        size: fs::metadata(&path).unwrap().len(),
-        mtime_ns: mtime_ns(&path),
+        size: 1,
+        mtime_ns: 1,
         category: "music".into(),
         analysis: Some(Analysis {
-            frames: n,
+            frames,
             cue_in: 0,
-            segue_at: n - 48_000,
-            cue_out: n - 48_000,
+            segue_at: 7_100 * 48_000,
+            cue_out: 7_100 * 48_000,
             intro_end: None,
             cue_source: CueSource::Detected,
             loudness_lufs: -18.0,
             peak: 0.5,
             tags: Tags::default(),
         }),
-        store_file: None,
+        store_file: Some("long.wav".into()),
     };
     ix.commit(&row, Some(EARLY_NS)).unwrap();
-    n
-}
-
-/// The decode-ahead is bounded by wall-clock time, not by audio: with a 5 ms budget a catch-up
-/// of minutes of MP3 (an engine restarted 3 min into an item) is split over many `prepare`
-/// calls, and a render meanwhile refuses rather than decoding. The work done is what is
-/// asserted (the number of slices); the wall-clock bounds are only generous ones (250 ms), so
-/// a loaded test machine cannot make the test flaky. A render that is let decode, up to 0.2 s
-/// of audio, is not timed.
-#[test]
-fn prepare_slice_returns_within_its_budget_during_a_long_catch_up() {
-    let st = Station::new();
-    long_mp3(&st, "music/long.mp3", 100);
     st.write_log(vec![hard("L", "music/long.mp3", at(10, 0, 0))]);
-    let k = block(at(10, 3, 0));
-    let want = sum(&mut st.renderer(), k);
-    assert_ne!(want, 0);
-    let mut r = st.engine_renderer();
-    // The first render opens the file and finds the voice 3 minutes behind.
-    assert_eq!(render(&mut r, k), None);
-    assert!(r.waiting());
-    let (mut calls, mut longest_prepare, mut longest_refusal) = (0u32, Duration::ZERO, Duration::ZERO);
-    loop {
-        let t = Instant::now();
-        r.prepare(k, 30);
-        longest_prepare = longest_prepare.max(t.elapsed());
-        calls += 1;
-        let t = Instant::now();
-        let written = render(&mut r, k);
-        if let Some(out) = written {
-            assert_eq!(checksum(&out), want);
-            break;
+    let mut r = st.renderer();
+    let calls: Rc<RefCell<u64>> = Rc::default();
+    let counted = calls.clone();
+    r.set_decode_observer(Box::new(move |phase, _, _| {
+        if phase == DecodePhase::Begin {
+            *counted.borrow_mut() += 1;
         }
-        longest_refusal = longest_refusal.max(t.elapsed());
-        assert!(r.waiting(), "call {calls}: not written, not waiting");
-        assert!(calls < 1_000_000, "never caught up");
+    }));
+    let k = block(at(10, 0, 0)) + 110 * 60 * 100;
+    assert_eq!(k * FPB - frame(at(10, 0, 0)), at_frame);
+    let t = Instant::now();
+    let out = render(&mut r, k).expect("the block is written");
+    let took = t.elapsed();
+    assert!(took < Duration::from_secs(2), "the first block 110 minutes in took {took:?}");
+    // The right frames: the marker, at the item's gain.
+    let gain = play_gain(-18.0, 0.5, -18.0);
+    for (i, s) in marker.iter().enumerate() {
+        assert_eq!(out[i], (f32::from(*s) / 32768.0 * gain).clamp(-1.0, 1.0), "sample {i}");
     }
-    println!("{calls} slices; longest prepare {longest_prepare:?}, longest refusing render {longest_refusal:?}");
-    assert!(calls >= 10, "a 3-minute catch-up done in {calls} slices");
-    assert!(longest_prepare < Duration::from_millis(250), "a prepare call took {longest_prepare:?}");
-    assert!(longest_refusal < Duration::from_millis(250), "a refusing render took {longest_refusal:?}");
+    assert_eq!(r.files_opened(), 1);
+    // One open and one read, nothing before the frame asked for.
+    assert_eq!(*calls.borrow(), 2);
 }
 
 #[test]
@@ -847,75 +834,64 @@ fn no_log_returns_false_and_emits_once() {
 }
 
 /// Frames a damaged file gives before its decoder stops (ends or fails).
-fn decodable_frames(path: &Path) -> u64 {
-    let mut d = Decoder::open(path).unwrap();
-    let mut n = 0;
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match d.read(&mut buf, 4_096) {
-            Ok(0) | Err(_) => return n,
-            Ok(k) => n += k as u64,
-        }
-    }
+/// Commits the next version of `rel`'s row claiming `extra` more frames than its store file
+/// holds (cue points and frame count moved out), as a damaged index would.
+fn claim_more_frames(st: &Station, rel: &str, extra: u64) {
+    let mut row = st.row(rel);
+    let a = row.analysis.as_mut().unwrap();
+    (a.frames, a.segue_at, a.cue_out) = (a.frames + extra, a.segue_at + extra, a.cue_out + extra);
+    Index::open_rw(&st.dir).unwrap().commit(&row, Some(EARLY_NS + 1)).unwrap();
 }
 
 #[test]
-fn decode_failure_ends_voice_without_moving_timeline() {
+fn store_file_ending_before_the_item_fails_at_the_same_frame_everywhere() {
     let st = Station::new();
-    let mp3 = st.fixture("tone-44k-stereo.mp3", "music/a.mp3");
+    st.tone("music/a.wav", 6_000, 440.0);
     st.tone("music/b.wav", 3_000, 660.0);
     st.scan();
-    st.write_log(vec![cut(hard("A", "music/a.mp3", at(10, 0, 0))), none("B", "music/b.wav", at(10, 0, 0))]);
-    let tl = timeline(&st, frame(at(10, 0, 0)), &Settings::default()).unwrap();
-    let (pa, pb) = (tl.placed[0].clone(), tl.placed[1].clone());
-    // Damage the file: zero its second half, keep its size and modification time.
-    let meta = fs::metadata(&mp3).unwrap();
-    let mut bytes = fs::read(&mp3).unwrap();
-    let half = bytes.len() / 2;
-    bytes[half..].fill(0);
-    fs::write(&mp3, &bytes).unwrap();
-    File::options().write(true).open(&mp3).unwrap().set_modified(meta.modified().unwrap()).unwrap();
-    assert_eq!(fs::metadata(&mp3).unwrap().len(), meta.len());
-    let good = decodable_frames(&mp3);
-    assert!(good > pa.file_from + 4 * FPB && good < pa.file_to, "damage at {good}, item {pa:?}");
-    let fail_at = pa.start_frame + (good - pa.file_from);
-    let mut prefix = Vec::new();
-    Decoder::open(&mp3).unwrap().read(&mut prefix, good as usize).unwrap();
-
-    let mut r = st.renderer();
-    for k in pa.start_frame / FPB..end_frame(&pa) / FPB {
-        let out = render(&mut r, k);
-        if (k + 1) * FPB <= fail_at {
-            let out = out.unwrap_or_else(|| panic!("block {k} before the damage not written"));
-            for i in 0..FPB as usize {
-                let n = (pa.file_from + k * FPB + i as u64 - pa.start_frame) as usize;
-                assert_eq!(out[i * 2], (0.0 + prefix[n * 2] * pa.gain * 1.0).clamp(-1.0, 1.0));
-            }
-        } else {
-            assert!(out.is_none(), "block {k} at or after the damage was written");
+    let (held, cue_out) = (st.analysis("music/a.wav").frames, st.analysis("music/a.wav").cue_out);
+    claim_more_frames(&st, "music/a.wav", 48_000);
+    st.write_log(vec![cut(hard("A", "music/a.wav", at(10, 0, 0))), none("B", "music/b.wav", at(10, 0, 0))]);
+    let pa = timeline(&st, frame(at(10, 0, 0)), &Settings::default()).unwrap().placed[0].clone();
+    assert_eq!(pa.file_to, cue_out + 48_000);
+    assert!(pa.file_to > held);
+    // The file gives frames up to `held`; blocks wholly before that program frame are written.
+    let stop = pa.start_frame + held - pa.file_from;
+    let range: Vec<u64> = (pa.start_frame / FPB..end_frame(&pa) / FPB + 100).collect();
+    let mut fresh = st.renderer();
+    let want: Vec<u64> = range.iter().map(|&k| sum(&mut fresh, k)).collect();
+    let mid = (pa.start_frame + stop) / 2 / FPB;
+    let mut restarted = st.renderer();
+    let mut prepared = st.renderer();
+    for (i, &k) in range.iter().enumerate() {
+        if k >= mid {
+            assert_eq!(sum(&mut restarted, k), want[i], "restarted, block {k}");
         }
+        prepared.prepare(k, [30, 7, 50][i % 3]);
+        assert_eq!(sum(&mut prepared, k), want[i], "prepared, block {k}");
     }
-    // B still starts where the timeline put it.
-    let mut reference = Reference::new(&st);
-    for k in pb.start_frame.div_ceil(FPB)..pb.start_frame.div_ceil(FPB) + 200 {
-        assert_eq!(render(&mut r, k).unwrap(), reference.block(k), "block {k}");
-    }
-    let failed: Vec<_> = r.take_events().into_iter().filter(|e| matches!(e, RenderEvent::DecodeFailed { .. })).collect();
+    let unwritten: Vec<u64> = range.iter().zip(&want).filter(|(_, s)| **s == 0).map(|(&k, _)| k).collect();
+    assert_eq!(unwritten, (stop / FPB..end_frame(&pa).div_ceil(FPB)).collect::<Vec<_>>());
+    let failed: Vec<_> = fresh.take_events().into_iter().filter(|e| matches!(e, RenderEvent::DecodeFailed { .. })).collect();
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(matches!(&failed[0], RenderEvent::DecodeFailed { item_id, .. } if item_id == "A"));
+    // B still starts where the timeline put it.
+    let pb = timeline(&st, frame(at(10, 0, 0)), &Settings::default()).unwrap().placed[1].clone();
+    let mut reference = Reference::new(&st);
+    for k in pb.start_frame.div_ceil(FPB)..pb.start_frame.div_ceil(FPB) + 200 {
+        assert_eq!(render(&mut fresh, k).unwrap(), reference.block(k), "block {k}");
+    }
 }
 
 #[test]
-fn file_mismatch_fails_voice() {
+fn missing_store_file_reports_mismatch() {
     let st = Station::new();
     st.tone("music/a.wav", 3_000, 440.0);
     st.tone("music/b.wav", 3_000, 660.0);
     st.scan();
     st.write_log(vec![cut(hard("A", "music/a.wav", at(10, 0, 0))), none("B", "music/b.wav", at(10, 0, 0))]);
     let tl = timeline(&st, frame(at(10, 0, 0)), &Settings::default()).unwrap();
-    // Rewritten after indexing, with a different size.
-    st.tone("music/a.wav", 3_500, 440.0);
+    fs::remove_file(st.store("music/a.wav")).unwrap();
     let mut r = st.renderer();
     for k in tl.placed[0].start_frame / FPB..end_frame(&tl.placed[0]) / FPB {
         assert!(render(&mut r, k).is_none(), "block {k}");
@@ -927,6 +903,40 @@ fn file_mismatch_fails_voice() {
     let mismatches: Vec<_> = events.iter().filter(|e| matches!(e, RenderEvent::FileMismatch { .. })).collect();
     assert_eq!(mismatches.len(), 1, "{events:?}");
     assert!(matches!(mismatches[0], RenderEvent::FileMismatch { item_id, .. } if item_id == "A"));
+}
+
+#[test]
+fn store_file_that_is_not_a_store_file_reports_mismatch() {
+    let st = Station::new();
+    st.tone("music/a.wav", 3_000, 440.0);
+    st.scan();
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
+    fs::write(st.store("music/a.wav"), b"not a wave file at all").unwrap();
+    let mut r = st.renderer();
+    assert!(render(&mut r, block(at(10, 0, 1))).is_none());
+    let events = r.take_events();
+    assert!(events.iter().any(|e| matches!(e, RenderEvent::FileMismatch { item_id, .. } if item_id == "A")), "{events:?}");
+}
+
+#[test]
+fn voice_reads_store_not_source() {
+    let st = Station::new();
+    st.tone("music/a.wav", 4_000, 440.0);
+    st.tone("music/b.wav", 4_000, 660.0);
+    st.scan();
+    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0)), none("B", "music/b.wav", at(10, 0, 0))]);
+    let b0 = block(at(10, 0, 0));
+    let mut reference = Reference::new(&st);
+    let want: Vec<Vec<f32>> = (b0..b0 + 800).map(|k| reference.block(k)).collect();
+    assert!(want.iter().any(|b| b.iter().any(|&s| s != 0.0)));
+    // The sources are gone; the items still render, as before.
+    fs::remove_file(st.audio("music/a.wav")).unwrap();
+    fs::remove_file(st.audio("music/b.wav")).unwrap();
+    let mut r = st.renderer();
+    for k in b0..b0 + 800 {
+        assert_eq!(render(&mut r, k).unwrap(), want[(k - b0) as usize], "block {k}");
+    }
+    assert!(!r.take_events().iter().any(|e| matches!(e, RenderEvent::FileMismatch { .. } | RenderEvent::DecodeFailed { .. })));
 }
 
 #[test]
@@ -1089,86 +1099,6 @@ fn skip_passing_during_start_up_never_decodes_the_item_after_it() {
 // ---------------------------------------------------------------------------------------------
 // Measurements (run by hand: cargo test --release -p aired-render -- --ignored --nocapture).
 
-/// The MPEG-1 Layer III frames of an MP3 file, without its ID3v2 tag and without a leading
-/// Xing/Info frame.
-fn mp3_audio_frames(bytes: &[u8]) -> Vec<u8> {
-    let mut i = 0;
-    if bytes.starts_with(b"ID3") {
-        let size = bytes[6..10].iter().fold(0usize, |a, &b| (a << 7) | usize::from(b & 0x7f));
-        i = 10 + size + if bytes[5] & 0x10 != 0 { 10 } else { 0 };
-    }
-    const KBPS: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
-    const RATES: [usize; 3] = [44_100, 48_000, 32_000];
-    let mut out = Vec::new();
-    let mut first = true;
-    while i + 4 <= bytes.len() {
-        let h = &bytes[i..i + 4];
-        if h[0] != 0xff || h[1] & 0xe0 != 0xe0 {
-            break;
-        }
-        assert_eq!((h[1] >> 3) & 3, 3, "not MPEG-1");
-        assert_eq!((h[1] >> 1) & 3, 1, "not Layer III");
-        let kbps = KBPS[usize::from(h[2] >> 4)];
-        let rate = RATES[usize::from((h[2] >> 2) & 3)];
-        let len = 144_000 * kbps / rate + usize::from((h[2] >> 1) & 1);
-        let frame = &bytes[i..(i + len).min(bytes.len())];
-        let tag = |t: &[u8]| frame.windows(4).any(|w| w == t);
-        if !(first && (tag(b"Xing") || tag(b"Info"))) {
-            out.extend_from_slice(frame);
-        }
-        first = false;
-        i += len;
-    }
-    out
-}
-
-#[test]
-#[ignore = "measurement: a 2-hour MP3"]
-fn two_hour_item_seek_is_bounded() {
-    let st = Station::new();
-    let frames = mp3_audio_frames(&fs::read(fixture("tone-44k-stereo.mp3")).unwrap());
-    let path = st.audio("music/long.mp3");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    // The 2 s fixture 3 600 times over: two hours.
-    let mut long = Vec::with_capacity(frames.len() * 3_600);
-    for _ in 0..3_600 {
-        long.extend_from_slice(&frames);
-    }
-    fs::write(&path, &long).unwrap();
-    backdate(&path);
-    // A hand-made row: analysing two hours of MP3 is not what is measured here.
-    let mut ix = Index::open_rw(&st.dir).unwrap();
-    let row = Row {
-        path: "music/long.mp3".into(),
-        version: 0,
-        effective_ns: 0,
-        status: Status::Ok,
-        size: fs::metadata(&path).unwrap().len(),
-        mtime_ns: mtime_ns(&path),
-        category: "music".into(),
-        analysis: Some(Analysis {
-            frames: 7_150 * 48_000,
-            cue_in: 0,
-            segue_at: 7_100 * 48_000,
-            cue_out: 7_100 * 48_000,
-            intro_end: None,
-            cue_source: CueSource::Detected,
-            loudness_lufs: -18.0,
-            peak: 0.5,
-            tags: Tags::default(),
-        }),
-        store_file: None,
-    };
-    ix.commit(&row, Some(EARLY_NS)).unwrap();
-    st.write_log(vec![hard("L", "music/long.mp3", at(10, 0, 0))]);
-    let mut r = st.renderer();
-    let k = block(at(10, 0, 0)) + 110 * 60 * 100;
-    let t = Instant::now();
-    assert!(render(&mut r, k).is_some());
-    let took = t.elapsed();
-    println!("two_hour_item_seek_is_bounded: first block 110 min into a 2-hour MP3 took {:.2} s", took.as_secs_f64());
-}
-
 #[test]
 #[ignore = "measurement: renders 24 hours"]
 fn full_day_render_speed() {
@@ -1257,93 +1187,13 @@ fn on(date: Date, h: u8, m: u8, s: u8) -> OffsetDateTime {
     date.with_hms(h, m, s).unwrap().assume_utc()
 }
 
-/// Puts back a file's modification time.
-fn set_mtime(path: &Path, t: SystemTime) {
-    File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
-}
-
-/// Overwrites 200 bytes, 2/5 of the way into the file, with 0xff; size and modification time
-/// stay the same, so the file still passes the renderer's check.
-fn corrupt_middle(path: &Path) {
-    let mtime = fs::metadata(path).unwrap().modified().unwrap();
-    let mut bytes = fs::read(path).unwrap();
-    let at = bytes.len() * 2 / 5;
-    bytes[at..at + 200].fill(0xff);
-    fs::write(path, &bytes).unwrap();
-    set_mtime(path, mtime);
-}
-
-/// Frames handed out before the decoder stops, read 4096 at a time, and whether it stopped on
-/// an error.
-fn frames_until_stop(path: &Path) -> (u64, bool) {
-    let mut d = Decoder::open(path).unwrap();
-    let (mut n, mut buf) = (0u64, Vec::new());
-    loop {
-        buf.clear();
-        match d.read(&mut buf, 4_096) {
-            Ok(0) => return (n, false),
-            Ok(k) => n += k as u64,
-            Err(_) => return (n, true),
-        }
-    }
-}
-
-#[test]
-fn corrupt_packet_mid_item_fails_at_the_same_frame_everywhere() {
-    // M4A: the codec errors part-way. MP3: damaged packets are dropped, and the file then ends
-    // before the item does. Either way the written/unwritten pattern must not depend on how
-    // the renderer got there.
-    for (fixture_name, rel) in [("tone-44k-stereo.m4a", "music/a.m4a"), ("tone-44k-stereo.mp3", "music/a.mp3")] {
-        let st = Station::new();
-        let path = st.fixture(fixture_name, rel);
-        st.tone("music/b.wav", 3_000, 660.0);
-        st.scan();
-        st.write_log(vec![cut(hard("A", rel, at(10, 0, 0))), none("B", "music/b.wav", at(10, 0, 0))]);
-        let pa = timeline(&st, frame(at(10, 0, 0)), &Settings::default()).unwrap().placed[0].clone();
-        corrupt_middle(&path);
-        let (good, errored) = frames_until_stop(&path);
-        // The M4A errors part-way; the MP3 drops its damaged packets and still runs its length.
-        assert_eq!(errored, rel.ends_with(".m4a"), "{fixture_name}: stops at {good}");
-        let first = pa.start_frame / FPB;
-        let range: Vec<u64> = (first..end_frame(&pa) / FPB + 100).collect();
-
-        let mut fresh = st.renderer();
-        let want: Vec<u64> = range.iter().map(|&k| sum(&mut fresh, k)).collect();
-        let stop = pa.start_frame + good.min(pa.file_to) - pa.file_from;
-        let mid = (pa.start_frame + stop) / 2 / FPB;
-        let mut restarted = st.renderer();
-        let mut prepared = st.renderer();
-        for (i, &k) in range.iter().enumerate() {
-            if k >= mid {
-                assert_eq!(sum(&mut restarted, k), want[i], "{fixture_name}: restarted, block {k}");
-            }
-            prepared.prepare(k, [30, 7, 50][i % 3]);
-            if i % 5 == 0 {
-                prepared.prepare(k + 3, 40);
-            }
-            assert_eq!(sum(&mut prepared, k), want[i], "{fixture_name}: prepared, block {k}");
-        }
-        let failed = fresh.take_events().into_iter().filter(|e| matches!(e, RenderEvent::DecodeFailed { .. })).count();
-        let unwritten: Vec<u64> = range.iter().zip(&want).filter(|(_, s)| **s == 0).map(|(&k, _)| k).collect();
-        if errored {
-            // Blocks wholly before the frame the file fails at are written; from the block
-            // holding it to A's end, none is.
-            assert!(good > pa.file_from && good < pa.file_to, "{fixture_name}: fails at {good}, item {pa:?}");
-            assert_eq!(unwritten, (stop / FPB..end_frame(&pa).div_ceil(FPB)).collect::<Vec<_>>(), "{fixture_name}");
-            assert_eq!(failed, 1, "{fixture_name}");
-        } else {
-            assert!(unwritten.is_empty(), "{fixture_name}: {unwritten:?}");
-            assert_eq!(failed, 0, "{fixture_name}");
-        }
-    }
-}
-
 #[test]
 fn missing_file_is_tried_again_each_second_of_block_time() {
     let st = Station::new();
-    let path = st.tone("music/a.wav", 10_000, 440.0);
+    st.tone("music/a.wav", 10_000, 440.0);
     st.scan();
     st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
+    let path = st.store("music/a.wav");
     let away = st.dir.join("a.wav.away");
     fs::rename(&path, &away).unwrap();
     let b0 = block(at(10, 0, 0));
@@ -1353,7 +1203,7 @@ fn missing_file_is_tried_again_each_second_of_block_time() {
     let mut reference = Reference::new(&st);
     for k in b0..b0 + 350 {
         if k == b0 + 150 {
-            // Back, as it was (a rename keeps the modification time).
+            // Back, as it was.
             fs::rename(&away, &path).unwrap();
         }
         prepared.prepare(k, 30);
@@ -1497,93 +1347,44 @@ fn only_written_or_not(k: u64, a: &Option<Vec<f32>>, b: &Option<Vec<f32>>, refer
     }
 }
 
+/// The source is not what plays: overwriting it in place (same path, same size, other audio),
+/// then replacing it by a rename, while the item is on air changes no block.
 #[test]
-fn file_replaced_under_an_open_voice_stops_at_the_next_block_second() {
+fn overwritten_source_does_not_disturb_air() {
     let st = Station::new();
     let path = st.tone("music/a.wav", 10_000, 440.0);
     st.scan();
     st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
     let b0 = block(at(10, 0, 0));
-    assert_eq!(b0 % 100, 0);
     let mut reference = Reference::new(&st);
     let want: Vec<Vec<f32>> = (b0..b0 + 600).map(|k| reference.block(k)).collect();
 
-    let mut long = st.renderer();
-    for k in b0..b0 + 250 {
-        assert_eq!(render(&mut long, k).unwrap(), want[(k - b0) as usize], "block {k}");
-    }
-    // Replaced (copied in beside it, then renamed over it, as a sync tool does) half-way
-    // through 10:00:02: a different file now has the indexed name.
-    let fresh = st.dir.join("a.wav.new");
-    write_wav_i16(&fresh, 48_000, 2, &tone(48_000, 2, Shape { body_ms: 12_000, ..shape_440() })).unwrap();
-    fs::rename(&fresh, &path).unwrap();
-
-    let mut late = st.renderer();
-    for k in b0 + 250..b0 + 600 {
-        // As an engine does: decoded ahead before each render (from the file it has open).
-        long.prepare(k, 30);
-        let (a, b) = (render(&mut long, k), render(&mut late, k));
-        only_written_or_not(k, &a, &b, &want[(k - b0) as usize]);
-        // The running voice stops at its first read after the rename (it stats the path after
-        // every read; amended 2026-12-05), at the latest at 10:00:03, its next once-a-second
-        // check; from then on neither renderer writes the item.
-        if k >= b0 + 300 {
-            assert!(a.is_none(), "block {k}");
-        }
-        assert!(b.is_none(), "block {k}");
-    }
-    let mismatches =
-        long.take_events().into_iter().filter(|e| matches!(e, RenderEvent::FileMismatch { .. })).count();
-    assert_eq!(mismatches, 1);
-}
-
-/// A file rewritten in place (same path, same inode, same size, new bytes) while a voice has
-/// it open: the voice stats the file after every read, so no block is ever written from the
-/// rewritten bytes, even before the next once-a-second check. Blocks decoded before the
-/// rewrite may still go out; they hold the indexed audio.
-#[test]
-fn file_rewritten_in_place_is_never_played_from_its_new_bytes() {
-    let st = Station::new();
-    let path = st.tone("music/a.wav", 10_000, 440.0);
-    st.scan();
-    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
-    let b0 = block(at(10, 0, 0));
-    let mut reference = Reference::new(&st);
-    let want: Vec<Vec<f32>> = (b0..b0 + 400).map(|k| reference.block(k)).collect();
-
     let mut r = st.renderer();
-    for k in b0..b0 + 205 {
-        assert_eq!(render(&mut r, k).unwrap(), want[(k - b0) as usize], "block {k}");
-    }
-    // Just after 10:00:02's check: the same file is rewritten in place with other audio of the
-    // same length (so the same size), as an editor saving over it does.
-    let other = tone(48_000, 2, Shape { freq_hz: 880.0, ..shape_440() });
-    let rewritten = st.dir.join("other.wav");
-    write_wav_i16(&rewritten, 48_000, 2, &other).unwrap();
-    let bytes = fs::read(&rewritten).unwrap();
-    assert_eq!(bytes.len() as u64, fs::metadata(&path).unwrap().len(), "the rewrite must keep the size");
-    {
-        use std::io::Write;
-        let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        f.write_all(&bytes).unwrap();
-        f.sync_all().unwrap();
-    }
-
-    let mut unwritten_before_next_check = 0;
-    for k in b0 + 205..b0 + 400 {
+    for k in b0..b0 + 600 {
+        if k == b0 + 205 {
+            // Rewritten in place with other audio of the same length, as an editor saving
+            // over it does.
+            let other = tone(48_000, 2, Shape { freq_hz: 880.0, ..shape_440() });
+            let rewritten = st.dir.join("other.wav");
+            write_wav_i16(&rewritten, 48_000, 2, &other).unwrap();
+            let bytes = fs::read(&rewritten).unwrap();
+            assert_eq!(bytes.len() as u64, fs::metadata(&path).unwrap().len(), "the rewrite must keep the size");
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+        if k == b0 + 350 {
+            // Replaced (copied in beside it, then renamed over it, as a sync tool does).
+            let fresh = st.dir.join("a.wav.new");
+            write_wav_i16(&fresh, 48_000, 2, &tone(48_000, 2, Shape { body_ms: 12_000, ..shape_440() })).unwrap();
+            fs::rename(&fresh, &path).unwrap();
+        }
         r.prepare(k, 30);
-        let out = render(&mut r, k);
-        if let Some(out) = &out {
-            assert_eq!(out, &want[(k - b0) as usize], "block {k}: written from the rewritten bytes");
-        } else if k < b0 + 300 {
-            unwritten_before_next_check += 1;
-        }
-        if k >= b0 + 300 {
-            assert!(out.is_none(), "block {k}");
-        }
+        assert_eq!(render(&mut r, k).as_ref(), Some(&want[(k - b0) as usize]), "block {k}");
     }
-    // The rewrite was seen at a read, before the once-a-second check at 10:00:03.
-    assert!(unwritten_before_next_check > 0, "the rewrite was only seen by the per-second check");
+    let events = r.take_events();
+    assert!(!events.iter().any(|e| matches!(e, RenderEvent::FileMismatch { .. } | RenderEvent::DecodeFailed { .. })), "{events:?}");
 }
 
 fn shape_440() -> Shape {
@@ -1633,7 +1434,7 @@ fn read_error_mid_item_is_retried_at_the_next_block_second() {
 }
 
 #[test]
-fn read_error_while_preparing_holds_the_voice_until_the_next_second() {
+fn read_error_holds_the_voice_until_the_next_second_whatever_prepare_does() {
     let st = Station::new();
     st.tone("music/a.wav", 10_000, 440.0);
     st.scan();
@@ -1657,13 +1458,13 @@ fn read_error_while_preparing_holds_the_voice_until_the_next_second() {
             reopened_at = Some(k);
         }
     }
-    // The failed read was `prepare`'s, decoding ahead: the frames it had decoded before it are
-    // still handed out; once they run out, blocks go unwritten, but only within that second of
-    // block time: the file is reopened (and decoded from its start) from the next second on.
+    // The failed read is the render's own (`prepare` reads nothing): blocks go unwritten from
+    // it to the end of that second of block time, and the file is reopened only from the next
+    // second on, whatever `prepare` does meanwhile.
     let w = |k: u64| written[(k - b0) as usize];
-    assert!((b0..b0 + 240).all(w), "{written:?}");
+    assert!((b0..b0 + 230).all(w), "{written:?}");
+    assert!((b0 + 230..b0 + 300).all(|k| !w(k)), "{written:?}");
     assert!((b0 + 300..b0 + 500).all(w), "{written:?}");
-    assert!((b0 + 240..b0 + 300).any(|k| !w(k)), "{written:?}");
     let reopened_at = reopened_at.expect("reopened");
     assert!(reopened_at >= b0 + 300, "reopened at block {reopened_at}");
 }

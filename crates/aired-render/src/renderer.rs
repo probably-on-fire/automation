@@ -20,14 +20,15 @@
 //!    (`Ok(false)`): the other engine or the fallback player covers it. A run's length comes
 //!    from the timeline alone. A run that would have to be followed into a segment anchored
 //!    more than 30 s after the block's first frame counts as long.
-//! 3. **Voices.** Each sounding item's file frames come from its voice ([`crate::voice`]). When
-//!    a voice cannot give every frame the block needs from it (file missing or changed since
-//!    it was indexed, a decode error, the file ending early), the block is not written either:
-//!    silence is never written in place of programme. Nor is a block whose mix is not finite.
-//!    A file that cannot be opened or read as the indexed one (including an I/O error part-way)
-//!    is tried again at most once per second of block time, from its first frame; a failure
-//!    inside a file holds from its exact frame, whatever the reads. An open file is checked
-//!    once per second of block time against the indexed size and modification time.
+//! 3. **Voices.** Each sounding item's file frames come from its voice ([`crate::voice`]),
+//!    which reads the row's Aired store file (`<station>/store/<store_file>`) at a computed
+//!    offset: no codec is involved, and starting mid-file is a seek. When a voice cannot give
+//!    every frame the block needs from it (store file missing or not openable, an I/O error,
+//!    the file ending early), the block is not written either: silence is never written in
+//!    place of programme. Nor is a block whose mix is not finite. A store file that cannot be
+//!    opened or read (including an I/O error part-way) is tried again at most once per second
+//!    of block time; a failure inside a file holds from its exact frame, whatever the reads.
+//!    Store files are never rewritten, so nothing is compared with the index's size or time.
 //! 4. **Mix.** For each frame, starting from 0.0, `sample × gain × fade` of every item sounding
 //!    there is added in (start frame, item id) order, in `f32`, then the sum is clamped to
 //!    ±1.0. The fade factor for `fade_out = (f0, len)` at frame `f` is 1 before `f0`,
@@ -59,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use aired_library::Index;
+use aired_library::{Index, STORE_DIR};
 use aired_log::{Log, log_path};
 use time::{Date, OffsetDateTime};
 
@@ -79,9 +80,8 @@ const AHEAD_LIMIT_FRAMES: u64 = 30 * FRAMES_PER_SECOND;
 const MAX_PREPARE_BLOCKS: u64 = 200;
 /// The wall-clock time one `prepare` call may spend decoding, unless set otherwise.
 pub const DEFAULT_PREPARE_BUDGET: Duration = Duration::from_millis(5);
-/// The most frames a render decodes for one voice, unless set otherwise: more than that is a
-/// catch-up, which `prepare` does in slices (0.2 s of audio; a render that keeps up with its
-/// blocks decodes one read of 4 096 frames at a time).
+/// Kept for callers that name it: a render reads store files at computed offsets, so it never
+/// has a catch-up to limit (see [`Renderer::set_render_decode_limit`]).
 pub const DEFAULT_RENDER_DECODE_LIMIT: u64 = 9_600;
 /// Built segments kept.
 const CACHED_SEGMENTS: usize = 8;
@@ -106,12 +106,12 @@ pub enum RenderEvent {
     ItemEnd { block: u64, log_date: Date, item_id: String },
     /// A stand-in for `item_id` (whose own file was missing) starts in the block.
     StandIn { block: u64, log_date: Date, item_id: String, path: String },
-    /// The item's file could not be opened (blocks needing it are not written until a later
-    /// try, at most once per second of block time, opens it), or it failed to decode or ended
-    /// early (blocks needing it from that exact frame on are not written).
+    /// The item's store file could not be read (an I/O error: blocks needing it are not
+    /// written until a later try, at most once per second of block time, succeeds), or it ended
+    /// early or failed inside (blocks needing it from that exact frame on are not written).
     DecodeFailed { block: u64, log_date: Date, item_id: String, path: String, reason: String },
-    /// The item's file is missing or no longer the one indexed; blocks needing it are not
-    /// written until a later try (at most once per second of block time) finds it matching.
+    /// The item's store file is missing or cannot be opened as one; blocks needing it are not
+    /// written until a later try (at most once per second of block time) opens it.
     FileMismatch { block: u64, log_date: Date, item_id: String, path: String },
     /// The log file for `log_date` could not be read; it counts as absent.
     LogUnreadable { block: u64, log_date: Date, reason: String },
@@ -204,9 +204,7 @@ pub struct Renderer {
     read_fault: Option<String>,
     /// Wall-clock time per `prepare` call; frames a render may decode per voice (None: any).
     prepare_budget: Duration,
-    render_decode_limit: Option<u64>,
     /// The latest render left its block unwritten only because a voice was still behind.
-    waiting: bool,
     /// The latest block that produced run and item events, and the latest block of the
     /// current no-log run and gap run.
     events_through: Option<u64>,
@@ -238,8 +236,6 @@ impl Renderer {
             observer: None,
             read_fault: None,
             prepare_budget: DEFAULT_PREPARE_BUDGET,
-            render_decode_limit: Some(DEFAULT_RENDER_DECODE_LIMIT),
-            waiting: false,
             events_through: None,
             nolog_through: None,
             gap_through: None,
@@ -248,12 +244,10 @@ impl Renderer {
 
     /// Fills `out` (960 samples: 480 stereo frames) with block `block` and returns true; or
     /// returns false and leaves `out` untouched when the block is not to be written: no log,
-    /// a gap longer than the tolerance, an item whose file cannot give its frames, or (see
-    /// [`Renderer::set_render_decode_limit`]) an item whose voice is not caught up yet
-    /// ([`Renderer::waiting`] then says so). A written block is the same whatever came before.
+    /// a gap longer than the tolerance, or an item whose store file cannot give its frames. A
+    /// written block is the same whatever came before.
     pub fn render_block(&mut self, block: u64, out: &mut [f32]) -> Result<bool, RenderError> {
         assert_eq!(out.len(), BLOCK_SAMPLES, "render_block: a block is {BLOCK_SAMPLES} samples");
-        self.waiting = false;
         self.refresh(block);
         let fresh = self.events_through.is_none_or(|t| block > t);
         if fresh {
@@ -297,19 +291,13 @@ impl Renderer {
             .collect();
         let keep: HashSet<VoiceKey> = sounding.iter().map(|(p, _, _)| VoiceKey::of(p)).collect();
         let second = block / BLOCKS_PER_SECOND;
-        let limit = self.render_decode_limit;
         let mut acc = [0.0f32; BLOCK_SAMPLES];
         for &(p, lo, hi) in &sounding {
             let key = VoiceKey::of(p);
             let n0 = p.file_from + (lo - p.start_frame);
             let (voice, obs) = self.voice(&key, p);
-            let samples = match voice.frames(n0, n0 + (hi - lo), second, limit, obs) {
+            let samples = match voice.frames(n0, n0 + (hi - lo), second, obs) {
                 Ok(samples) => samples,
-                Err(Failure::Behind) => {
-                    self.waiting = true;
-                    self.drop_voices(&keep, b1);
-                    return Ok(false);
-                }
                 Err(why) => {
                     self.report_failure(&key, why, block);
                     self.drop_voices(&keep, b1);
@@ -375,9 +363,8 @@ impl Renderer {
                     return true;
                 }
                 let key = VoiceKey::of(p);
-                let n0 = p.file_from + (from - p.start_frame);
                 let (voice, obs) = self.voice(&key, p);
-                let (did, more) = voice.prepare(n0, n0 + (to - from), deadline, second, obs);
+                let (did, more) = voice.prepare(second, obs);
                 worked |= did;
                 if more {
                     return true;
@@ -394,21 +381,14 @@ impl Renderer {
         self.prepare_budget = budget;
     }
 
-    /// Sets how many frames a render may decode for one voice (default
-    /// [`DEFAULT_RENDER_DECODE_LIMIT`]). A voice further behind than that (an engine restarted
-    /// in the middle of an item, a file reopened) leaves the block unwritten, with
-    /// [`Renderer::waiting`] true, while `prepare` catches it up in slices: a render never does
-    /// a long catch-up in one call. None lets a render decode as far as it needs, which an
-    /// offline render (a reference, a test) wants and a real-time engine does not.
-    pub fn set_render_decode_limit(&mut self, frames: Option<u64>) {
-        self.render_decode_limit = frames;
-    }
+    /// Does nothing now: a render reads store files at computed offsets, so starting mid-file
+    /// costs one seek and a render is never "behind". Kept so callers that set it still build.
+    pub fn set_render_decode_limit(&mut self, _frames: Option<u64>) {}
 
-    /// Whether the latest [`Renderer::render_block`] left its block unwritten only because a
-    /// voice was not caught up yet: calling `prepare` and rendering the block again may write
-    /// it (and then writes exactly what it always would have).
+    /// Always false now: a render never leaves a block unwritten only because a voice is not
+    /// caught up (there is no catch-up). Kept so the engine's loop still builds.
     pub fn waiting(&self) -> bool {
-        self.waiting
+        false
     }
 
     /// The items with at least one frame in `block`, in mix order: (log date, item id).
@@ -660,10 +640,11 @@ impl Renderer {
 
     /// The voice for a placed item (made when first needed), and the decode observer.
     fn voice(&mut self, key: &VoiceKey, p: &Placed) -> (&mut Voice, &mut Option<DecodeObserver>) {
-        let path = self.station_dir.join("audio").join(&p.path);
-        let voice = self.voices.entry(key.clone()).or_insert_with(|| {
-            Voice::new(path, p.size, p.mtime_ns, p.log_date, p.item_id.clone())
-        });
+        let path = self.station_dir.join(STORE_DIR).join(&p.store_file);
+        let voice = self
+            .voices
+            .entry(key.clone())
+            .or_insert_with(|| Voice::new(path, p.log_date, p.item_id.clone()));
         if self.read_fault.as_deref() == Some(p.item_id.as_str()) {
             self.read_fault = None;
             voice.fail_next_read = true;
@@ -676,10 +657,8 @@ impl Renderer {
         // The kind of failure, and its reason (none for a file that no longer matches).
         let (kind, reason) = match why {
             Failure::Mismatch => (0, None),
-            Failure::Open(reason) => (1, Some(reason)),
             Failure::Decode(reason) => (2, Some(reason)),
             Failure::Io(reason) => (3, Some(reason)),
-            Failure::Behind => return,
         };
         if !self.reported_items.insert((key.clone(), kind)) {
             return;
