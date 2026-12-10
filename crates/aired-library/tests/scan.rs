@@ -67,9 +67,9 @@ fn unchanged_file_is_not_reanalysed() {
     common::backdate(&dir.join("audio/songs/bad.mp3"), 60);
     let mut ix = Index::open_rw(&dir).unwrap();
     let mut count = 0;
-    let mut counting = |p: &Path| {
+    let mut counting = |p: &Path, d: &Path| {
         count += 1;
-        aired_media::analyze(p)
+        aired_media::write_store_file(p, d)
     };
     scan_once_with(&dir, &mut ix, Some(NOW), &mut counting);
     let report = scan_once_with(&dir, &mut ix, Some(NOW + 1), &mut counting);
@@ -106,11 +106,11 @@ fn panicking_analysis_is_rejected_not_fatal() {
     common::write_tone(&dir, "songs/a.wav", 1_000);
     common::write_tone(&dir, "songs/b.wav", 1_000);
     let mut ix = Index::open_rw(&dir).unwrap();
-    let mut boom = |p: &Path| {
+    let mut boom = |p: &Path, d: &Path| {
         if p.ends_with("a.wav") {
             panic!("analyser blew up");
         }
-        aired_media::analyze(p)
+        aired_media::write_store_file(p, d)
     };
     let report = scan_once_with(&dir, &mut ix, Some(NOW), &mut boom);
     assert_eq!(report.added, 2);
@@ -282,9 +282,9 @@ fn rows_are_stamped_when_committed_not_when_the_scan_began() {
     let c = Arc::clone(&clock);
     ix.set_clock(move || c.load(Ordering::SeqCst));
     // Each analysis "takes" a million nanoseconds of the index's clock.
-    let mut slow = |p: &Path| {
+    let mut slow = |p: &Path, d: &Path| {
         clock.fetch_add(1_000_000, Ordering::SeqCst);
-        aired_media::analyze(p)
+        aired_media::write_store_file(p, d)
     };
     let report = scan_once_with(&dir, &mut ix, None, &mut slow);
     assert_eq!(report.added, 2);
@@ -308,7 +308,7 @@ fn index_errors_are_not_rejections() {
 
 /// One watch pass with the real analyser, stamped at `at`.
 fn watch(dir: &Path, ix: &mut Index, memory: &mut WatchMemory, at: u64) -> aired_library::ScanReport {
-    watch_pass(dir, ix, Some(at), memory, &mut aired_media::analyze, &|| false)
+    watch_pass(dir, ix, Some(at), memory, &mut aired_media::write_store_file, &|| false)
 }
 
 #[test]
@@ -348,7 +348,7 @@ fn io_error_while_analysing_is_retried_not_rejected() {
     let (_tmp, dir) = common::station();
     common::write_tone(&dir, "songs/a.wav", 500);
     let mut ix = Index::open_rw(&dir).unwrap();
-    let mut flaky = |_: &Path| -> Result<aired_media::Analysis, MediaError> {
+    let mut flaky = |_: &Path, _: &Path| -> Result<aired_media::StoreWritten, MediaError> {
         Err(MediaError::Io(std::io::Error::other("the share went away")))
     };
     let r = scan_once_with(&dir, &mut ix, Some(NOW), &mut flaky);
@@ -364,13 +364,13 @@ fn io_error_while_analysing_is_retried_not_rejected() {
     // In a watch too.
     common::write_tone(&dir, "songs/b.wav", 500);
     let mut memory = WatchMemory::default();
-    let mut pass = |f: &mut dyn FnMut(&Path) -> Result<aired_media::Analysis, MediaError>, at| {
+    let mut pass = |f: &mut dyn FnMut(&Path, &Path) -> Result<aired_media::StoreWritten, MediaError>, at| {
         watch_pass(&dir, &mut ix, Some(at), &mut memory, f, &|| false)
     };
     assert_eq!(pass(&mut flaky, NOW + 2).waiting, 1);
     let r = pass(&mut flaky, NOW + 3);
     assert_eq!((r.added, r.errors.len()), (0, 1), "{r:?}");
-    assert_eq!(pass(&mut aired_media::analyze, NOW + 4).added, 1);
+    assert_eq!(pass(&mut aired_media::write_store_file, NOW + 4).added, 1);
 }
 
 fn library_of(dir: &Path, n: usize) {
@@ -423,9 +423,9 @@ fn an_empty_audio_folder_never_removes_the_library() {
     // It comes back: rows untouched, nothing re-analysed.
     remount(&dir);
     let mut calls = 0;
-    let mut counting = |p: &Path| {
+    let mut counting = |p: &Path, d: &Path| {
         calls += 1;
-        aired_media::analyze(p)
+        aired_media::write_store_file(p, d)
     };
     let r = watch_pass(&dir, &mut ix, Some(NOW + 7), &mut memory, &mut counting, &|| false);
     assert_eq!((r.removed, r.held, r.unchanged as usize), (0, 0, n), "{r:?}");
@@ -465,7 +465,7 @@ fn an_empty_audio_folder_never_removes_a_small_library_either() {
 
     // Asked to, a one-shot scan removes them from an empty folder.
     unmount(&dir);
-    let r = scan_applying_removals(&dir, &mut ix, Some(NOW + 8), &mut aired_media::analyze, &|| false);
+    let r = scan_applying_removals(&dir, &mut ix, Some(NOW + 8), &mut aired_media::write_store_file, &|| false);
     assert_eq!((r.removed, r.held), (3, 0), "{r:?}");
     assert_eq!(live_count(&ix), 0);
 }
@@ -515,7 +515,7 @@ fn apply_removals_forces_a_held_removal_in_a_one_shot_scan() {
     scan_once(&dir, &mut ix, Some(NOW));
     unmount(&dir);
     assert_eq!(scan_once(&dir, &mut ix, Some(NOW + 1)).held as usize, n);
-    let r = scan_applying_removals(&dir, &mut ix, Some(NOW + 2), &mut aired_media::analyze, &|| false);
+    let r = scan_applying_removals(&dir, &mut ix, Some(NOW + 2), &mut aired_media::write_store_file, &|| false);
     assert_eq!((r.removed as usize, r.held), (n, 0), "{r:?}");
     assert_eq!(live_count(&ix), 0);
 }
@@ -530,7 +530,7 @@ fn a_cut_file_is_rejected_but_other_io_errors_are_retried() {
     common::write_tone(&dir, "songs/a.wav", 500);
     let mut ix = Index::open_rw(&dir).unwrap();
     for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound, ErrorKind::Other] {
-        let mut failing = |_: &Path| -> Result<aired_media::Analysis, MediaError> { Err(MediaError::Io(Error::new(kind, "x"))) };
+        let mut failing = |_: &Path, _: &Path| -> Result<aired_media::StoreWritten, MediaError> { Err(MediaError::Io(Error::new(kind, "x"))) };
         let r = scan_once_with(&dir, &mut ix, Some(NOW), &mut failing);
         assert_eq!((r.added, r.errors.len()), (0, 1), "{kind:?}: {r:?}");
     }
@@ -538,7 +538,7 @@ fn a_cut_file_is_rejected_but_other_io_errors_are_retried() {
         let (_tmp, dir) = common::station();
         common::write_tone(&dir, "songs/a.wav", 500);
         let mut ix = Index::open_rw(&dir).unwrap();
-        let mut failing = |_: &Path| -> Result<aired_media::Analysis, MediaError> { Err(MediaError::Io(Error::new(kind, "end of stream"))) };
+        let mut failing = |_: &Path, _: &Path| -> Result<aired_media::StoreWritten, MediaError> { Err(MediaError::Io(Error::new(kind, "end of stream"))) };
         let r = scan_once_with(&dir, &mut ix, Some(NOW), &mut failing);
         assert_eq!((r.added, r.rejected.len(), r.errors.len()), (1, 1, 0), "{kind:?}: {r:?}");
     }
@@ -608,9 +608,9 @@ fn file_back_unchanged_reuses_its_last_analysis() {
     assert_eq!(scan_once(&dir, &mut ix, Some(NOW + 1)).removed, 1);
     fs::rename(dir.join("a.wav"), dir.join("audio/songs/a.wav")).unwrap();
     let calls = std::cell::Cell::new(0);
-    let mut counting = |p: &Path| {
+    let mut counting = |p: &Path, d: &Path| {
         calls.set(calls.get() + 1);
-        aired_media::analyze(p)
+        aired_media::write_store_file(p, d)
     };
     // Even a watch, which would otherwise wait a pass, takes it at once.
     let mut memory = WatchMemory::default();

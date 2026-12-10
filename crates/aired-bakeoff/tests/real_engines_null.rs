@@ -335,7 +335,8 @@ fn reference_render_must_write_exactly_the_blocks_asked_for() {
 }
 
 /// `make-content` for 15 minutes: the whole station on disk (audio, fallback set, index,
-/// logs) stays under 200 MB (10^6 bytes each).
+/// logs) stays under 200 MB (10^6 bytes each). The library's `store/` (a converted copy of the
+/// audio, made by the scan) is not counted: it is derived and can be deleted and rebuilt.
 #[test]
 fn make_content_station_is_under_200_mb() {
     require_fresh_binaries();
@@ -349,13 +350,15 @@ fn make_content_station_is_under_200_mb() {
         .expect("start aired-bakeoff");
     assert!(status.success(), "{status:?}");
     fn size(p: &Path) -> u64 {
+        // A missing folder (no store yet) counts as empty.
         std::fs::read_dir(p)
-            .unwrap()
+            .into_iter()
+            .flatten()
             .flatten()
             .map(|e| if e.path().is_dir() { size(&e.path()) } else { e.metadata().unwrap().len() })
             .sum()
     }
-    let (total, fallback) = (size(&st), size(&st.join("fallback")));
+    let (total, fallback) = (size(&st) - size(&st.join("store")), size(&st.join("fallback")));
     println!("make-content 15 min: {total} bytes on disk, of which fallback {fallback}");
     assert!(fallback > 0);
     assert!(total < 200 * content::MB, "{total} bytes");

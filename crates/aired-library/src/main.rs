@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aired_library::{
-    Index, Row, ScanReport, Status, WatchMemory, scan_applying_removals, scan_until, wall_clock_ns, watch_pass,
+    Index, Row, ScanReport, Status, WatchMemory, scan_applying_removals, scan_until, sweep, wall_clock_ns, watch_pass,
 };
 use aired_log::{Item, Kind, Log, Segue, Timing};
 use aired_media::PROGRAM_RATE;
@@ -47,6 +47,9 @@ enum Command {
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
         interval_seconds: u64,
     },
+    /// Delete the store files of rows superseded or removed more than 48 hours ago, and files
+    /// no row names that are older than that (`watch` does this once an hour).
+    Sweep,
     /// One line per file: its newest row.
     List {
         /// Only files that are rejected (not those removed).
@@ -87,6 +90,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Scan { effective_ns, apply_removals } => cmd_scan(dir, effective_ns, apply_removals),
         Command::Watch { interval_seconds } => cmd_watch(dir, interval_seconds),
+        Command::Sweep => cmd_sweep(dir),
         Command::List { rejected } => cmd_list(dir, rejected),
         Command::PrepareFallback { target_lufs, items } => {
             cmd_prepare_fallback(dir, target_lufs, &items)
@@ -113,13 +117,16 @@ fn err(e: impl std::fmt::Display) -> String {
 
 fn report_lines(r: &ScanReport) -> Vec<String> {
     let mut lines = vec![format!(
-        "added {}, updated {}, unchanged {}, removed {}, rejected {}, waiting {}, errors {}",
+        "added {}, updated {}, unchanged {}, removed {}, rejected {}, waiting {}, converted {}, disk full {}, \
+         errors {}",
         r.added,
         r.updated,
         r.unchanged,
         r.removed,
         r.rejected.len(),
         r.waiting,
+        r.converted,
+        r.disk_full,
         r.errors.len()
     )];
     lines.extend(r.rejected.iter().map(|(path, why)| format!("rejected\t{path}\t{why}")));
@@ -132,7 +139,7 @@ fn report_lines(r: &ScanReport) -> Vec<String> {
 fn cmd_scan(dir: &Path, effective_ns: Option<u64>, apply_removals: bool) -> Result<(), String> {
     let mut ix = Index::open_rw(dir).map_err(err)?;
     let scan = if apply_removals { scan_applying_removals } else { scan_until };
-    let r = scan(dir, &mut ix, effective_ns, &mut aired_media::analyze, &|| false);
+    let r = scan(dir, &mut ix, effective_ns, &mut aired_media::write_store_file, &|| false);
     for line in report_lines(&r) {
         println!("{line}");
     }
@@ -158,14 +165,26 @@ fn cmd_watch(dir: &Path, interval_seconds: u64) -> Result<(), String> {
     result
 }
 
+/// How often a watch sweeps old store files.
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+
 fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) -> Result<(), String> {
     let mut ix = Index::open_rw(dir).map_err(err)?;
     let interval = Duration::from_secs(interval_seconds);
     let mut memory = WatchMemory::default();
     let mut first = true;
+    let mut last_sweep: Option<Instant> = None;
     while !stopping() {
         let started = Instant::now();
-        let r = watch_pass(dir, &mut ix, None, &mut memory, &mut aired_media::analyze, stopping);
+        if last_sweep.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
+            last_sweep = Some(started);
+            match sweep(dir, &ix, wall_clock_ns()) {
+                Ok(0) => {}
+                Ok(n) => aired_proc::say(format!("sweep: deleted {n} old store file(s)")),
+                Err(e) => aired_proc::say(format!("error\tsweep: {e}")),
+            }
+        }
+        let r = watch_pass(dir, &mut ix, None, &mut memory, &mut aired_media::write_store_file, stopping);
         let news = r.added + r.updated + r.removed > 0;
         if first || news || !r.rejected.is_empty() || !r.errors.is_empty() {
             for line in report_lines(&r) {
@@ -191,7 +210,8 @@ fn describe(row: &Row) -> String {
                 (Some(ar), None) => ar.clone(),
                 (None, None) => String::new(),
             };
-            format!("{head}\tok\t{secs:.3} s\t{:.1} LUFS\t{title}", a.loudness_lufs)
+            let store = row.store_file.as_deref().map_or("-".to_string(), |f| format!("store/{f}"));
+            format!("{head}\tok\t{secs:.3} s\t{:.1} LUFS\t{title}\t{store}", a.loudness_lufs)
         }
         (Status::Rejected(why), _) if row.is_removed() => format!("{head}\t{why}"),
         (Status::Rejected(why), _) => format!("{head}\trejected\t{why}"),
@@ -207,6 +227,13 @@ fn cmd_list(dir: &Path, rejected_only: bool) -> Result<(), String> {
             println!("{}", describe(&row));
         }
     }
+    Ok(())
+}
+
+fn cmd_sweep(dir: &Path) -> Result<(), String> {
+    let ix = Index::open_ro(dir).map_err(err)?;
+    let n = sweep(dir, &ix, wall_clock_ns()).map_err(err)?;
+    println!("deleted {n} old store file(s)");
     Ok(())
 }
 

@@ -23,7 +23,7 @@ fn assert_no_print(what: &str, code: &str) {
 fn watch_path_has_no_panicking_print_macros() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     // The scanner and the index, which watch runs, outside their tests.
-    for file in ["lib.rs", "scan.rs", "index.rs"] {
+    for file in ["lib.rs", "scan.rs", "index.rs", "store.rs"] {
         let text = fs::read_to_string(src.join(file)).unwrap();
         assert_no_print(file, text.split("#[cfg(test)]").next().unwrap());
     }

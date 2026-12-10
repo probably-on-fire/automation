@@ -29,6 +29,7 @@ fn ok_row(path: &str, version: u64, effective_ns: u64, frames: u64) -> Row {
         mtime_ns: 5_000_000_000 + version,
         category: path.split_once('/').map_or("", |(c, _)| c).into(),
         analysis: Some(analysis(frames)),
+        store_file: Some(format!("ab/{version:016x}.wav")),
     }
 }
 
@@ -42,6 +43,7 @@ fn rejected_row(path: &str, version: u64, effective_ns: u64, why: &str) -> Row {
         mtime_ns: 9,
         category: path.split_once('/').map_or("", |(c, _)| c).into(),
         analysis: None,
+        store_file: None,
     }
 }
 

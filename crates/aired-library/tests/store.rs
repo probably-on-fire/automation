@@ -1,0 +1,232 @@
+//! The library's own converted copies: one store file per ok row, kept 48 hours when superseded.
+
+mod common;
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use aired_library::{
+    Index, IndexError, KEEP_OLD_NS, Status, WatchMemory, scan_once, scan_with_space, store_name, sweep,
+    wall_clock_ns, watch_pass_with_space,
+};
+use aired_media::{StoreReader, write_store_file};
+
+const NOW: u64 = 1_000_000_000_000;
+const HOUR_NS: u64 = 3600 * 1_000_000_000;
+
+/// Every regular file under `dir`, recursively.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn store_file_of(ix: &Index, path: &str, as_of: u64) -> String {
+    ix.lookup(path, as_of).unwrap().unwrap().store_file.expect("an ok row has a store file")
+}
+
+#[test]
+fn scan_converts_then_commits() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 1_000);
+    common::write_tone_as(&dir, "songs/b.wav", 700, 44_100, 1);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let report = scan_once(&dir, &mut ix, Some(NOW));
+    assert_eq!((report.added, report.converted, report.disk_full), (2, 2, 0));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    for row in ix.rows(NOW).unwrap() {
+        assert_eq!(row.status, Status::Ok);
+        let name = row.store_file.as_deref().unwrap();
+        let reader = StoreReader::open(&dir.join("store").join(name)).unwrap();
+        assert_eq!(reader.frames(), row.analysis.unwrap().frames, "{}", row.path);
+    }
+    assert_eq!(files_under(&dir.join("store")).len(), 2, "no .tmp files left");
+}
+
+#[test]
+fn changed_source_gets_new_store_file() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "keep/k.wav", 300);
+    let path = common::write_tone(&dir, "songs/a.wav", 1_000);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    let first = store_file_of(&ix, "songs/a.wav", u64::MAX);
+
+    common::write_tone(&dir, "songs/a.wav", 2_000);
+    common::backdate(&path, 30);
+    let report = scan_once(&dir, &mut ix, Some(NOW + 10));
+    assert_eq!(report.updated, 1);
+    let second = store_file_of(&ix, "songs/a.wav", u64::MAX);
+    assert_ne!(first, second);
+    assert_eq!(second, store_name("songs/a.wav", 2));
+    assert!(dir.join("store").join(&first).exists(), "version 1's file is kept");
+    assert!(dir.join("store").join(&second).exists());
+}
+
+#[test]
+fn sweep_keeps_48_hours() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "keep/k.wav", 300);
+    let path = common::write_tone(&dir, "songs/a.wav", 1_000);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    let first = store_file_of(&ix, "songs/a.wav", u64::MAX);
+    common::write_tone(&dir, "songs/a.wav", 2_000);
+    common::backdate(&path, 30);
+    scan_once(&dir, &mut ix, Some(NOW + 10));
+    let second = store_file_of(&ix, "songs/a.wav", u64::MAX);
+
+    // The files are fresh on disk, so only the rows' time matters here.
+    assert_eq!(sweep(&dir, &ix, NOW + 10 + 47 * HOUR_NS).unwrap(), 0);
+    assert!(dir.join("store").join(&first).exists());
+    assert_eq!(sweep(&dir, &ix, NOW + 10 + 49 * HOUR_NS).unwrap(), 1);
+    assert!(!dir.join("store").join(&first).exists(), "the superseded file is gone");
+    assert!(dir.join("store").join(&second).exists(), "the current file stays");
+    assert!(dir.join("store").join(store_file_of(&ix, "keep/k.wav", NOW)).exists());
+}
+
+#[test]
+fn sweep_deletes_old_orphans_only() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, None);
+    let current = dir.join("store").join(store_file_of(&ix, "songs/a.wav", u64::MAX));
+
+    let aged = |name: &str, hours: u64| {
+        let p = dir.join("store/ab").join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"x").unwrap();
+        let t = SystemTime::now() - Duration::from_secs(hours * 3600);
+        fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        p
+    };
+    let old = aged("old.wav", 49);
+    let old_tmp = aged("half.wav.tmp", 49);
+    let fresh = aged("fresh.wav.tmp", 1);
+
+    assert_eq!(sweep(&dir, &ix, wall_clock_ns()).unwrap(), 2);
+    assert!(!old.exists() && !old_tmp.exists());
+    assert!(fresh.exists(), "a conversion in progress is kept");
+    assert!(current.exists());
+}
+
+#[test]
+fn sweep_never_deletes_the_newest_ok_file_however_old() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    let current = dir.join("store").join(store_file_of(&ix, "songs/a.wav", NOW));
+    let t = SystemTime::now() - Duration::from_secs(1000 * 3600);
+    fs::File::options().write(true).open(&current).unwrap().set_modified(t).unwrap();
+    assert_eq!(sweep(&dir, &ix, NOW + 1000 * HOUR_NS).unwrap(), 0);
+    assert!(current.exists());
+    assert_eq!(KEEP_OLD_NS, 48 * 3600 * 1_000_000_000);
+}
+
+#[test]
+fn disk_full_rejects_and_retries() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let mut convert = |s: &Path, d: &Path| write_store_file(s, d);
+
+    let none = |_: &Path| -> io::Result<u64> { Ok(0) };
+    let r = scan_with_space(&dir, &mut ix, Some(NOW), &mut convert, &none);
+    assert_eq!((r.added, r.disk_full, r.converted), (1, 1, 0));
+    assert_eq!(r.rejected, vec![("songs/a.wav".to_string(), "disk full".to_string())]);
+    let row = ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap();
+    assert_eq!((row.version, row.status, row.store_file), (1, Status::Rejected("disk full".into()), None));
+    assert!(files_under(&dir.join("store")).is_empty());
+
+    // Still no room: tried again, no second rejected row.
+    let r = scan_with_space(&dir, &mut ix, Some(NOW + 1), &mut convert, &none);
+    assert_eq!((r.added, r.updated, r.disk_full, r.unchanged), (0, 0, 1, 0));
+    assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().version, 1);
+
+    // Room again: an ok row follows.
+    let lots = |_: &Path| -> io::Result<u64> { Ok(u64::MAX) };
+    let r = scan_with_space(&dir, &mut ix, Some(NOW + 2), &mut convert, &lots);
+    assert_eq!((r.updated, r.converted, r.disk_full), (1, 1, 0));
+    let row = ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap();
+    assert_eq!((row.version, &row.status), (2, &Status::Ok));
+    assert!(dir.join("store").join(row.store_file.unwrap()).exists());
+
+    // And it is settled now.
+    let r = scan_with_space(&dir, &mut ix, Some(NOW + 3), &mut convert, &none);
+    assert_eq!((r.unchanged, r.disk_full), (1, 0));
+}
+
+#[test]
+fn watch_retries_a_disk_full_file_on_later_passes() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let mut memory = WatchMemory::default();
+    let mut convert = |s: &Path, d: &Path| write_store_file(s, d);
+    let none = |_: &Path| -> io::Result<u64> { Ok(0) };
+    let lots = |_: &Path| -> io::Result<u64> { Ok(u64::MAX) };
+    let mut go = |free: &dyn Fn(&Path) -> io::Result<u64>, at| {
+        watch_pass_with_space(&dir, &mut ix, Some(at), &mut memory, &mut convert, free, &|| false)
+    };
+    assert_eq!(go(&none, NOW).waiting, 1, "first sight: waits for a second pass");
+    assert_eq!(go(&none, NOW + 1).disk_full, 1);
+    let r = go(&none, NOW + 2);
+    assert_eq!((r.disk_full, r.added, r.updated), (1, 0, 0));
+    let r = go(&lots, NOW + 3);
+    assert_eq!((r.updated, r.converted), (1, 1));
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().version, 2);
+}
+
+#[test]
+fn conversion_failure_leaves_nothing() {
+    let (_tmp, dir) = common::station();
+    let bad = dir.join("audio/songs/bad.mp3");
+    fs::create_dir_all(bad.parent().unwrap()).unwrap();
+    fs::copy(common::committed("truncated.mp3"), &bad).unwrap();
+    common::backdate(&bad, 60);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let r = scan_once(&dir, &mut ix, Some(NOW));
+    assert_eq!((r.added, r.rejected.len(), r.converted), (1, 1, 0));
+    let row = ix.lookup("songs/bad.mp3", NOW).unwrap().unwrap();
+    assert!(matches!(row.status, Status::Rejected(_)));
+    assert_eq!(row.store_file, None);
+    assert!(files_under(&dir.join("store")).is_empty());
+}
+
+#[test]
+fn old_schema_is_refused() {
+    let (_tmp, dir) = common::station();
+    {
+        let conn = rusqlite::Connection::open(dir.join("library.sqlite")).unwrap();
+        conn.execute_batch("CREATE TABLE files (path TEXT); PRAGMA user_version = 1;").unwrap();
+    }
+    let err = Index::open_rw(&dir).err().expect("refused");
+    assert!(matches!(err, IndexError::OldSchema), "{err}");
+    let text = err.to_string();
+    assert!(text.contains("library.sqlite") && text.contains("delete") && text.contains("rescan"), "{text}");
+    assert!(matches!(Index::open_ro(&dir).err(), Some(IndexError::OldSchema)));
+}
+
+#[test]
+fn store_name_is_stable() {
+    assert_eq!(store_name("songs/a.wav", 1), "a8/a86656119823ec2a.wav");
+    assert_eq!(store_name("songs/a.wav", 2), "a8/a86655119823ea77.wav");
+    assert_eq!(store_name("songs/b.wav", 1), "4c/4c2efce1994d68cb.wav");
+    assert_eq!(store_name("", 1), "08/08329707b4eb896a.wav");
+    assert_ne!(store_name("songs/a.wav", 1), store_name("songs/b.wav", 1));
+    assert_ne!(store_name("songs/a.wav", 1), store_name("songs/a.wav", 2));
+}

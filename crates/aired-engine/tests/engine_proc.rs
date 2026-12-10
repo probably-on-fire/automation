@@ -730,7 +730,7 @@ fn err_from_renderer_leaves_block_unwritten() {
         let _ = fs::remove_file(s.station.join(f));
     }
     let conn = rusqlite::Connection::open(s.station.join("library.sqlite")).unwrap();
-    conn.pragma_update(None, "user_version", 1).unwrap();
+    conn.pragma_update(None, "user_version", 2).unwrap(); // the current schema version
     drop(conn);
     let ph = Playhead::running(&s.rt, block(at(10, 0, 1)));
     let mut kids = Kids::default();

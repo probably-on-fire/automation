@@ -689,6 +689,7 @@ fn long_mp3(st: &Station, rel: &str, copies: usize) -> u64 {
             peak: 0.5,
             tags: Tags::default(),
         }),
+        store_file: None,
     };
     ix.commit(&row, Some(EARLY_NS)).unwrap();
     n
@@ -1156,6 +1157,7 @@ fn two_hour_item_seek_is_bounded() {
             peak: 0.5,
             tags: Tags::default(),
         }),
+        store_file: None,
     };
     ix.commit(&row, Some(EARLY_NS)).unwrap();
     st.write_log(vec![hard("L", "music/long.mp3", at(10, 0, 0))]);

@@ -14,7 +14,7 @@ pub const INDEX_FILE: &str = "library.sqlite";
 /// The reason text of the row appended when a file disappears.
 pub const REMOVED: &str = "removed";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE files (
@@ -36,6 +36,7 @@ CREATE TABLE files (
     peak          REAL,
     title         TEXT,
     artist        TEXT,
+    store_file    TEXT,
     PRIMARY KEY (path, version)
 ) WITHOUT ROWID;
 CREATE INDEX files_by_category ON files (category, path);
@@ -46,7 +47,8 @@ CREATE TRIGGER files_no_delete BEFORE DELETE ON files
 ";
 
 const COLUMNS: &str = "path, version, effective_ns, status, reason, size, mtime_ns, category, \
-     frames, cue_in, segue_at, cue_out, intro_end, cue_source, loudness_lufs, peak, title, artist";
+     frames, cue_in, segue_at, cue_out, intro_end, cue_source, loudness_lufs, peak, title, artist, \
+     store_file";
 
 /// Whether a file may be played.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +75,9 @@ pub struct Row {
     pub category: String,
     /// `None` when rejected.
     pub analysis: Option<Analysis>,
+    /// The converted copy, relative to `<station-dir>/store`, forward slashes; `None` when
+    /// rejected.
+    pub store_file: Option<String>,
 }
 
 impl Row {
@@ -90,6 +95,8 @@ pub enum IndexError {
     /// The row would change history (wrong version, effective time not later than the newest
     /// row), does not fit (a number too large to store), or has nothing to follow.
     NotAppendable(String),
+    /// An index written by an older version of this program (schema 1).
+    OldSchema,
 }
 
 impl fmt::Display for IndexError {
@@ -98,6 +105,11 @@ impl fmt::Display for IndexError {
             IndexError::Sql(e) => write!(f, "library index: {e}"),
             IndexError::Schema(m) => write!(f, "library index: {m}"),
             IndexError::NotAppendable(m) => write!(f, "library index: cannot append: {m}"),
+            IndexError::OldSchema => write!(
+                f,
+                "library index: this library.sqlite was written by an older version; delete library.sqlite \
+                 (and library.sqlite-wal / library.sqlite-shm) in the station folder and rescan"
+            ),
         }
     }
 }
@@ -214,6 +226,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         mtime_ns: u(6)?,
         category: r.get(7)?,
         analysis,
+        store_file: r.get(18)?,
     })
 }
 
@@ -250,6 +263,9 @@ impl Index {
 
     fn check_version(&self) -> Result<(), IndexError> {
         let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v == 1 {
+            return Err(IndexError::OldSchema);
+        }
         if v != SCHEMA_VERSION {
             return Err(IndexError::Schema(format!("unknown index version {v}")));
         }
@@ -273,6 +289,13 @@ impl Index {
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         Ok(stmt.query_row(params![path], read_row).optional()?)
+    }
+
+    /// Every row ever appended, by path then version (the sweep reads the store files they name).
+    pub fn all_rows(&self) -> Result<Vec<Row>, IndexError> {
+        let sql = format!("SELECT {COLUMNS} FROM files ORDER BY path, version");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        Ok(stmt.query_map([], read_row)?.collect::<Result<_, _>>()?)
     }
 
     /// The newest row of every path as of `as_of_ns`, whatever its status, sorted by path.
@@ -367,6 +390,7 @@ impl Index {
             mtime_ns: 0,
             category: newest.category,
             analysis: None,
+            store_file: None,
         };
         self.commit(&row, at).map(|_| ())
     }
@@ -404,7 +428,7 @@ fn insert(
     tx.execute(
         &format!(
             "INSERT INTO files ({COLUMNS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
         ),
         params![
             row.path,
@@ -429,6 +453,7 @@ fn insert(
             a.map(|a| f64::from(a.peak)),
             a.and_then(|a| a.tags.title.as_deref()),
             a.and_then(|a| a.tags.artist.as_deref()),
+            row.store_file,
         ],
     )?;
     Ok(())

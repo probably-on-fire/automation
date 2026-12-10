@@ -7,9 +7,12 @@
 
 mod index;
 mod scan;
+mod store;
 
 pub use index::{INDEX_FILE, Index, IndexError, REMOVED, Row, Status, wall_clock_ns};
 pub use scan::{
     AUDIO_EXTENSIONS, MASS_REMOVAL_CONFIRMATIONS, MASS_REMOVAL_MIN, SETTLE_NS, ScanReport, WatchMemory, category_of,
-    scan_applying_removals, scan_once, scan_once_with, scan_until, watch_pass,
+    DISK_FULL, scan_applying_removals, scan_once, scan_once_with, scan_until, scan_with_space, watch_pass,
+    watch_pass_with_space,
 };
+pub use store::{KEEP_OLD_NS, MIN_FREE_BYTES, STORE_DIR, free_bytes, store_name, sweep};

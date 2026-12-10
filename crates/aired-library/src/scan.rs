@@ -1,5 +1,5 @@
-//! One pass over `<station-dir>/audio`: new and changed files are analysed and appended to the
-//! index, vanished files get a "removed" row. One bad file or folder never stops the pass.
+//! One pass over `<station-dir>/audio`: new and changed files are converted to the station's
+//! store (see [`crate::store`]) and appended to the index, vanished files get a "removed" row. One bad file or folder never stops the pass.
 //!
 //! A one-shot [`scan_once`] analyses a file at once unless it was modified in the last
 //! [`SETTLE_NS`]. A long-running watch ([`watch_pass`]) instead analyses a file only once a pass
@@ -23,13 +23,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, DirEntry, Metadata};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-use aired_media::{Analysis, MediaError};
+use aired_media::{MediaError, StoreWritten};
 
 use crate::index::{Index, Row, Status, system_time_ns, wall_clock_ns};
+use crate::store::{MIN_FREE_BYTES, STORE_DIR, free_bytes, store_name};
 
 /// File extensions (compared without regard to case) the scanner treats as audio. What each
 /// may hold is in `docs/engine/formats.md`; the decoder goes by a file's content, not its name.
@@ -40,6 +41,11 @@ pub const SETTLE_NS: u64 = 5_000_000_000;
 /// More than this many files vanishing in one pass (and more than half the live ones) holds
 /// their removal back.
 pub const MASS_REMOVAL_MIN: usize = 10;
+/// The rejection reason when the store volume has too little room; not final, the file is tried
+/// again on later passes.
+pub const DISK_FULL: &str = "disk full";
+/// Room a conversion needs beyond [`MIN_FREE_BYTES`], as a multiple of the source's size.
+const SPACE_FACTOR: u64 = 12;
 /// The name a problem with the audio folder itself is reported under.
 const AUDIO_ROOT: &str = ".";
 
@@ -55,6 +61,12 @@ pub struct ScanReport {
     pub rejected: Vec<(String, String)>,
     /// Files that disappeared and got a "removed" row.
     pub removed: u32,
+    /// Files converted to a store file in this pass (including ones reconverted after a
+    /// "disk full").
+    pub converted: u64,
+    /// Files not converted for lack of room on the store volume (a new rejected row only the
+    /// first time; later passes try again and add none).
+    pub disk_full: u64,
     /// Files whose newest row still matches their size and modification time.
     pub unchanged: u32,
     /// New or changed files left for a later pass because they may still be arriving.
@@ -88,33 +100,47 @@ pub struct WatchMemory {
     held_reported_ns: Option<u64>,
 }
 
-/// One scan of `<station_dir>/audio` with [`aired_media::analyze`]. Each row is stamped when it
-/// is committed (see [`Index::commit`]); `at` overrides the clock (the hidden `--effective-ns`
-/// option and tests) and is raised the same way when not later than the table's newest row.
+/// One scan of `<station_dir>/audio` converting with [`aired_media::write_store_file`]. Each row
+/// is stamped when it is committed (see [`Index::commit`]); `at` overrides the clock (the
+/// hidden `--effective-ns` option and tests) and is raised the same way when not later than
+/// the table's newest row.
 pub fn scan_once(station_dir: &Path, index: &mut Index, at: Option<u64>) -> ScanReport {
-    scan_once_with(station_dir, index, at, &mut aired_media::analyze)
+    scan_once_with(station_dir, index, at, &mut aired_media::write_store_file)
 }
 
-/// [`scan_once`] with the caller's analyser in place of [`aired_media::analyze`].
+/// [`scan_once`] with the caller's converter (source, destination) in place of
+/// [`aired_media::write_store_file`].
 pub fn scan_once_with(
     station_dir: &Path,
     index: &mut Index,
     at: Option<u64>,
-    analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
 ) -> ScanReport {
-    scan_until(station_dir, index, at, analyze, &|| false)
+    scan_until(station_dir, index, at, convert, &|| false)
 }
 
-/// [`scan_once_with`] that checks `stop` before each file it would analyse and, once it is
-/// true, analyses nothing more (files not reached are left for the next scan).
+/// [`scan_once_with`] that checks `stop` before each file it would convert and, once it is
+/// true, converts nothing more (files not reached are left for the next scan).
 pub fn scan_until(
     station_dir: &Path,
     index: &mut Index,
     at: Option<u64>,
-    analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
     stop: &dyn Fn() -> bool,
 ) -> ScanReport {
-    pass(station_dir, index, at, analyze, stop, None, false)
+    pass(station_dir, index, at, convert, &free_bytes, stop, None, false)
+}
+
+/// [`scan_once_with`] taking the free space of the store volume from `free` instead of the real
+/// figure (tests use it to run out of disk without filling one).
+pub fn scan_with_space(
+    station_dir: &Path,
+    index: &mut Index,
+    at: Option<u64>,
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
+    free: &dyn Fn(&Path) -> io::Result<u64>,
+) -> ScanReport {
+    pass(station_dir, index, at, convert, free, &|| false, None, false)
 }
 
 /// [`scan_until`] that applies a mass removal it would hold back (`aired-library scan
@@ -125,14 +151,14 @@ pub fn scan_applying_removals(
     station_dir: &Path,
     index: &mut Index,
     at: Option<u64>,
-    analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
     stop: &dyn Fn() -> bool,
 ) -> ScanReport {
-    pass(station_dir, index, at, analyze, stop, None, true)
+    pass(station_dir, index, at, convert, &free_bytes, stop, None, true)
 }
 
 /// One pass of a long-running watch: as [`scan_until`], except that a new or changed file is
-/// analysed only when this pass finds the same size and modification time as the previous
+/// converted only when this pass finds the same size and modification time as the previous
 /// pass did (`memory`), and that a held-back mass removal is applied once
 /// [`MASS_REMOVAL_CONFIRMATIONS`] more passes find the same files gone while the audio folder
 /// still holds audio files.
@@ -141,17 +167,32 @@ pub fn watch_pass(
     index: &mut Index,
     at: Option<u64>,
     memory: &mut WatchMemory,
-    analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
     stop: &dyn Fn() -> bool,
 ) -> ScanReport {
-    pass(station_dir, index, at, analyze, stop, Some(memory), false)
+    watch_pass_with_space(station_dir, index, at, memory, convert, &free_bytes, stop)
 }
 
+/// [`watch_pass`] taking the free space from `free` (see [`scan_with_space`]).
+pub fn watch_pass_with_space(
+    station_dir: &Path,
+    index: &mut Index,
+    at: Option<u64>,
+    memory: &mut WatchMemory,
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
+    free: &dyn Fn(&Path) -> io::Result<u64>,
+    stop: &dyn Fn() -> bool,
+) -> ScanReport {
+    pass(station_dir, index, at, convert, free, stop, Some(memory), false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pass(
     station_dir: &Path,
     index: &mut Index,
     at: Option<u64>,
-    analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>,
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
+    free: &dyn Fn(&Path) -> io::Result<u64>,
     stop: &dyn Fn() -> bool,
     mut memory: Option<&mut WatchMemory>,
     apply_removals: bool,
@@ -177,10 +218,14 @@ fn pass(
     let seen_now: HashMap<String, (u64, u64)> =
         walk.files.iter().map(|f| (f.rel.clone(), (f.size, f.mtime_ns))).collect();
     let mut stopped = false;
+    let store = station_dir.join(STORE_DIR);
     for file in walk.files {
         let newest_row = newest.get(&file.rel);
         let live = newest_row.filter(|r| !r.is_removed());
-        if live.is_some_and(|r| r.size == file.size && r.mtime_ns == file.mtime_ns) {
+        let same_file = |r: &Row| r.size == file.size && r.mtime_ns == file.mtime_ns;
+        // A "disk full" rejection is not final: the same file is tried again.
+        let retry = newest_row.is_some_and(|r| same_file(r) && r.status == Status::Rejected(DISK_FULL.into()));
+        if live.is_some_and(same_file) && !retry {
             report.unchanged += 1;
             continue;
         }
@@ -188,10 +233,14 @@ fn pass(
             stopped = true;
             continue;
         }
-        // Back with the size and modification time of its last ok row: that analysis again.
+        // Back with the size and modification time of its last ok row, and its store file still
+        // there: that analysis and file again, nothing decoded.
         let reused = if newest_row.is_some_and(Row::is_removed) {
             match index.last_ok(&file.rel) {
-                Ok(row) => row.filter(|r| r.size == file.size && r.mtime_ns == file.mtime_ns).and_then(|r| r.analysis),
+                Ok(row) => row.filter(same_file).and_then(|r| match (r.analysis, r.store_file) {
+                    (Some(a), Some(f)) if store.join(&f).is_file() => Some((a, f)),
+                    _ => None,
+                }),
                 Err(e) => {
                     report.errors.push(format!("{}: {e}", file.rel));
                     continue;
@@ -200,8 +249,9 @@ fn pass(
         } else {
             None
         };
-        let (status, analysis) = match reused {
-            Some(a) => (Status::Ok, Some(a)),
+        let version = newest_row.map_or(1, |r| r.version + 1);
+        let (status, analysis, store_file, converted) = match reused {
+            Some((a, f)) => (Status::Ok, Some(a), Some(f), false),
             None => {
                 let settled = match memory.as_deref() {
                     Some(m) => m.previous.get(&file.rel) == Some(&(file.size, file.mtime_ns)),
@@ -211,13 +261,45 @@ fn pass(
                     report.waiting += 1;
                     continue;
                 }
-                // Analysed outside any transaction; the row is stamped when it is committed.
-                match analyse_safely(analyze, &file.full) {
-                    Analysed::Ok(a) => (Status::Ok, Some(a)),
-                    Analysed::Rejected(why) => (Status::Rejected(why), None),
-                    Analysed::Transient(why) => {
-                        report.errors.push(format!("{}: {why} (tried again next scan)", file.rel));
+                if let Err(e) = fs::create_dir_all(&store) {
+                    report.errors.push(format!("{}: cannot create the store folder: {e} (tried again next scan)", file.rel));
+                    continue;
+                }
+                let room = match free(&store) {
+                    Ok(room) => room,
+                    Err(e) => {
+                        report.errors.push(format!("{}: cannot read the free space: {e} (tried again next scan)", file.rel));
                         continue;
+                    }
+                };
+                if room < MIN_FREE_BYTES.saturating_add(SPACE_FACTOR.saturating_mul(file.size)) {
+                    report.disk_full += 1;
+                    if retry {
+                        // Still the state of the row already there: no new row.
+                        continue;
+                    }
+                    (Status::Rejected(DISK_FULL.into()), None, None, false)
+                } else {
+                    let name = store_name(&file.rel, version);
+                    let dest = store.join(&name);
+                    if let Some(parent) = dest.parent() {
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            report.errors.push(format!(
+                                "{}: cannot create {}: {e} (tried again next scan)",
+                                file.rel,
+                                parent.display()
+                            ));
+                            continue;
+                        }
+                    }
+                    // Converted outside any transaction; the row is stamped when it is committed.
+                    match convert_safely(convert, &file.full, &dest) {
+                        Converted::Ok(w) => (Status::Ok, Some(w.analysis), Some(name), true),
+                        Converted::Rejected(why) => (Status::Rejected(why), None, None, false),
+                        Converted::Transient(why) => {
+                            report.errors.push(format!("{}: {why} (tried again next scan)", file.rel));
+                            continue;
+                        }
                     }
                 }
             }
@@ -231,6 +313,7 @@ fn pass(
             size: file.size,
             mtime_ns: file.mtime_ns,
             analysis,
+            store_file,
         };
         match index.commit(&row, at) {
             Ok(_) => {
@@ -239,11 +322,20 @@ fn pass(
                 } else {
                     report.added += 1;
                 }
+                if converted {
+                    report.converted += 1;
+                }
                 if let Status::Rejected(why) = row.status {
                     report.rejected.push((row.path, why));
                 }
             }
-            Err(e) => report.errors.push(format!("{}: {e}", row.path)),
+            Err(e) => {
+                // The file is not named by any row: it would only be swept later.
+                if let Some(f) = &row.store_file.filter(|_| converted) {
+                    let _ = fs::remove_file(store.join(f));
+                }
+                report.errors.push(format!("{}: {e}", row.path));
+            }
         }
     }
 
@@ -328,8 +420,8 @@ pub fn category_of(rel: &str) -> &str {
     rel.split_once('/').map_or("", |(first, _)| first)
 }
 
-enum Analysed {
-    Ok(Analysis),
+enum Converted {
+    Ok(StoreWritten),
     /// Not fit to play: a rejected row.
     Rejected(String),
     /// Not the file's fault (an I/O error other than the file ending early): no row; tried
@@ -337,24 +429,29 @@ enum Analysed {
     Transient(String),
 }
 
-/// Runs the analyser, turning an error or a panic into the rejection reason, except an I/O
-/// error that is not the file's content (permission, gone, device), which is transient.
-fn analyse_safely(analyze: &mut dyn FnMut(&Path) -> Result<Analysis, MediaError>, path: &Path) -> Analysed {
-    match catch_unwind(AssertUnwindSafe(|| analyze(path))) {
-        Ok(Ok(a)) => Analysed::Ok(a),
+/// Runs the converter, turning an error or a panic into the rejection reason, except an I/O
+/// error that is not the file's content (permission, gone, device, a full disk), which is
+/// transient.
+fn convert_safely(
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
+    source: &Path,
+    dest: &Path,
+) -> Converted {
+    match catch_unwind(AssertUnwindSafe(|| convert(source, dest))) {
+        Ok(Ok(w)) => Converted::Ok(w),
         // A file too short for what it says, or whose bytes are not what they claim, stays so.
         Ok(Err(MediaError::Io(e))) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::InvalidData) => {
-            Analysed::Rejected(MediaError::Io(e).to_string())
+            Converted::Rejected(MediaError::Io(e).to_string())
         }
-        Ok(Err(e @ MediaError::Io(_))) => Analysed::Transient(e.to_string()),
-        Ok(Err(e)) => Analysed::Rejected(e.to_string()),
+        Ok(Err(e @ MediaError::Io(_))) => Converted::Transient(e.to_string()),
+        Ok(Err(e)) => Converted::Rejected(e.to_string()),
         Err(payload) => {
             let msg = payload
                 .downcast_ref::<&str>()
                 .map(|s| (*s).to_string())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown".into());
-            Analysed::Rejected(format!("analysis panicked: {msg}"))
+            Converted::Rejected(format!("conversion panicked: {msg}"))
         }
     }
 }

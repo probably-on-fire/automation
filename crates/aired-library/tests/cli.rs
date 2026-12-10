@@ -368,7 +368,7 @@ fn prepare_fallback_writes_pcm16_48k() {
     assert_eq!(names(&fb), ["0001.wav"]);
     let mut top = names(&dir);
     top.retain(|n| n != "library.sqlite-wal" && n != "library.sqlite-shm");
-    assert_eq!(top, ["audio", "fallback", "library.sqlite"]);
+    assert_eq!(top, ["audio", "fallback", "library.sqlite", "store"]);
 
     let err = failed(&run(&dir, &["prepare-fallback", "nothing-here"]));
     assert!(err.contains("nothing-here"), "{err}");
@@ -510,4 +510,14 @@ fn backslash_paths_are_read_as_folders() {
 
     ok(&run(&dir, &["prepare-fallback", "songs\\c.wav"]));
     assert_eq!(names(&dir.join("fallback")), ["0001.wav"]);
+}
+
+#[test]
+fn list_shows_the_store_file_and_sweep_runs() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    ok(&run(&dir, &["scan", "--effective-ns", "1000"]));
+    let list = ok(&run(&dir, &["list"]));
+    assert!(list.contains("\tstore/"), "{list}");
+    assert!(ok(&run(&dir, &["sweep"])).contains("deleted 0 old store file(s)"));
 }

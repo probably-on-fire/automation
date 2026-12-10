@@ -85,6 +85,7 @@ impl Lib {
                 peak,
                 tags: Tags::default(),
             }),
+            store_file: None,
         }
     }
 
