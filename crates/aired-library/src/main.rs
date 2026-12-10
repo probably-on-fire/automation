@@ -174,6 +174,7 @@ fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) ->
     let mut memory = WatchMemory::default();
     let mut first = true;
     let mut last_sweep: Option<Instant> = None;
+    let mut last_full: Option<Instant> = None;
     while !stopping() {
         let started = Instant::now();
         if last_sweep.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
@@ -186,7 +187,12 @@ fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) ->
         }
         let r = watch_pass(dir, &mut ix, None, &mut memory, &mut aired_media::write_store_file, stopping);
         let news = r.added + r.updated + r.removed > 0;
-        if first || news || !r.rejected.is_empty() || !r.errors.is_empty() {
+        // A file still failing with "disk full" is reported again, at most once a minute.
+        let full_due = r.disk_full > 0 && last_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if full_due {
+            last_full = Some(Instant::now());
+        }
+        if first || news || full_due || !r.rejected.is_empty() || !r.errors.is_empty() {
             for line in report_lines(&r) {
                 aired_proc::say(line);
             }

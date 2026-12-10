@@ -230,3 +230,44 @@ fn store_name_is_stable() {
     assert_ne!(store_name("songs/a.wav", 1), store_name("songs/b.wav", 1));
     assert_ne!(store_name("songs/a.wav", 1), store_name("songs/a.wav", 2));
 }
+
+/// v1 ok (file F), v2 removed, v3 ok again; returns (dir, F, v3's file).
+fn removed_then_back(same_content: bool) -> (tempfile::TempDir, PathBuf, Index, String, String) {
+    let (tmp, dir) = common::station();
+    common::write_tone(&dir, "keep/k.wav", 300);
+    let path = common::write_tone(&dir, "songs/a.wav", 1_000);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    let f = store_file_of(&ix, "songs/a.wav", u64::MAX);
+    let saved = fs::read(&path).unwrap();
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::remove_file(&path).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW + 10));
+    if same_content {
+        fs::write(&path, saved).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+    } else {
+        common::write_tone(&dir, "songs/a.wav", 2_000);
+    }
+    scan_once(&dir, &mut ix, Some(NOW + 20));
+    let v3 = store_file_of(&ix, "songs/a.wav", u64::MAX);
+    (tmp, dir, ix, f, v3)
+}
+
+#[test]
+fn sweep_keeps_a_file_a_restored_row_reuses() {
+    let (_tmp, dir, ix, f, v3) = removed_then_back(true);
+    assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().version, 3);
+    assert_eq!(f, v3, "the restored file reuses the store file");
+    sweep(&dir, &ix, NOW + 20 + 49 * HOUR_NS).unwrap();
+    assert!(dir.join("store").join(&f).exists());
+}
+
+#[test]
+fn sweep_deletes_the_old_file_when_the_restored_one_differs() {
+    let (_tmp, dir, ix, f, v3) = removed_then_back(false);
+    assert_ne!(f, v3);
+    assert_eq!(sweep(&dir, &ix, NOW + 20 + 49 * HOUR_NS).unwrap(), 1);
+    assert!(!dir.join("store").join(&f).exists());
+    assert!(dir.join("store").join(&v3).exists());
+}

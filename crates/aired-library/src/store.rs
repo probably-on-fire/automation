@@ -87,25 +87,34 @@ fn files_in(store: &Path) -> io::Result<Vec<(PathBuf, String)>> {
 
 /// Deletes the store files of rows superseded or removed more than [`KEEP_OLD_NS`] before
 /// `now_ns`, and any file in `store/` that no row names and is older than [`KEEP_OLD_NS`] (a
-/// conversion in progress is younger). A row's file is never deleted while that row is the
-/// newest of its path. Returns the number of files deleted.
+/// conversion in progress is younger). A file is never deleted while a row that is not yet
+/// superseded for that long names it, nor if it is the newest OK row's file of its path. Returns the number of files deleted.
 pub fn sweep(station_dir: &Path, index: &Index, now_ns: u64) -> io::Result<u64> {
     let store = station_dir.join(STORE_DIR);
     let rows = index.all_rows().map_err(io::Error::other)?;
 
     let mut named: HashSet<&str> = HashSet::new();
-    let mut doomed: Vec<&str> = Vec::new();
+    // Files something may still look up as playable: named by a row not yet superseded for
+    // KEEP_OLD_NS, or by the newest OK row of a path (whatever came after it).
+    let mut alive: HashSet<&str> = HashSet::new();
+    let mut expired: Vec<&str> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let Some(file) = row.store_file.as_deref() else { continue };
         named.insert(file);
         // Rows are ordered by path then version: the next row of the same path ended this one.
         let ended_by: Option<&Row> = rows.get(i + 1).filter(|n| n.path == row.path);
-        if matches!(row.status, Status::Ok)
-            && ended_by.is_some_and(|n| now_ns.saturating_sub(n.effective_ns) > KEEP_OLD_NS)
-        {
-            doomed.push(file);
+        let old = ended_by.is_some_and(|n| now_ns.saturating_sub(n.effective_ns) > KEEP_OLD_NS);
+        if !matches!(row.status, Status::Ok) {
+            continue;
+        }
+        let newest_ok = !rows[i + 1..].iter().take_while(|n| n.path == row.path).any(|n| matches!(n.status, Status::Ok));
+        if old && !newest_ok {
+            expired.push(file);
+        } else {
+            alive.insert(file);
         }
     }
+    let doomed: Vec<&str> = expired.into_iter().filter(|f| !alive.contains(f)).collect();
     let mut deleted = 0;
     for file in doomed {
         match fs::remove_file(store.join(file)) {
