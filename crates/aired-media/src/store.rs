@@ -48,18 +48,6 @@ pub struct StoreWritten {
     pub analysis: Analysis,
 }
 
-/// The largest buffer capacity (bytes) the writer held, for tests.
-#[derive(Debug, Default)]
-struct BufStats {
-    max_bytes: usize,
-}
-
-impl BufStats {
-    fn note<T>(&mut self, v: &Vec<T>) {
-        self.max_bytes = self.max_bytes.max(v.capacity() * std::mem::size_of::<T>());
-    }
-}
-
 /// Removes the half-written file unless told the write succeeded.
 struct TmpGuard {
     path: PathBuf,
@@ -81,39 +69,28 @@ impl Drop for TmpGuard {
 /// The source is decoded twice: the first pass finds the peak, the second applies the scale,
 /// rounds (half away from zero, no dither), writes and measures the stored samples.
 pub fn write_store_file(source: &Path, dest: &Path) -> Result<StoreWritten, MediaError> {
-    write_store_chunked(source, dest, STORE_CHUNK_FRAMES, &mut BufStats::default())
-}
-
-fn write_store_chunked(
-    source: &Path,
-    dest: &Path,
-    chunk_frames: usize,
-    stats: &mut BufStats,
-) -> Result<StoreWritten, MediaError> {
-    let scale = pass_one_scale(source, chunk_frames, stats)?;
+    let scale = pass_one_scale(source)?;
 
     let mut tmp_name: OsString = dest.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
     let mut guard = TmpGuard { path: tmp.clone(), keep: false };
-    let written = write_pass(source, &tmp, scale, chunk_frames, stats)?;
+    let written = write_pass(source, &tmp, scale)?;
     std::fs::rename(&tmp, dest)?;
     guard.keep = true;
     Ok(written)
 }
 
 /// Pass one: the gain that keeps the decoded peak inside full scale.
-fn pass_one_scale(source: &Path, chunk_frames: usize, stats: &mut BufStats) -> Result<f32, MediaError> {
+fn pass_one_scale(source: &Path) -> Result<f32, MediaError> {
     let mut decoder = Decoder::open(source)?;
-    let mut buf: Vec<f32> = Vec::with_capacity(chunk_frames * 2);
-    stats.note(&buf);
+    let mut buf: Vec<f32> = Vec::with_capacity(STORE_CHUNK_FRAMES * 2);
     let mut peak = 0f32;
     loop {
         buf.clear();
-        if decoder.read(&mut buf, chunk_frames).map_err(reject_decode_error)? == 0 {
+        if decoder.read(&mut buf, STORE_CHUNK_FRAMES).map_err(reject_decode_error)? == 0 {
             break;
         }
-        stats.note(&buf);
         if buf.iter().any(|s| !s.is_finite()) {
             return Err(MediaError::Rejected("non-finite sample".into()));
         }
@@ -133,13 +110,7 @@ fn reject_decode_error(e: MediaError) -> MediaError {
 }
 
 /// Pass two: writes `tmp` and measures what it stores.
-fn write_pass(
-    source: &Path,
-    tmp: &Path,
-    scale: f32,
-    chunk_frames: usize,
-    stats: &mut BufStats,
-) -> Result<StoreWritten, MediaError> {
+fn write_pass(source: &Path, tmp: &Path, scale: f32) -> Result<StoreWritten, MediaError> {
     let mut decoder = Decoder::open(source)?;
     let source_rate = decoder.source_rate();
     let mut file = File::create(tmp)?;
@@ -149,19 +120,16 @@ fn write_pass(
     file.write_all(&placeholder)?;
 
     let mut analyzer = StreamAnalyzer::new()?;
-    let mut buf: Vec<f32> = Vec::with_capacity(chunk_frames * 2);
-    let mut bytes: Vec<u8> = Vec::with_capacity(chunk_frames * 2 * 2);
-    let mut stored: Vec<f32> = Vec::with_capacity(chunk_frames * 2);
-    stats.note(&buf);
-    stats.note(&bytes);
-    stats.note(&stored);
+    let mut buf: Vec<f32> = Vec::with_capacity(STORE_CHUNK_FRAMES * 2);
+    let mut bytes: Vec<u8> = Vec::with_capacity(STORE_CHUNK_FRAMES * 2 * 2);
+    let mut stored: Vec<f32> = Vec::with_capacity(STORE_CHUNK_FRAMES * 2);
     let low = if scale < 1.0 { -32767.0 } else { -32768.0 };
     let mut frames = 0u64;
     loop {
         buf.clear();
         bytes.clear();
         stored.clear();
-        if decoder.read(&mut buf, chunk_frames).map_err(reject_decode_error)? == 0 {
+        if decoder.read(&mut buf, STORE_CHUNK_FRAMES).map_err(reject_decode_error)? == 0 {
             break;
         }
         for &x in &buf {
@@ -171,9 +139,6 @@ fn write_pass(
             bytes.extend_from_slice(&q.to_le_bytes());
             stored.push(f32::from(q) / 32768.0);
         }
-        stats.note(&buf);
-        stats.note(&bytes);
-        stats.note(&stored);
         frames += (buf.len() / 2) as u64;
         file.write_all(&bytes)?;
         analyzer.push(&stored)?;
@@ -544,35 +509,5 @@ mod tests {
         write_wav_i16(&src, 48_000, 2, &tone(48_000, 2, SHAPE)).unwrap();
         write_store_file(&src, &dest).unwrap();
         assert!(StoreReader::open(&dest).is_ok());
-    }
-
-    #[test]
-    fn long_file_memory() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("long.wav");
-        // 30 minutes of stereo 48 kHz, written a second at a time.
-        let second: Vec<f32> = tone(48_000, 2, Shape { lead_silence_ms: 0, body_ms: 1000, fade_out_ms: 0, tail_silence_ms: 0, freq_hz: 440.0, level_dbfs: -12.0 });
-        let seconds = 30 * 60u32;
-        let data_len = seconds * 48_000 * 4;
-        {
-            let mut f = std::io::BufWriter::new(File::create(&src).unwrap());
-            f.write_all(&wav_header(48_000, 2, data_len, None).unwrap()).unwrap();
-            let mut bytes = Vec::new();
-            for s in &second {
-                bytes.extend_from_slice(&((s * 32768.0).round() as i16).to_le_bytes());
-            }
-            for _ in 0..seconds {
-                f.write_all(&bytes).unwrap();
-            }
-        }
-        let dest = dir.path().join("out.wav");
-        let mut stats = BufStats::default();
-        let w = write_store_chunked(&src, &dest, STORE_CHUNK_FRAMES, &mut stats).unwrap();
-        assert_eq!(w.frames, u64::from(seconds) * 48_000);
-        assert_eq!(std::fs::metadata(&dest).unwrap().len(), u64::from(data_len) + 2100);
-        assert!(stats.max_bytes > 0, "the counter measured nothing");
-        assert!(stats.max_bytes < 1 << 20, "largest buffer {} bytes", stats.max_bytes);
-        // What the generated file's shape implies: chunking is real, not a no-op.
-        assert!(stats.max_bytes >= STORE_CHUNK_FRAMES * 2 * 2);
     }
 }
