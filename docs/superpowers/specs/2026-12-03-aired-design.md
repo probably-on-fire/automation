@@ -81,6 +81,22 @@ that says otherwise):
 - **Permissive dependencies only** (MIT, Apache-2.0, BSD, MPL-2.0, public domain). Open or closed
   source stays undecided.
 
+## Amendments (2026-12-10)
+
+Decisions by Chris on 2026-12-10, made while planning the station runtime:
+
+- **Aired keeps its own copy of every audio file, converted to cart-chunk WAV** ("Own copy,
+  convert everything"). This answers the open decision under "Library and audio". Engines play
+  only these copies.
+- **Engines write no crash dumps unless a setting turns them on.**
+- **The station runtime plan stops at a station run from a browser page on the PC.** The MCP
+  server, the `aired` command line, the installer, the service and the soak follow in the
+  plan after it.
+
+The runtime plan's own calls (store format, clock correction by resampling in the output
+process, 0.4 s command delay, reload at the next timed event, and the rest) are listed in
+`docs/superpowers/plans/2026-12-10-aired-station-runtime.md` for Chris to overrule.
+
 ## Goals
 
 - A station installs and sets up Aired without an engineer.
