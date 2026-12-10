@@ -103,6 +103,10 @@ pub enum LogError {
     /// An item's time is outside [log date - 1 day, log date + 2 days) UTC.
     TimeOutsideDate(String),
     Empty,
+    /// A published version's file could not be read.
+    Io(String),
+    /// A published version's file does not hash to the fnv its list line names.
+    FnvMismatch { expected: u64, found: u64 },
 }
 
 impl fmt::Display for LogError {
@@ -129,6 +133,11 @@ impl fmt::Display for LogError {
                 "item {i:?}: time is too far from the log's date (allowed: from the day before to the day after, UTC)"
             ),
             LogError::Empty => write!(f, "log has no items"),
+            LogError::Io(m) => write!(f, "{m}"),
+            LogError::FnvMismatch { expected, found } => write!(
+                f,
+                "the file does not match its published version (fnv {found:016x}, listed as {expected:016x})"
+            ),
         }
     }
 }
@@ -213,7 +222,7 @@ fn parse_time(item: &str, s: &str) -> Result<OffsetDateTime, LogError> {
     Err(LogError::Json(format!("item {item:?}: bad time {s:?}")))
 }
 
-const DATE_FORMAT: &[time::format_description::BorrowedFormatItem<'static>] =
+pub(crate) const DATE_FORMAT: &[time::format_description::BorrowedFormatItem<'static>] =
     format_description!("[year]-[month]-[day]");
 
 /// Read and validate a log.

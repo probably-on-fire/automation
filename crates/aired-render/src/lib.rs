@@ -4,11 +4,13 @@
 //! samples of any 10 ms block, mixed from the files that timeline places, bit-identical
 //! whichever engine renders it and whatever it rendered before.
 
+mod planner;
 mod renderer;
 mod skips;
 mod timeline;
 mod voice;
 
+pub use planner::{LOOK_BACK_FRAMES, Planner};
 pub use renderer::{DEFAULT_PREPARE_BUDGET, DEFAULT_RENDER_DECODE_LIMIT, RenderEvent, Renderer};
 pub use voice::{DecodeObserver, DecodePhase};
 pub use skips::{SKIPS_FILE, Skip, append_skip, read_skips};

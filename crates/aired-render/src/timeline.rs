@@ -231,10 +231,9 @@ pub fn segment_for(
 /// the last one.
 ///
 /// The answer depends only on the arguments: index rows as of the anchor's time − 60 s (never
-/// the files on disk), the skips and the settings. Limitation: logs that bound a segment must
-/// be present before the segment's anchor; changing the set of logs while a segment is on air
-/// is not supported until the station runtime manages log activation (a newly loaded log can
-/// give an open-ended segment a closing item, which changes it).
+/// the files on disk), the skips and the settings. Which logs to pass is the caller's choice:
+/// on air, [`crate::Planner`] passes the published versions in force for the stretch, so a
+/// stretch on air never changes when a new version is published.
 pub fn segment_containing(
     frame: u64,
     logs: &[Log],
@@ -242,7 +241,19 @@ pub fn segment_containing(
     skips: &[Skip],
     settings: &Settings,
 ) -> Result<Option<Timeline>, RenderError> {
-    let mut ordered: Vec<&Log> = logs.iter().collect();
+    let logs: Vec<&Log> = logs.iter().collect();
+    segment_in(frame, &logs, index, skips, settings)
+}
+
+/// [`segment_containing`] over borrowed logs.
+pub(crate) fn segment_in(
+    frame: u64,
+    logs: &[&Log],
+    index: &Index,
+    skips: &[Skip],
+    settings: &Settings,
+) -> Result<Option<Timeline>, RenderError> {
+    let mut ordered: Vec<&Log> = logs.to_vec();
     ordered.sort_by_cached_key(|l| (l.date, l.fnv()));
     ordered.dedup_by_key(|l| l.date);
     let mut flat: Vec<(Date, &Item)> =

@@ -64,7 +64,8 @@ enum Command {
         #[arg(required = true)]
         items: Vec<String>,
     },
-    /// Turn an M3U or CSV playlist into logs, one per local day touched.
+    /// Turn an M3U or CSV playlist into logs, one per local day touched: written to logs/ and
+    /// published for the engines (a log for a day on air takes over at its next timed event).
     ImportPlaylist {
         playlist: PathBuf,
         /// When the first item starts: RFC 3339 with a UTC offset.
@@ -73,14 +74,9 @@ enum Command {
         /// Station id; defaults to the station folder's name.
         #[arg(long)]
         station: Option<String>,
-        /// Overwrite logs that already exist.
+        /// Overwrite logs that already exist in logs/.
         #[arg(long)]
         replace: bool,
-        /// With --replace: overwrite a log engines may already have loaded (dated within a day
-        /// of today, UTC). Engines started before and after the change then play different
-        /// logs until the day passes; stop them first.
-        #[arg(long, requires = "replace")]
-        force_on_air: bool,
     },
 }
 
@@ -95,8 +91,8 @@ fn main() -> ExitCode {
         Command::PrepareFallback { target_lufs, items } => {
             cmd_prepare_fallback(dir, target_lufs, &items)
         }
-        Command::ImportPlaylist { playlist, start, station, replace, force_on_air } => {
-            cmd_import(dir, &playlist, &start, station, Replace { replace, force_on_air })
+        Command::ImportPlaylist { playlist, start, station, replace } => {
+            cmd_import(dir, &playlist, &start, station, replace)
         }
     };
     match result {
@@ -532,14 +528,6 @@ fn resolve(entry: &str, playlist_dir: &Path, audio: Option<&Path>) -> Result<Str
     outside_audio(&rel).map_or(Ok(rel), Err)
 }
 
-/// What `import-playlist` may overwrite.
-struct Replace {
-    /// Logs that already exist.
-    replace: bool,
-    /// Also logs engines may already have loaded.
-    force_on_air: bool,
-}
-
 /// How long before a segment's anchor the engines look its files up (the renderer's as-of
 /// rule): a file must be in the library this long before the log that names it starts.
 const AS_OF_LEAD_NS: u64 = 60_000_000_000;
@@ -555,13 +543,11 @@ fn rfc3339(ns: u64) -> String {
         .unwrap_or_else(|| format!("{ns} ns"))
 }
 
-/// Engines hold the logs dated from yesterday to tomorrow (UTC) and never re-read a log they
-/// have loaded, so replacing one of those makes engines started before and after disagree.
-fn engines_may_hold(date: Date) -> bool {
-    (date - OffsetDateTime::now_utc().date()).whole_days().abs() <= 1
-}
+/// How far ahead of now a published log comes into force, in 10 ms blocks: past any block an
+/// engine can have rendered already (its look-ahead is well under 2 s).
+const PUBLISH_LEAD_BLOCKS: u64 = 200;
 
-fn cmd_import(dir: &Path, playlist: &Path, start: &str, station: Option<String>, mode: Replace) -> Result<(), String> {
+fn cmd_import(dir: &Path, playlist: &Path, start: &str, station: Option<String>, replace: bool) -> Result<(), String> {
     let station = match station {
         Some(s) => s,
         None => dir
@@ -648,29 +634,33 @@ fn cmd_import(dir: &Path, playlist: &Path, start: &str, station: Option<String>,
     let mut out = Vec::new();
     for (date, items) in logs {
         let target = aired_log::log_path(dir, date);
-        if target.exists() && !mode.replace {
+        if target.exists() && !replace {
             return Err(format!("{} already exists; pass --replace to overwrite it", target.display()));
-        }
-        if target.exists() && engines_may_hold(date) && !mode.force_on_air {
-            return Err(format!(
-                "{} is within a day of today (UTC), so running engines may have loaded it, and they \
-                 never re-read it: engines started before and after the change would play different \
-                 logs. Stop the engines, then pass --force-on-air to overwrite it",
-                target.display()
-            ));
         }
         let log = Log { station: station.clone(), date, items };
         let json = aired_log::to_json(&log);
         aired_log::parse(&json).map_err(|e| format!("log for {date}: {e}"))?;
-        out.push((target, json, log.items.len()));
+        out.push((target, json, log));
     }
-    for (target, json, count) in out {
+    // The file in logs/ is what people look at; engines play only what is published. A new
+    // version for a day on air is safe: it takes over when the stretch on air ends.
+    let state = dir.join("state");
+    let now_block = unix_ns(OffsetDateTime::now_utc()) / 10_000_000;
+    let from_block = now_block + PUBLISH_LEAD_BLOCKS;
+    for (target, json, log) in out {
         let logs_dir = target.parent().expect("a log path has a folder");
         fs::create_dir_all(logs_dir).map_err(|e| format!("{}: {e}", logs_dir.display()))?;
         let tmp = target.with_extension("json.tmp");
         fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
         fs::rename(&tmp, &target).map_err(|e| format!("{}: {e}", target.display()))?;
-        println!("wrote {} ({count} items)", target.display());
+        println!("wrote {} ({} items)", target.display(), log.items.len());
+        let p = aired_log::publish(&state, &log, from_block)
+            .map_err(|e| format!("publishing the log for {}: {e}", log.date))?;
+        if p.from_block == from_block {
+            println!("published {} as version {} (in force from block {})", log.date, p.version, p.from_block);
+        } else {
+            println!("{} is unchanged: already published as version {}", log.date, p.version);
+        }
     }
     Ok(())
 }

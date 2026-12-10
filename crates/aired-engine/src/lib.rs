@@ -118,7 +118,7 @@ pub struct Config {
     pub station: String,
     /// `Role::EngineA` or `Role::EngineB`.
     pub role: Role,
-    /// The station's content: audio/, logs/, library.sqlite, state/.
+    /// The station's content: store/, library.sqlite, state/ (the published logs are there).
     pub station_dir: PathBuf,
     pub lookahead_blocks: u64,
     pub target_lufs: f64,
@@ -209,11 +209,12 @@ fn render_event(e: &RenderEvent) -> (u64, &'static str, Value) {
             "file_mismatch",
             json!({ "log_date": d(log_date), "item_id": item_id, "path": path }),
         ),
-        RenderEvent::LogUnreadable { block, log_date, reason } => {
-            (*block, "log_unreadable", json!({ "log_date": d(log_date), "reason": reason }))
-        }
+        RenderEvent::LogUnreadable { block, log_date, version, reason } => (
+            *block,
+            "log_unreadable",
+            json!({ "log_date": d(log_date), "version": version, "reason": reason }),
+        ),
         RenderEvent::SkipsUnreadable { block, reason } => (*block, "skips_unreadable", json!({ "reason": reason })),
-        RenderEvent::LogChanged { block, log_date } => (*block, "log_changed", json!({ "log_date": d(log_date) })),
         RenderEvent::NoHardAnchor { block } => (*block, "no_hard_anchor", json!({})),
     }
 }
@@ -283,8 +284,9 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
     let settings = Settings { target_lufs: cfg.target_lufs, ..Settings::default() };
     let mut reports = Reports::default();
     let mut renderer = loop {
-        // `Renderer::new` reads nothing from disk today; should that change, a failure is
-        // reported and retried, never a reason to exit.
+        // `Renderer::new` only looks at what is on disk (nothing has to exist) and does not
+        // fail today; should that change, a failure is reported and retried, never a reason
+        // to exit.
         match Renderer::new(&cfg.station_dir, settings.clone()) {
             Ok(r) => break r,
             Err(e) => {

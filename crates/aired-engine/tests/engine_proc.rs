@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use aired_engine::Config;
 use aired_library::{Index, scan_once};
-use aired_log::{Item, Kind, Log, Segue, Timing, log_path, to_json};
+use aired_log::{Item, Kind, Log, Segue, Timing, publish};
 use aired_media::{Shape, tone, write_wav_i16};
 use aired_render::{Renderer, Settings, Skip, append_skip, read_skips};
 use aired_ring::{
@@ -316,14 +316,18 @@ fn build_station(dir: &Path, with_log: bool) {
     assert!(report.rejected.is_empty() && report.errors.is_empty(), "{report:?}");
     drop(ix);
     if with_log {
-        let items = vec![
-            song("one", "music/one.wav", at(10, 0, 0), Timing::Hard),
-            song("two", "music/two.wav", at(10, 0, 0), Timing::None),
-            song("three", "music/one.wav", at(10, 0, 0), Timing::None),
-        ];
-        let log = Log { station: STATION.into(), date: DAY, items };
-        fs::write(log_path(dir, DAY), to_json(&log)).unwrap();
+        publish(&dir.join("state"), &day_log(), 0).unwrap();
     }
+}
+
+/// The day's log: "one", "two" and "three" (one's file again) from 10:00:00.
+fn day_log() -> Log {
+    let items = vec![
+        song("one", "music/one.wav", at(10, 0, 0), Timing::Hard),
+        song("two", "music/two.wav", at(10, 0, 0), Timing::None),
+        song("three", "music/one.wav", at(10, 0, 0), Timing::None),
+    ];
+    Log { station: STATION.into(), date: DAY, items }
 }
 
 fn events_of(station: &Path, role: &str) -> Vec<serde_json::Value> {
@@ -875,7 +879,7 @@ fn slow_decoder_never_starves_the_ring() {
     let report = scan_once(&station, &mut ix, Some(EARLY_NS));
     assert!(report.rejected.is_empty() && report.errors.is_empty(), "{report:?}");
     drop(ix);
-    fs::write(log_path(&station, DAY), to_json(&Log { station: STATION.into(), date: DAY, items })).unwrap();
+    publish(&station.join("state"), &Log { station: STATION.into(), date: DAY, items }, 0).unwrap();
 
     let first = block(at(10, 0, 0));
     let ph = Playhead::running(&rt, first);
@@ -979,6 +983,9 @@ fn removed_runtime_and_state_folders_are_followed() {
     drop(ph);
     fs::remove_dir_all(&s.rt).unwrap();
     fs::remove_dir_all(&state).unwrap();
+    // The published logs went with the state folder. The supervisor publishes again what is
+    // in logs/; here the test does.
+    publish(&state, &day_log(), 0).unwrap();
     // The output comes back: a fresh control file in a fresh folder.
     let ph = Playhead::running(&s.rt, now);
     let t0 = Instant::now();

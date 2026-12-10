@@ -56,7 +56,7 @@
 
 use crate::analyze::Reference;
 use crate::procs;
-use aired_log::{Item, Kind, Log, Segue, Timing, log_path, to_json};
+use aired_log::{Item, Kind, Log, Segue, Timing, log_path, publish, to_json};
 use aired_media::{Shape, tone, write_wav_with_cart};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -392,9 +392,13 @@ pub fn write_files(station_dir: &Path, plan: &Plan) -> Result<u64, String> {
         write_wav_with_cart(&p, f.rate, 2, &samples, &timers).map_err(|e| format!("{}: {e}", p.display()))?;
         backdate(&p)?;
     }
+    // Each log is written where a person would drop it, and published (in force from the
+    // beginning of time) for the engines, which read only published versions.
+    let state = station_dir.join("state");
     for log in &plan.logs {
         let p = log_path(station_dir, log.date);
         std::fs::write(&p, to_json(log)).map_err(|e| format!("{}: {e}", p.display()))?;
+        publish(&state, log, 0).map_err(|e| format!("publishing the log for {}: {e}", log.date))?;
     }
     Ok(plan.audio_bytes())
 }
@@ -721,6 +725,14 @@ mod tests {
         assert_eq!(&ids[..6], ["m4a", "ogg", CRASHER_ITEM, "flac", GAP_ITEM, MISSING_ITEM]);
         assert_eq!(p.items().next().unwrap().time, START);
         assert!(dir.path().join("state").is_dir());
+        // Each log is published, in force from the beginning of time: engines read only that.
+        let state = dir.path().join("state");
+        let published = aired_log::read_published(&state).unwrap();
+        assert_eq!(published.len(), p.logs.len());
+        for (v, log) in published.iter().zip(&p.logs) {
+            assert_eq!((v.date, v.version, v.from_block), (log.date, 1, 0));
+            assert_eq!(&aired_log::load_version(&state, v).unwrap(), log);
+        }
     }
 
     #[test]

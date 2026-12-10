@@ -1,7 +1,9 @@
 # Aired log format
 
-A log is one station's schedule for one day, stored at
-`<station-dir>/logs/<YYYY-MM-DD>.json`. The `aired-log` crate reads, validates and writes it.
+A log is one station's schedule for one day. A person or a scheduler drops it in
+`<station-dir>/logs/<YYYY-MM-DD>.json`; engines play it only once it is **published** into
+`<station-dir>/state/` (see "How a log gets on air" below). The `aired-log` crate reads,
+validates, writes and publishes it.
 
 ## Example
 
@@ -72,30 +74,40 @@ error that names the item.
 - Audio paths must be relative: no leading `/`, no `\`, no `..` segment, no drive letter.
 - A log with no items is an error.
 
-## How the engine reads logs
+## How a log gets on air
 
-(Added during the build, 2026-12-04. These are the renderer's rules, not `aired-log`'s; a log
-writer needs both.)
+(Rewritten 2026-12-10 with the station runtime: logs are published as versions, and a log can
+be replaced while the station is on air.)
 
-- **The file name is the date.** `logs/2026-12-05.json` must say `"date": "2026-12-05"`. A file
-  whose `date` differs, or that does not parse, is treated as absent and reported once
-  (`log_unreadable`).
-- **Which logs are read.** For each block the engine reads the logs dated the day before, the
-  day of, and the day after the block's UTC date, where they exist. That is why item times
-  must lie within a day of their log's date.
+- **Dropped in `logs/`, published into `state/`.** `logs/<date>.json` is the folder people
+  and schedulers look at and write; no engine ever reads it. Publishing
+  (`aired_log::publish`) checks the log, copies it to `state/logs/<date>.v<N>.json` (version
+  N of that date: 1, 2, 3 ..., never rewritten) and appends one line to `state/logs.jsonl`:
+  `{"date":"2026-12-05","version":2,"from_block":B,"fnv":"<16 hex digits>"}`. The version is
+  in force from block `B` (10 ms blocks since the Unix epoch). Publishing a log identical to
+  the newest version of its date does nothing. `aired-library import-playlist` writes
+  `logs/` and publishes at once, in force 2 s from now (`--replace` overwrites the file in
+  `logs/`; publishing a new version is always allowed). Until the supervisor's log watcher
+  arrives, something must publish a log for engines to see it.
+- **Which logs are read.** For each block the engine uses, for the dates the day before, the
+  day of, and the day after the block's UTC date, the newest version of each in force at
+  that block. That is why item times must lie within a day of their log's date.
+- **A bad version is skipped.** A version whose file is missing, unreadable, or does not
+  match the fnv in its list line counts as absent: the version before it is used, and the
+  engine reports it once (`log_unreadable`, with the date and version).
+- **The takeover rule.** A stretch already on air finishes under the log it started with. The
+  new version takes over at the end of that stretch, usually at the old log's next hard
+  item (the top of the hour). From there the stretch the new log gives for that moment plays;
+  if the new log moved a timed event earlier than the old one's, that stretch is joined
+  part-way through. A hard item the new log adds inside the stretch on air is ignored until
+  the stretch ends. Every engine applies the same rule to the same list, so engines started
+  before and after a publish play the same blocks, as long as the publish's `from_block` is
+  later than anything already rendered (which is why publishing tools set it ahead of now).
+  A change more than 7 days old counts as having taken over at its own `from_block`.
 - **Overlapping logs interleave.** When two logs (for example the end of one local day and the
   start of the next, near midnight UTC) have items in the same stretch of time, they are merged
   by time into one running order. The merge sorts by time, so the merged order can never go
-  backwards, hard items included. (Corrected 2026-12-05: this said hard items "must still not
-  go backwards across the merge", a rule the merge makes impossible to break.)
-- **A loaded log is not read again.** An engine reads a day's log once. Editing or replacing a
-  log that an engine has already loaded is not supported in this plan: the engine reports it
-  (`log_changed`) and keeps playing the copy it loaded, while an engine started after the edit
-  reads the new one, so the two can disagree. `aired-library import-playlist --replace`
-  refuses to replace a log dated within a day of today unless `--force-on-air` is given.
-  Reloading a log on air with an agreed changeover is Plan 3.
-- **A log must be there before its segment starts.** A log that arrives after the hard item that
-  opens its first segment has started is not supported.
+  backwards, hard items included.
 - **Hard items anchor segments.** Each stretch from one `hard` item to the next is planned as a
   unit. A segment with no hard item at its start is reported once (`no_hard_anchor`) and
   anchored on its first item. `import-playlist` makes the first item of every day's log hard.
@@ -106,4 +118,6 @@ writer needs both.)
 
 `Item::start_block()` is the start in 10 ms blocks since the Unix epoch (UTC, rounded down), so
 the same instant gives the same block whatever offset it was written with. `Log::fnv()` is the
-FNV-1a 64 hash of the canonical JSON from `to_json`, used to tell whether a log changed.
+FNV-1a 64 hash of the canonical JSON from `to_json`, used to tell whether a log changed and to
+check a published version. `read_published`, `in_force` and `load_version` read the published
+list the way engines do.

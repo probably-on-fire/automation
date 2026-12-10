@@ -167,8 +167,7 @@ fn import_spanning_midnight_writes_two_logs() {
     let (_tmp, dir) = scanned_station();
     let m3u = dir.join("p.m3u");
     fs::write(&m3u, "songs/a.wav\nsongs/b.wav\nsongs/c.wav\n").unwrap();
-    // a plays about 1.2 s, so b starts after local midnight in -05:00 (05:00 UTC). Dated far
-    // from today, so the on-air guard does not apply to --replace below.
+    // a plays about 1.2 s, so b starts after local midnight in -05:00 (05:00 UTC).
     let args = ["import-playlist", m3u.to_str().unwrap(), "--start", "2030-12-05T23:59:59-05:00"];
     ok(&run(&dir, &args));
     let day1 = read_log(&dir, date!(2030 - 12 - 05));
@@ -192,39 +191,56 @@ fn import_spanning_midnight_writes_two_logs() {
     replace.push("--replace");
     ok(&run(&dir, &replace));
     assert_eq!(fs::read(aired_log::log_path(&dir, date!(2030 - 12 - 06))).unwrap(), before);
+    // Both days were published once: the same logs again publish nothing new.
+    let published = aired_log::read_published(&dir.join("state")).unwrap();
+    let versions: Vec<_> = published.iter().map(|p| (p.date, p.version)).collect();
+    assert_eq!(versions, [(date!(2030 - 12 - 05), 1), (date!(2030 - 12 - 06), 1)]);
+}
+
+/// Now block: 10 ms blocks since the Unix epoch.
+fn now_block() -> u64 {
+    u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 10_000_000).unwrap()
 }
 
 #[test]
-fn replace_refuses_a_log_engines_may_hold_unless_forced() {
+fn import_publishes_and_replace_works_on_air() {
     let (_tmp, dir) = scanned_station();
-    let m3u = dir.join("p.m3u");
-    fs::write(&m3u, "songs/a.wav\n").unwrap();
+    let state = dir.join("state");
+    let (one, two) = (dir.join("one.m3u"), dir.join("two.m3u"));
+    fs::write(&one, "songs/a.wav\n").unwrap();
+    fs::write(&two, "songs/b.wav\n").unwrap();
     let today = OffsetDateTime::now_utc().date();
-    for day in [today.previous_day().unwrap(), today, today.next_day().unwrap()] {
-        let start = format!("{day}T12:00:00Z");
-        let args = ["import-playlist", m3u.to_str().unwrap(), "--start", start.as_str()];
-        ok(&run(&dir, &args));
-        let written = fs::read(aired_log::log_path(&dir, day)).unwrap();
-        let mut replace = args.to_vec();
-        replace.push("--replace");
-        let err = failed(&run(&dir, &replace));
-        assert!(err.contains("--force-on-air") && err.contains("Stop the engines"), "{day}: {err}");
-        assert_eq!(fs::read(aired_log::log_path(&dir, day)).unwrap(), written, "{day}");
-        replace.push("--force-on-air");
-        ok(&run(&dir, &replace));
-    }
-    // Two days away: --replace alone is enough.
-    let far = today.next_day().unwrap().next_day().unwrap();
-    let start = format!("{far}T12:00:00Z");
-    let args = ["import-playlist", m3u.to_str().unwrap(), "--start", start.as_str()];
-    ok(&run(&dir, &args));
-    let mut replace = args.to_vec();
-    replace.push("--replace");
-    ok(&run(&dir, &replace));
-    // --force-on-air means nothing without --replace.
-    let mut forced = args.to_vec();
-    forced.push("--force-on-air");
-    failed(&run(&dir, &forced));
+    let start = format!("{today}T12:00:00Z");
+    let import = |playlist: &Path, extra: &[&str]| {
+        let mut args = vec!["import-playlist", playlist.to_str().unwrap(), "--start", start.as_str()];
+        args.extend_from_slice(extra);
+        run(&dir, &args)
+    };
+    let before = now_block();
+    let out = ok(&import(&one, &[]));
+    let after = now_block();
+    assert!(out.contains("published") && out.contains("version 1"), "{out}");
+    let published = aired_log::read_published(&state).unwrap();
+    assert_eq!(published.len(), 1);
+    let v1 = &published[0];
+    assert_eq!((v1.date, v1.version), (today, 1));
+    // In force 2 s from now: past anything an engine has rendered.
+    assert!((before + 200..=after + 200).contains(&v1.from_block), "{} not in {before}+200..={after}+200", v1.from_block);
+    assert_eq!(aired_log::load_version(&state, v1).unwrap(), read_log(&dir, today));
+
+    // Today's log is replaced while engines may be playing it: a new version is published.
+    failed(&import(&two, &[]));
+    ok(&import(&two, &["--replace"]));
+    let published = aired_log::read_published(&state).unwrap();
+    assert_eq!(published.len(), 2);
+    assert_eq!(published[1].version, 2);
+    assert_eq!(aired_log::load_version(&state, &published[1]).unwrap().items[0].audio.as_deref(), Some("songs/b.wav"));
+    // The same log again publishes nothing.
+    let out = ok(&import(&two, &["--replace"]));
+    assert!(out.contains("unchanged"), "{out}");
+    assert_eq!(aired_log::read_published(&state).unwrap().len(), 2);
+    // --force-on-air is gone.
+    failed(&import(&two, &["--replace", "--force-on-air"]));
 }
 
 fn ns_of(t: &str) -> u64 {

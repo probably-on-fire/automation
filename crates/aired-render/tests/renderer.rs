@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use aired_library::{Index, Row, Status, scan_once};
-use aired_log::{Item, Kind, Log, Segue, Timing, log_path, to_json};
+use aired_log::{Item, Kind, Log, Segue, Timing, in_force, load_version, publish, read_published, version_path};
 use aired_media::{Analysis, CueSource, Shape, Tags, decode_all, play_gain, tone, write_wav_i16, write_wav_with_cart};
 use aired_render::{
     DecodePhase, FRAMES_PER_BLOCK, Placed, RenderEvent, Renderer, Settings, Skip, Timeline, append_skip, read_skips,
@@ -138,9 +138,10 @@ impl Station {
         self.write_log_for(DAY, items);
     }
 
+    /// Publishes the log, in force from the beginning of time.
     fn write_log_for(&self, date: Date, items: Vec<Item>) {
         let log = Log { station: "test-station".into(), date, items };
-        fs::write(log_path(&self.dir, date), to_json(&log)).unwrap();
+        publish(&self.dir.join("state"), &log, 0).unwrap();
     }
 
     fn row(&self, rel: &str) -> Row {
@@ -167,13 +168,16 @@ impl Station {
     }
 }
 
-/// The timeline segment holding `f`, built straight from the files (no renderer).
+/// The timeline segment holding `f`, built straight from the files (no renderer): the newest
+/// published versions of the dates around `DAY` (tests publish from block 0).
 fn timeline(st: &Station, f: u64, settings: &Settings) -> Option<Timeline> {
     let ix = Index::open_ro(&st.dir).unwrap();
-    let logs: Vec<Log> = [DAY.previous_day().unwrap(), DAY, DAY.next_day().unwrap()]
+    let state = st.dir.join("state");
+    let around = [DAY.previous_day().unwrap(), DAY, DAY.next_day().unwrap()];
+    let logs: Vec<Log> = in_force(&read_published(&state).unwrap(), u64::MAX)
         .iter()
-        .filter_map(|d| fs::read_to_string(log_path(&st.dir, *d)).ok())
-        .filter_map(|j| aired_log::parse(&j).ok())
+        .filter(|p| around.contains(&p.date))
+        .filter_map(|p| load_version(&state, p).ok())
         .collect();
     let skips = read_skips(&st.dir.join("state")).unwrap();
     segment_containing(f, &logs, &ix, &skips, settings).unwrap()
@@ -1255,7 +1259,9 @@ fn unreadable_log_is_reported_once_and_ignored() {
     st.scan();
     st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
     let day2 = DAY.next_day().unwrap();
-    fs::write(log_path(&st.dir, day2), "this is not a log").unwrap();
+    // A published version whose file was then spoilt.
+    st.write_log_for(day2, vec![hard("B", "music/a.wav", on(day2, 10, 0, 0))]);
+    fs::write(version_path(&st.dir.join("state"), day2, 1), "this is not a log").unwrap();
     let mut r = st.renderer();
     let mut reference = Reference::new(&st);
     let b0 = block(at(10, 0, 0));
@@ -1467,37 +1473,6 @@ fn read_error_holds_the_voice_until_the_next_second_whatever_prepare_does() {
     assert!((b0 + 300..b0 + 500).all(w), "{written:?}");
     let reopened_at = reopened_at.expect("reopened");
     assert!(reopened_at >= b0 + 300, "reopened at block {reopened_at}");
-}
-
-#[test]
-fn changed_log_is_reported_but_not_reloaded() {
-    let st = Station::new();
-    st.tone("music/a.wav", 10_000, 440.0);
-    st.tone("music/b.wav", 10_000, 660.0);
-    st.scan();
-    st.write_log(vec![hard("A", "music/a.wav", at(10, 0, 0))]);
-    let b0 = block(at(10, 0, 0));
-    let mut reference = Reference::new(&st);
-    let want: Vec<Vec<f32>> = (b0..b0 + 400).map(|k| reference.block(k)).collect();
-    let mut r = st.renderer();
-    for k in b0..b0 + 400 {
-        if k == b0 + 150 || k == b0 + 250 {
-            // Replaced by a log naming another file (twice: each change is one event).
-            let other = if k == b0 + 150 { "music/b.wav" } else { "music/a.wav" };
-            st.write_log(vec![hard("A", other, at(10, 0, 0)), none("X", "music/b.wav", at(10, 0, 9))]);
-        }
-        assert_eq!(render(&mut r, k).unwrap(), want[(k - b0) as usize], "block {k}: the loaded log stays");
-    }
-    let changed: Vec<u64> = r
-        .take_events()
-        .into_iter()
-        .filter_map(|e| match e {
-            RenderEvent::LogChanged { block, log_date } if log_date == DAY => Some(block),
-            _ => None,
-        })
-        .collect();
-    // Looked at once per second of block time: at the first block of the next second.
-    assert_eq!(changed, vec![b0 + 200, b0 + 300]);
 }
 
 #[test]

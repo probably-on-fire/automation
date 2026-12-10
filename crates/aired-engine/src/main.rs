@@ -28,7 +28,7 @@ struct Args {
     station: String,
     #[arg(long, value_enum)]
     role: RoleArg,
-    /// The station's content: audio/, logs/, library.sqlite, state/.
+    /// The station's content: store/, library.sqlite, state/ (the published logs are there).
     #[arg(long)]
     station_dir: PathBuf,
     /// Blocks (10 ms) rendered ahead of the playhead, 10 to 50.

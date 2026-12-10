@@ -1,5 +1,8 @@
 //! `aired-render`: the fault-free render of a station's program, offline.
 //!
+//! It plays what an engine would: the published log versions in `state/` (never `logs/`),
+//! under the same takeover rule ([`aired_render::Planner`]).
+//!
 //! Blocks are rendered strictly in order, as an engine would, so a 24-hour render needs no
 //! more memory than one block. `--checksums` writes one little-endian u64 per block: the
 //! block's checksum ([`aired_ring::checksum`]) when it was written, 0 when it was not (a gap
@@ -22,7 +25,7 @@ const BLOCK_SAMPLES: usize = 2 * FRAMES_PER_BLOCK as usize;
 #[derive(Parser)]
 #[command(about = "Render a station's program offline, block by block")]
 struct Args {
-    /// The station directory (audio/, logs/, library.sqlite, state/).
+    /// The station directory (store/, library.sqlite, state/ with the published logs).
     #[arg(long)]
     station_dir: PathBuf,
     /// Where to start, RFC 3339 (rounded down to a 10 ms block).
