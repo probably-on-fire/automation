@@ -52,10 +52,7 @@ pub struct Analysis {
 pub fn analyze(path: &Path) -> Result<Analysis, MediaError> {
     let mut decoder = Decoder::open(path)?;
     let source_rate = decoder.source_rate();
-    let mut meter = LoudnessMeter::new()?;
-    let mut cues = CueDetector::new();
-    let mut frames = 0u64;
-    let mut peak = 0f32;
+    let mut stream = StreamAnalyzer::new()?;
     let mut buf = Vec::with_capacity(CHUNK_FRAMES * 2);
     loop {
         buf.clear();
@@ -63,46 +60,73 @@ pub fn analyze(path: &Path) -> Result<Analysis, MediaError> {
         if n == 0 {
             break;
         }
-        if buf.iter().any(|s| !s.is_finite()) {
-            return Err(MediaError::Rejected("non-finite sample".into()));
-        }
-        frames += n as u64;
-        peak = buf.iter().fold(peak, |m, s| m.max(s.abs()));
-        meter.push(&buf)?;
-        cues.push(&buf);
+        stream.push(&buf)?;
     }
     if let Some(reason) = decoder.incomplete() {
         return Err(MediaError::Rejected(format!("decode error: {reason}")));
     }
-    let span = cues
-        .span()
-        .ok_or_else(|| MediaError::Rejected(format!("no sound at or above {SILENCE_DBFS} dBFS")))?;
-    if span.cue_out - span.cue_in < MIN_SOUND_FRAMES {
-        return Err(MediaError::Rejected(format!(
-            "only {} ms of sound",
-            (span.cue_out - span.cue_in) * 1000 / u64::from(PROGRAM_RATE)
-        )));
-    }
-    let loudness_lufs = meter.integrated().unwrap_or_else(|| cues.span_level_db(span));
-    let detected = Cues {
-        cue_in: span.cue_in,
-        segue_at: cues.segue_at(span, loudness_lufs),
-        cue_out: span.cue_out,
-        intro_end: None,
-    };
     let cart = read_cart_timers(path).unwrap_or_default();
-    let (cues, cue_source) = resolve(detected, &cart, source_rate, frames);
-    Ok(Analysis {
-        frames,
-        cue_in: cues.cue_in,
-        segue_at: cues.segue_at,
-        cue_out: cues.cue_out,
-        intro_end: cues.intro_end,
-        cue_source,
-        loudness_lufs,
-        peak,
-        tags: read_tags(path),
-    })
+    stream.finish(&cart, source_rate, read_tags(path))
+}
+
+/// The measurement behind [`analyze`], fed 48 kHz stereo frames in order, so the same code
+/// can run over any stream of samples (the store writer feeds it the samples it stores).
+pub(crate) struct StreamAnalyzer {
+    meter: LoudnessMeter,
+    cues: CueDetector,
+    frames: u64,
+    peak: f32,
+}
+
+impl StreamAnalyzer {
+    pub fn new() -> Result<StreamAnalyzer, MediaError> {
+        Ok(StreamAnalyzer { meter: LoudnessMeter::new()?, cues: CueDetector::new(), frames: 0, peak: 0.0 })
+    }
+
+    /// Takes interleaved stereo frames; a non-finite sample is rejected.
+    pub fn push(&mut self, stereo: &[f32]) -> Result<(), MediaError> {
+        if stereo.iter().any(|s| !s.is_finite()) {
+            return Err(MediaError::Rejected("non-finite sample".into()));
+        }
+        self.frames += (stereo.len() / 2) as u64;
+        self.peak = stereo.iter().fold(self.peak, |m, s| m.max(s.abs()));
+        self.meter.push(stereo)?;
+        self.cues.push(stereo);
+        Ok(())
+    }
+
+    /// Ends the stream. `cart` holds the source file's cart timers in frames at `source_rate`.
+    pub fn finish(self, cart: &CartTimers, source_rate: u32, tags: Tags) -> Result<Analysis, MediaError> {
+        let StreamAnalyzer { meter, cues, frames, peak } = self;
+        let span = cues
+            .span()
+            .ok_or_else(|| MediaError::Rejected(format!("no sound at or above {SILENCE_DBFS} dBFS")))?;
+        if span.cue_out - span.cue_in < MIN_SOUND_FRAMES {
+            return Err(MediaError::Rejected(format!(
+                "only {} ms of sound",
+                (span.cue_out - span.cue_in) * 1000 / u64::from(PROGRAM_RATE)
+            )));
+        }
+        let loudness_lufs = meter.integrated().unwrap_or_else(|| cues.span_level_db(span));
+        let detected = Cues {
+            cue_in: span.cue_in,
+            segue_at: cues.segue_at(span, loudness_lufs),
+            cue_out: span.cue_out,
+            intro_end: None,
+        };
+        let (cues, cue_source) = resolve(detected, cart, source_rate, frames);
+        Ok(Analysis {
+            frames,
+            cue_in: cues.cue_in,
+            segue_at: cues.segue_at,
+            cue_out: cues.cue_out,
+            intro_end: cues.intro_end,
+            cue_source,
+            loudness_lufs,
+            peak,
+            tags,
+        })
+    }
 }
 
 fn reject_decode_error(e: MediaError) -> MediaError {
