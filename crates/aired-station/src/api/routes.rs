@@ -286,8 +286,14 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
         Ok(r) => r,
         Err((r, not)) => return refuse(&r, not.command, not.why),
     };
-    if let Err(e) = commands::check_request(&request) {
-        return refuse(&request, Some(request.command.name()), e.to_string());
+    let refuse_code = |r: &Request, code: &'static str, words: String| {
+        audit_refusal(r, Some(r.command.name()), AuditResult::RefusedCode { code, error: words.clone() });
+        Reply::refused(403, code, words)
+    };
+    match commands::check_request(&request) {
+        Ok(()) => {}
+        Err(e @ CommandError::NeverForAssistant) => return refuse_code(&request, access::NEVER_FOR_ASSISTANT, e.to_string()),
+        Err(e) => return refuse(&request, Some(request.command.name()), e.to_string()),
     }
     // Who may send it: the one place every command is checked against its key.
     match access::gate(&request, backend.access(id).as_deref()) {
@@ -296,7 +302,24 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
             audit_refusal(&request, Some(request.command.name()), AuditResult::RefusedCode { code, error: words.clone() });
             return Reply::refused(status, code, words);
         }
-        Gate::Answer { status, body } => return Reply::json(status, body),
+        // Audited here, so no step is missed: 202 (waiting for a person) as asked, 429 (too
+        // many asks) as refused. Any other status is a fault in the gate: nothing was done,
+        // and a 200 must never look like a command carried out.
+        Gate::Answer { status: 202, body } => {
+            audit_refusal(&request, Some(request.command.name()), AuditResult::Asked);
+            return Reply::json(202, body);
+        }
+        Gate::Answer { status: 429, body } => {
+            let why = body.get("error").and_then(|e| e.as_str()).unwrap_or("too many requests are waiting for a person").to_owned();
+            audit_refusal(&request, Some(request.command.name()), AuditResult::Refused(why));
+            return Reply::json(429, body);
+        }
+        Gate::Answer { status, .. } => {
+            let why = format!("not carried out: the access check gave an answer it may not give ({status})");
+            audit_refusal(&request, Some(request.command.name()), AuditResult::Refused(why.clone()));
+            debug_assert!(false, "{why}");
+            return Reply::error(500, why);
+        }
     }
     match backend.command(id, request) {
         Ok(done) => Reply::ok(json!({
@@ -314,6 +337,7 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
                 CommandError::InvalidLog(_) => 422,
                 CommandError::BadRequest(_) => 400,
                 CommandError::NoAnswer => 503,
+                CommandError::NeverForAssistant => return Reply::refused(403, access::NEVER_FOR_ASSISTANT, e.to_string()),
                 CommandError::Io(_) => 500,
             };
             Reply::error(status, e.to_string())

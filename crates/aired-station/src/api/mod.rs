@@ -66,7 +66,10 @@ mod routes_library;
 mod routes_setup;
 
 pub use crate::access::{Keys, Principal};
-pub use auth::{TOKEN_FILE, is_superuser, load_or_create_key, load_or_create_token, readable_by_others};
+pub use auth::{
+    TOKEN_FILE, is_superuser, load_or_create_key, load_or_create_key_at, load_or_create_token, person_key_problem, readable_by_others,
+    untrusted_because,
+};
 pub use history::planned_log;
 pub use http::Reply;
 pub use routes::STATUS_MAX_AGE_MS;

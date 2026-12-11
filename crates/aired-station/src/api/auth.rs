@@ -17,10 +17,12 @@ pub fn load_or_create_token(runtime_dir: &Path) -> io::Result<String> {
 }
 
 /// Reads the key in `<dir>/<file>`, or makes one (32 random bytes in hex, the file readable by
-/// its user only) when the file is missing or does not hold one. A file that holds a key is
-/// used as it is, whoever can read it: an installer may have widened it on purpose (the
-/// assistant's key, for the account `aired-mcp` runs as). Who can read the person's key is
-/// warned about instead (`--check`, and an alarm): see [`crate::access::key_warnings`].
+/// its user only) when the file is missing or does not hold one. The older single key's rule
+/// (`api-token`, a name of Aired's own in Aired's runtime folder); key files whose place comes
+/// from the settings use the stricter [`load_or_create_key_at`]. A file that holds a key is
+/// used as it is, whoever can read it: an installer may have widened it on purpose. Who can
+/// read the person's key is warned about instead (`--check`, and an alarm): see
+/// [`crate::access::key_warnings`].
 pub fn load_or_create_key(dir: &Path, file: &str) -> io::Result<String> {
     let path = dir.join(file);
     match fs::read_to_string(&path) {
@@ -32,6 +34,36 @@ pub fn load_or_create_key(dir: &Path, file: &str) -> io::Result<String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    make_key(dir, file)
+}
+
+/// Reads the key in the file at `path`, or makes one there when **no file is there**. A file
+/// that is there but does not hold a key is never removed or written over (a settings mistake
+/// could name any file, such as the settings themselves or a log): it is refused, with words
+/// that name it.
+pub fn load_or_create_key_at(path: &Path) -> io::Result<String> {
+    let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|f| f.to_str())) else {
+        return Err(io::Error::other(format!("{} is not a file name", path.display())));
+    };
+    match fs::read(path) {
+        Ok(bytes) => match std::str::from_utf8(&bytes).map(str::trim) {
+            Ok(text) if valid_token(text) => Ok(text.to_owned()),
+            _ => Err(io::Error::other(format!(
+                "{} is there but does not hold a key, so Aired has left it as it is. Check keys_dir and \
+                 assistant_key in the settings: each key needs a file of its own (Aired makes it when there is no \
+                 file of that name yet).",
+                path.display()
+            ))),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => make_key(dir, file),
+        Err(e) => Err(e),
+    }
+}
+
+/// Makes a new key in `<dir>/<file>`: written to a temporary file readable by its user only,
+/// synced, then renamed into place.
+fn make_key(dir: &Path, file: &str) -> io::Result<String> {
+    let path = dir.join(file);
     fs::create_dir_all(dir)?;
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
@@ -48,6 +80,42 @@ pub fn load_or_create_key(dir: &Path, file: &str) -> io::Result<String> {
     drop(f);
     fs::rename(&tmp, &path)?;
     Ok(token)
+}
+
+/// Why the person's key file at `path` cannot be trusted (None: it can, or it is not there).
+/// Unix: it is a link, not a plain file, belongs to a user other than this one (root's is
+/// accepted), or other users may change it (group or other write bits); whoever could put a key
+/// there could act as the person. Who may *read* it is only warned about. Windows: not told
+/// from here (the folder's access list is the installer's, track G); always None.
+pub fn person_key_problem(path: &Path) -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(path).ok()?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        untrusted_because(m.file_type().is_symlink(), m.file_type().is_file(), m.uid(), me, m.mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The decision of [`person_key_problem`], on what the file system says of the file.
+pub fn untrusted_because(is_link: bool, is_file: bool, owner: u32, me: u32, mode: u32) -> Option<&'static str> {
+    if is_link {
+        Some("is a link to another file")
+    } else if !is_file {
+        Some("is not a plain file")
+    } else if owner != me && owner != 0 {
+        Some("belongs to another user of this computer")
+    } else if mode & 0o022 != 0 {
+        Some("can be changed by other users of this computer")
+    } else {
+        None
+    }
 }
 
 /// Whether the file at `path` exists and someone other than this user may read it: it belongs

@@ -82,19 +82,32 @@ impl Keys {
 
 /// The keys as the settings say: with `keys_dir`, `operator.key` in it and the assistant's key
 /// in `assistant_key` (default `assistant.key` in the same folder); without, today's single key
-/// in `<runtime dir>/api-token`, the person's. A key file that is missing or does not hold a
-/// key is replaced by a new one (32 random bytes in hex, readable by its user only). A key file
-/// is never removed or remade because of who can read it: see [`key_warnings`].
+/// in `<runtime dir>/api-token`, the person's.
 ///
-/// Refuses to start when both files hold the same key: the API could not tell the person from
-/// the assistant.
+/// - A key is made (32 random bytes in hex, readable by its user only) where no file is.
+/// - In the keys folder and at `assistant_key`, a file that does not hold a key is refused and
+///   left as it is ([`crate::api::load_or_create_key_at`]); the older `api-token` is replaced,
+///   as before.
+/// - A key file is never removed or remade because of who can read it: see [`key_warnings`].
+///
+/// Refuses (the API does not start) when the person's key cannot be trusted (Unix: a link, not
+/// a plain file, another user's, or one other users may change: [`crate::api::person_key_problem`]),
+/// and when both files hold the same key: the API could not tell the person from the assistant.
 pub fn load_or_create_keys(settings: &Settings) -> io::Result<Keys> {
+    let operator_path = settings.operator_key_path();
+    if let Some(why) = crate::api::person_key_problem(&operator_path) {
+        return Err(io::Error::other(format!(
+            "the person's key ({}) {why}, so Aired cannot trust it and has not started its control API. Make it a \
+             plain file that belongs to the account Aired runs as and that only it can change (for example \
+             chmod 600), or delete it so that Aired makes a new one; then start Aired again.",
+            operator_path.display()
+        )));
+    }
     let Some(assistant) = settings.assistant_key_path() else {
         return crate::api::load_or_create_token(&settings.runtime_dir).map(Keys::operator_only);
     };
-    let operator_path = settings.operator_key_path();
-    let operator = load_at(&operator_path)?;
-    let assistant_key = load_at(&assistant)?;
+    let operator = crate::api::load_or_create_key_at(&operator_path)?;
+    let assistant_key = crate::api::load_or_create_key_at(&assistant)?;
     if operator == assistant_key {
         return Err(io::Error::other(format!(
             "the person's key ({}) and the assistant's key ({}) are the same, so Aired could not tell \
@@ -104,12 +117,6 @@ pub fn load_or_create_keys(settings: &Settings) -> io::Result<Keys> {
         )));
     }
     Ok(Keys { operator, assistant: Some(assistant_key) })
-}
-
-fn load_at(path: &Path) -> io::Result<String> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let file = path.file_name().and_then(|f| f.to_str()).ok_or_else(|| io::Error::other(format!("{} is not a file name", path.display())))?;
-    crate::api::load_or_create_key(dir, file)
 }
 
 /// What `--check` says about who can read the key files (empty: nothing to say). Reads only
@@ -171,13 +178,17 @@ pub enum Gate {
     /// Do not: answer `status` (403, or 429 for too many asks) with `{"error": words, "code"}`.
     /// The API audits it as refused, with the code.
     Refuse { status: u16, code: &'static str, words: String },
-    /// Do not hand it on now: answer `status` (such as 202, waiting for a person) with `body`.
-    /// Whatever the gate did (asked a person, say) it has audited itself.
+    /// Do not hand it on now: answer `status` with `body`. Only 202 (waiting for a person,
+    /// audited by the API as `asked`) and 429 (too many asks, audited as `refused` with the
+    /// body's `error`) are taken; any other status is answered 500, audited as refused (and
+    /// panics in a debug build).
     Answer { status: u16, body: Value },
 }
 
 /// The code of a command the assistant's key may never send.
 pub const NEVER_FOR_ASSISTANT: &str = "never_for_assistant";
+/// The words of [`NEVER_FOR_ASSISTANT`].
+pub const NEVER_FOR_ASSISTANT_WORDS: &str = "An assistant can never stop a station. A person can press Stop on the Aired page.";
 /// The code of a command the assistant's key may not send (yet: until track A decides).
 pub const NOT_FOR_ASSISTANT: &str = "not_for_assistant";
 
@@ -193,11 +204,7 @@ pub fn gate(req: &Request, access: Option<&AccessShared>) -> Gate {
     match req.principal {
         Principal::Operator => Gate::Go,
         Principal::Assistant => match level_of(&req.command) {
-            Level::Person => Gate::Refuse {
-                status: 403,
-                code: NEVER_FOR_ASSISTANT,
-                words: "An assistant can never stop a station. A person can press Stop on the Aired page.".to_owned(),
-            },
+            Level::Person => Gate::Refuse { status: 403, code: NEVER_FOR_ASSISTANT, words: NEVER_FOR_ASSISTANT_WORDS.to_owned() },
             Level::Read | Level::Plan | Level::OnAir => Gate::Refuse {
                 status: 403,
                 code: NOT_FOR_ASSISTANT,
@@ -335,6 +342,90 @@ mod tests {
         // Only the person's key matters: the assistant's may be widened by an installer.
         std::fs::set_permissions(tmp.path().join("keys").join(OPERATOR_KEY_FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(operator_key_alarm(&s).is_none());
+    }
+
+    #[test]
+    fn whose_key_file_can_be_trusted() {
+        use crate::api::untrusted_because;
+        let me = 1000;
+        assert_eq!(untrusted_because(false, true, me, me, 0o100600), None);
+        assert_eq!(untrusted_because(false, true, me, me, 0o100644), None, "readable is only warned about");
+        assert_eq!(untrusted_because(false, true, 0, me, 0o100600), None, "root's is accepted");
+        assert_eq!(untrusted_because(false, true, 1001, me, 0o100600), Some("belongs to another user of this computer"));
+        for mode in [0o100620, 0o100602, 0o100666] {
+            assert_eq!(untrusted_because(false, true, me, me, mode), Some("can be changed by other users of this computer"), "{mode:o}");
+        }
+        assert_eq!(untrusted_because(true, false, me, me, 0o120777), Some("is a link to another file"));
+        assert_eq!(untrusted_because(false, false, me, me, 0o040700), Some("is not a plain file"));
+    }
+
+    /// A person's key someone else could have put there is not used: the API does not start,
+    /// and the file is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_person_key_others_could_replace_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = settings(&tmp.path().join("run"), Some(&tmp.path().join("keys")));
+        let k = load_or_create_keys(&s).unwrap();
+        let op = tmp.path().join("keys").join(OPERATOR_KEY_FILE);
+        for mode in [0o620, 0o602] {
+            std::fs::set_permissions(&op, std::fs::Permissions::from_mode(mode)).unwrap();
+            let e = load_or_create_keys(&s).unwrap_err().to_string();
+            assert!(e.contains("can be changed by other users") && e.contains("cannot trust"), "{e}");
+            assert_eq!(std::fs::metadata(&op).unwrap().permissions().mode() & 0o777, mode, "left as it was");
+            assert_eq!(std::fs::read_to_string(&op).unwrap().trim(), k.operator);
+        }
+        std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_or_create_keys(&s).unwrap(), k);
+        // A link, even to a file of ours holding a key.
+        let elsewhere = tmp.path().join("planted.key");
+        std::fs::rename(&op, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &op).unwrap();
+        let e = load_or_create_keys(&s).unwrap_err().to_string();
+        assert!(e.contains("is a link"), "{e}");
+        assert!(std::fs::symlink_metadata(&op).unwrap().file_type().is_symlink(), "left as it was");
+        std::fs::remove_file(&op).unwrap();
+        // A folder in its place.
+        std::fs::create_dir(&op).unwrap();
+        assert!(load_or_create_keys(&s).unwrap_err().to_string().contains("not a plain file"));
+        std::fs::remove_dir(&op).unwrap();
+        // The older single key, by the same rule.
+        let old = settings(&tmp.path().join("run-old"), None);
+        let t = load_or_create_keys(&old).unwrap().operator;
+        let token = tmp.path().join("run-old").join(crate::api::TOKEN_FILE);
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(load_or_create_keys(&old).unwrap_err().to_string().contains("can be changed by other users"));
+        assert_eq!(std::fs::read_to_string(&token).unwrap().trim(), t);
+    }
+
+    /// A key path from the settings that names a file holding something else (here the
+    /// settings themselves) never loses that file: refused, named, untouched. A key is made
+    /// only where no file is.
+    #[test]
+    fn a_key_path_never_replaces_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("aired.json");
+        let text = r#"{"runtime_dir": "run", "keys_dir": "keys", "assistant_key": "aired.json", "stations": []}"#;
+        std::fs::write(&file, text).unwrap();
+        let s = crate::settings::load(&file).unwrap();
+        let e = load_or_create_keys(&s).unwrap_err().to_string();
+        assert!(e.contains("aired.json") && e.contains("does not hold a key") && e.contains("left it as it is"), "{e}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "the settings are untouched");
+        assert!(!tmp.path().join("aired.json.tmp").exists());
+
+        // The same in the keys folder: a file that is not a key stays.
+        let s = settings(&tmp.path().join("run2"), Some(&tmp.path().join("keys2")));
+        std::fs::create_dir_all(tmp.path().join("keys2")).unwrap();
+        let assistant = tmp.path().join("keys2").join(ASSISTANT_KEY_FILE);
+        std::fs::write(&assistant, "my notes\n").unwrap();
+        let e = load_or_create_keys(&s).unwrap_err().to_string();
+        assert!(e.contains(ASSISTANT_KEY_FILE), "{e}");
+        assert_eq!(std::fs::read_to_string(&assistant).unwrap(), "my notes\n");
+        // Gone: made afresh.
+        std::fs::remove_file(&assistant).unwrap();
+        let k = load_or_create_keys(&s).unwrap();
+        assert_eq!(std::fs::read_to_string(&assistant).unwrap().trim(), k.assistant.unwrap());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# The control API's keys (Plan 4, Task 0.2)
+# The control API's keys (Plan 4, Task 0.2 and its fix rounds)
 
 A reference file for Z to fold into `station.md` ("The control API" and "For the installer").
 It describes the keys as built in Task 0.2 and its fix round.
@@ -14,9 +14,34 @@ It describes the keys as built in Task 0.2 and its fix round.
   - `assistant_key` is allowed only with `keys_dir`. A relative path is taken from the
     settings file's folder.
 
-Each key is 64 hex characters (32 random bytes). A missing key file, or one that does not hold
-a key, is made afresh, readable by its user only (mode 0600 on Mac and Linux). The API answers
-a request with either key; the audit line says whose key it was (`principal`).
+Each key is 64 hex characters (32 random bytes). The API answers a request with either key;
+the audit line says whose key it was (`principal`).
+
+**When a key is made.** A key is made, readable by its user only (mode 0600 on Mac and Linux),
+only where there is no file:
+
+- `operator.key`, `assistant.key` and the `assistant_key` file: their places come from the
+  settings, so a mistake could name any file (the settings themselves, a log). A file that is
+  there but does not hold a key is **never removed or written over**: Aired refuses to start the
+  API and names the file. Fix the setting, or move the file away.
+- The older `api-token` (a name of Aired's own, in its runtime folder) is still replaced when it
+  does not hold a key, as before.
+
+A key is written to `<file>.tmp` beside it, synced, then renamed into place.
+
+**When the person's key cannot be trusted** (Mac and Linux), Aired refuses to start the API
+and says what to fix. Whoever could put a key in that file could act as the person. This
+applies to `operator.key`, or to `api-token` without a keys folder, when the file:
+
+- is a link (a symlink) to another file;
+- is not a plain file;
+- belongs to a user other than the one Aired runs as (a file of root's is accepted);
+- can be changed by group or other users (write bits).
+
+The file is left as it is. Make it a plain file of the account Aired runs as that only it can
+change (`chmod 600`), or delete it so that Aired makes a new one. Who may **read** it is only
+warned about (below). On Windows none of this is checked: the access list of the keys folder is
+the installer's job (track G).
 
 The settings fields:
 
@@ -36,6 +61,17 @@ and start again: a new key is made.
 ## What the assistant's key may do
 
 Every command goes through one gate before the station is given it (`access::gate`).
+
+**The assistant's `stop` is also refused below the API.** `commands::check_request` refuses any
+command of level `Person` (a stop) sent with the assistant's key: `CommandError::NeverForAssistant`,
+with the same words and the code `never_for_assistant` in the audit. It runs in the API and
+again in the supervisor's main loop (`commands::run`). So a route set that calls
+`backend.command` itself, or a request allowed by mistake, still cannot stop a station.
+
+**A gate answer that is not a refusal** (`Gate::Answer`, track A's) is audited by the API: 202
+(waiting for a person) as `asked`, 429 (too many asks) as `refused`, with the body's `error`.
+Any other status is a fault in the gate. The API then answers 500, audits it as refused,
+carries nothing out, and panics in a debug build.
 
 **The person's key** may send every command.
 
@@ -80,9 +116,15 @@ What the installer should do:
   for example `/etc/aired/keys` owned by the service account, mode 0700.
 - Put the assistant's key, with `assistant_key`, where the assistant's account can read it.
 - Run the assistant under an account that cannot read `operator.key`.
-- **On Windows, Aired does not check who can read a key file.** The warning and the alarm are
-  Mac and Linux only. The installer must set the access list of the folder that holds
-  `operator.key` (track G).
+- **On Windows, Aired does not look at a key file's access list.** The "can be read by other
+  users" warning and the `person_key_readable` alarm never appear there, and the trust check
+  above is not made. The `--check` warning that this account can read both keys does appear on
+  Windows, because it only tries to open both files. The installer must set the access list of
+  the folder that holds `operator.key` (track G).
+- **An account that can write the folder of the assistant's key can keep the API from
+  starting.** It can make `<file>.tmp` before Aired does, so that a new key cannot be made there.
+  Nothing on air changes, because the stations play on without the API. Keep that folder
+  writable only by Aired's account and administrators.
 
 ## Audit lines
 

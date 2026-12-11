@@ -276,6 +276,43 @@ fn stop_twice_is_already_stopped() {
     assert_eq!(fake.restarts, 0);
 }
 
+/// The assistant can never stop a station, below the API too: a command that reaches the
+/// station by any route (a route set calling the backend, a request allowed by mistake) is
+/// refused by `run` itself, audited with its code, and holds nothing.
+#[test]
+fn an_assistants_stop_is_refused_below_the_api() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let from = frame(T0) / FRAMES_PER_BLOCK + 500;
+    let mut fake = Fake::at(&st, from);
+    let asked = |c: Command| Request { principal: Principal::Assistant, source: "mcp".into(), ..req(c) };
+    // Even claiming the page, and even with a person named as allowing it.
+    for r in [asked(Command::Stop), Request { source: "page".into(), confirmed_by: Some("Sam".into()), ..asked(Command::Stop) }] {
+        assert_eq!(commands::check_request(&r), Err(CommandError::NeverForAssistant));
+        assert_eq!(commands::run(&mut fake, &r), Err(CommandError::NeverForAssistant));
+    }
+    assert!(read_holds(&st.dir.join("state")).unwrap().is_empty(), "nothing held");
+    let lines = audit(&st);
+    assert_eq!(lines.len(), 2);
+    for l in &lines {
+        assert_eq!(
+            (l["result"].as_str(), l["code"].as_str(), l["principal"].as_str(), l["command"].as_str()),
+            (Some("refused"), Some("never_for_assistant"), Some("assistant"), Some("stop")),
+            "{l}"
+        );
+        assert!(l["error"].as_str().unwrap().starts_with("An assistant can never stop a station."), "{l}");
+    }
+    // Through the main loop's channel, as a route set's `backend.command` would send it.
+    let (tx, rx) = channel();
+    let waiter = std::thread::spawn(move || commands::send_and_wait(&tx, 0, asked(Command::Stop), Duration::from_secs(5)));
+    let msg = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    commands::handle(&mut fake, &mut RecentIds::default(), msg);
+    assert_eq!(waiter.join().unwrap(), Err(CommandError::NeverForAssistant));
+    assert!(read_holds(&st.dir.join("state")).unwrap().is_empty(), "nothing held");
+    // The person's stop is still carried out.
+    assert_eq!(commands::run(&mut fake, &req(Command::Stop)).unwrap().from_block, from);
+}
+
 #[test]
 fn reload_refuses_invalid_log() {
     let tmp = tempfile::tempdir().unwrap();

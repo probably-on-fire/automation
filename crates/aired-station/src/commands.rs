@@ -204,6 +204,10 @@ pub enum CommandError {
     /// The supervisor's main loop did not take the command within 2 seconds, and it never
     /// will: not carried out (the API only).
     NoAnswer,
+    /// The assistant's key sent a command only a person may send (a stop): refused wherever it
+    /// is checked, whatever route it came by ([`check_request`]). Its code is
+    /// [`crate::access::NEVER_FOR_ASSISTANT`].
+    NeverForAssistant,
 }
 
 impl fmt::Display for CommandError {
@@ -217,6 +221,7 @@ impl fmt::Display for CommandError {
             CommandError::NotStopped => write!(f, "the station is not stopped"),
             CommandError::NoSuchLog => write!(f, "there is no such log file in the log folder"),
             CommandError::InvalidLog(why) => write!(f, "the log was not loaded: {why}"),
+            CommandError::NeverForAssistant => f.write_str(crate::access::NEVER_FOR_ASSISTANT_WORDS),
             CommandError::NoAnswer => write!(
                 f,
                 "not carried out: the supervisor did not take the command within 2 seconds; it is safe to send it again"
@@ -293,6 +298,9 @@ pub fn run<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, Co
     }
     let outcome = match &result {
         Ok(done) => AuditResult::Done(done),
+        Err(CommandError::NeverForAssistant) => {
+            AuditResult::RefusedCode { code: crate::access::NEVER_FOR_ASSISTANT, error: CommandError::NeverForAssistant.to_string() }
+        }
         Err(e) => AuditResult::Refused(e.to_string()),
     };
     // A command done but not audited (a full disk) is still done: the audit is a record, not
@@ -467,9 +475,14 @@ pub fn handle<S: OnAir + ?Sized>(station: &mut S, recent: &mut RecentIds, msg: C
 }
 
 /// Whether `req` is acceptable as written: `who` and `reason` 1 to 200 characters without
-/// control characters, `source` `page` or `api`, a play-now item id and a request id of the
-/// right characters.
+/// control characters, `source` one of [`SOURCES`], a play-now item id and a request id of the
+/// right characters; and never a command only a person may send ([`crate::access::Level::Person`], a stop)
+/// with the assistant's key ([`CommandError::NeverForAssistant`]). It runs in the API and again
+/// in the main loop, so that rule holds whichever route a command came by.
 pub fn check_request(req: &Request) -> Result<(), CommandError> {
+    if req.principal == Principal::Assistant && crate::access::level_of(&req.command) == crate::access::Level::Person {
+        return Err(CommandError::NeverForAssistant);
+    }
     check_text("who", &req.who)?;
     check_text("reason", &req.reason)?;
     if !SOURCES.contains(&req.source.as_str()) {
