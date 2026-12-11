@@ -1,0 +1,391 @@
+import 'package:flutter/foundation.dart';
+
+import '../../core/commands/command_request.dart';
+import '../../core/commands/command_sender.dart';
+import '../../core/commands/press_rules.dart';
+import '../../core/core_words.dart';
+import '../../core/live/freshness.dart';
+import '../../core/live/screen_rules.dart';
+import '../../core/models/status.dart';
+import '../../words/words.dart';
+import 'board_view.dart';
+import 'board_words.dart';
+import 'station_session.dart';
+
+/// How the result line reads: done, not done, or not known.
+enum ResultTone { good, problem, unknown }
+
+/// The line under the controls that always says whether Aired answered (design 8.1), and
+/// what may follow it.
+class ResultLine {
+  const ResultLine(
+    this.message,
+    this.tone, {
+    this.last,
+    this.checking = false,
+  });
+
+  /// The sentence, exactly: Aired's own, or the app core's.
+  final String message;
+  final ResultTone tone;
+
+  /// The press this line is about, when something may follow it.
+  final PressResult? last;
+
+  /// Aired's record is being asked what happened.
+  final bool checking;
+}
+
+/// The one question the board asks before a control that changes what is on air
+/// (design 9.1, Simple mode): `Skip "Blue Sky Morning"?` **Skip it** / **No**.
+class BoardQuestion {
+  BoardQuestion._(this.control, this.item, {this.repeat}) : _open = OpenQuestion(control);
+
+  /// `AiredControl.skip` or `AiredControl.playNow`.
+  final AiredControl control;
+
+  /// The item it names: the one on screen when the button was pressed.
+  final StatusItem item;
+
+  /// Set when this asks to send an earlier press again with the same request id.
+  final RepeatOffer? repeat;
+  final OpenQuestion _open;
+
+  /// Set once the question can no longer be answered Yes: the display stopped being live,
+  /// or the item is no longer the one. The line replaces the question; nothing is sent.
+  String? closedLine;
+
+  String get text {
+    final title = itemTitle(item);
+    if (control == AiredControl.skip) {
+      return repeat == null ? BoardWords.skipQuestion(title) : BoardWords.skipAgainQuestion(title);
+    }
+    return repeat == null
+        ? BoardWords.playNowQuestion(title)
+        : BoardWords.playNowAgainQuestion(title);
+  }
+
+  String get yes {
+    if (repeat != null) return BoardWords.sendAgain;
+    return control == AiredControl.skip ? BoardWords.skipYes : BoardWords.playNowYes;
+  }
+}
+
+/// What the board's controls do (design 8.1, 9, 10). Every command goes through the app
+/// core's [CommandSender]: this decides only *when a person has confirmed*, and shows what
+/// came back.
+///
+/// - **Skip this** and **Play now** ask one question naming the item. The press (and its
+///   request id) is made at the moment of the Yes.
+/// - **Stop** is confirmed by the hold; **Back to log** is one tap.
+/// - A question left open follows the display: not live, or the item gone, and it becomes
+///   a line saying nothing was sent.
+/// - After no answer: **Try again** first asks Aired's own record. If that shows the
+///   request, its outcome is shown. Otherwise the same request may be sent once more, but
+///   only after the control's own confirmation again (the question, the hold, the tap).
+/// - After "busy": **Try again** sends once with a new id (the sender's rule).
+/// - Nothing is ever sent later by itself.
+class BoardController extends ChangeNotifier {
+  BoardController(this.session) {
+    for (final c in const [
+      AiredControl.skip,
+      AiredControl.playNow,
+      AiredControl.stop,
+      AiredControl.backToLog,
+    ]) {
+      _guards[c] = PressGuard(session.clock);
+    }
+    session.addLeftScreenListener(_leftScreen);
+  }
+
+  final StationSession session;
+  final Map<AiredControl, PressGuard> _guards = {};
+
+  /// A same-id repeat the sender offered for Stop or Back to log, waiting for that
+  /// control's own confirmation.
+  final Map<AiredControl, RepeatOffer> _repeats = {};
+  bool _disposed = false;
+
+  BoardQuestion? _question;
+  bool _choosing = false;
+  ResultLine? _result;
+
+  BoardQuestion? get question => _question;
+
+  /// The list of items for **Play now** is open.
+  bool get choosingPlayNow => _choosing;
+  ResultLine? get result => _result;
+
+  CommandSender get _sender => session.sender;
+
+  /// The command has been sent and Aired has not answered yet.
+  bool waiting(AiredControl control) => _sender.waiting(control);
+
+  /// Whether [control]'s button may be pressed now, by the re-arming rules (design 9.3):
+  /// off until its answer, and Skip off until the status shows a different item or 2 s pass.
+  bool armed(AiredControl control) =>
+      !waiting(control) && _guards[control]!.armed(status: session.status);
+
+  /// What may follow the result line now, by the sender's rules.
+  TryAgain get tryAgainNow {
+    final last = _result?.last;
+    if (last == null || (_result?.checking ?? false)) return TryAgain.nothing;
+    return _sender.tryAgainAllowed(last);
+  }
+
+  /// Whether **Check what happened** is offered: the outcome is not known.
+  bool get mayLookUp {
+    final r = _result;
+    return r != null && !r.checking && r.last != null && r.last!.result.done == null;
+  }
+
+  /// "Slow connection: buttons take about 2 seconds." (contract 8.6).
+  bool get slowConnection => session.client.answerTimes.slow;
+
+  /// Keeps an open question in step with the display. Called by the board before it draws.
+  void follow(Freshness level, StationStatus? status) {
+    if (_choosing && !controlState(AiredControl.playNow, level).enabled) {
+      _choosing = false;
+      _result = const ResultLine(Words.notSentNotLive, ResultTone.problem);
+    }
+    final q = _question;
+    if (q == null || q.closedLine != null) return;
+    q._open.follow(level);
+    if (!q._open.mayConfirm) {
+      q.closedLine = q._open.line;
+      return;
+    }
+    if (status == null) return;
+    final stillThere = q.control == AiredControl.skip
+        ? q.item.sameItemAs(Headline.of(status).item)
+        : status.next.any(q.item.sameItemAs);
+    if (!stillThere) q.closedLine = BoardWords.itemGone(itemTitle(q.item));
+  }
+
+  // ---- Skip this ----
+
+  /// **SKIP THIS** was pressed: ask once, naming the item on air now.
+  void askSkip() {
+    final status = session.status;
+    final item = status == null ? null : Headline.of(status).item;
+    if (item == null) {
+      _show(const ResultLine(Words.notSentNoItem, ResultTone.problem));
+      return;
+    }
+    _choosing = false;
+    _question = BoardQuestion._(AiredControl.skip, item);
+    notifyListeners();
+  }
+
+  // ---- Play now ----
+
+  /// **PLAY NOW…** was pressed: open the items left in this part of the log.
+  void choosePlayNow() {
+    _question = null;
+    _choosing = true;
+    notifyListeners();
+  }
+
+  /// An item of the list was picked: ask once, naming it.
+  void pickPlayNow(StatusItem item) {
+    _choosing = false;
+    _question = BoardQuestion._(AiredControl.playNow, item);
+    notifyListeners();
+  }
+
+  // ---- The question ----
+
+  /// **No**, or **Close** on a question that can no longer be answered.
+  void answerNo() {
+    _question = null;
+    _choosing = false;
+    notifyListeners();
+  }
+
+  /// **Skip it** / **Play it** / **Send it again**: the deliberate act. The press is made
+  /// now and sent at once.
+  Future<void> answerYes() async {
+    final q = _question;
+    if (q == null) return;
+    q._open.follow(session.connection.freshness.level);
+    if (!q._open.mayConfirm) {
+      q.closedLine = q._open.line;
+      notifyListeners();
+      return;
+    }
+    if (q.closedLine != null) return;
+    _question = null;
+    final offer = q.repeat;
+    final Press? press;
+    if (offer != null) {
+      press = _sender.confirmRepeat(offer);
+    } else {
+      press = _sender.press(_request(q.control, q.item));
+    }
+    if (press == null) {
+      _show(const ResultLine(CoreWords.tooLateToTryAgain, ResultTone.unknown));
+      return;
+    }
+    await _send(press);
+  }
+
+  // ---- Stop, Back to log ----
+
+  /// The hold on **STOP** completed.
+  Future<void> stopConfirmed() => _sendSafe(
+        AiredControl.stop,
+        () => CommandRequest.stop(reason: _reason(BoardWords.reasonStop)),
+      );
+
+  /// **BACK TO LOG** was tapped: the safe direction never asks.
+  Future<void> backToLog() => _sendSafe(
+        AiredControl.backToLog,
+        () => CommandRequest.resume(reason: _reason(BoardWords.reasonBackToLog)),
+      );
+
+  /// A control with no item to name. If the sender offered a repeat of its last press (no
+  /// answer came), this confirmation sends that same request id once more; when that is
+  /// no longer allowed, it is simply a new press.
+  Future<void> _sendSafe(AiredControl control, CommandRequest Function() request) {
+    final offer = _repeats.remove(control);
+    final repeat = offer == null ? null : _sender.confirmRepeat(offer);
+    return _send(repeat ?? _sender.press(request()));
+  }
+
+  // ---- After the answer ----
+
+  /// **Try again** on the result line.
+  Future<void> tryAgain() async {
+    final last = _result?.last;
+    if (last == null) return;
+    final control = last.press.request.control;
+    if (last.tryAgain == TryAgain.newId) {
+      // Busy: the sender sends once more with a new id, or says why not.
+      _guards[control]!.pressed();
+      final future = _sender.tryAgain(last);
+      notifyListeners();
+      _answered(await future);
+      return;
+    }
+    // No answer: ask Aired's record first; nothing is sent here.
+    _show(ResultLine(BoardWords.checking, ResultTone.unknown, last: last, checking: true));
+    final check = await _sender.checkRepeat(last);
+    if (_disposed) return;
+    final found = check.found;
+    if (found != null) {
+      _show(_lookedUp(found, last));
+      return;
+    }
+    final offer = check.offer;
+    if (offer == null) {
+      _show(ResultLine(check.message, ResultTone.unknown, last: last));
+      return;
+    }
+    // The same request may be sent once more, after the control's own confirmation.
+    if (control == AiredControl.skip || control == AiredControl.playNow) {
+      final item = _itemOf(last.press.request);
+      if (item != null) {
+        // Its confirmation is the question, naming the same item.
+        _choosing = false;
+        _question = BoardQuestion._(control, item, repeat: offer);
+      }
+      // When the item is no longer on screen there is nothing left to send again.
+      _show(ResultLine(check.message, ResultTone.unknown, last: last));
+    } else {
+      _repeats[control] = offer;
+      final name = control == AiredControl.stop ? BoardWords.stop : BoardWords.backToLog;
+      _show(ResultLine(
+        [check.message, BoardWords.confirmAgain(name)].join(Words.space),
+        ResultTone.unknown,
+        last: last,
+      ));
+    }
+  }
+
+  /// **Check what happened**: reads Aired's record of the request. Sends nothing.
+  Future<void> lookUp() async {
+    final last = _result?.last;
+    if (last == null) return;
+    _show(ResultLine(BoardWords.checking, ResultTone.unknown, last: last, checking: true));
+    final looked = await _sender.lookUp(last);
+    if (_disposed) return;
+    _show(_lookedUp(looked, last));
+  }
+
+  ResultLine _lookedUp(LookUpResult looked, PressResult last) => switch (looked.outcome) {
+        LookedUp.done => ResultLine(looked.message, ResultTone.good),
+        LookedUp.notDone => ResultLine(looked.message, ResultTone.problem),
+        LookedUp.noRecord ||
+        LookedUp.unknown =>
+          ResultLine(looked.message, ResultTone.unknown, last: last),
+      };
+
+  Future<void> _send(Press press) async {
+    final control = press.request.control;
+    _guards[control]!.pressed();
+    final future = _sender.send(press);
+    notifyListeners();
+    _answered(await future);
+  }
+
+  void _answered(PressResult r) {
+    final control = r.press.request.control;
+    _guards[control]!.answered(r);
+    _repeats.remove(control);
+    final ResultTone tone;
+    if (r.result.done == null) {
+      tone = ResultTone.unknown;
+    } else if (r.accepted || r.result.done == true) {
+      tone = ResultTone.good;
+    } else {
+      tone = ResultTone.problem;
+    }
+    final follows = r.tryAgain != TryAgain.nothing || r.result.done == null;
+    _show(ResultLine(r.message, tone, last: follows ? r : null));
+  }
+
+  CommandRequest _request(AiredControl control, StatusItem item) =>
+      control == AiredControl.skip
+          ? CommandRequest.skip(item, reason: _reason(BoardWords.reasonSkip))
+          : CommandRequest.playNow(
+              itemId: item.itemId,
+              logDate: item.logDate,
+              reason: _reason(BoardWords.reasonPlayNow),
+            );
+
+  /// The item a skip or play-now request named, as the screen knows it now.
+  StatusItem? _itemOf(CommandRequest request) {
+    final id = request.fields['item_id']; // not shown
+    final date = request.fields['log_date']; // not shown
+    if (id is! String || date is! String) return null;
+    final status = session.status;
+    if (status == null) return null;
+    for (final item in [?status.now, ...status.next]) {
+      if (item.itemId == id && item.logDate == date) return item;
+    }
+    return null;
+  }
+
+  /// The fixed, true reason sent with an on-air button (contract 9.5).
+  String _reason(String control) => Words.fixedReason(control, session.screenName);
+
+  void _leftScreen() {
+    // The sender has already killed every Try again and unsent press; close what is open.
+    _question = null;
+    _choosing = false;
+    _repeats.clear();
+    if (!_disposed) notifyListeners();
+  }
+
+  void _show(ResultLine line) {
+    _result = line;
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    session.removeLeftScreenListener(_leftScreen);
+    super.dispose();
+  }
+}

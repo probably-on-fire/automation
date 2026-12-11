@@ -3,10 +3,10 @@
     "short_name": "Aired",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
+    "background_color": "#12171E",
+    "theme_color": "#12171E",
     "description": "The Aired app: studio screens for an Aired radio station.",
-    "orientation": "portrait-primary",
+    "orientation": "any",
     "prefer_related_applications": false,
     "icons": [
         {
