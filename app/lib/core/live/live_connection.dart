@@ -8,6 +8,7 @@ import '../json/json_fields.dart';
 import '../models/status.dart';
 import '../time/clock.dart';
 import 'freshness.dart';
+import 'interruption.dart';
 import 'live_socket.dart';
 
 /// Asks Aired something cheap after the live status could not be opened, to tell a key that
@@ -48,6 +49,7 @@ class LiveConnection {
     this.client,
     this.silenceLimit = const Duration(seconds: 5),
     this.onRediscover,
+    this.onStationPc = false,
   })  : _clock = clock,
         _wall = wallClock ?? DateTime.now,
         tracker = FreshnessTracker(createdAt: clock.elapsed) {
@@ -87,6 +89,42 @@ class LiveConnection {
   /// Asked to run contract section 4's steps again (the probe answered 404: the station may
   /// have been removed or Aired replaced; contract 8.3, review M9).
   final void Function()? onRediscover;
+
+  /// This is the station PC's own app, which reads Aired's key file (contract 3.2). There,
+  /// a 401 first re-reads the key and asks once more; only a second refusal signs out
+  /// (contract 8.2; review N8).
+  final bool onStationPc;
+
+  final List<void Function(Interruption)> _interruptionListeners = [];
+
+  /// Told on a suspend, a resume, a clock jump, and the screen going live or not live, so
+  /// the command sender can kill Try agains (fix round 2, N1, N2).
+  void addInterruptionListener(void Function(Interruption) listener) =>
+      _interruptionListeners.add(listener);
+
+  void removeInterruptionListener(void Function(Interruption) listener) =>
+      _interruptionListeners.remove(listener);
+
+  void _interrupt(Interruption kind) {
+    for (final l in List.of(_interruptionListeners)) {
+      l(kind);
+    }
+  }
+
+  /// Whether the screen was live when last looked at, to notice it changing.
+  bool _wasLive = false;
+
+  void _noteLevel() {
+    final live = tracker.read(_clock.elapsed).level.isLive;
+    if (live != _wasLive) {
+      _wasLive = live;
+      _interrupt(Interruption.stalenessChanged);
+    }
+  }
+
+  /// A probe is out: its own answer decides about signing out.
+  bool _probing = false;
+  bool _confirmingSignOut = false;
 
   final KeySource _key;
   final LiveSocketOpener _open;
@@ -134,6 +172,7 @@ class LiveConnection {
   /// shows its old picture as live, even before the next tick.
   FreshnessReading get freshness {
     _checkClocks();
+    _noteLevel();
     return tracker.read(_clock.elapsed);
   }
 
@@ -168,7 +207,7 @@ class LiveConnection {
     if (!_running || _suspended || _connecting) return;
     if (_socket != null) {
       if (tracker.read(_clock.elapsed).level.isLive) return;
-      _reopen(NotLiveReason.notSending);
+      _reopen(NotLiveReason.notSending, now: true);
       return;
     }
     _cancelRetry();
@@ -190,6 +229,39 @@ class LiveConnection {
   /// until [pairedAgain].
   void signedOut() {
     if (tracker.read(_clock.elapsed).level == Freshness.signedOut) return;
+    if (_probing) return; // the probe's own answer decides
+    if (onStationPc) {
+      unawaited(_confirmSignedOut());
+      return;
+    }
+    _latchSignedOut();
+  }
+
+  /// On the station PC: ask once more, with the key read afresh (the probe reads it again
+  /// through the client), before signing out.
+  Future<void> _confirmSignedOut() async {
+    if (_confirmingSignOut) return;
+    _confirmingSignOut = true;
+    ApiResult<Object?> answer;
+    _probing = true;
+    try {
+      answer = await _probe();
+    } on Object {
+      answer = const ApiNotSent('');
+    } finally {
+      _probing = false;
+      _confirmingSignOut = false;
+    }
+    if (answer is ApiSignedOut<Object?>) {
+      _latchSignedOut();
+    } else if (_running && !_suspended && _socket != null) {
+      // The live connection may still carry the old key: open it again with the new one.
+      _reopen(NotLiveReason.notSending, now: true);
+    }
+  }
+
+  void _latchSignedOut() {
+    if (tracker.read(_clock.elapsed).level == Freshness.signedOut) return;
     _generation++;
     _cancelRetry();
     _connecting = false;
@@ -205,6 +277,7 @@ class LiveConnection {
   void suspended() {
     _suspended = true;
     tracker.suspended(_clock.elapsed);
+    _interrupt(Interruption.suspended);
     _generation++;
     _cancelRetry();
     _connecting = false;
@@ -220,6 +293,7 @@ class LiveConnection {
   void resumed() {
     _suspended = false;
     tracker.suspended(_clock.elapsed);
+    _interrupt(Interruption.suspended);
     _markClocks();
     _changed();
     if (!_running) return;
@@ -324,24 +398,32 @@ class LiveConnection {
     _scheduleRetry();
   }
 
-  /// Closes the open connection and opens a new one at once.
-  void _reopen(NotLiveReason reason) {
+  /// Closes the open connection and opens a new one: at once ([now]: Try now, a clock jump,
+  /// a new key), or after the backoff (silence, which counts as a failure, review N6).
+  void _reopen(NotLiveReason reason, {required bool now}) {
     _generation++;
     _cancelRetry();
-    _failures = 0;
     unawaited(_drop());
     tracker.disconnected(_clock.elapsed, reason);
     _changed();
-    unawaited(_connect());
+    if (now) {
+      _failures = 0;
+      unawaited(_connect());
+    } else {
+      _scheduleRetry();
+    }
   }
 
   Future<void> _failedToOpen(int generation) async {
     // Why? A key that is no longer good is answered 401 on any route.
     ApiResult<Object?> answer;
+    _probing = true;
     try {
       answer = await _probe();
     } on Object {
       answer = const ApiNotSent('');
+    } finally {
+      _probing = false;
     }
     // Overtaken while asking (Try now, a resume, stop): the newer try decides.
     if (generation != _generation || !_running || _socket != null || _connecting) return;
@@ -370,8 +452,9 @@ class LiveConnection {
     _checkClocks();
     final heard = _lastHeard;
     if (_socket != null && heard != null && _clock.elapsed - heard >= silenceLimit) {
-      _reopen(NotLiveReason.notSending);
+      _reopen(NotLiveReason.notSending, now: false);
     }
+    _noteLevel();
   }
 
   void _markClocks() {
@@ -392,9 +475,10 @@ class LiveConnection {
     final drift = wall.difference(lastWall) - (steady - lastSteady);
     if (drift.abs() < clockJumpLimit) return;
     tracker.suspended(steady);
+    _interrupt(Interruption.clockJump);
     _changed();
     if (_running && !_suspended && _socket != null) {
-      _reopen(NotLiveReason.notSending);
+      _reopen(NotLiveReason.notSending, now: true);
     }
   }
 
@@ -428,6 +512,7 @@ class LiveConnection {
   }
 
   void _changed() {
+    _noteLevel();
     if (!_changes.isClosed) _changes.add(null);
   }
 }

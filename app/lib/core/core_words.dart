@@ -9,9 +9,24 @@ abstract final class CoreWords {
   /// A press whose answer is not in yet: the same button again does nothing.
   static const String stillWaiting = 'Already sent: waiting for Aired to answer.';
 
-  /// A press that was already sent: only **Try again** may send it again.
-  static const String alreadySent =
-      'Not sent again: this press was already sent. Press the button again for a new one.';
+  /// A press that was already used (sent, or refused): only **Try again** may repeat one.
+  static const String alreadyUsed =
+      'Not sent: this press was already used. Press the button again for a new one.';
+
+  /// A press made too long ago, or before the app was away: it needs a fresh press.
+  static const String pressTooOld =
+      'Not sent: that was too long ago. Press the button again if it is still needed.';
+
+  /// After no answer, what Aired's own record says (review N4).
+  static String lookedUpDone(String? detail) =>
+      'Aired did it${detail == null || detail.isEmpty ? '' : ': $detail'}.';
+  static String lookedUpNotDone(String? error) =>
+      'Aired did not do it${error == null || error.isEmpty ? '' : ': $error'}.';
+  static String lookedUpOther(String result) =>
+      'Aired received it; its record says "$result". Look at what is on air.';
+  static const String lookedUpNotReceived =
+      'Aired has no record of receiving it, so it was not done. Press the button again if '
+      'it is still needed.';
 
   /// The "Try again" after "busy" was used once already for that answer.
   static const String alreadyTriedAgain =

@@ -174,6 +174,9 @@ void main() {
       clock.advanceMs(1999); // 5 s of silence
       await settle();
       expect(sockets.first.closed, isTrue);
+      expect(sockets, hasLength(1), reason: 'reopened after the backoff (fix round 2, N6)');
+      clock.advanceMs(1000);
+      await settle();
       expect(sockets, hasLength(2));
       expect(open(), hasLength(1));
       await c.dispose();

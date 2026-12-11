@@ -1,11 +1,13 @@
 import '../json/json_fields.dart';
+import 'log_edit.dart';
 
 /// A draft of one day's log, kept on the device until published or thrown away (design 8.4;
 /// contract 13.4). Nothing in it is on air and nothing has been sent.
 ///
-/// It holds the whole day as the log file `PUT …/log` sends (`log`), the version it was made
-/// from (`base_version`), and every step for **Undo** and **Redo**. The app never works out
-/// timing itself: the editor asks Aired to check the draft after each change.
+/// It holds the day as it was in the version it was made from (`base`, `baseVersion`) and
+/// the person's **edits** since ([edits]), not copies of the day (review N3, N9). The day
+/// to publish ([log]) is the base with the edits applied. **Undo**/**Redo** move edits
+/// between [edits] and the redo list.
 ///
 /// Immutable: every change answers a new draft, which the editor saves.
 class LogDraft {
@@ -13,25 +15,25 @@ class LogDraft {
     required this.station,
     required this.date,
     required this.baseVersion,
-    required this.log,
-    required this._undo,
+    required this.base,
+    required this.edits,
     required this._redo,
   });
 
-  /// A new draft of [log] for [station] on [date], made from [baseVersion] (0 when the day
-  /// had no log). `DRAFT — not on air. 0 changes.`
+  /// A new draft of [log] (the version's log file, with `items`) for [station] on [date],
+  /// made from [baseVersion] (0 when the day had no log). `DRAFT — not on air. 0 changes.`
   factory LogDraft.start({
     required String station,
     required String date,
     required int baseVersion,
-    required Object? log,
+    required Map<String, Object?> log,
   }) =>
       LogDraft._(
         station: station,
         date: date,
         baseVersion: baseVersion,
-        log: log,
-        undo: const [],
+        base: _copy(log),
+        edits: const [],
         redo: const [],
       );
 
@@ -42,88 +44,108 @@ class LogDraft {
     }
     final baseVersion = f.integer('base_version');
     if (baseVersion < 0) throw ModelError(f.at('base_version'), 'must not be negative');
-    if (!f.has('log')) throw ModelError(f.at('log'), 'missing');
-    return LogDraft._(
+    final draft = LogDraft._(
       station: f.str('station'),
       date: f.date('date'),
       baseVersion: baseVersion,
-      log: f.raw['log'],
-      undo: List.unmodifiable(f.listOrEmpty('undo', (v, _) => v)),
-      redo: List.unmodifiable(f.listOrEmpty('redo', (v, _) => v)),
+      base: f.rawObject('base'),
+      edits: List.unmodifiable(f.list('edits', LogEdit.fromJson)),
+      redo: List.unmodifiable(f.list('redo', LogEdit.fromJson)),
     );
+    // A kept draft whose edits no longer apply to its own base is damaged.
+    if (draft._replay(draft.edits).problems.isNotEmpty) {
+      throw ModelError(f.at('edits'), 'do not apply to the base');
+    }
+    return draft;
   }
 
   /// The layout of a kept draft. A draft in another layout is kept aside, never overwritten.
-  static const int format = 1;
-
-  /// The most Undo steps kept; the oldest go first.
-  static const int maxSteps = 100;
+  static const int format = 2;
 
   final String station;
 
   /// The day, `YYYY-MM-DD`.
   final String date;
 
-  /// The version the draft was made from: sent as `base_version`.
+  /// The version the draft was made from: always sent as `base_version`.
   final int baseVersion;
 
-  /// The whole day as it is in the draft now: sent as `log`.
-  final Object? log;
+  /// The day as it was in that version.
+  final Map<String, Object?> base;
 
-  final List<Object?> _undo;
-  final List<Object?> _redo;
+  /// The person's edits, oldest first.
+  final List<LogEdit> edits;
+  final List<LogEdit> _redo;
 
-  /// Changes made (the Undo steps there are), for `DRAFT — not on air. N changes.`
-  int get changes => _undo.length;
-  bool get canUndo => _undo.isNotEmpty;
+  /// The whole day with the edits applied: sent as `log`.
+  Map<String, Object?> get log => _replay(edits).log;
+
+  /// Changes made, for `DRAFT — not on air. N changes.`
+  int get changes => edits.length;
+  bool get canUndo => edits.isNotEmpty;
   bool get canRedo => _redo.isNotEmpty;
 
-  /// The draft after one change: the new whole day. Redo is cleared.
-  LogDraft changed(Object? newLog) {
-    final undo = [..._undo, log];
-    return _with(
-      log: newLog,
-      undo: undo.length > maxSteps ? undo.sublist(undo.length - maxSteps) : undo,
-      redo: const [],
-    );
+  /// The draft with [edit] made, or why it cannot be made (then the draft is unchanged).
+  (LogDraft, String?) edit(LogEdit edit) {
+    final problem = edit.applyTo(_items(log));
+    if (problem != null) return (this, problem);
+    return (_with(edits: [...edits, edit], redo: const []), null);
   }
 
   /// One step back; this draft when there is none.
   LogDraft undo() => canUndo
-      ? _with(
-          log: _undo.last,
-          undo: _undo.sublist(0, _undo.length - 1),
-          redo: [..._redo, log],
-        )
+      ? _with(edits: edits.sublist(0, edits.length - 1), redo: [..._redo, edits.last])
       : this;
 
   /// One step forward again; this draft when there is none.
-  LogDraft redo() => canRedo
-      ? _with(
-          log: _redo.last,
-          undo: [..._undo, log],
-          redo: _redo.sublist(0, _redo.length - 1),
-        )
-      : this;
+  LogDraft redo() =>
+      canRedo ? _with(edits: [...edits, _redo.last], redo: _redo.sublist(0, _redo.length - 1)) : this;
 
-  /// "Apply my changes to the new version": the same day on top of [version], after
-  /// someone else published (409 `newer_version`). The steps are kept.
-  LogDraft rebasedOn(int version) => LogDraft._(
-        station: station,
-        date: date,
-        baseVersion: version,
-        log: log,
-        undo: _undo,
-        redo: _redo,
-      );
+  /// **Apply my changes to the new version** after someone else published (409
+  /// `newer_version`): the person's edits replayed, one by one, onto [log], the newer
+  /// version's own day. Edits that no longer fit are left out and listed, so the person
+  /// sees each one; nothing of the other version is overwritten. The result is a draft on
+  /// [version], which the person reviews and publishes as usual.
+  Rebased rebaseOnto({required int version, required Map<String, Object?> log}) {
+    final onto = LogDraft._(
+      station: station,
+      date: date,
+      baseVersion: version,
+      base: _copy(log),
+      edits: const [],
+      redo: const [],
+    );
+    final kept = <LogEdit>[];
+    final dropped = <(LogEdit, String)>[];
+    final items = _items(onto.base);
+    for (final e in edits) {
+      final problem = e.applyTo(items);
+      if (problem == null) {
+        kept.add(e);
+      } else {
+        dropped.add((e, problem));
+      }
+    }
+    return Rebased(onto._with(edits: kept, redo: const []), dropped);
+  }
 
-  LogDraft _with({required Object? log, required List<Object?> undo, required List<Object?> redo}) =>
-      LogDraft._(
+  ({Map<String, Object?> log, List<String> problems}) _replay(List<LogEdit> list) {
+    final day = _copy(base);
+    final items = _items(day);
+    final problems = <String>[];
+    for (final e in list) {
+      final p = e.applyTo(items);
+      if (p != null) problems.add(p);
+    }
+    return (log: day, problems: problems);
+  }
+
+  LogDraft _with({required List<LogEdit> edits, required List<LogEdit> redo}) => LogDraft._(
         station: station,
         date: date,
         baseVersion: baseVersion,
-        log: log,
-        undo: List.unmodifiable(undo),
+        base: base,
+        edits: List.unmodifiable(edits),
         redo: List.unmodifiable(redo),
       );
 
@@ -132,8 +154,42 @@ class LogDraft {
         'station': station,
         'date': date,
         'base_version': baseVersion,
-        'log': log,
-        'undo': _undo,
-        'redo': _redo,
+        'base': base,
+        'edits': [for (final e in edits) e.toJson()],
+        'redo': [for (final e in _redo) e.toJson()],
       };
+}
+
+/// What "Apply my changes to the new version" did.
+class Rebased {
+  const Rebased(this.draft, this.dropped);
+
+  /// The draft on the new version, with the edits that still fit.
+  final LogDraft draft;
+
+  /// Each edit that no longer fits, and why, in plain words.
+  final List<(LogEdit, String)> dropped;
+}
+
+/// A deep copy of a log file (JSON), so a draft never shares lists with anything.
+Map<String, Object?> _copy(Map<String, Object?> log) => _deep(log) as Map<String, Object?>;
+
+Object? _deep(Object? v) => switch (v) {
+      Map<Object?, Object?>() => <String, Object?>{
+          for (final e in v.entries) e.key.toString(): _deep(e.value),
+        },
+      List<Object?>() => [for (final x in v) _deep(x)],
+      _ => v,
+    };
+
+/// The day's `items`, as a list that edits change in place (made when missing).
+List<Map<String, Object?>> _items(Map<String, Object?> day) {
+  final raw = day['items'];
+  final list = <Map<String, Object?>>[
+    if (raw is List<Object?>)
+      for (final i in raw)
+        if (i is Map<String, Object?>) i,
+  ];
+  day['items'] = list;
+  return list;
 }

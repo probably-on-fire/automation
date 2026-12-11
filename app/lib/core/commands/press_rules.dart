@@ -150,6 +150,12 @@ class HoldToConfirm {
     return false;
   }
 
+  /// The app or window lost focus, or the button was switched off: the hold in progress is
+  /// abandoned, and stays so until every pointer is up.
+  void abandon() {
+    if (_pointer != null || _down.isNotEmpty) _spoiled = true;
+  }
+
   /// A key went down (or repeated). Keys never confirm a hold.
   bool key() => false;
 

@@ -172,6 +172,29 @@ class AiredApiClient {
     );
   }
 
+  /// `PUT …/log?date=YYYY-MM-DD` with [body] exactly as given (contract 13.4). Used by the
+  /// draft publisher; nothing here sends it twice.
+  Future<ApiResult<Map<String, Object?>>> putLog(
+    String station,
+    String date,
+    Map<String, Object?> body,
+  ) {
+    if (!stationIdPattern.hasMatch(station)) {
+      return Future.value(ApiNotSent(Words.notSentBadValue('the station id')));
+    }
+    return _dated(
+      date,
+      () => _send(
+        'PUT',
+        '/api/v1/stations/$station/log',
+        'date=$date',
+        body,
+        (b) => JsonFields.of(b, 'publish answer').raw,
+        forCommand: true,
+      ),
+    );
+  }
+
   // ---- The plumbing ----
 
   Future<ApiResult<T>> _dated<T>(String date, Future<ApiResult<T>> Function() go) =>

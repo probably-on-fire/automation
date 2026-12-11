@@ -113,7 +113,7 @@ void main() {
       expect(first.outcomeUnknown, isTrue);
       final r = await s.send(p);
       expect(r.result, isA<ApiNotSent<Object?>>());
-      expect(r.message, CoreWords.alreadySent);
+      expect(r.message, CoreWords.alreadyUsed);
       expect(station.sent, hasLength(1));
     });
 
@@ -135,13 +135,14 @@ void main() {
       expect(CommandSender.sameIdWindow, lessThanOrEqualTo(const Duration(minutes: 2)));
     });
 
-    test('the press time is the steady clock at the press, not at the send', () async {
+    test('a press made long before it is sent is not sent at all (fix round 2)', () async {
       station = Station([null]);
       final s = sender();
       final p = s.press(skip());
-      clock.advance(const Duration(seconds: 55)); // a question left open
-      final first = await unanswered(s.send(p)); // 65 s after the press
-      expect(s.tryAgainAllowed(first), TryAgain.nothing);
+      clock.advance(const Duration(seconds: 55)); // a press object kept too long
+      final r = await s.send(p);
+      expect(r.message, CoreWords.pressTooOld);
+      expect(station.sent, isEmpty);
     });
   });
 

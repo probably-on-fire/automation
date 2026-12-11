@@ -125,7 +125,13 @@ class ShelfDraftStore implements DraftStore {
             if (DraftKey(draft.station, draft.date) != key) throw ModelError('draft', 'another day');
             return draft;
           } on Object {
-            await _shelf.write('${key.name}$_damaged', text);
+            // Each damaged copy is kept under its own name (review N10).
+            final taken = (await _shelf.names('${key.name}$_damaged')).toSet();
+            var n = 1;
+            while (taken.contains('${key.name}$_damaged.$n')) {
+              n++;
+            }
+            await _shelf.write('${key.name}$_damaged.$n', text);
             await _shelf.delete(key.name);
             return null;
           }
@@ -140,7 +146,7 @@ class ShelfDraftStore implements DraftStore {
           final names = await _shelf.names(_prefix);
           final keys = <DraftKey>[];
           for (final name in names) {
-            if (name.endsWith(_damaged)) continue;
+            if (name.contains(_damaged)) continue;
             final rest = name.substring(_prefix.length);
             final dot = rest.lastIndexOf('.');
             if (dot <= 0) continue;
