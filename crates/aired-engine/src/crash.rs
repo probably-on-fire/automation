@@ -52,6 +52,11 @@
 //! may append the same skip; a skip already visible is never appended again, and duplicate
 //! skips for one item act as one (the earliest `from_block` wins).
 //!
+//! **Deliberate kills.** A supervisor that kills an engine on purpose (a restart, a stop) first
+//! appends `{"role":"a","run_id":N,"wall_ns":N}` to `kills.jsonl` ([`mark_deliberate_kill`]).
+//! A run listed there did not crash, whatever its record says it was decoding: the check
+//! records no crash for it, and a crash record of a listed run never counts as an episode.
+//!
 //! `crashes.jsonl`: one JSON object per line,
 //! `{"role":"a","log_date":"YYYY-MM-DD","item_id":"…","run_id":N,"wall_ns":N,"run_started_ns":N}`
 //! (a line without `run_started_ns`, from an older version, reads as 0), each line written
@@ -79,6 +84,8 @@ pub const SKIP_DELAY_BLOCKS: u64 = 100;
 pub const CRASH_WINDOW_NS: u64 = 600_000_000_000;
 /// The crash log inside a state directory.
 pub const CRASHES_FILE: &str = "crashes.jsonl";
+/// The runs killed on purpose, inside a state directory.
+pub const KILLS_FILE: &str = "kills.jsonl";
 /// The size of an in-flight record file.
 pub const INFLIGHT_SIZE: usize = 168;
 /// The longest item id an in-flight record holds, in bytes.
@@ -346,6 +353,55 @@ pub fn read_crashes(state_dir: &Path) -> Vec<CrashRecord> {
         .collect()
 }
 
+// --- deliberate kills ---------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct RawKill {
+    role: String,
+    run_id: u64,
+    #[serde(default)]
+    wall_ns: u64,
+}
+
+/// Says that run `run_id` of `role` is about to be killed on purpose, so its death is not taken
+/// for a crash: one line appended to `kills.jsonl`, written with a single `write` call on a
+/// file opened for appending (a half line a dead writer left is ended first). Call it before
+/// the kill.
+pub fn mark_deliberate_kill(state_dir: &Path, role: &str, run_id: u64) -> io::Result<()> {
+    let raw = RawKill { role: role.to_string(), run_id, wall_ns: wall_ns() };
+    let mut line = serde_json::to_vec(&raw).map_err(io::Error::other)?;
+    line.push(b'\n');
+    let mut file = OpenOptions::new().create(true).append(true).read(true).open(state_dir.join(KILLS_FILE))?;
+    if ends_unfinished(&mut file)? {
+        line.insert(0, b'\n');
+    }
+    let written = file.write(&line)?;
+    if written != line.len() {
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "kill line written only in part"));
+    }
+    Ok(())
+}
+
+/// The (role, run id) of every run marked as killed on purpose. A missing or unreadable file
+/// is an empty list; invalid lines, and a last line without its newline, are ignored.
+fn read_kills(state_dir: &Path) -> Vec<(String, u64)> {
+    let Ok(bytes) = fs::read(state_dir.join(KILLS_FILE)) else {
+        return Vec::new();
+    };
+    let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    bytes[..end]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<RawKill>(line).ok())
+        .map(|k| (k.role, k.run_id))
+        .collect()
+}
+
+fn killed(kills: &[(String, u64)], role: &str, run_id: u64) -> bool {
+    kills.iter().any(|(r, id)| r == role && *id == run_id)
+}
+
 // --- deciding -----------------------------------------------------------------------------
 
 /// What one start-up's crash check found and did.
@@ -367,8 +423,9 @@ pub fn record_crash_and_decide(state_dir: &Path, role: &str, now_block: u64) -> 
 }
 
 /// The start-up crash check on an open record: records what it names (once only, however often
-/// the check is retried), applies the skip rule, then hands the record to `run_id`, idle. On an
-/// error the record is left as it was, so a retry does the same work again.
+/// the check is retried, and never for a run marked as killed on purpose), applies the skip
+/// rule, then hands the record to `run_id`, idle. On an error the record is left as it was, so
+/// a retry does the same work again.
 pub fn check_crashes(
     state_dir: &Path,
     role: &str,
@@ -377,7 +434,8 @@ pub fn check_crashes(
     now_block: u64,
 ) -> io::Result<CrashCheck> {
     let mut check = CrashCheck::default();
-    if let Some((log_date, item_id)) = rec.decoding() {
+    let decoding = rec.decoding().filter(|_| !killed(&read_kills(state_dir), role, rec.run_id()));
+    if let Some((log_date, item_id)) = decoding {
         let now = wall_ns();
         let crash = CrashRecord {
             role: role.to_string(),
@@ -403,6 +461,7 @@ pub fn check_crashes(
 /// The skip for `crash`'s item, if the crashes within the window call for one and none exists.
 fn due_skip(state_dir: &Path, crash: &CrashRecord, now_block: u64) -> io::Result<Option<Skip>> {
     let crashes = read_crashes(state_dir);
+    let kills = read_kills(state_dir);
     // Read after the file: a record another engine appended before this read is never "in the
     // future" of this instant.
     let now = wall_ns();
@@ -412,6 +471,7 @@ fn due_skip(state_dir: &Path, crash: &CrashRecord, now_block: u64) -> io::Result
         .filter(|c| c.log_date == crash.log_date && c.item_id == crash.item_id)
         .filter(|c| c.wall_ns <= now && now - c.wall_ns <= CRASH_WINDOW_NS)
         .filter(|c| c.run_started_ns >= boot)
+        .filter(|c| !killed(&kills, &c.role, c.run_id))
         .collect();
     if episodes(&mine) < 2 {
         return Ok(None);

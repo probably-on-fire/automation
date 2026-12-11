@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 
 use aired_engine::{
-    CRASH_WINDOW_NS, CRASHES_FILE, CrashRecord, INFLIGHT_SIZE, InflightRecord, SKIP_DELAY_BLOCKS,
-    append_crash, episodes, inflight_path, read_crashes, record_crash_and_decide,
+    CRASH_WINDOW_NS, CRASHES_FILE, CrashRecord, INFLIGHT_SIZE, InflightRecord, KILLS_FILE, SKIP_DELAY_BLOCKS,
+    append_crash, episodes, inflight_path, mark_deliberate_kill, read_crashes, record_crash_and_decide,
 };
 use aired_render::{SKIPS_FILE, Skip, append_skip, read_skips};
 use aired_ring::wall_ns;
@@ -344,4 +344,42 @@ fn concurrent_deciders_yield_one_effective_skip() {
         assert!(skips.iter().all(|s| *s == want), "round {round}: {skips:?}");
         assert_eq!(read_crashes(dir.path()).len(), 3, "round {round}");
     }
+}
+
+/// A run the supervisor killed on purpose (and said so in `kills.jsonl` first) did not crash,
+/// whatever its record says it was decoding: no crash record, no episode, no skip.
+#[test]
+fn deliberately_killed_runs_are_not_crashes() {
+    let dir = state();
+    for run_id in [1, 2] {
+        died_decoding(dir.path(), "a", run_id, "x");
+        mark_deliberate_kill(dir.path(), "a", run_id).unwrap();
+        assert_eq!(record_crash_and_decide(dir.path(), "a", 1_000).unwrap(), vec![]);
+    }
+    assert!(read_crashes(dir.path()).is_empty());
+    assert!(skips(dir.path()).is_empty());
+    // The mark names one role and run: b's run 3 and a's run 3 are not excused by it.
+    mark_deliberate_kill(dir.path(), "b", 3).unwrap();
+    died_decoding(dir.path(), "a", 3, "x");
+    assert_eq!(record_crash_and_decide(dir.path(), "a", 2_000).unwrap(), vec![]);
+    assert_eq!(read_crashes(dir.path()).len(), 1);
+    // A second real crash is a second episode: the rule is otherwise unchanged.
+    died_decoding(dir.path(), "a", 4, "x");
+    assert_eq!(record_crash_and_decide(dir.path(), "a", 3_000).unwrap(), vec![skip("x", 3_000 + SKIP_DELAY_BLOCKS)]);
+    // One line per mark, written whole.
+    let text = fs::read_to_string(dir.path().join(KILLS_FILE)).unwrap();
+    assert_eq!(text.lines().count(), 3);
+    assert!(text.lines().all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok()), "{text}");
+}
+
+/// A crash recorded before the mark was read (an older engine, or a check that ran first)
+/// still does not count as an episode once its run is marked.
+#[test]
+fn marked_runs_never_count_as_episodes() {
+    let dir = state();
+    let now = wall_ns();
+    append_crash(dir.path(), &crash("b", 9, "x", now - 2_000_000_000)).unwrap();
+    mark_deliberate_kill(dir.path(), "b", 9).unwrap();
+    died_decoding(dir.path(), "a", 10, "x");
+    assert_eq!(record_crash_and_decide(dir.path(), "a", 1_000).unwrap(), vec![], "b's killed run made an episode");
 }

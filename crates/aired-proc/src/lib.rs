@@ -1,9 +1,12 @@
 //! Process-level helpers shared by the Aired executables: priority, a non-blocking logger
-//! ([`log`]), clean-stop handlers and Windows error dialogs ([`install_stop_handlers`]).
+//! ([`log`]), clean-stop handlers and Windows error dialogs ([`install_stop_handlers`]), crash
+//! dumps off ([`disable_crash_dumps`]).
 
+mod dumps;
 pub mod log;
 mod stop;
 
+pub use dumps::disable_crash_dumps;
 pub use log::{install_panic_hook, say};
 pub use stop::{install_stop_handlers, stop_finished, suppress_crash_dialogs};
 

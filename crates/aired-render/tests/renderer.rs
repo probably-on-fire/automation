@@ -547,24 +547,13 @@ fn prepare_budget_never_changes_output() {
             }
             assert_eq!(sum(&mut prepared, k), want[i], "budget {budget:?}, block {k}");
         }
-        // Engine renders: a block a voice is still behind for is rendered again after another
-        // slice, until written or declined for good; it is then what it always is.
+        // Engine renders: a slice of `prepare` before every block.
         let mut engine = tm.st.engine_renderer();
         engine.set_prepare_budget(budget);
-        let mut slices = 0u64;
         for (i, k) in range.clone().enumerate() {
-            let got = loop {
-                let more = engine.prepare(k, 30);
-                slices += 1;
-                let got = sum(&mut engine, k);
-                if !engine.waiting() {
-                    break got;
-                }
-                assert!(more, "budget {budget:?}, block {k}: waiting with nothing left to prepare");
-            };
-            assert_eq!(got, want[i], "budget {budget:?}, engine, block {k}");
+            engine.prepare(k, 30);
+            assert_eq!(sum(&mut engine, k), want[i], "budget {budget:?}, engine, block {k}");
         }
-        println!("budget {budget:?}: {slices} prepare calls");
     }
 }
 
@@ -633,7 +622,6 @@ fn mid_item_start_needs_no_catch_up() {
     let want = sum(&mut st.renderer(), k);
     let mut r = st.engine_renderer();
     assert_eq!(sum(&mut r, k), want);
-    assert!(!r.waiting());
     assert!(!r.prepare(k, 30), "nothing left to prepare");
     assert_eq!(sum(&mut r, k), want);
     assert_eq!(r.files_opened(), 1);
@@ -817,8 +805,6 @@ fn no_log_returns_false_and_emits_once() {
     let dir = tmp.path().join("test-station");
     // Nothing exists yet: not even the station directory.
     let mut r = Renderer::new(&dir, Settings::default()).unwrap();
-    // The item is found 3 s in: let a render catch up (offline), as this is about the logs.
-    r.set_render_decode_limit(None);
     let b0 = block(at(10, 0, 0));
     for k in b0..b0 + 300 {
         assert!(render(&mut r, k).is_none());
@@ -1017,7 +1003,7 @@ fn unreadable_skip_list_keeps_the_previous_one() {
 }
 
 /// Runs `r` the way an engine does, from playhead `p0` to `until`, the playhead moving `step`
-/// blocks per pass (a slow machine): a slice of catch-up, else the 30-block window and decoding
+/// blocks per pass (a slow machine): a slice of `prepare`, the 30-block window, then decoding
 /// ahead. Returns, for each decoder call that began, its item and the playhead at the time.
 fn run_like_an_engine(r: &mut Renderer, p0: u64, until: u64, step: u64) -> Vec<(String, u64)> {
     use std::cell::{Cell, RefCell};
@@ -1036,16 +1022,11 @@ fn run_like_an_engine(r: &mut Renderer, p0: u64, until: u64, step: u64) -> Vec<(
         let p = playhead.get();
         let window = p.max(next)..p + 30;
         let busy = r.prepare(window.start, 30);
-        let mut waiting = false;
         for k in window {
             r.render_block(k, &mut out).unwrap();
-            if r.waiting() {
-                waiting = true;
-                break;
-            }
             next = k + 1;
         }
-        if !busy && !waiting {
+        if !busy {
             r.prepare(p, 1_000);
         }
         playhead.set(p + step);
@@ -1275,7 +1256,7 @@ fn unreadable_log_is_reported_once_and_ignored() {
 }
 
 #[test]
-fn next_days_log_appearing_is_picked_up_within_a_second() {
+fn next_days_log_appearing_is_picked_up_at_the_next_block() {
     let st = Station::new();
     st.tone("music/a.wav", 3_000, 440.0);
     st.tone("music/b.wav", 3_000, 660.0);
@@ -1291,11 +1272,9 @@ fn next_days_log_appearing_is_picked_up_within_a_second() {
     // Tomorrow's log appears; it starts B at 12:00:06 UTC (02:00:06 on 06-02 at +14:00).
     st.write_log_for(day2, vec![hard("B", "music/b.wav", b_time)]);
     let b_block = block(at(12, 0, 7));
-    for k in b0 + 450..b0 + 500 {
-        render(&mut r, k);
-        assert!(r.sounding(b_block).is_empty(), "picked up before the next second, at block {k}");
-    }
-    render(&mut r, b0 + 500);
+    assert!(r.sounding(b_block).is_empty(), "the list was read before a block");
+    // The list is looked at before every block.
+    render(&mut r, b0 + 450);
     assert_eq!(r.sounding(b_block), vec![(day2, "B".to_string())]);
     let mut reference = Reference::new(&st);
     for k in b0 + 600..b0 + 900 {

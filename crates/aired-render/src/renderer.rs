@@ -37,18 +37,29 @@
 //!    there is added in (start frame, item id) order, in `f32`, then the sum is clamped to
 //!    ±1.0. The fade factor for `fade_out = (f0, len)` at frame `f` is 1 before `f0`,
 //!    `(f0 + len − f) / len` from `f0` on (computed in `f32`), and 0 from `f0 + len`.
+//! 5. **Stops** (`state/commands.jsonl`, [`crate::stopped_at`]). A stopped block is written as
+//!    silence (all zeros), whatever the timeline holds, and its item events still follow the
+//!    timeline. A block that is not stopped is faded when the first stopped block after it, F,
+//!    starts within `hard_fade_ms` (L frames) of its frames: each clamped sample at frame `f`
+//!    is multiplied by `(F × 480 − f) / L` (in `f32`) where `F × 480 − f ≤ L`, so the fade
+//!    ends exactly at F's first frame. Nothing else fades: a resume plays at full level from
+//!    its block, and a block between a resume and a stop less than L later starts its fade
+//!    part-way. A block the timeline leaves unwritten stays unwritten while fading.
 //!
 //! What is read from disk, and when:
 //!
 //! - Logs: only published versions (`state/logs.jsonl` and `state/logs/`), never `logs/`. The
-//!   list is looked at once per second of block time and re-read when its length changes; the
 //!   versions for block `k` are those in force for the dates D − 1, D and D + 1, D being the
 //!   UTC date of `k`, applied by the planner's takeover rule. A version that cannot be read or
-//!   fails its fnv check counts as absent and is reported once ([`RenderEvent::LogUnreadable`]).
+//!   fails its fnv check counts as absent and is reported once ([`RenderEvent::LogUnreadable`]);
+//!   one whose read failed is tried again at most once per second of block time.
+//! - The three state lists (`logs.jsonl`, `skips.jsonl`, `commands.jsonl`) are looked at
+//!   (`stat`) before every block, by [`Renderer::refresh_state`] or else by the render itself,
+//!   and read only when a length changed. A list that cannot be looked at or read keeps what
+//!   was read before, reported once per outage. A change drops only what it can affect from
+//!   the planner's cache; a stop or resume drops nothing (the timeline is the same).
 //! - The index is opened read-only when the renderer is made and, while it does not exist yet,
 //!   tried again at most once per second of block time.
-//! - `state/skips.jsonl` is looked at on every call and re-read when its size changes; the
-//!   segments are then rebuilt.
 //! - Segments are built once and kept (a few at a time). [`Renderer::prepare`] builds a
 //!   segment beyond the one holding its first block only when its anchor is at most 30 s after
 //!   that block: index answers are final only once the as-of instant (anchor − 60 s) is safely
@@ -63,7 +74,8 @@ use std::time::{Duration, Instant};
 use aired_library::STORE_DIR;
 use time::Date;
 
-use crate::planner::{Found, Planner};
+use crate::commands::{COMMANDS_FILE, Hold, HoldRecord, next_stop_after, read_holds, stopped_at};
+use crate::planner::{Found, NewRecord, Planner, RecordKind, file_len};
 use crate::timeline::{FRAMES_PER_BLOCK, Outcome, Placed, RenderError, Settings, Timeline};
 use crate::voice::{DecodeObserver, Failure, Voice};
 
@@ -73,13 +85,12 @@ const BLOCKS_PER_SECOND: u64 = 100;
 const FRAMES_PER_SECOND: u64 = 48_000;
 /// How far past a block a segment may be built for it (see the module docs).
 const AHEAD_LIMIT_FRAMES: u64 = 30 * FRAMES_PER_SECOND;
-/// `prepare` looks at most this many blocks ahead, so a voice holds about 2 s decoded ahead.
+/// `prepare` looks at most this many blocks ahead, so a voice holds about 2 s read ahead.
 const MAX_PREPARE_BLOCKS: u64 = 200;
-/// The wall-clock time one `prepare` call may spend decoding, unless set otherwise.
+/// The wall-clock time one `prepare` call may spend reading ahead, unless set otherwise. A
+/// render itself never waits on it: it reads store files at computed offsets, so starting
+/// mid-file is one seek and there is no catch-up.
 pub const DEFAULT_PREPARE_BUDGET: Duration = Duration::from_millis(5);
-/// Kept for callers that name it: a render reads store files at computed offsets, so it never
-/// has a catch-up to limit (see [`Renderer::set_render_decode_limit`]).
-pub const DEFAULT_RENDER_DECODE_LIMIT: u64 = 9_600;
 
 /// Something the renderer noticed. Events never change what is rendered. Run events (`NoLog`,
 /// `Gap`) and item events (`ItemStart`, `ItemEnd`, `StandIn`) come from blocks rendered in
@@ -114,6 +125,16 @@ pub enum RenderEvent {
     /// The skip list could not be read: the previous list stays in force and the read is tried
     /// again at the next refresh. Once per outage.
     SkipsUnreadable { block: u64, reason: String },
+    /// The stop / resume list could not be looked at or read: as for the skip list.
+    CommandsUnreadable { block: u64, reason: String },
+    /// The list of published log versions could not be looked at or read: as for the skip
+    /// list.
+    LogListUnreadable { block: u64, reason: String },
+    /// The first block of a run of stopped blocks rendered in rising order (or the first block
+    /// a renderer rendered, if stopped). Once per run.
+    Stopped { block: u64 },
+    /// The first block not stopped after a run of stopped ones. Once per run.
+    Resumed { block: u64 },
     /// A segment has no hard item to anchor it: it is anchored on the first item of the logs in
     /// force, which moves when the set of logs changes. Once per segment; `block` holds the
     /// segment's first frame.
@@ -156,8 +177,19 @@ pub struct Renderer {
     settings: Settings,
     /// Which segment holds a frame (it keeps the built segments).
     planner: Planner,
-    /// The second of block time the published list and the index were last looked at.
+    /// The second of block time the index and versions that failed to read were last tried.
     checked_second: Option<u64>,
+    /// The stop / resume list, its length when last read (None: not there), and whether it is
+    /// failing to read now.
+    holds: Vec<HoldRecord>,
+    holds_len: Option<u64>,
+    holds_failing: bool,
+    /// The state lists were looked at by `refresh_state` since the last render.
+    state_fresh: bool,
+    /// The latest block rendered or prepared (stamps events `refresh_state` raises).
+    at_block: u64,
+    /// Records read since `take_new_records` was last called.
+    new_records: Vec<NewRecord>,
     voices: HashMap<VoiceKey, Voice>,
     /// Opens done by voices since dropped.
     retired_opens: u64,
@@ -168,25 +200,32 @@ pub struct Renderer {
     observer: Option<DecodeObserver>,
     /// A test hook: the item whose voice's next read fails with an I/O error.
     read_fault: Option<String>,
-    /// Wall-clock time per `prepare` call; frames a render may decode per voice (None: any).
+    /// Wall-clock time per `prepare` call.
     prepare_budget: Duration,
-    /// The latest render left its block unwritten only because a voice was still behind.
     /// The latest block that produced run and item events, and the latest block of the
     /// current no-log run and gap run.
     events_through: Option<u64>,
     nolog_through: Option<u64>,
     gap_through: Option<u64>,
+    /// Whether the latest block that produced events was stopped.
+    stopped_through: Option<bool>,
 }
 
 impl Renderer {
     /// A renderer for the station at `station_dir`. Nothing needs to exist yet: until the
     /// index and a log appear, blocks are not written ([`RenderEvent::NoLog`]).
     pub fn new(station_dir: &Path, settings: Settings) -> Result<Renderer, RenderError> {
-        Ok(Renderer {
+        let mut r = Renderer {
             station_dir: station_dir.to_path_buf(),
             planner: Planner::open(station_dir, settings.clone())?,
             settings,
             checked_second: None,
+            holds: Vec::new(),
+            holds_len: None,
+            holds_failing: false,
+            state_fresh: false,
+            at_block: 0,
+            new_records: Vec::new(),
             voices: HashMap::new(),
             retired_opens: 0,
             events: Vec::new(),
@@ -197,31 +236,55 @@ impl Renderer {
             events_through: None,
             nolog_through: None,
             gap_through: None,
-        })
+            stopped_through: None,
+        };
+        r.refresh_holds(0);
+        // What is there at the start is not news.
+        r.new_records.clear();
+        Ok(r)
     }
 
     /// Fills `out` (960 samples: 480 stereo frames) with block `block` and returns true; or
     /// returns false and leaves `out` untouched when the block is not to be written: no log,
     /// a gap longer than the tolerance, or an item whose store file cannot give its frames. A
-    /// written block is the same whatever came before.
+    /// stopped block is always written (silence). A written block is the same whatever came
+    /// before.
     pub fn render_block(&mut self, block: u64, out: &mut [f32]) -> Result<bool, RenderError> {
         assert_eq!(out.len(), BLOCK_SAMPLES, "render_block: a block is {BLOCK_SAMPLES} samples");
-        self.refresh(block);
+        self.at_block = block;
+        if !std::mem::take(&mut self.state_fresh) {
+            self.refresh_files(block);
+        }
+        self.refresh_second(block);
         let fresh = self.events_through.is_none_or(|t| block > t);
         if fresh {
             self.events_through = Some(block);
         }
-        if !self.has_logs(block) {
-            if fresh {
-                if self.nolog_through.is_none_or(|t| t + 1 != block) {
-                    self.events.push(RenderEvent::NoLog { block });
-                }
-                self.nolog_through = Some(block);
-            }
-            self.drop_voices(&HashSet::new(), block_frames(block).1);
-            return Ok(false);
+        let stopped = stopped_at(&self.holds, block);
+        if fresh {
+            self.hold_events(block, stopped);
         }
         let (b0, b1) = block_frames(block);
+        if stopped {
+            // Silence, written; the timeline moves on underneath (its item events too).
+            if fresh {
+                if !self.has_logs(block) {
+                    self.note_no_log(block);
+                } else if let Ok((pieces, _)) = self.pieces(b0, b1) {
+                    self.item_events(block, &pieces);
+                }
+            }
+            self.drop_voices(&HashSet::new(), b1);
+            out.fill(0.0);
+            return Ok(true);
+        }
+        if !self.has_logs(block) {
+            if fresh {
+                self.note_no_log(block);
+            }
+            self.drop_voices(&HashSet::new(), b1);
+            return Ok(false);
+        }
         let (pieces, complete) = self.pieces(b0, b1)?;
         if fresh {
             self.item_events(block, &pieces);
@@ -279,7 +342,30 @@ impl Renderer {
         for (o, a) in out.iter_mut().zip(acc.iter()) {
             *o = a.clamp(-1.0, 1.0);
         }
+        self.stop_fade(block, out);
         Ok(true)
+    }
+
+    /// Whether `block` is stopped, by the stop / resume list as last read.
+    pub fn stopped(&self, block: u64) -> bool {
+        stopped_at(&self.holds, block)
+    }
+
+    /// Looks at the three state lists (`logs.jsonl`, `skips.jsonl`, `commands.jsonl`) with one
+    /// `stat` each and reads those whose length changed. True when what they hold changed. The
+    /// next [`Renderer::render_block`] then does not look again. What was read new is kept for
+    /// [`Renderer::take_new_records`].
+    pub fn refresh_state(&mut self) -> bool {
+        let changed = self.refresh_files(self.at_block);
+        self.state_fresh = true;
+        changed
+    }
+
+    /// The records (list entries, skips, stops and resumes) read since the last call, not
+    /// counting those there when the renderer was made, oldest first.
+    pub fn take_new_records(&mut self) -> Vec<NewRecord> {
+        self.new_records.append(&mut self.planner.take_new_records());
+        std::mem::take(&mut self.new_records)
     }
 
     /// Opens and decodes ahead what blocks `block ..= block + ahead` (at most 200 blocks
@@ -294,7 +380,9 @@ impl Renderer {
     /// heartbeats); false when everything it could do for these blocks is done.
     pub fn prepare(&mut self, block: u64, ahead: u64) -> bool {
         let deadline = Instant::now() + self.prepare_budget;
-        self.refresh(block);
+        self.at_block = block;
+        self.refresh_files(block);
+        self.refresh_second(block);
         if !self.has_logs(block) {
             return false;
         }
@@ -337,16 +425,6 @@ impl Renderer {
     /// changes only how much is decoded ahead per call, never what a block holds.
     pub fn set_prepare_budget(&mut self, budget: Duration) {
         self.prepare_budget = budget;
-    }
-
-    /// Does nothing now: a render reads store files at computed offsets, so starting mid-file
-    /// costs one seek and a render is never "behind". Kept so callers that set it still build.
-    pub fn set_render_decode_limit(&mut self, _frames: Option<u64>) {}
-
-    /// Always false now: a render never leaves a block unwritten only because a voice is not
-    /// caught up (there is no catch-up). Kept so the engine's loop still builds.
-    pub fn waiting(&self) -> bool {
-        false
     }
 
     /// The items with at least one frame in `block`, in mix order: (log date, item id).
@@ -399,19 +477,131 @@ impl Renderer {
         self.retired_opens + self.voices.values().map(|v| v.opens).sum::<u64>()
     }
 
+    /// How many stretches were built so far (a test hook: what a change costs).
+    #[doc(hidden)]
+    pub fn stretch_builds(&self) -> u64 {
+        self.planner.stretch_builds()
+    }
+
     // --- what is on disk ---------------------------------------------------------------
 
-    /// Brings the published list, the index and the skip list up to date for `block`: the list
-    /// and the index once per second of block time, the skip list on every call.
-    fn refresh(&mut self, block: u64) {
+    /// Looks at the three state lists and reads those whose length changed. True when one
+    /// changed.
+    fn refresh_files(&mut self, block: u64) -> bool {
+        let list = self.planner.refresh_list(block);
+        let skips = self.planner.refresh_skips(block);
+        let holds = self.refresh_holds(block);
+        self.events.append(&mut self.planner.take_events());
+        self.new_records.append(&mut self.planner.take_new_records());
+        list || skips || holds
+    }
+
+    /// Once per second of block time: opens the index if it is not open yet, and tries again
+    /// the log versions whose read failed.
+    fn refresh_second(&mut self, block: u64) {
         let second = block / BLOCKS_PER_SECOND;
         if self.checked_second != Some(second) {
             self.checked_second = Some(second);
-            self.planner.refresh_list(block);
+            self.planner.retry_absent();
             self.planner.open_index();
+            self.events.append(&mut self.planner.take_events());
         }
-        self.planner.refresh_skips(block);
-        self.events.append(&mut self.planner.take_events());
+    }
+
+    /// Re-reads the stop / resume list when its length changed. True when it changed. Nothing
+    /// in the planner depends on it.
+    fn refresh_holds(&mut self, block: u64) -> bool {
+        let state = self.station_dir.join("state");
+        let read = file_len(&state.join(COMMANDS_FILE)).and_then(|len| {
+            if len == self.holds_len {
+                return Ok(None);
+            }
+            read_holds(&state).map(|holds| Some((len, holds)))
+        });
+        let (len, holds) = match read {
+            Ok(None) => {
+                self.holds_failing = false;
+                return false;
+            }
+            Ok(Some(found)) => found,
+            Err(e) => {
+                // The length is not taken, so the next look tries again.
+                if !self.holds_failing {
+                    self.holds_failing = true;
+                    self.events.push(RenderEvent::CommandsUnreadable { block, reason: e.to_string() });
+                }
+                return false;
+            }
+        };
+        self.holds_len = len;
+        self.holds_failing = false;
+        if holds == self.holds {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.holds, holds);
+        // A stop or resume can change the fade of the blocks before it.
+        let fade_blocks = self.fade_frames().div_ceil(FRAMES_PER_BLOCK);
+        let record = |h: &HoldRecord| NewRecord {
+            kind: match h.kind {
+                Hold::Stop => RecordKind::Stop,
+                Hold::Resume => RecordKind::Resume,
+            },
+            from_block: h.from_block,
+            changes_from: h.from_block.saturating_sub(fade_blocks),
+        };
+        let added: Vec<NewRecord> = if self.holds.starts_with(&old) {
+            self.holds[old.len()..].iter().map(record).collect()
+        } else {
+            self.holds.iter().filter(|h| !old.contains(h)).map(record).collect()
+        };
+        self.new_records.extend(added);
+        true
+    }
+
+    /// The fade before a stop, in frames.
+    fn fade_frames(&self) -> u64 {
+        u64::from(self.settings.hard_fade_ms) * (FRAMES_PER_SECOND / 1_000)
+    }
+
+    /// The stop and resume events for a block rendered in rising order.
+    fn hold_events(&mut self, block: u64, stopped: bool) {
+        match (self.stopped_through, stopped) {
+            (Some(true), false) => self.events.push(RenderEvent::Resumed { block }),
+            (None | Some(false), true) => self.events.push(RenderEvent::Stopped { block }),
+            _ => {}
+        }
+        self.stopped_through = Some(stopped);
+    }
+
+    /// A no-log block rendered in rising order: one event per run.
+    fn note_no_log(&mut self, block: u64) {
+        if self.nolog_through.is_none_or(|t| t + 1 != block) {
+            self.events.push(RenderEvent::NoLog { block });
+        }
+        self.nolog_through = Some(block);
+    }
+
+    /// Fades the written block `block` (not stopped) towards the stop that follows it within
+    /// the hard fade, if one does (see the module docs).
+    fn stop_fade(&self, block: u64, out: &mut [f32]) {
+        let len = self.fade_frames();
+        if len == 0 {
+            return;
+        }
+        let within = 1 + len.div_ceil(FRAMES_PER_BLOCK);
+        let Some(stop) = next_stop_after(&self.holds, block, within) else {
+            return;
+        };
+        let end = stop.saturating_mul(FRAMES_PER_BLOCK);
+        let b0 = block_frames(block).0;
+        for (j, pair) in out.chunks_exact_mut(2).enumerate() {
+            let f = b0 + j as u64;
+            if end - f <= len {
+                let g = (end - f) as f32 / len as f32;
+                pair[0] *= g;
+                pair[1] *= g;
+            }
+        }
     }
 
     /// Whether there is anything to play from: a log version in force and the index.

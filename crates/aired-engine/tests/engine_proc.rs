@@ -15,7 +15,7 @@ use aired_engine::Config;
 use aired_library::{Index, scan_once};
 use aired_log::{Item, Kind, Log, Segue, Timing, publish};
 use aired_media::{Shape, tone, write_wav_i16};
-use aired_render::{Renderer, Settings, Skip, append_skip, read_skips};
+use aired_render::{Hold, HoldRecord, Renderer, Settings, Skip, append_hold, append_skip, read_skips};
 use aired_ring::{
     BlockSource, ControlBlock, Geometry, RingReader, Role, checksum, ctl_path, ring_path, wall_ns,
 };
@@ -1015,11 +1015,12 @@ fn removed_runtime_and_state_folders_are_followed() {
             .collect::<BTreeSet<_>>()
     };
     assert!(
-        wait_until(Duration::from_secs(4), || reopened().len() == 3),
+        wait_until(Duration::from_secs(4), || reopened().len() == 4),
         "{:?}",
         s.kinds("a")
     );
-    assert_eq!(reopened(), ["control", "inflight", "ring"].into_iter().map(String::from).collect());
+    assert_eq!(reopened(), ["control", "inflight", "ring", "status"].into_iter().map(String::from).collect());
+    assert!(wait_until(Duration::from_secs(3), || aired_engine::read_status(&state, "a").is_some()));
 }
 
 /// SIGHUP, SIGTERM and Ctrl-C (SIGINT) all stop the engine cleanly; stderr can be a pipe nobody
@@ -1048,9 +1049,291 @@ fn sigint_stops_cleanly_with_an_unread_stderr_pipe() {
     assert_eq!(s.kinds("a").last().map(String::as_str), Some("stopped"));
 }
 
-/// A renderer as the offline reference runs it: a render decodes as far as it needs.
+/// A renderer as the offline reference runs it.
 fn reference_renderer(station: &Path) -> Renderer {
-    let mut r = Renderer::new(station, Settings::default()).unwrap();
-    r.set_render_decode_limit(None);
-    r
+    Renderer::new(station, Settings::default()).unwrap()
+}
+
+// --- state read before every block, stops, the status record, kills, dumps ----------------
+
+/// Blocks `from..to` of a ring as checksums, None where a block is not there (yet).
+fn sums(r: &RingReader, from: u64, to: u64) -> Vec<Option<u64>> {
+    (from..to).map(|k| read_sum(r, k)).collect()
+}
+
+fn late_states(s: &Setup, role: &str) -> Vec<serde_json::Value> {
+    s.events(role).into_iter().filter(|e| e["kind"] == "late_state").collect()
+}
+
+/// A skip written 400 ms ahead of the playhead (100 ms past what the engine has rendered) is
+/// read before the engine renders the block it changes: no `late_state`, and every block the
+/// engine writes is the reference render with the skip.
+#[test]
+fn engine_sees_a_skip_written_100_ms_ahead() {
+    let s = Setup::new(true);
+    let ph = Playhead::running(&s.rt, block(at(10, 0, 1)));
+    let mut kids = Kids::default();
+    kids.add(engine(&s.rt, &s.station, "a"));
+    let a = ring(&s.rt, Role::EngineA);
+    assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 5).is_some()));
+    std::thread::sleep(Duration::from_millis(500));
+    // What the blocks would be without the skip (a renderer reads the skip list before every
+    // block, so this is worked out before the skip is written, over a range wide enough that
+    // the skip's block, chosen after it, lies inside whatever the working-out took).
+    let base = ph.now() + LOOKAHEAD;
+    let mut plain = reference_renderer(&s.station);
+    let unskipped: HashMap<u64, Option<u64>> = (base..base + 1500).map(|k| (k, s.expected(&mut plain, k))).collect();
+    let from = ph.now() + LOOKAHEAD + 10;
+    assert!(from + 600 <= base + 1500, "working out the reference took too long");
+    append_skip(&s.station.join("state"), &Skip { log_date: DAY, item_id: "one".into(), from_block: from }).unwrap();
+    let mut reference = reference_renderer(&s.station);
+    let (mut compared, mut changed) = (BTreeSet::new(), 0);
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        let p = ph.now();
+        for k in p..p + LOOKAHEAD {
+            if k < from - 20 || compared.contains(&k) {
+                continue;
+            }
+            if let Some(sum) = read_sum(&a, k) {
+                let want = s.expected(&mut reference, k);
+                assert_eq!(Some(sum), want, "block {k} (skip from {from})");
+                if k > from + 2 && unskipped.get(&k).is_some_and(|u| *u != want) {
+                    changed += 1;
+                }
+                compared.insert(k);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(compared.len() >= 150, "only {} blocks compared", compared.len());
+    assert!(changed >= 100, "the skip changed only {changed} blocks");
+    assert_eq!(late_states(&s, "a"), Vec::<serde_json::Value>::new());
+}
+
+/// A record whose `from_block` the engine has already rendered: one `late_state` naming it,
+/// and the ring holds the reference render (with the record) from that block on.
+#[test]
+fn late_record_is_rerendered() {
+    let s = Setup::new(true);
+    let p = block(at(10, 0, 5));
+    let _ph = Playhead::fixed(&s.rt, p);
+    let mut kids = Kids::default();
+    kids.add(engine(&s.rt, &s.station, "a"));
+    let a = ring(&s.rt, Role::EngineA);
+    assert!(wait_until(Duration::from_secs(10), || (p..p + LOOKAHEAD).all(|k| read_sum(&a, k).is_some())));
+    let state = s.station.join("state");
+    let before = sums(&a, p, p + LOOKAHEAD);
+
+    // A skip of the item on air, from a block already in the ring.
+    append_skip(&state, &Skip { log_date: DAY, item_id: "one".into(), from_block: p + 10 }).unwrap();
+    let mut reference = reference_renderer(&s.station);
+    let want: Vec<Option<u64>> = (p..p + LOOKAHEAD).map(|k| s.expected(&mut reference, k)).collect();
+    assert_ne!(want[15..], before[15..], "the skip changes nothing: the test tests nothing");
+    assert_eq!(want[..10], before[..10]);
+    let rerendered = wait_until(Duration::from_secs(3), || sums(&a, p, p + LOOKAHEAD) == want);
+    assert!(rerendered, "ring {:?}\nwant {want:?}", sums(&a, p, p + LOOKAHEAD));
+    assert!(wait_until(Duration::from_secs(2), || late_states(&s, "a").len() == 1));
+    let late = &late_states(&s, "a")[0];
+    assert_eq!((late["record"].as_str(), late["from_block"].as_u64()), (Some("skip"), Some(p + 10)), "{late}");
+
+    // A stop, also late: silence from its block.
+    append_hold(&state, &HoldRecord { kind: Hold::Stop, from_block: p + 20 }).unwrap();
+    let mut silence = want.clone();
+    let zero = aired_ring::checksum(&vec![0.0f32; g().block_samples()]);
+    let mut reference = reference_renderer(&s.station);
+    for (i, k) in (p..p + LOOKAHEAD).enumerate() {
+        silence[i] = s.expected(&mut reference, k);
+        if k >= p + 20 {
+            assert_eq!(silence[i], Some(zero));
+        }
+    }
+    assert!(wait_until(Duration::from_secs(3), || sums(&a, p, p + LOOKAHEAD) == silence));
+    assert!(wait_until(Duration::from_secs(2), || late_states(&s, "a").len() == 2));
+    let late = &late_states(&s, "a")[1];
+    assert_eq!((late["record"].as_str(), late["from_block"].as_u64()), (Some("stop"), Some(p + 20)), "{late}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(late_states(&s, "a").len(), 2);
+}
+
+/// Two runs killed on purpose while decoding (the mark written each time, as the supervisor
+/// does before it kills): no crash, no skip. Without the mark: two crashes, and the item is
+/// skipped, as before.
+#[test]
+fn deliberate_kill_is_not_a_crash() {
+    for marked in [true, false] {
+        let s = Setup::new(true);
+        let two = s.first_block_of("two");
+        let ph = Playhead::running(&s.rt, two - 300);
+        let state = s.station.join("state");
+        let mut kids = Kids::default();
+        let mut run_ids = Vec::new();
+        let mut a = None;
+        for run in 1..=2 {
+            // Killed inside a decoder call for "two" (which it reads ahead of time).
+            let i = kids.add(engine_cmd(&s.rt, &s.station, "a", &["--test-abort-on-item", "two"]).spawn().unwrap());
+            a.get_or_insert_with(|| ring(&s.rt, Role::EngineA));
+            assert!(wait_until(Duration::from_secs(10), || !kids.running(i)), "run {run} never decoded two");
+            let status = aired_engine::read_status(&state, "a").expect("the run wrote its status record");
+            assert!(!run_ids.contains(&status.run_id), "run {run} left no status of its own");
+            run_ids.push(status.run_id);
+            if marked {
+                aired_engine::mark_deliberate_kill(&state, "a", status.run_id).unwrap();
+            }
+        }
+        // A third run finds the second one's record.
+        let i = kids.add(engine(&s.rt, &s.station, "a"));
+        assert!(wait_until(Duration::from_secs(10), || count(&s.kinds("a"), "started") == 3));
+        let a = a.unwrap();
+        assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 5).is_some()));
+        assert!(kids.running(i));
+        let (crashes, skips) = (crashes_of(&s.station), read_skips(&state).unwrap());
+        if marked {
+            assert!(crashes.is_empty(), "{crashes:?}");
+            assert!(skips.is_empty(), "{skips:?}");
+            assert_eq!(count(&s.kinds("a"), "crash_recorded"), 0);
+        } else {
+            assert_eq!(crashes.len(), 2, "{crashes:?}");
+            assert_eq!(skips.len(), 1, "{skips:?}");
+            assert_eq!(skips[0].item_id, "two");
+        }
+    }
+}
+
+#[test]
+fn status_record_advances() {
+    let s = Setup::new(true);
+    let ph = Playhead::running(&s.rt, block(at(10, 0, 1)));
+    let state = s.station.join("state");
+    let mut kids = Kids::default();
+    let ia = kids.add(engine(&s.rt, &s.station, "a"));
+    let a = ring(&s.rt, Role::EngineA);
+    assert!(wait_until(Duration::from_secs(10), || read_sum(&a, ph.now() + 5).is_some()));
+    // Written at start (before the first block), then about every 100 ms.
+    let mut first = None;
+    assert!(wait_until(Duration::from_secs(2), || {
+        first = aired_engine::read_status(&state, "a");
+        first.is_some_and(|st| st.next_unrendered > 0)
+    }));
+    let first = first.unwrap();
+    let started = s.events("a").into_iter().find(|e| e["kind"] == "started").unwrap();
+    assert_eq!(first.pid, kids.0[ia].id());
+    assert_eq!(Some(first.run_id), started["run_id"].as_u64());
+    assert!(!first.stopped);
+    let now_ms = wall_ns() / 1_000_000;
+    assert!(first.heartbeat_ms <= now_ms && now_ms - first.heartbeat_ms < 1_000, "{first:?} at {now_ms}");
+    let p = ph.now();
+    assert!(first.next_unrendered + 50 >= p && first.next_unrendered <= p + LOOKAHEAD + 1, "{first:?} at playhead {p}");
+    std::thread::sleep(Duration::from_millis(600));
+    let later = aired_engine::read_status(&state, "a").unwrap();
+    assert_eq!((later.run_id, later.pid), (first.run_id, first.pid));
+    assert!(later.next_unrendered >= first.next_unrendered + 40, "{first:?} then {later:?}");
+    assert!(later.heartbeat_ms >= first.heartbeat_ms + 400, "{first:?} then {later:?}");
+    // Stopped at the playhead, once the playhead gets to the stop.
+    let stop_at = ph.now() + LOOKAHEAD + 10;
+    append_hold(&state, &HoldRecord { kind: Hold::Stop, from_block: stop_at }).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || aired_engine::read_status(&state, "a").is_some_and(|st| st.stopped)));
+    assert!(ph.now() >= stop_at);
+    // The other role's record was never written, and reading it does not make one.
+    assert_eq!(aired_engine::read_status(&state, "b"), None);
+    assert!(!aired_engine::status_path(&state, "b").exists());
+}
+
+/// Linux: an engine runs with crash dumps off (core-size limit 0, not dumpable: its `/proc`
+/// files belong to root) unless given `--crash-dumps`, which leaves the limits it was started
+/// with. One that aborts is gone (reaped) within 500 ms of entering the decoder call that kills
+/// it, and leaves no core file.
+#[cfg(target_os = "linux")]
+#[test]
+fn dumps_are_off_by_default() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+    let s = Setup::new(true);
+    let two = s.first_block_of("two");
+    let _ph = Playhead::running(&s.rt, two - 150);
+    let cwd = tempfile::tempdir().unwrap();
+    // A limit the engine must lower: 1 MiB, where the test harness may have 0.
+    let spawn = |extra: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aired-engine"));
+        cmd.arg("--runtime-dir")
+            .arg(&s.rt)
+            .args(["--station", STATION, "--role", "a"])
+            .arg("--station-dir")
+            .arg(&s.station)
+            .args(extra)
+            .current_dir(cwd.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: getrlimit and setrlimit are async-signal-safe and touch no memory of ours.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                libc::getrlimit(libc::RLIMIT_CORE, &mut lim);
+                lim.rlim_cur = lim.rlim_max.min(1 << 20);
+                libc::setrlimit(libc::RLIMIT_CORE, &lim);
+                Ok(())
+            });
+        }
+        cmd.spawn().unwrap()
+    };
+    let core_limit = |pid: u32| -> Option<String> {
+        let text = fs::read_to_string(format!("/proc/{pid}/limits")).ok()?;
+        let line = text.lines().find(|l| l.starts_with("Max core file size"))?;
+        Some(line.split_whitespace().skip(4).take(2).collect::<Vec<_>>().join(" "))
+    };
+    let owner = |pid: u32| fs::metadata(format!("/proc/{pid}/status")).map(|m| m.uid()).unwrap();
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    for (extra, want_limit, want_owner) in [(&[][..], "0 0", 0), (&["--crash-dumps"][..], "1048576 unlimited", me)] {
+        let mut kids = Kids::default();
+        let i = kids.add(spawn(extra));
+        let n = count(&s.kinds("a"), "started");
+        assert!(wait_until(Duration::from_secs(10), || count(&s.kinds("a"), "started") > n), "{extra:?}: never started");
+        let pid = kids.0[i].id();
+        let mut want = want_limit.to_string();
+        if want_limit != "0 0" {
+            let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: getrlimit writes into the struct it is given.
+            unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) };
+            if lim.rlim_max != libc::RLIM_INFINITY {
+                want = format!("{} {}", lim.rlim_max.min(1 << 20), lim.rlim_max);
+            }
+        }
+        assert_eq!(core_limit(pid).as_deref(), Some(want.as_str()), "{extra:?}");
+        assert_eq!(owner(pid), want_owner, "{extra:?}: /proc/{pid}/status owner");
+        kids.kill(i);
+    }
+    // Dies in a decoder call for "two", read ahead: gone within 500 ms, no core file.
+    let state = s.station.join("state");
+    let mut kids = Kids::default();
+    let i = kids.add(spawn(&["--test-abort-on-item", "two"]));
+    let mut entered = None;
+    let mut reaped = None;
+    let end = Instant::now() + Duration::from_secs(10);
+    while reaped.is_none() && Instant::now() < end {
+        if entered.is_none()
+            && aired_engine::InflightRecord::open(&state, "a").is_ok_and(|r| r.decoding().is_some_and(|d| d.1 == "two"))
+        {
+            entered = Some(Instant::now());
+        }
+        if let Ok(Some(status)) = kids.0[i].try_wait() {
+            reaped = Some((Instant::now(), status));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (at, status) = reaped.expect("the engine never died");
+    // A quick abort can fall between two looks; the record outlives the process, so it still
+    // says where it died. A dump helper would keep it unreaped for a second or more with the
+    // record naming "two", which the loop above sees.
+    let entered = entered.unwrap_or_else(|| {
+        let rec = aired_engine::InflightRecord::open(&state, "a").unwrap();
+        assert_eq!(rec.decoding().map(|d| d.1), Some("two".to_string()), "the record never named two");
+        at
+    });
+    assert!(at.duration_since(entered) < Duration::from_millis(500), "reaped {:?} after the abort", at.duration_since(entered));
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(libc::SIGABRT));
+    let cores: Vec<_> = fs::read_dir(cwd.path()).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+    assert!(cores.is_empty(), "left {cores:?}");
 }

@@ -1,8 +1,11 @@
 //! Block rings: one writer process, any number of reader processes.
 //!
-//! Each slot carries a stamp (`index + 1`, or 0 while empty or being written) in front of one
-//! block of samples. Readers check the stamp before and after copying, seqlock style, so a block
-//! that changed underneath them reads as a miss instead of torn audio.
+//! Each slot carries a stamp in front of one block of samples: 0 while empty or being written,
+//! else `index + 1` in its low 48 bits and, in its top 16, how many times that same index was
+//! written again (an engine re-rendering blocks after a late state record), so no two writes of
+//! a slot leave the same stamp. Readers check the stamp before and after copying, seqlock
+//! style, so a block that changed underneath them, even into the same index, reads as a miss
+//! instead of torn audio. Block numbers (10 ms since 1970) stay far below 2^48.
 
 use crate::mapfile::MapFile;
 use crate::{Geometry, RingError, wall_ms};
@@ -24,6 +27,9 @@ const OFF_WRITER_HEARTBEAT_MS: usize = 32;
 
 /// Stamp u64, a zero u64, then the samples.
 const SLOT_SAMPLES: usize = 16;
+/// The part of a stamp that holds `index + 1`; the bits above count rewrites.
+const STAMP_INDEX: u64 = (1 << 48) - 1;
+const STAMP_REWRITE: u64 = 1 << 48;
 
 /// Anything that can hand over block `index` of a feed.
 pub trait BlockSource {
@@ -135,6 +141,10 @@ impl RingWriter {
             "write_block: wrong number of samples"
         );
         let stamp = self.ring.stamp(index);
+        let want = index.wrapping_add(1) & STAMP_INDEX;
+        // Only this writer stores stamps, so the old one is what it last wrote.
+        let old = stamp.load(Ordering::Relaxed);
+        let new = if old != 0 && old & STAMP_INDEX == want { old.wrapping_add(STAMP_REWRITE) } else { want };
         stamp.store(0, Ordering::Relaxed);
         // Orders the stamp clear before every sample store below: a reader that sees any new
         // sample (and then fences with Acquire) also sees the stamp as 0 or newer.
@@ -142,7 +152,7 @@ impl RingWriter {
         for (word, s) in self.ring.samples(index).zip(samples) {
             word.store(s.to_bits(), Ordering::Relaxed);
         }
-        stamp.store(index.wrapping_add(1), Ordering::Release);
+        stamp.store(new, Ordering::Release);
     }
 
     /// Records that the writer is alive (wall-clock milliseconds).
@@ -186,10 +196,10 @@ impl BlockSource for RingReader {
         if out.len() != self.ring.g.block_samples() {
             return false;
         }
-        let want = index.wrapping_add(1);
+        let want = index.wrapping_add(1) & STAMP_INDEX;
         let stamp = self.ring.stamp(index);
         let s1 = stamp.load(Ordering::Acquire);
-        if s1 != want {
+        if s1 == 0 || s1 & STAMP_INDEX != want {
             return false;
         }
         for (o, word) in out.iter_mut().zip(self.ring.samples(index)) {
@@ -253,6 +263,28 @@ mod tests {
         let mut w = RingWriter::open(&path, g).unwrap();
         let r = RingReader::open(&path, g).unwrap();
         w.write_block(7, &pattern(g, 7));
+        w.write_block(71, &pattern(g, 71));
+        assert!(read(&r, g, 7).is_none());
+        assert_eq!(read(&r, g, 71), Some(pattern(g, 71)));
+    }
+
+    /// A block written again under the same index (an engine re-rendering after a late
+    /// record) gets a new stamp, so a reader that copied part of the old samples and part of the
+    /// new ones sees the stamp change and misses, instead of taking a torn block.
+    #[test]
+    fn rewritten_block_gets_a_new_stamp() {
+        let (_dir, path, g) = setup();
+        let mut w = RingWriter::open(&path, g).unwrap();
+        let r = RingReader::open(&path, g).unwrap();
+        let mut stamps = Vec::new();
+        for n in 0..3u64 {
+            let samples: Vec<f32> = pattern(g, 7).iter().map(|s| s + n as f32).collect();
+            w.write_block(7, &samples);
+            stamps.push(w.stamp(7).load(Ordering::Relaxed));
+            assert_eq!(read(&r, g, 7), Some(samples), "write {n}");
+        }
+        assert!(stamps[0] != stamps[1] && stamps[1] != stamps[2], "{stamps:?}");
+        // Another index in the slot starts afresh, and is not mistaken for 7.
         w.write_block(71, &pattern(g, 71));
         assert!(read(&r, g, 7).is_none());
         assert_eq!(read(&r, g, 71), Some(pattern(g, 71)));

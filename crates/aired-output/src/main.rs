@@ -102,6 +102,10 @@ struct Args {
     /// Null backend: refuse every channel count but this one.
     #[arg(long)]
     null_only_channels: Option<u16>,
+    /// Leave crash dumps on (core files, and the system's crash reporter). Off by default: a
+    /// crashed process must be gone at once so it is restarted at once.
+    #[arg(long)]
+    crash_dumps: bool,
 }
 
 fn main() -> ExitCode {
@@ -126,6 +130,9 @@ fn main() -> ExitCode {
     };
 
     aired_proc::suppress_crash_dialogs();
+    if !args.crash_dumps {
+        aired_proc::disable_crash_dumps();
+    }
     let priority = aired_proc::raise_priority();
     aired_proc::install_stop_handlers();
 

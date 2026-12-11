@@ -8,48 +8,54 @@
 //! output has published a playhead within a second of start-up.
 //!
 //! At start-up: open the ring, wait up to 1 s for a playhead, run the crash check ([`crash`]),
-//! then the main loop, every 5 ms:
+//! write the status record ([`status`]), then the main loop, every 5 ms:
 //!
 //! 1. Heartbeat the ring; read the furthest playhead of the station's outputs
 //!    ([`aired_ring::Playheads`]: a helper thread finds, opens and re-checks the control files;
 //!    the loop only reads the ones already open, which never blocks).
 //! 2. Once a second, look at the station and state directories (see "Disk trouble" below), and
-//!    check that the ring and the in-flight record are still the files at their paths; when a
-//!    path now names another file or none (the runtime or state folder was removed and made
-//!    again), open it again (`mapping_reopened`) and render the look-ahead again from the
-//!    playhead into the new ring.
-//! 3. Decode one slice for the window (`prepare(first block, look-ahead)`), then render and
-//!    write the blocks [`aired_ring::plan_render`] names: from `max(playhead, next
-//!    unrendered)` to playhead + look-ahead, so never a block below one already written, and
-//!    after a stall straight from the playhead, not from blocks already in the past. Only when
-//!    the ring no longer holds the playhead's block (an output restarted far back) does the
-//!    engine start again from the playhead (`playhead_reset`). A block the renderer declines
-//!    (`Ok(false)`) or fails (`Err`) is not written, never filled with silence; the output then
-//!    takes the other engine or the fallback player. A block declined only because a voice is
-//!    still catching up ([`aired_render::Renderer::waiting`]) ends the pass's rendering and is
-//!    rendered again next pass.
+//!    check that the ring, the in-flight record and the status record are still the files at
+//!    their paths; when a path now names another file or none (the runtime or state folder was
+//!    removed and made again), open it again (`mapping_reopened`) and render the look-ahead
+//!    again from the playhead into the new ring.
+//! 3. Look at the state lists (published logs, skips, stops; [`Renderer::refresh_state`]: one
+//!    `stat` each, a read only when one grew). Then decode one slice for the window
+//!    (`prepare(first block, look-ahead)`), and render and write the blocks
+//!    [`aired_ring::plan_render`] names: from `max(playhead, next unrendered)` to playhead +
+//!    look-ahead, so never a block below one already written, and after a stall straight from
+//!    the playhead, not from blocks already in the past. The state lists are looked at again
+//!    before every block. Only when the ring no longer holds the playhead's block (an output
+//!    restarted far back) does the engine start again from the playhead (`playhead_reset`). A
+//!    block the renderer declines (`Ok(false)`) or fails (`Err`) is not written, never filled
+//!    with silence; the output then takes the other engine or the fallback player.
 //! 4. When the window needed no more decoding, one slice of `prepare(playhead, 1000)` so files
-//!    are decoded ahead.
-//! 5. Hand what happened to the logger ([`aired_proc::log`]), whose own thread appends it to
+//!    are read ahead.
+//! 5. About every 100 ms, update the status record (run id, pid, next unrendered block,
+//!    heartbeat, whether the playhead's block is stopped).
+//! 6. Hand what happened to the logger ([`aired_proc::log`]), whose own thread appends it to
 //!    `state/engine-<role>.events.jsonl`: the loop never waits on stderr or on the disk.
 //!
-//! The in-flight record (`state/inflight-<role>.bin`) is kept by the renderer's decode observer:
-//! it names the item whose file is inside a decoder call at this moment, so a crash is pinned on
-//! the item being decoded, whether that is the one on air, one being caught up after a restart,
-//! or the next one being decoded ahead.
+//! **A record that comes too late.** Every record that changes what plays (a published version,
+//! a skip, a stop or resume) carries a `from_block` meant to lie past anything an engine has
+//! rendered. When one read can change a block the engine has rendered (its `from_block` is
+//! below the engine's next unrendered block; for a stop or resume, which can change the fade
+//! just before it, its `from_block` minus the hard fade), the engine logs `late_state` (the
+//! record's kind and `from_block`: the supervisor treats it as an alarm) and renders again from
+//! `max(first block it changes, playhead)`, overwriting those ring slots
+//! (a reader never takes a torn block: [`aired_ring::RingWriter::write_block`]). Blocks the
+//! output has already taken may then differ between the engines; nothing else does.
 //!
-//! **Catch-up and decoding ahead are sliced by time.** Every `prepare` call stops after about
-//! 5 ms of wall-clock work (checked between decoder reads of 1 024 frames) and says whether it
-//! has more to do; a render never does a long catch-up itself (it decodes at most 0.2 s of a
-//! voice, [`aired_render::DEFAULT_RENDER_DECODE_LIMIT`], and otherwise leaves the block for
-//! later). An engine (re)started in the middle of an item must decode that file from its first
-//! frame before it can give the frame it needs (seconds of work for a long MP3): the loop then
-//! goes round every 1 ms or so, heartbeat, playhead, a slice, and renders whatever blocks it can
-//! between slices. So neither catch-up nor decoding ahead can hold the loop for longer than a
-//! slice and the blocks of one window: on a slow machine or with an unoptimised build the
-//! engine falls behind gracefully (blocks unwritten, the other engine or the fallback covers)
-//! instead of starving its ring inside one long call. The clock decides only how much is
-//! decoded per call, never what a block holds. No thread other than the main one touches the
+//! The in-flight record (`state/inflight-<role>.bin`) is kept by the renderer's decode observer:
+//! it names the item whose file is inside a store-file call at this moment, so a crash is
+//! pinned on the item being read, whether that is the one on air or the next one being read
+//! ahead.
+//!
+//! **Reading ahead is sliced by time.** Every `prepare` call stops after about 5 ms of
+//! wall-clock work ([`aired_render::DEFAULT_PREPARE_BUDGET`]) and says whether it has more to
+//! do; a render needs no catch-up (it reads store files at computed offsets: starting mid-file
+//! is one seek), so it never holds the loop for long either. When a slice stopped with more to
+//! do, the loop comes round again after 1 ms instead of 5. The clock decides only how much is
+//! read ahead per call, never what a block holds. No thread other than the main one touches the
 //! renderer, and there is no separate heartbeat thread: a heartbeat must mean the loop itself
 //! is alive.
 //!
@@ -63,8 +69,10 @@
 //! run, the in-flight record is not touched (it still holds what the last run left).
 
 mod crash;
+mod status;
 
 pub use crash::*;
+pub use status::{EngineStatus, STATUS_SIZE, read_status, status_path};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -78,6 +86,7 @@ use std::time::{Duration, Instant};
 
 use aired_proc::log::{EventFile, json_str};
 use aired_render::{DecodePhase, RenderEvent, Renderer, Settings};
+use status::StatusWriter;
 use aired_ring::{
     ControlBlock, Geometry, PlayheadNote, Playheads, RingWriter, Role, plan_render, ring_path, station_dir,
     wall_ns,
@@ -95,8 +104,11 @@ pub use aired_ring::ControlOpener;
 pub const EVENTS_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 const LOOP_EVERY: Duration = Duration::from_millis(5);
-/// The pause between catch-up slices, so the other engine and the output are not starved.
+/// The pause after a `prepare` slice that had more to do, so the other engine and the output
+/// are not starved.
 const CATCH_UP_PAUSE: Duration = Duration::from_millis(1);
+/// How often the status record is updated.
+const STATUS_EVERY: Duration = Duration::from_millis(100);
 /// How often the station and state directories are looked at.
 const STATE_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// The same trouble is reported at most this often.
@@ -105,8 +117,8 @@ const REPORT_EVERY: Duration = Duration::from_secs(60);
 const FIRST_PLAYHEAD_WAIT: Duration = Duration::from_secs(1);
 /// How often the mapped files are checked against their paths.
 const MAPPING_CHECK_EVERY: Duration = Duration::from_secs(1);
-/// How far ahead `prepare` is asked to decode (it caps this at 2 s itself; each call is a
-/// slice of about 5 ms of work, [`aired_render::DEFAULT_PREPARE_BUDGET`]).
+/// How far ahead `prepare` is asked to read (it caps this at 2 s itself; each call is a slice
+/// of about 5 ms of work, [`aired_render::DEFAULT_PREPARE_BUDGET`]).
 const PREPARE_AHEAD_BLOCKS: u64 = 1_000;
 const SAMPLE_RATE: u32 = 48_000;
 
@@ -215,6 +227,14 @@ fn render_event(e: &RenderEvent) -> (u64, &'static str, Value) {
             json!({ "log_date": d(log_date), "version": version, "reason": reason }),
         ),
         RenderEvent::SkipsUnreadable { block, reason } => (*block, "skips_unreadable", json!({ "reason": reason })),
+        RenderEvent::CommandsUnreadable { block, reason } => {
+            (*block, "commands_unreadable", json!({ "reason": reason }))
+        }
+        RenderEvent::LogListUnreadable { block, reason } => {
+            (*block, "log_list_unreadable", json!({ "reason": reason }))
+        }
+        RenderEvent::Stopped { block } => (*block, "stopped_on_air", json!({})),
+        RenderEvent::Resumed { block } => (*block, "resumed_on_air", json!({})),
         RenderEvent::NoHardAnchor { block } => (*block, "no_hard_anchor", json!({})),
     }
 }
@@ -262,6 +282,9 @@ struct Engine<'a> {
     events: EventLog,
     reports: Reports,
     record: RecordSlot,
+    /// The status record, once the state directory is there.
+    status: Option<StatusWriter>,
+    status_written_at: Option<Instant>,
     playhead: Option<u64>,
     /// The first block not yet rendered (written or not).
     next: u64,
@@ -321,6 +344,8 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
         events: EventLog::new(events_path, EVENTS_MAX_BYTES),
         reports,
         record,
+        status: None,
+        status_written_at: None,
         playhead: None,
         next: 0,
         state_ok: false,
@@ -343,8 +368,9 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
                 "priority": priority,
             }),
         );
-        // The crash check comes before any rendering.
+        // The crash check comes before any rendering, the first status record right after.
         engine.maintain_state();
+        engine.write_status();
         engine.main_loop(&mut writer, stop);
     }
     engine.stop();
@@ -376,22 +402,10 @@ fn decode_observer(
     })
 }
 
-/// Aborts so that the process is gone at once. A plain abort is not: where the kernel pipes
-/// core dumps to a helper (Ubuntu's apport), the process stays a zombie, its exit unseen by
-/// its supervisor, while the helper runs (1 to 2 s), whatever RLIMIT_CORE says. A run made to
-/// die on purpose leaves no core dump.
+/// Aborts, as a crashing decoder would. With crash dumps off (the default, see
+/// [`aired_proc::disable_crash_dumps`]) the process is gone at once; with `--crash-dumps` it
+/// dumps core like any other crash.
 fn abort_now() -> ! {
-    #[cfg(target_os = "linux")]
-    // SAFETY: only clears this process's dumpable flag.
-    unsafe {
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-    }
-    #[cfg(unix)]
-    // SAFETY: only lowers this process's own core-size limit.
-    unsafe {
-        let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        libc::setrlimit(libc::RLIMIT_CORE, &none);
-    }
     std::process::abort();
 }
 
@@ -511,6 +525,71 @@ impl Engine<'_> {
                 }
             }
         }
+        if self.status.as_ref().is_some_and(|w| !w.still_at_path()) {
+            self.status = None;
+            if self.open_status() {
+                let block = self.event_block();
+                let path = status_path(&self.state_dir, self.role()).display().to_string();
+                self.events.push(block, "mapping_reopened", json!({ "file": "status", "path": path }));
+                self.write_status();
+            }
+        }
+    }
+
+    /// Opens the status record (once the state directory is there). True when it is open now.
+    fn open_status(&mut self) -> bool {
+        if self.status.is_some() {
+            return true;
+        }
+        if !self.state_ok {
+            return false;
+        }
+        match StatusWriter::open(&self.state_dir, self.role()) {
+            Ok(w) => {
+                self.status = Some(w);
+                true
+            }
+            Err(e) => {
+                let msg = format!("cannot open the status record in {}: {e}", self.state_dir.display());
+                self.report("status", "status_unavailable", msg);
+                false
+            }
+        }
+    }
+
+    /// Updates the status record now.
+    fn write_status(&mut self) {
+        if !self.open_status() {
+            return;
+        }
+        self.status_written_at = Some(Instant::now());
+        let st = EngineStatus {
+            run_id: self.run_id,
+            pid: std::process::id(),
+            next_unrendered: self.next,
+            heartbeat_ms: wall_ns() / 1_000_000,
+            stopped: self.playhead.is_some_and(|p| self.renderer.stopped(p)),
+        };
+        if let Some(w) = &self.status {
+            w.write(&st);
+        }
+    }
+
+    /// Looks at the state lists, and goes back to render again from a record that came in too
+    /// late (see the crate docs). Returns the block rendering goes on from, when it went back.
+    fn check_state(&mut self, playhead: u64) -> Option<u64> {
+        self.renderer.refresh_state();
+        let mut back = None;
+        for rec in self.renderer.take_new_records() {
+            // A stop or resume can change the fade just before its block, too.
+            if rec.changes_from < self.next {
+                let fields = json!({ "record": rec.kind.name(), "from_block": rec.from_block });
+                self.events.push(playhead, "late_state", fields);
+                self.next = self.next.min(rec.changes_from.max(playhead));
+                back = Some(self.next);
+            }
+        }
+        back
     }
 
     fn main_loop(&mut self, writer: &mut RingWriter, stop: &AtomicBool) {
@@ -520,11 +599,11 @@ impl Engine<'_> {
             self.read_playhead();
             self.maintain_state();
             self.check_mappings(writer);
-            // `busy`: a `prepare` slice stopped for its time budget with more to do; `waiting`:
-            // a block was left for a voice still catching up. Either way the loop comes round
-            // again after a short pause instead of the usual 5 ms.
-            let (mut busy, mut waiting) = (false, false);
+            // A `prepare` slice stopped for its time budget with more to do: the loop comes
+            // round again after a short pause instead of the usual 5 ms.
+            let mut busy = false;
             if let Some(p) = self.playhead {
+                self.check_state(p);
                 let plan = plan_render(p, self.next, self.cfg.lookahead_blocks, self.g.slots);
                 if let Some(from_block) = plan.reset_from {
                     // An output that came back further behind than the ring holds is followed
@@ -535,40 +614,42 @@ impl Engine<'_> {
                 }
                 let window = plan.blocks;
                 if !window.is_empty() {
-                    // A slice (about 5 ms) of decoding for the window, then every block of it
-                    // that can be given now, in order, up to the first a voice is still behind
-                    // for: that one is rendered again next pass, after another slice.
+                    // A slice (about 5 ms) of reading ahead for the window, then every block
+                    // of it in order, the state lists looked at before each.
                     busy = self.renderer.prepare(window.start, self.cfg.lookahead_blocks);
-                    for k in window {
+                    let mut k = window.start;
+                    while k < window.end {
                         writer.heartbeat();
-                        if !self.render_one(writer, k, &mut buf) {
-                            waiting = true;
-                            break;
+                        if let Some(back) = self.check_state(p) {
+                            k = k.min(back);
                         }
+                        self.render_one(writer, k, &mut buf);
+                        k += 1;
                     }
                 }
-                if !busy && !waiting {
-                    // Decoding ahead starts from the playhead as it is now, not as it was
+                if !busy {
+                    // Reading ahead starts from the playhead as it is now, not as it was
                     // before the renders; one slice per pass.
                     self.read_playhead();
                     let now = self.playhead.map_or(p, |q| q.max(p));
                     busy = self.renderer.prepare(now, PREPARE_AHEAD_BLOCKS);
                 }
             }
+            if self.status_written_at.is_none_or(|t| t.elapsed() >= STATUS_EVERY) {
+                self.write_status();
+            }
             for e in self.renderer.take_events() {
                 let (block, kind, fields) = render_event(&e);
                 self.events.push(block, kind, fields);
             }
-            std::thread::sleep(if busy || waiting { CATCH_UP_PAUSE } else { LOOP_EVERY });
+            std::thread::sleep(if busy { CATCH_UP_PAUSE } else { LOOP_EVERY });
         }
     }
 
-    /// Renders block `k` and writes it if the renderer gave it. Returns false, and leaves `k`
-    /// to be rendered again, when the block waits for a voice still catching up.
-    fn render_one(&mut self, writer: &mut RingWriter, k: u64, buf: &mut [f32]) -> bool {
+    /// Renders block `k` and writes it if the renderer gave it.
+    fn render_one(&mut self, writer: &mut RingWriter, k: u64, buf: &mut [f32]) {
         match self.renderer.render_block(k, buf) {
             Ok(true) => writer.write_block(k, buf),
-            Ok(false) if self.renderer.waiting() => return false,
             Ok(false) => {}
             Err(e) => {
                 let text = e.to_string();
@@ -579,7 +660,6 @@ impl Engine<'_> {
             }
         }
         self.next = k + 1;
-        true
     }
 
     /// Once a second: is there a station directory, and a state directory inside it? Runs the

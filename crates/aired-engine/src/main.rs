@@ -37,6 +37,10 @@ struct Args {
     /// The loudness every file is evened out to, in LUFS.
     #[arg(long, default_value_t = -18.0, allow_negative_numbers = true)]
     target_lufs: f64,
+    /// Leave crash dumps on (core files, and the system's crash reporter). Off by default: a
+    /// crashed process must be gone at once so it is restarted at once.
+    #[arg(long)]
+    crash_dumps: bool,
     /// TEST ONLY: abort the process, as a crashing decoder would, when a decoder call for this
     /// item id begins. Used by the tests (and the fault-injection harness) to reproduce a file
     /// that crashes both engines. Never set in production.
@@ -75,6 +79,9 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     aired_proc::suppress_crash_dialogs();
+    if !args.crash_dumps {
+        aired_proc::disable_crash_dumps();
+    }
     let stop = aired_proc::install_stop_handlers();
     let priority = aired_proc::raise_priority().describe();
     let cfg = Config {

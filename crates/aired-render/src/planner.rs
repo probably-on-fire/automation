@@ -30,10 +30,22 @@
 //! A version whose file cannot be read, or does not hash to its listed fnv, counts as absent
 //! (the newest readable one before it is used) and is reported once
 //! ([`RenderEvent::LogUnreadable`]). A failed read (not a bad file) is tried again at each
-//! [`Planner::refresh`].
+//! [`Planner::refresh`] (a renderer: once per second of block time).
 //!
 //! What the planner keeps between calls (loaded versions, built stretches, takeover points) is
-//! only a cache of the rule, dropped whenever the list, the skip list or the index changes.
+//! only a cache of the rule. A change keeps what it cannot affect, so that a command or a
+//! publish costs a few stretch builds, not the whole chain of change points of the last week:
+//!
+//! - entries appended to the list, the earliest in force from block `n`: a takeover for change
+//!   point `c ≤ n` depends only on entries with `from_block < c`, so it is kept; a stretch
+//!   answer whose frames all lie before block `n` is kept, and so is one holding frame
+//!   `n × 480 − 1` (the takeover at `n` keeps it on air to its end); the rest is dropped;
+//! - skips appended, the earliest at frame `s`: a skip changes only a stretch it falls inside
+//!   (`from_frame ≤ s`, and an item still sounding at `s`, so `s ≤ to_frame`), so stretch
+//!   answers ending before `s`, and takeovers whose change point and end both lie before `s`,
+//!   are kept;
+//! - anything else (a list or skip list that is not the old one with lines added, a version
+//!   read again after a failed read): everything is dropped.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -78,6 +90,53 @@ enum Cached {
     Nothing { day: Date, lo: u64, hi: u64 },
 }
 
+/// What a state record that appeared since the last look is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    /// A published log version.
+    Log,
+    Skip,
+    Stop,
+    Resume,
+}
+
+impl RecordKind {
+    /// "log", "skip", "stop" or "resume".
+    pub fn name(self) -> &'static str {
+        match self {
+            RecordKind::Log => "log",
+            RecordKind::Skip => "skip",
+            RecordKind::Stop => "stop",
+            RecordKind::Resume => "resume",
+        }
+    }
+}
+
+/// A record read from a state file that was not there at the previous read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewRecord {
+    pub kind: RecordKind,
+    pub from_block: u64,
+    /// The first block whose render it can change: `from_block`, except for a stop or resume,
+    /// which can change the fade in the `hard_fade_ms` before it.
+    pub changes_from: u64,
+}
+
+impl NewRecord {
+    pub(crate) fn at(kind: RecordKind, from_block: u64) -> NewRecord {
+        NewRecord { kind, from_block, changes_from: from_block }
+    }
+}
+
+/// The length of a file as `stat` gives it: None when it does not exist.
+pub(crate) fn file_len(path: &Path) -> std::io::Result<Option<u64>> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some(m.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub struct Planner {
     station_dir: PathBuf,
     state_dir: PathBuf,
@@ -86,6 +145,7 @@ pub struct Planner {
     list: Vec<Published>,
     /// The list's length when last read (None: not there).
     list_len: Option<u64>,
+    list_failing: bool,
     loaded: HashMap<(Date, u32), Arc<Log>>,
     /// Versions that count as absent; true when the read failed (tried again at a refresh)
     /// rather than the file being bad.
@@ -100,6 +160,10 @@ pub struct Planner {
     reported_unanchored: HashSet<u64>,
     /// The latest block asked about (stamps events a refresh raises).
     at_block: u64,
+    /// Records read since [`Planner::take_new_records`] was last called.
+    new_records: Vec<NewRecord>,
+    /// Stretches built (a test counter).
+    builds: u64,
 }
 
 impl Planner {
@@ -114,6 +178,7 @@ impl Planner {
             index: None,
             list: Vec::new(),
             list_len: None,
+            list_failing: false,
             loaded: HashMap::new(),
             absent: HashMap::new(),
             skips: Vec::new(),
@@ -125,8 +190,11 @@ impl Planner {
             reported_versions: HashSet::new(),
             reported_unanchored: HashSet::new(),
             at_block: 0,
+            new_records: Vec::new(),
+            builds: 0,
         };
         planner.refresh();
+        planner.new_records.clear();
         Ok(planner)
     }
 
@@ -135,9 +203,10 @@ impl Planner {
     pub fn refresh(&mut self) -> bool {
         let block = self.at_block;
         let list = self.refresh_list(block);
+        let retried = self.retry_absent();
         let skips = self.refresh_skips(block);
         let index = self.open_index();
-        list || skips || index
+        list || retried || skips || index
     }
 
     /// The stretch holding the first frame of `block`, or None (no log in force, no index yet,
@@ -166,6 +235,18 @@ impl Planner {
         std::mem::take(&mut self.events)
     }
 
+    /// The list entries and skips read since the last call (not those there when the planner
+    /// was opened), oldest first.
+    pub fn take_new_records(&mut self) -> Vec<NewRecord> {
+        std::mem::take(&mut self.new_records)
+    }
+
+    /// How many stretches were built so far (a test hook: what a change costs).
+    #[doc(hidden)]
+    pub fn stretch_builds(&self) -> u64 {
+        self.builds
+    }
+
     // --- for the renderer ----------------------------------------------------------------
 
     pub(crate) fn has_index(&self) -> bool {
@@ -177,21 +258,60 @@ impl Planner {
         !self.in_force_at(block).is_empty()
     }
 
-    /// Re-reads the list when its length changed, and retries versions whose read failed.
-    /// True when what is in force may have changed (every cached answer is then dropped).
+    /// Re-reads the list when its length (`stat`) changed. True when it changed; what it can
+    /// have affected is dropped from the cache (see the module docs). A list that cannot be
+    /// looked at or read keeps the one we have, reported once per outage
+    /// ([`RenderEvent::LogListUnreadable`]).
     pub(crate) fn refresh_list(&mut self, block: u64) -> bool {
         self.at_block = block;
-        let mut changed = false;
-        let len = fs::metadata(self.state_dir.join(aired_log::LOGS_LIST)).ok().map(|m| m.len());
-        if len != self.list_len {
-            // A list that cannot be read keeps the one we have (and its length, so the next
-            // refresh tries again).
-            if let Ok(list) = read_published(&self.state_dir) {
-                self.list_len = len;
-                changed = list != self.list;
-                self.list = list;
+        let path = self.state_dir.join(aired_log::LOGS_LIST);
+        let read = file_len(&path).and_then(|len| {
+            if len == self.list_len {
+                return Ok(None);
             }
+            read_published(&self.state_dir).map(|list| Some((len, list)))
+        });
+        let (len, list) = match read {
+            Ok(None) => {
+                self.list_failing = false;
+                return false;
+            }
+            Ok(Some(found)) => found,
+            Err(e) => {
+                // The length is not taken, so the next refresh tries again.
+                if !self.list_failing {
+                    self.list_failing = true;
+                    self.events.push(RenderEvent::LogListUnreadable { block, reason: e.to_string() });
+                }
+                return false;
+            }
+        };
+        self.list_failing = false;
+        self.list_len = len;
+        if list == self.list {
+            return false;
         }
+        let old = std::mem::replace(&mut self.list, list);
+        if self.list.starts_with(&old) {
+            let added = &self.list[old.len()..];
+            self.new_records.extend(added.iter().map(|p| NewRecord::at(RecordKind::Log, p.from_block)));
+            let n = added.iter().map(|p| p.from_block).min().unwrap_or(u64::MAX);
+            self.forget_from_list(n);
+        } else {
+            let added = self.list.iter().filter(|p| !old.contains(p));
+            self.new_records.extend(added.map(|p| NewRecord::at(RecordKind::Log, p.from_block)));
+            self.forget();
+        }
+        // Keep the versions of dates near the block in memory, not every day ever played.
+        let day = day_of(block);
+        self.loaded.retain(|(d, _), _| (*d - day).whole_days().abs() <= 8);
+        true
+    }
+
+    /// Tries again the versions whose read failed (not those that were bad). True when one
+    /// loaded now (every cached answer is then dropped).
+    pub(crate) fn retry_absent(&mut self) -> bool {
+        let mut changed = false;
         let retry: Vec<(Date, u32)> = self.absent.iter().filter(|(_, io)| **io).map(|(k, _)| *k).collect();
         for key in retry {
             let Some(p) = self.list.iter().find(|p| (p.date, p.version) == key).cloned() else {
@@ -205,37 +325,52 @@ impl Planner {
         }
         if changed {
             self.forget();
-            // Keep the versions of dates near the block in memory, not every day ever played.
-            let day = day_of(block);
-            self.loaded.retain(|(d, _), _| (*d - day).whole_days().abs() <= 8);
         }
         changed
     }
 
-    /// Re-reads the skip list when its length changed. True when it changed.
+    /// Re-reads the skip list when its length (`stat`) changed. True when it changed; what it
+    /// can have affected is dropped from the cache.
     pub(crate) fn refresh_skips(&mut self, block: u64) -> bool {
-        let len = fs::metadata(self.state_dir.join(SKIPS_FILE)).ok().map(|m| m.len());
-        if len == self.skips_len {
-            return false;
-        }
+        let read = file_len(&self.state_dir.join(SKIPS_FILE)).and_then(|len| {
+            if len == self.skips_len {
+                return Ok(None);
+            }
+            read_skips(&self.state_dir).map(|skips| Some((len, skips)))
+        });
         // A failed read keeps the list (and its length) as it was, so the next refresh tries
         // again: a list read as empty would let the engines disagree.
-        match read_skips(&self.state_dir) {
-            Ok(skips) => {
-                self.skips_len = len;
-                self.skips = skips;
+        let (len, skips) = match read {
+            Ok(None) => {
                 self.skips_failing = false;
-                self.forget();
-                true
+                return false;
             }
+            Ok(Some(found)) => found,
             Err(e) => {
                 if !self.skips_failing {
                     self.skips_failing = true;
                     self.events.push(RenderEvent::SkipsUnreadable { block, reason: e.to_string() });
                 }
-                false
+                return false;
             }
+        };
+        self.skips_len = len;
+        self.skips_failing = false;
+        if skips == self.skips {
+            return false;
         }
+        let old = std::mem::replace(&mut self.skips, skips);
+        if self.skips.starts_with(&old) {
+            let added = &self.skips[old.len()..];
+            self.new_records.extend(added.iter().map(|s| NewRecord::at(RecordKind::Skip, s.from_block)));
+            let s = added.iter().map(|s| s.from_block).min().unwrap_or(u64::MAX);
+            self.forget_from_frame(s.saturating_mul(FRAMES_PER_BLOCK));
+        } else {
+            let added = self.skips.iter().filter(|s| !old.contains(s));
+            self.new_records.extend(added.map(|s| NewRecord::at(RecordKind::Skip, s.from_block)));
+            self.forget();
+        }
+        true
     }
 
     /// Opens the index read-only if it is not open yet. True when it was opened now.
@@ -338,6 +473,7 @@ impl Planner {
             return Ok(None);
         };
         let refs: Vec<&Log> = logs.iter().map(|l| &**l).collect();
+        self.builds += 1;
         let Some(tl) = segment_in(x, &refs, index, &self.skips, &self.settings)? else {
             return Ok(None);
         };
@@ -414,6 +550,30 @@ impl Planner {
     fn forget(&mut self) {
         self.cached.clear();
         self.takeovers.clear();
+    }
+
+    /// Drops what list entries in force from block `n` on can change (see the module docs).
+    fn forget_from_list(&mut self, n: u64) {
+        let nf = n.saturating_mul(FRAMES_PER_BLOCK);
+        // The day the stretch on air at the change point is asked for (its answer for that
+        // frame is what the takeover at `n` keeps on air).
+        let before = day_of(n.saturating_sub(1));
+        self.takeovers.retain(|&c, _| c <= n);
+        self.cached.retain(|c| match c {
+            Cached::Stretch { day, found } => {
+                found.tl.to_frame <= nf || (found.from < nf && *day == before)
+            }
+            Cached::Nothing { hi, .. } => *hi <= nf,
+        });
+    }
+
+    /// Drops what skips at program frame `s` or later can change (see the module docs).
+    fn forget_from_frame(&mut self, s: u64) {
+        self.takeovers.retain(|&c, t| c.saturating_mul(FRAMES_PER_BLOCK) < s && t.at < s);
+        self.cached.retain(|c| match c {
+            Cached::Stretch { found, .. } => found.tl.to_frame < s,
+            Cached::Nothing { hi, .. } => *hi < s,
+        });
     }
 }
 

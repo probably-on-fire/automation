@@ -42,9 +42,8 @@ pub fn read_skips(state_dir: &Path) -> io::Result<Vec<Skip>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let complete = match bytes.iter().rposition(|&b| b == b'\n') {
-        Some(end) => &bytes[..end],
-        None => return Ok(Vec::new()),
+    let Some(complete) = complete_lines(&bytes) else {
+        return Ok(Vec::new());
     };
     Ok(complete.split(|&b| b == b'\n').filter_map(parse_line).collect())
 }
@@ -55,24 +54,34 @@ fn parse_line(line: &[u8]) -> Option<Skip> {
     Some(Skip { log_date, item_id: raw.item_id, from_block: raw.from_block })
 }
 
-/// Appends one skip as one line, written with a single `write` call on a file opened in append
-/// mode, so a concurrent reader sees either nothing or the whole line. If the file ends in a
-/// line left unfinished by a writer that died, a newline is written first (in the same call) so
-/// that half line stays invalid on its own instead of spoiling this one.
+/// Appends one skip as one line ([`append_line`]: one `write` call in append mode).
 pub fn append_skip(state_dir: &Path, skip: &Skip) -> io::Result<()> {
     let date = skip.log_date.format(DATE_FORMAT).map_err(io::Error::other)?;
     let raw =
         RawSkip { log_date: date, item_id: skip.item_id.clone(), from_block: skip.from_block };
-    let mut line = serde_json::to_vec(&raw).map_err(io::Error::other)?;
+    let line = serde_json::to_vec(&raw).map_err(io::Error::other)?;
+    append_line(&state_dir.join(SKIPS_FILE), line)
+}
+
+/// The complete lines of an appended-to list: everything up to the last newline (a last line
+/// without one may be a writer in the middle of it). None when there is no complete line.
+pub(crate) fn complete_lines(bytes: &[u8]) -> Option<&[u8]> {
+    bytes.iter().rposition(|&b| b == b'\n').map(|end| &bytes[..end])
+}
+
+/// Appends `line` and a newline to the list at `path` with a single `write` call on a file
+/// opened in append mode, so a concurrent reader sees either nothing or the whole line. If the
+/// file ends in a line left unfinished by a writer that died, a newline is written first (in
+/// the same call) so that half line stays invalid on its own instead of spoiling this one.
+pub(crate) fn append_line(path: &Path, mut line: Vec<u8>) -> io::Result<()> {
     line.push(b'\n');
-    let mut file =
-        OpenOptions::new().create(true).append(true).read(true).open(state_dir.join(SKIPS_FILE))?;
+    let mut file = OpenOptions::new().create(true).append(true).read(true).open(path)?;
     if ends_unfinished(&mut file)? {
         line.insert(0, b'\n');
     }
     let written = file.write(&line)?;
     if written != line.len() {
-        return Err(io::Error::new(io::ErrorKind::WriteZero, "skip line written only in part"));
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "line written only in part"));
     }
     Ok(())
 }
