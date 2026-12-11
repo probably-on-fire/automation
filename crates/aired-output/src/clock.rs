@@ -20,11 +20,21 @@
 //!   line than 4 times the fit's RMS residual (at least 1.5 ms) is held back; if the next one
 //!   is off by about the same, the step is taken out of the fit and kept in the offset, and
 //!   the rate estimate is untouched; a lone one (a late callback) is dropped. So a correction
-//!   starts one observation (a second) after a step. While the smoothed offset stays inside
+//!   starts one observation (a second) after a step. A step can also come before the fit has
+//!   enough points for that test (the first seconds after a start or a jump): while the fit
+//!   has 5 to 40 points, every place in it is tried for a step after each observation, with a
+//!   stricter test (it tries many places). A step's wall-clock move is taken out of the fit's
+//!   time axis as well as its offsets, and while the window has not wrapped the step's size
+//!   is fitted again with every new point (it is known only roughly at first). No rate is
+//!   applied before the fit has 20 points (the span the early search has cleaned), and the
+//!   card's rate is reported (`card_ppm`) only once the slope's standard error, widened for a
+//!   step still being fitted, is under 5 ppm. A stall (two late callbacks in a row) is taken
+//!   as a step and a step back; the lasting disturbance is a few ms. While the smoothed offset stays inside
 //!   [`DEADBAND_NS`] on a card that keeps time, the answer is [`Correction::None`] and the
 //!   resampler is bit-exact. Otherwise the ratio cancels the card's rate error and removes
 //!   the offset at a steady rate that would clear it in 60 s, never beyond [`MAX_PPM`]: a 1 s
-//!   step is gone in 200 s. An offset over [`STEP_JUMP_NS`] is a [`Correction::Jump`].
+//!   step is gone in 200 s. An offset over [`STEP_JUMP_NS`] is a [`Correction::Jump`]: the
+//!   estimator starts its fit afresh but keeps the card's rate (the card did not change).
 //!
 //!   Accepted deviation from "inside the deadband, ratio 1": once correcting, the estimator
 //!   returns to ratio 1 only when the offset is under half the deadband **and** the card is
@@ -62,15 +72,31 @@ pub const RESAMPLER_LOOKAHEAD: usize = RESAMPLER_TAPS / 2;
 const SLEW_SECONDS: f64 = 60.0;
 /// Observations in the rate fit (one a second: two minutes).
 const FIT_WINDOW: usize = 120;
-/// Observations before the fit's slope is trusted; until then the last estimate (or 0) holds.
+/// Points before the fitted line (and its slope) is used; until then the mean, moved on at the
+/// rate already known (0 on a first start).
 const MIN_FIT: usize = 10;
 /// An observation further off the fitted line than this many times the fit's RMS residual
 /// (and at least `STEP_FLOOR_S`) may be a step of the clock...
 const STEP_RMS_FACTOR: f64 = 4.0;
 /// ...and never under 1.5 ms.
 const STEP_FLOOR_S: f64 = 0.0015;
-/// A slope is used for the smoothed offset only when it is this many standard errors from 0.
+/// A step is taken when it removes over this many residual variances of squared error
+/// compared with a plain line (about four standard deviations).
+const STEP_EVIDENCE: f64 = 16.0;
+/// The early search tries every place for a step, so it asks for much more evidence.
+const STEP_EVIDENCE_EARLY: f64 = 60.0;
+/// The early step search runs while the fit has this many points...
+const RETRO_MIN: usize = 5;
+/// ...up to this many (by then the observation-by-observation test has long taken over).
+const RETRO_MAX: usize = 40;
+/// Points (seconds) before the fitted slope is cancelled or reported: long enough for the
+/// early step search to have cleaned the span.
+const MIN_RATE: usize = 20;
+/// A fitted slope is used (cancelled, and in the smoothed offset) only when it is this many
+/// standard errors from 0.
 const SLOPE_SIGNIFICANT: f64 = 3.0;
+/// The fitted slope is reported as the card's rate once its standard error is under 5 ppm.
+const CARD_SE_MAX: f64 = 5e-6;
 /// A card whose rate error is under this (20 ppm) may go back to ratio 1 once the offset is
 /// under half the deadband; a faster or slower one stays corrected all the time.
 const CARD_BYPASS: f64 = 20e-6;
@@ -107,13 +133,14 @@ pub enum Correction {
     /// programme is slowed (it was ahead of the clock, or the card is fast).
     Ratio(f64),
     /// The offset is over `STEP_JUMP_NS`: restart on the clock (the wall clock's block is
-    /// `to_block`). The estimator has started afresh.
+    /// `to_block`). The estimator has started its fit afresh, keeping the card's rate.
     Jump { to_block: u64 },
 }
 
 /// A least-squares line: mean t and y, and from `MIN_FIT` points the slope, the RMS residual
 /// and the slope's standard error.
 struct Fit {
+    n: usize,
     mt: f64,
     my: f64,
     slope: Option<f64>,
@@ -137,16 +164,25 @@ pub struct DriftEstimator {
     fit_y: [f64; FIT_WINDOW],
     fit_n: usize,
     fit_next: usize,
-    /// The card's rate error (0.0005 = 500 ppm fast).
+    /// The card's rate error as reported (0.0005 = 500 ppm fast); 0 until `card_known`.
     card: f64,
     /// Smoothed offset (seconds), programme ahead positive.
     offset: f64,
     correcting: bool,
     /// Steps of the clock seen (tests read it).
     steps: u64,
+    /// True once `card` is a measured value (its standard error under `CARD_SE_MAX`).
+    card_known: bool,
+    /// The rate error the ratio cancels: the fitted slope while it is significant, else the
+    /// card's known rate, else 0. Kept across a jump, like `card`.
+    rate: f64,
     /// The clock steps seen since `origin_wall` (seconds, summed): taken out of the fit, so a
     /// step never looks like a rate, and put back into the offset.
     stepped: f64,
+    /// The index of the first point after the last step taken out while the window has not
+    /// wrapped: the step's size is fitted again with every point that comes, as it is only
+    /// known roughly from the few points around it, and an error in it would tilt the slope.
+    refine_from: Option<usize>,
     /// An observation off the line, held back until the next one says whether it was a step
     /// (both off by about the same) or a lone late callback (dropped): (t, y, deviation).
     candidate: Option<(f64, f64, f64)>,
@@ -182,7 +218,10 @@ impl DriftEstimator {
             offset: 0.0,
             correcting: false,
             steps: 0,
+            card_known: false,
+            rate: 0.0,
             stepped: 0.0,
+            refine_from: None,
             candidate: None,
             slew: 0.0,
         }
@@ -225,12 +264,14 @@ impl DriftEstimator {
         self.origin_wall = wall_ns;
         self.removed = 0.0;
         self.stepped = 0.0;
+        self.refine_from = None;
         self.candidate = None;
         self.fit_n = 0;
         self.fit_next = 0;
     }
 
-    /// The least-squares line through the fit's points, None while it is empty.
+    /// The fit's points: mean t and y; from 3 points the least-squares slope, the RMS
+    /// residual about it and the slope's standard error. None while it is empty.
     fn fit(&self) -> Option<Fit> {
         let n = self.fit_n.min(FIT_WINDOW);
         if n == 0 {
@@ -240,8 +281,8 @@ impl DriftEstimator {
         let ys = self.fit_y.get(..n)?;
         let mt = ts.iter().sum::<f64>() / n as f64;
         let my = ys.iter().sum::<f64>() / n as f64;
-        let mut fit = Fit { mt, my, slope: None, rms: None, slope_se: f64::INFINITY };
-        if n < MIN_FIT {
+        let mut fit = Fit { n, mt, my, slope: None, rms: None, slope_se: f64::INFINITY };
+        if n < 3 {
             return Some(fit);
         }
         let (mut sxy, mut sxx) = (0.0, 0.0);
@@ -261,24 +302,149 @@ impl DriftEstimator {
         Some(fit)
     }
 
-    /// The fitted line at `t`, with the fitted slope or else the card estimate.
+    /// The line a new observation is judged against: from `MIN_FIT` points the fitted line;
+    /// before that the points' mean moved on at the rate already known (0 on a first start).
     fn line_at(&self, t: f64) -> Option<f64> {
         let f = self.fit()?;
-        Some(f.my + f.slope.unwrap_or(self.card) * (t - f.mt))
-    }
-
-    /// The smoothed offset's line at `t`: as `line_at`, but a fitted slope that is not
-    /// significant (within `SLOPE_SIGNIFICANT` standard errors of 0) counts as 0, so on a card
-    /// that keeps time the smoothed offset is the plain mean, four times steadier than the
-    /// line's end.
-    fn smoothed_at(&self, t: f64) -> Option<f64> {
-        let f = self.fit()?;
         let slope = match f.slope {
-            Some(s) if s.abs() > SLOPE_SIGNIFICANT * f.slope_se => s,
-            Some(_) => 0.0,
-            None => self.card,
+            Some(s) if f.n >= MIN_FIT => s,
+            _ => self.rate,
         };
         Some(f.my + slope * (t - f.mt))
+    }
+
+    /// How far off that line an observation may be before it is held back: 4 times the RMS
+    /// residual, never under the floor; the floor alone while there are under 3 points.
+    fn threshold(&self) -> f64 {
+        let rms = self.fit().and_then(|f| f.rms).unwrap_or(0.0);
+        (STEP_RMS_FACTOR * rms).max(STEP_FLOOR_S)
+    }
+
+    /// The smoothed offset's line at `t`: the points' mean moved on at the controlling rate
+    /// (`rate`, 0 on a card that keeps time, so the smoothed offset is then the plain mean,
+    /// four times steadier than the line's end).
+    fn smoothed_at(&self, t: f64) -> Option<f64> {
+        let f = self.fit()?;
+        Some(f.my + self.rate * (t - f.mt))
+    }
+
+    /// Least squares for `points` ((t, y), in_step), with and without a step for the points
+    /// marked in_step: the step (seconds) and its evidence, the squared residual it removes
+    /// over the residual variance (never taken under the floor's). None if degenerate.
+    fn step_fit<I>(points: I) -> Option<(f64, f64)>
+    where
+        I: Iterator<Item = ((f64, f64), bool)> + Clone,
+    {
+        let (mut count, mut s_t) = (0.0, 0.0);
+        for ((t, _), _) in points.clone() {
+            count += 1.0;
+            s_t += t;
+        }
+        if count < 4.0 {
+            return None;
+        }
+        let mt = s_t / count;
+        // Normal equations for y = a + b (t - mt) + step * i.
+        let (mut s_tt, mut s_i, mut s_ti, mut s_y, mut s_ty, mut s_iy) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for ((t, y), i) in points.clone() {
+            let (t, i) = (t - mt, if i { 1.0 } else { 0.0 });
+            s_tt += t * t;
+            s_i += i;
+            s_ti += t * i;
+            s_y += y;
+            s_ty += t * y;
+            s_iy += i * y;
+        }
+        let m = [[count, 0.0, s_i], [0.0, s_tt, s_ti], [s_i, s_ti, s_i]];
+        let v = [s_y, s_ty, s_iy];
+        let det3 = |m: &[[f64; 3]; 3]| {
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        };
+        let det = det3(&m);
+        if !(det.abs() > 1e-30) || !(s_tt > 0.0) {
+            return None;
+        }
+        let solve = |col: usize| {
+            let mut mm = m;
+            for (row, value) in mm.iter_mut().zip(v) {
+                row[col] = value;
+            }
+            det3(&mm) / det
+        };
+        let (a, b, step) = (solve(0), solve(1), solve(2));
+        let sse_step: f64 = points
+            .clone()
+            .map(|((t, y), i)| (y - a - b * (t - mt) - if i { step } else { 0.0 }).powi(2))
+            .sum();
+        let my = s_y / count;
+        let b_line = s_ty / s_tt;
+        let sse_line: f64 = points.map(|((t, y), _)| (y - my - b_line * (t - mt)).powi(2)).sum();
+        let variance = (sse_step / (count - 3.0)).max((STEP_FLOOR_S / 4.0).powi(2));
+        let evidence = (sse_line - sse_step) / variance;
+        (step.is_finite() && evidence.is_finite()).then_some((step, evidence))
+    }
+
+    /// The fit's points as ((t, y), false), oldest first while the window has not wrapped.
+    fn points(&self) -> impl Iterator<Item = ((f64, f64), bool)> + Clone + '_ {
+        let n = self.fit_n.min(FIT_WINDOW);
+        let ts = self.fit_t.get(..n).unwrap_or(&[]);
+        let ys = self.fit_y.get(..n).unwrap_or(&[]);
+        ts.iter().copied().zip(ys.iter().copied()).map(|p| (p, false))
+    }
+
+    /// How much a step fitted at `from` widens the slope's standard error: the slope then
+    /// rests on the spread of the times either side of the step, not of all of them.
+    fn step_se_factor(&self, from: usize) -> f64 {
+        let n = self.fit_n.min(FIT_WINDOW);
+        let spread = |ts: &[f64]| {
+            let m = ts.iter().sum::<f64>() / ts.len().max(1) as f64;
+            ts.iter().map(|t| (t - m).powi(2)).sum::<f64>()
+        };
+        let ts = self.fit_t.get(..n).unwrap_or(&[]);
+        let (before, after) = ts.split_at(from.min(n));
+        let within = spread(before) + spread(after);
+        if within > 0.0 { (spread(ts) / within).sqrt() } else { f64::INFINITY }
+    }
+
+    /// Takes `step` (seconds) out of the points from index `from` on (the window not wrapped),
+    /// on both axes, and adds it to the steps taken out.
+    fn shift_from(&mut self, from: usize, step: f64) {
+        self.stepped += step;
+        let n = self.fit_n.min(FIT_WINDOW);
+        for (t, y) in self.fit_t.iter_mut().zip(self.fit_y.iter_mut()).take(n).skip(from) {
+            *t += step;
+            *y -= step;
+        }
+    }
+
+    /// Whether `held` and `new`, both off the line the same way, are a step: one that explains
+    /// them clearly better than a line does (a fast or slow card not yet in the line also puts
+    /// points off it, the same way). The step (seconds) if so.
+    fn step_size(&self, held: (f64, f64), new: (f64, f64)) -> Option<f64> {
+        let (step, evidence) = Self::step_fit(self.points().chain([(held, true), (new, true)]))?;
+        (evidence > STEP_EVIDENCE && step.abs() >= STEP_FLOOR_S).then_some(step)
+    }
+
+    /// While the fit is young (`RETRO_MIN`..=`RETRO_MAX` points, oldest first): the most
+    /// convincing step among its points, if any is convincing enough to be sure despite
+    /// trying every place for it (`STEP_EVIDENCE_EARLY`), with at least two points after it.
+    /// Returns (index of the first point after the step, step).
+    fn early_step(&self) -> Option<(usize, f64)> {
+        let n = self.fit_n;
+        if !(RETRO_MIN..=RETRO_MAX).contains(&n) || n > FIT_WINDOW {
+            return None;
+        }
+        let mut best: Option<(usize, f64, f64)> = None;
+        for k in 1..=n - 2 {
+            let pts = self.points().enumerate().map(move |(j, (p, _))| (p, j >= k));
+            if let Some((step, evidence)) = Self::step_fit(pts) {
+                if step.abs() >= STEP_FLOOR_S && best.is_none_or(|b| evidence > b.2) {
+                    best = Some((k, step, evidence));
+                }
+            }
+        }
+        best.filter(|b| b.2 > STEP_EVIDENCE_EARLY).map(|b| (b.0, b.1))
     }
 
     fn push(&mut self, t: f64, y: f64) {
@@ -301,7 +467,10 @@ impl DriftEstimator {
     pub fn observe(&mut self, programme_frame: f64, wall_ns: u64) -> Correction {
         let Some(raw) = self.offset_of(programme_frame, wall_ns) else { return self.current() };
         if raw.abs() > STEP_JUMP_NS as f64 * 1e-9 {
+            // Afresh, except for what is known about the card: its rate did not change.
+            let (rate, card, card_known) = (self.rate, self.card, self.card_known);
             *self = DriftEstimator::for_rate(self.sample_rate);
+            (self.rate, self.card, self.card_known) = (rate, card, card_known);
             return Correction::Jump { to_block: wall_ns / BLOCK_NS };
         }
         match self.last_wall {
@@ -313,24 +482,37 @@ impl DriftEstimator {
             None => self.restart_fit(wall_ns),
         }
         self.last_wall = Some(wall_ns);
-        let t = (i128::from(wall_ns) - i128::from(self.origin_wall)) as f64 * 1e-9;
+        // A step moves the wall clock, so it moves the time axis by as much as the offset (a
+        // clock stepped back by 4.9 s reads 4.9 s less and is 4.9 s further ahead): the fit's
+        // time is the wall's plus the steps taken out, or a large step bends the slope.
+        let t = (i128::from(wall_ns) - i128::from(self.origin_wall)) as f64 * 1e-9 + self.stepped;
         let y = raw + self.removed - self.stepped;
-        // Step detection, once the fit has a slope and a residual spread: an observation off
-        // the line by more than the jitter explains is held back; if the next one is off by
-        // about the same, the clock stepped, and the step is taken out of the fit (both points
-        // go in less the step; the rate estimate is untouched); otherwise it was a lone late
-        // callback and is dropped.
-        let spread = self.fit().and_then(|f| f.rms).map(|rms| (STEP_RMS_FACTOR * rms).max(STEP_FLOOR_S));
-        match (spread, self.line_at(t)) {
-            (Some(thr), Some(pred)) if (y - pred).abs() > thr => {
+        // Step detection. Once the fit has `MIN_FIT` points: an observation off the line by
+        // more than the jitter explains is held back; if the next one is off by about the
+        // same and a step explains the two clearly better than the line, the clock stepped,
+        // and the step is taken out of the fit (both points go in less the step; the rate
+        // estimate is untouched); a lone one is a late callback and is dropped. Before that
+        // (and while the fit is young), every place in the points so far is tried for a step,
+        // after each observation, with a stricter test.
+        let thr = self.threshold();
+        match self.line_at(t) {
+            Some(pred) if self.fit_n >= MIN_FIT && (y - pred).abs() > thr => {
                 let d = y - pred;
                 match self.candidate.take() {
                     Some((ct, cy, cd)) if cd.signum() == d.signum() && (d - cd).abs() < thr => {
-                        let step = (d + cd) / 2.0;
-                        self.stepped += step;
-                        self.steps += 1;
-                        self.push(ct, cy - step);
-                        self.push(t, y - step);
+                        match self.step_size((ct, cy), (t, y)) {
+                            Some(step) => {
+                                self.stepped += step;
+                                self.steps += 1;
+                                self.refine_from = (self.fit_n + 2 < FIT_WINDOW).then_some(self.fit_n);
+                                self.push(ct + step, cy - step);
+                                self.push(t + step, y - step);
+                            }
+                            None => {
+                                self.push(ct, cy);
+                                self.push(t, y);
+                            }
+                        }
                     }
                     _ => {
                         self.candidate = Some((t, y, d));
@@ -343,12 +525,39 @@ impl DriftEstimator {
                 self.push(t, y);
             }
         }
+        if let Some((from, step)) = self.early_step() {
+            self.steps += 1;
+            self.shift_from(from, step);
+            self.refine_from = Some(from);
+        } else if let Some(from) = self.refine_from.filter(|_| self.fit_n < FIT_WINDOW) {
+            // The points after the step are already less the step: what the fit finds there
+            // now is the error in it.
+            let pts = self.points().enumerate().map(move |(j, (p, _))| (p, j >= from));
+            if let Some((error, _)) = Self::step_fit(pts) {
+                self.shift_from(from, error);
+            }
+        } else {
+            self.refine_from = None;
+        }
+        // The rate: from `MIN_RATE` points (a span the early step search has cleaned), the
+        // fitted slope when it is significant (else what is known of the card, or 0). It is
+        // reported as the card's once its standard error is under `CARD_SE_MAX`. Until then
+        // the rate already known holds: 0 on a first start, the card's after a jump.
         let max = MAX_PPM * 1e-6;
-        if let Some(slope) = self.fit().and_then(|f| f.slope) {
-            if slope.is_finite() {
-                self.card = slope.clamp(-max, max);
+        if let Some(f) = self.fit().filter(|f| f.n >= MIN_RATE) {
+            if let Some(slope) = f.slope.filter(|s| s.is_finite()) {
+                let known = if self.card_known { self.card } else { 0.0 };
+                self.rate = if slope.abs() > SLOPE_SIGNIFICANT * f.slope_se { slope.clamp(-max, max) } else { known };
+                // While a step's size is still being fitted, it shares the points with the
+                // slope: the slope is only as sure as the spans either side of it make it.
+                let se = f.slope_se * self.refine_from.map_or(1.0, |from| self.step_se_factor(from));
+                if se <= CARD_SE_MAX {
+                    self.card = slope.clamp(-max, max);
+                    self.card_known = true;
+                }
             }
         }
+        let t = (i128::from(wall_ns) - i128::from(self.origin_wall)) as f64 * 1e-9 + self.stepped;
         self.offset = self.smoothed_at(t).unwrap_or(y) + self.stepped - self.removed;
         self.decide()
     }
@@ -363,7 +572,7 @@ impl DriftEstimator {
             }
             self.correcting = true;
             self.slew = 0.0;
-        } else if off.abs() < deadband / 2.0 && self.card.abs() < CARD_BYPASS {
+        } else if off.abs() < deadband / 2.0 && self.rate.abs() < CARD_BYPASS {
             self.correcting = false;
             self.slew = 0.0;
             self.last_ratio = 1.0;
@@ -382,8 +591,8 @@ impl DriftEstimator {
         }
         // Bounded only to keep the division sane: the ratio's clamp is what limits it.
         self.slew = self.slew.clamp(-0.1, 0.1);
-        // Programme speed (1 + card) / ratio = 1 - slew.
-        let r = ((1.0 + self.card) / (1.0 - self.slew)).clamp(1.0 - max, 1.0 + max);
+        // Programme speed (1 + rate) / ratio = 1 - slew.
+        let r = ((1.0 + self.rate) / (1.0 - self.slew)).clamp(1.0 - max, 1.0 + max);
         self.last_ratio = if r.is_finite() { r } else { 1.0 };
         Correction::Ratio(self.last_ratio)
     }
@@ -1047,6 +1256,116 @@ mod tests {
             worst_report.2 * 100.0
         );
     }
+
+    /// Where a step lands in an early-step case.
+    #[derive(Clone, Copy, Debug)]
+    enum After {
+        Start,
+        Jump,
+    }
+
+    /// One run: a card at `ppm` with ±0.5 ms jitter; after a fresh start (or after a 6 s
+    /// clock step made the output jump, 150 s in), the clock steps by `step_ms` just before
+    /// observation `at` (0: no step). Returns, per second from that start: the real offset
+    /// (ms), the card estimate (ppm) when reported, and the controlling rate's size (ppm).
+    fn early_run(ppm: f64, after: After, step_ms: f64, at: u32, secs: u32) -> Vec<(f64, Option<f64>, f64)> {
+        let mut sim = Sim::new(ppm, 5e5);
+        let mut est = DriftEstimator::new();
+        if let After::Jump = after {
+            for _ in 0..150 {
+                let (f, w) = sim.second();
+                sim.apply(est.observe(f, w));
+            }
+            sim.step_clock(6_000_000_000);
+            let (f, w) = sim.second();
+            let c = est.observe(f, w);
+            assert!(matches!(c, Correction::Jump { .. }), "{c:?}");
+            sim.apply(c);
+        }
+        let mut out = Vec::new();
+        for s in 1..=secs {
+            if s == at {
+                sim.step_clock((step_ms * 1e6) as i64);
+            }
+            let (f, w) = sim.second();
+            let c = est.observe(f, w);
+            assert!(!matches!(c, Correction::Jump { .. }), "{ppm} ppm {after:?} {step_ms} ms at {at}: jumped at {s}");
+            sim.apply(c);
+            let card = est.card_known.then(|| est.card_ppm());
+            out.push((sim.offset_ms(), card, est.card.abs().max(est.rate.abs()) * 1e6));
+        }
+        out
+    }
+
+    #[test]
+    fn early_steps_are_steps_too() {
+        let steps_ms = [3.0f64, 10.0, 30.0, 45.0, 200.0, 1_000.0, 4_900.0];
+        let (mut worst_extra, mut worst_card, mut worst_back) = (0.0f64, 0.0f64, 0.0f64);
+        for after in [After::Start, After::Jump] {
+            for ppm in [0.0, 50.0, -500.0] {
+                for step_ms in steps_ms.iter().flat_map(|s| [*s, -*s]) {
+                    for at in [1u32, 2, 3, 5, 9] {
+                        // The step's own offset sign: a clock stepped forward leaves the
+                        // programme behind.
+                        let sign = -step_ms.signum();
+                        let allowed = step_ms.abs() * 1e-3 / clamp_rate(ppm * 1e-6, sign) + 60.0 + f64::from(at);
+                        let secs = allowed as u32 + 60;
+                        let base = early_run(ppm, after, 0.0, 0, secs);
+                        let run = early_run(ppm, after, step_ms, at, secs);
+                        let mut back = None;
+                        for (s, ((off, card, peg), (base_off, _, _))) in run.iter().zip(&base).enumerate() {
+                            let s = s as u32 + 1;
+                            let extra = off.abs() - step_ms.abs() - base_off.abs();
+                            worst_extra = worst_extra.max(extra);
+                            assert!(
+                                extra <= 2.0,
+                                "{after:?}, {ppm} ppm, {step_ms} ms step at obs {at}: |offset| {off:.2} ms at {s} s (no step: {base_off:.2})"
+                            );
+                            if let Some(c) = card {
+                                worst_card = worst_card.max((c - ppm).abs());
+                                assert!((c - ppm).abs() <= 20.0, "{after:?}, {ppm} ppm, {step_ms} ms at {at}: card {c:.1} ppm at {s} s");
+                            }
+                            assert!(*peg < 0.9 * MAX_PPM, "{after:?}, {ppm} ppm, {step_ms} ms at {at}: rate pegged at {s} s");
+                            if s >= at && back.is_none() && off.abs() < 20.0 {
+                                back = Some(s);
+                            }
+                        }
+                        let back = f64::from(back.unwrap_or(u32::MAX));
+                        worst_back = worst_back.max(back / allowed);
+                        assert!(back <= allowed, "{after:?}, {ppm} ppm, {step_ms} ms at {at}: back at {back} s, allowed {allowed:.0}");
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "early steps (obs 1/2/3/5/9 after a start or a jump): worst |offset| beyond step + no-step run {worst_extra:.2} ms, worst card error once reported {worst_card:.1} ppm, slowest return {:.0} % of allowed",
+            worst_back * 100.0
+        );
+    }
+
+    #[test]
+    fn a_stall_is_a_step_and_back() {
+        let mut sim = Sim::new(0.0, 5e5);
+        let mut est = DriftEstimator::new();
+        for _ in 0..150 {
+            let (f, w) = sim.second();
+            sim.apply(est.observe(f, w));
+        }
+        // Two callbacks in a row 200 ms late (a stall), then normal again.
+        let (mut worst, mut card): (f64, f64) = (0.0, 0.0);
+        for s in 1..=300 {
+            let late = if s <= 2 { 2e8 } else { 0.0 };
+            let (f, w) = sim.second_late(late);
+            sim.apply(est.observe(f, w));
+            worst = worst.max(sim.offset_ms().abs());
+            card = card.max(est.card_ppm().abs());
+        }
+        eprintln!("stall of two late callbacks: worst real offset {worst:.2} ms, card up to {card:.1} ppm, final {:.2} ms", sim.offset_ms());
+        assert!(worst < 10.0, "real offset reached {worst:.2} ms");
+        assert!(card <= 20.0, "card estimated at {card:.1} ppm");
+        assert!(sim.offset_ms().abs() < 2.0, "not back: {:.2} ms", sim.offset_ms());
+    }
+
 
     #[test]
     fn ordinary_jitter_is_not_a_step() {

@@ -1092,7 +1092,6 @@ impl Output {
     /// event.
     fn clock_tick(&mut self) {
         let block_frames = f64::from(self.geometry.block_frames.max(1));
-        let sample_rate = self.args.sample_rate;
         let Output { clock, events, .. } = self;
         let Some(c) = clock.as_mut() else { return };
         if c.observed_at.elapsed() < CLOCK_EVERY {
@@ -1115,7 +1114,6 @@ impl Output {
             Correction::Jump { to_block } => {
                 c.link.set_ratio(1.0);
                 c.link.request_jump();
-                c.estimator = DriftEstimator::for_rate(sample_rate);
                 let from_block = (frame / block_frames) as u64;
                 events.log("clock_jump", &serde_json::json!({ "from_block": from_block, "to_block": to_block }).to_string());
             }
