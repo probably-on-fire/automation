@@ -21,13 +21,33 @@
 //! ahead of the clock positive; measured at callback entry, so the device's own output
 //! latency, a constant, is not in it), the correction in force (exactly 0 when the resampler
 //! is bypassed) and the card's estimated clock error; `clock_jump {"from_block", "to_block"}`
-//! when the offset was over 5 s and the output restarted on the clock.
+//! when the offset was over 5 s and the output restarted on the clock. Each observation's
+//! offset and correction also go to the control block (`publish_clock`), for a live view.
+//!
+//! Which source played is kept as runs: `{"wall_ns", "kind":"source", "block":N,
+//! "source":"a|b|fallback|silence"}` is written when a block starts a run, that is the first
+//! block of each stream (so a restarted process, or a reopened device, begins its own record),
+//! every block whose source differs from the block before, and a block that does not follow the
+//! one before (a clock jump). A run lasts until the block before the next `source` event's
+//! block. The audio callback hands those starts to the main thread over a small wait-free
+//! queue; if it was ever full, `{"kind":"source_unknown", "block":N, "lost":n}` comes before the
+//! next `source` event (what played between the previous event and block N is not known), or
+//! `{"kind":"source_unknown", "lost":n}` without a block when the stream ended first. Every
+//! fetched block's peak level and source also go to the control block (`publish_levels`), and
+//! the callback reads the control block's force-fallback flag for every block. The per-block
+//! tap file is written only with `--tap` (tests and measurements).
+//!
+//! The events file is rotated once, to `<name>.1` (replacing the previous `.1`), when it would
+//! grow past 50 MB, so the last 50 to 100 MB of events are kept.
 //!
 //! It prints only through aired-proc's logger (never the std print macros, which panic on a
 //! closed pipe), and stops cleanly on the shared stop signals (a Windows log-off is ignored).
 
 use aired_output::clock::{self, ClockLink, Correction, DriftEstimator, Resampler};
-use aired_output::{Cursor, Live, TAP_RECORD_BYTES, TapRecord, checksum, on_clock, select_block, start_position};
+use aired_output::{
+    Cursor, Live, SourceChange, SourceRuns, TAP_RECORD_BYTES, TapRecord, checksum, on_clock, select_block,
+    start_position,
+};
 use aired_proc::say;
 use aired_ring::{
     BlockSource, ControlBlock, FileId, Geometry, RingError, RingReader, Role, ctl_path, events_path, ring_path,
@@ -49,6 +69,12 @@ use std::time::{Duration, Instant};
 
 /// Tap queue capacity in blocks (82 s of audio at 10 ms per block).
 const TAP_CAPACITY: usize = 8192;
+/// Source-run queue capacity: 10 s of a new run every block; drained every 50 ms.
+const SOURCE_QUEUE_CAPACITY: usize = 1024;
+/// The events file is rotated to `.1` when it would grow past this.
+const EVENTS_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// After a failed rotation (Windows: a viewer holds the file), the wait before trying again.
+const EVENTS_ROTATE_RETRY: Duration = Duration::from_secs(60);
 /// Main-thread housekeeping period.
 const TICK: Duration = Duration::from_millis(50);
 /// Wait between failed open attempts.
@@ -124,6 +150,11 @@ struct Args {
     /// crashed process must be gone at once so it is restarted at once.
     #[arg(long)]
     crash_dumps: bool,
+    /// Also write every played block to `output-<name>.tap` (32 bytes per 10 ms block, never
+    /// trimmed: 276 MB a day). For tests and measurements; the `source` events are the
+    /// production record.
+    #[arg(long)]
+    tap: bool,
     /// TEST ONLY: null backend: its pretend card runs this many parts per million fast
     /// (negative: slow), at most 100 000 either way. Never set in production.
     #[arg(long, hide = true, allow_hyphen_values = true, value_parser = parse_ppm)]
@@ -197,6 +228,7 @@ fn main() -> ExitCode {
     let ring_paths = ROLES.map(|role| ring_path(&args.runtime_dir, &args.station, role).ok());
     let (sources, down) = open_sources(&ring_paths, geometry, &mut events);
     let live = Arc::new(Live::new(sources, control));
+    let out_tap = args.tap.then(|| TapFile::open(tap));
     let mut out = Output {
         null: NullOptions {
             rates: args.null_rates.clone(),
@@ -215,8 +247,9 @@ fn main() -> ExitCode {
         control_down: false,
         files_checked_at: Instant::now(),
         events,
-        tap: TapFile::open(tap),
+        tap: out_tap,
         taps: Vec::new(),
+        source_queues: Vec::new(),
         xruns: Arc::new(AtomicU64::new(0)),
         overflow: Arc::new(AtomicU64::new(0)),
         last_xruns: 0,
@@ -384,8 +417,16 @@ fn open_sources(paths: &[Option<PathBuf>; 4], g: Geometry, events: &mut Events) 
 /// file is cut back to the last complete line (via `cut_back`) and reopened; events logged
 /// while the disk is failing are lost, later ones resume. A file that ends mid-line when
 /// opened (an earlier crash) gets a newline first, so the JSONL stays parseable.
+///
+/// When a line would take the file past `max_bytes`, the file is first renamed to `<name>.1`
+/// (replacing the one there) and a fresh one started, so the previous file's events are kept.
+/// A failed rename is noted in the file (`events_rotate_failed`), appending carries on, and it
+/// is tried again after `EVENTS_ROTATE_RETRY`.
 struct Events {
     path: PathBuf,
+    max_bytes: u64,
+    /// After a failed rotation: no new try before this.
+    rotate_after: Option<Instant>,
     file: Option<File>,
     /// Which file `file` is, to notice the path naming another one.
     id: Option<FileId>,
@@ -398,9 +439,62 @@ struct Events {
 
 impl Events {
     fn open(path: PathBuf) -> Events {
-        let mut ev = Events { path, file: None, id: None, good_len: None, dirty: false, warned: false };
+        Events::with_cap(path, EVENTS_MAX_BYTES)
+    }
+
+    fn with_cap(path: PathBuf, max_bytes: u64) -> Events {
+        let mut ev = Events {
+            path,
+            max_bytes,
+            rotate_after: None,
+            file: None,
+            id: None,
+            good_len: None,
+            dirty: false,
+            warned: false,
+        };
         ev.ensure_open();
         ev
+    }
+
+    /// If `add` more bytes would take the file past the cap, renames it to `<name>.1` (the
+    /// next append starts a fresh file). On failure returns a note line to write first.
+    fn rotate_if_full(&mut self, add: usize) -> Option<String> {
+        let len = self.good_len?;
+        if len == 0 || len.saturating_add(add as u64) <= self.max_bytes {
+            return None;
+        }
+        if self.rotate_after.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        let mut old = self.path.clone().into_os_string();
+        old.push(".1");
+        let old = PathBuf::from(old);
+        // Closed first; `rename` replaces an existing `.1` on Unix, Windows needs it removed.
+        self.file = None;
+        let renamed = match std::fs::remove_file(&old) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => std::fs::rename(&self.path, &old),
+        };
+        match renamed {
+            Ok(()) => {
+                self.rotate_after = None;
+                self.good_len = None;
+                self.id = None;
+                None
+            }
+            Err(e) => {
+                self.rotate_after = Some(Instant::now() + EVENTS_ROTATE_RETRY);
+                let detail = format!("{}: {e}", old.display());
+                Some(Events::line("events_rotate_failed", &format!(",\"detail\":{}", serde_json::Value::from(detail))))
+            }
+        }
+    }
+
+    /// One line: wall_ns, kind, then `members` (already-formatted JSON members, each with its
+    /// leading comma).
+    fn line(kind: &str, members: &str) -> String {
+        format!("{{\"wall_ns\":{},\"kind\":{}{members}}}\n", clock::now_ns(), serde_json::Value::from(kind))
     }
 
     fn warn(&mut self, what: &str, e: &std::io::Error) {
@@ -460,17 +554,24 @@ impl Events {
     }
 
     fn log(&mut self, kind: &str, detail: &str) {
+        // Written by hand so the fields keep the documented order: wall_ns, kind, detail.
+        self.log_fields(kind, &format!(",\"detail\":{}", serde_json::Value::from(detail)));
+    }
+
+    /// An event whose fields follow `kind` directly: `members` is already-formatted JSON
+    /// members, each with its leading comma (`,"block":5`).
+    fn log_fields(&mut self, kind: &str, members: &str) {
+        let mut line = Events::line(kind, members);
+        if !self.ensure_open() {
+            return;
+        }
+        if let Some(note) = self.rotate_if_full(line.len()) {
+            line.insert_str(0, &note);
+        }
         if !self.ensure_open() {
             return;
         }
         let Some(file) = &mut self.file else { return };
-        // Written by hand so the fields keep the documented order: wall_ns, kind, detail.
-        let line = format!(
-            "{{\"wall_ns\":{},\"kind\":{},\"detail\":{}}}\n",
-            clock::now_ns(),
-            serde_json::Value::from(kind),
-            serde_json::Value::from(detail)
-        );
         match file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
             Ok(()) => {
                 self.good_len = self.good_len.map(|g| g + line.len() as u64);
@@ -623,6 +724,15 @@ impl FirstCallback {
     }
 }
 
+/// The main thread's end of one stream's source-run queue.
+struct SourceQueue {
+    rx: rtrb::Consumer<SourceChange>,
+    /// Hand-overs the callback could not make (the queue was full).
+    lost: Arc<AtomicU64>,
+    /// How many of those were reported by a later `source_unknown` event.
+    noted: u64,
+}
+
 /// Everything the audio callback owns. Built fresh for each stream.
 struct Render {
     cursor: Cursor,
@@ -633,8 +743,15 @@ struct Render {
     /// Engine A, engine B, fallback, live, and the control block.
     live: Arc<Live>,
     scratch: Vec<f32>,
-    tap: rtrb::Producer<TapRecord>,
+    /// With `--tap` only.
+    tap: Option<rtrb::Producer<TapRecord>>,
     overflow: Arc<AtomicU64>,
+    /// Which fetched blocks start a run of one source.
+    runs: SourceRuns,
+    /// Run starts out to the main thread.
+    source_tx: rtrb::Producer<SourceChange>,
+    /// Run starts that did not fit in the queue.
+    source_lost: Arc<AtomicU64>,
     /// Changes the programme's speed by a few ppm to keep it on the clock.
     resampler: Resampler,
     /// Stereo programme frames between the resampler and the device's channels.
@@ -648,9 +765,10 @@ struct Render {
 
 impl Render {
     /// The audio callback. No allocation, no locks, no I/O, no panics: `Cursor`,
-    /// `select_block`, `Resampler::process` and `checksum` are allocation-free, the ring reads,
-    /// the control-block publish and the clock link are plain atomics, `Live::enter` is two
-    /// atomic counts, and the tap push is wait-free.
+    /// `select_block`, `SourceRuns`, `Resampler::process` and `checksum` are allocation-free,
+    /// the ring reads, the control-block publishes and force-fallback read and the clock link
+    /// are plain atomics, `Live::enter` is two atomic counts, and the tap and source-run pushes
+    /// are wait-free.
     ///
     /// It reads the clock once at entry. The first call chooses where to start from the last
     /// published playhead and that time (`start_position`: on the clock, part-way into the
@@ -670,6 +788,9 @@ impl Render {
             scratch,
             tap,
             overflow,
+            runs,
+            source_tx,
+            source_lost,
             resampler,
             program,
             device_channels,
@@ -699,11 +820,17 @@ impl Render {
         let ratio = link.ratio();
         let [a, b, fallback, live_src] = [0, 1, 2, 3].map(|i| src(live.source(i)));
         let mut next = |index: u64, block: &mut [f32]| {
-            let source = select_block(index, a, b, fallback, live_src, block, scratch);
+            let sel = select_block(index, a, b, fallback, live_src, control.force_fallback(), block, scratch);
             let now = clock::now_ns();
-            let rec = TapRecord { block_index: index, source, checksum: checksum(block), wall_ns: now };
-            if tap.push(rec).is_err() {
-                overflow.fetch_add(1, Ordering::Relaxed);
+            control.publish_levels(sel.peak_l, sel.peak_r, sel.source as u8);
+            if !runs.fetched(index, sel.source, &mut |c| source_tx.push(c).is_ok()) {
+                source_lost.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(tap) = tap.as_mut() {
+                let rec = TapRecord { block_index: index, source: sel.source, checksum: checksum(block), wall_ns: now };
+                if tap.push(rec).is_err() {
+                    overflow.fetch_add(1, Ordering::Relaxed);
+                }
             }
             // `index` is the block just fetched; the cursor's next_unfetched() only advances
             // after this closure returns, so the next fetch will ask for index + 1.
@@ -814,10 +941,13 @@ struct Output {
     control_down: bool,
     files_checked_at: Instant,
     events: Events,
-    tap: TapFile,
+    /// With `--tap` only.
+    tap: Option<TapFile>,
     /// One tap queue per opened stream, oldest first; a queue is dropped once its producer
     /// is gone and it is drained.
     taps: Vec<rtrb::Consumer<TapRecord>>,
+    /// One source-run queue per opened stream, oldest first, dropped as `taps` are.
+    source_queues: Vec<SourceQueue>,
     xruns: Arc<AtomicU64>,
     overflow: Arc<AtomicU64>,
     last_xruns: u64,
@@ -925,7 +1055,14 @@ impl Output {
                 exclusive: self.args.exclusive,
             };
             let first = Arc::new(FirstCallback::new());
-            let (producer, consumer) = rtrb::RingBuffer::new(TAP_CAPACITY);
+            let (producer, consumer) = if self.tap.is_some() {
+                let (p, c) = rtrb::RingBuffer::new(TAP_CAPACITY);
+                (Some(p), Some(c))
+            } else {
+                (None, None)
+            };
+            let (source_tx, source_rx) = rtrb::RingBuffer::new(SOURCE_QUEUE_CAPACITY);
+            let source_lost = Arc::new(AtomicU64::new(0));
             let link = Arc::new(ClockLink::new());
             let mut render = Render {
                 // The start block is chosen in the first callback. Cannot panic:
@@ -938,6 +1075,9 @@ impl Output {
                 scratch: vec![0.0; self.geometry.block_samples()],
                 tap: producer,
                 overflow: self.overflow.clone(),
+                runs: SourceRuns::new(),
+                source_tx,
+                source_lost: source_lost.clone(),
                 resampler: Resampler::new(),
                 program: vec![0.0; PROGRAM_FRAMES * 2],
                 device_channels: usize::from(channels),
@@ -963,7 +1103,8 @@ impl Output {
                 }
                 Err(e) => return Err(format!("{name}: {:?} on {:?}: {e}", dev.name, dev.host_api)),
             };
-            self.taps.push(consumer);
+            self.taps.extend(consumer);
+            self.source_queues.push(SourceQueue { rx: source_rx, lost: source_lost, noted: 0 });
             stream.start().map_err(|e| format!("{name}: starting {:?}: {e}", dev.name))?;
             self.first = Some(first);
             self.clock = Some(StreamClock::new(link, self.args.sample_rate));
@@ -1067,6 +1208,7 @@ impl Output {
             self.first = None;
             self.events.log("first_callback", &format!("{{\"start_block\":{block},\"wall_ns\":{at}}}"));
         }
+        self.drain_sources();
         let x = self.xruns.load(Ordering::Relaxed);
         if x != self.last_xruns {
             let d = x.wrapping_sub(self.last_xruns);
@@ -1092,7 +1234,7 @@ impl Output {
     /// event.
     fn clock_tick(&mut self) {
         let block_frames = f64::from(self.geometry.block_frames.max(1));
-        let Output { clock, events, .. } = self;
+        let Output { clock, events, live, .. } = self;
         let Some(c) = clock.as_mut() else { return };
         if c.observed_at.elapsed() < CLOCK_EVERY {
             return;
@@ -1118,6 +1260,8 @@ impl Output {
                 events.log("clock_jump", &serde_json::json!({ "from_block": from_block, "to_block": to_block }).to_string());
             }
         }
+        // Every observation, for a live view (the `clock` event below is once a minute).
+        live.control().publish_clock((c.estimator.offset_ms() * 1e6) as i64, c.estimator.ppm() as f32);
         if c.reported_at.elapsed() >= CLOCK_REPORT_EVERY {
             c.reported_at = Instant::now();
             let round = |x: f64| (x * 1000.0).round() / 1000.0;
@@ -1135,7 +1279,7 @@ impl Output {
     /// files started afresh where their path names another file now.
     fn check_files(&mut self) {
         // The events file first, so what follows is logged to the file now at its path.
-        if self.events.check_path() | self.tap.check_path() {
+        if self.events.check_path() | self.tap.as_mut().is_some_and(TapFile::check_path) {
             if let Some(dir) = self.ctl_path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
@@ -1189,7 +1333,8 @@ impl Output {
     }
 
     fn drain_taps(&mut self) {
-        let bytes = &mut self.tap.pending;
+        let Some(tap) = self.tap.as_mut() else { return };
+        let bytes = &mut tap.pending;
         self.taps.retain_mut(|c| {
             // Checked before draining: once abandoned, nothing more can arrive.
             let abandoned = c.is_abandoned();
@@ -1198,10 +1343,35 @@ impl Output {
             }
             !(abandoned && c.is_empty())
         });
-        let discarded = self.tap.flush_pending();
+        let discarded = tap.flush_pending();
         if discarded > 0 {
             self.overflow.fetch_add(discarded, Ordering::Relaxed);
         }
+    }
+
+    /// Writes the run starts the audio callbacks handed over as `source` events, oldest stream
+    /// first, with a `source_unknown` event wherever hand-overs were lost.
+    fn drain_sources(&mut self) {
+        let events = &mut self.events;
+        self.source_queues.retain_mut(|q| {
+            let abandoned = q.rx.is_abandoned();
+            while let Ok(c) = q.rx.pop() {
+                if c.lost_before > 0 {
+                    q.noted = q.noted.saturating_add(c.lost_before);
+                    events.log_fields("source_unknown", &format!(",\"block\":{},\"lost\":{}", c.block, c.lost_before));
+                }
+                events.log_fields("source", &format!(",\"block\":{},\"source\":\"{}\"", c.block, c.source.name()));
+            }
+            if abandoned && q.rx.is_empty() {
+                // The stream ended with hand-overs lost after its last event.
+                let lost = q.lost.load(Ordering::Relaxed).saturating_sub(q.noted);
+                if lost > 0 {
+                    events.log_fields("source_unknown", &format!(",\"lost\":{lost}"));
+                }
+                return false;
+            }
+            true
+        });
     }
 
     /// Stops and drops the stream, then a last housekeeping pass (drains the tap, logs the
@@ -1244,7 +1414,7 @@ fn backend_for<'a>(
 mod tests {
     use super::{
         Events, FirstCallback, STALE_CONTROL_KEEP, STALL_TICKS, STREAM_ERROR_EVERY, StallWatch,
-        StreamErrors, TAP_RECORD_BYTES, TapFile, prune_stale,
+        StreamErrors, TAP_RECORD_BYTES, TapFile, open_control, prune_stale,
     };
     use std::time::{Duration, Instant};
 
@@ -1373,6 +1543,69 @@ mod tests {
             .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["kind"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(kinds, ["opened", "stopped"]);
+    }
+
+    #[test]
+    fn v1_control_file_is_recreated() {
+        let dir = TempDir::new();
+        let ctl = aired_ring::ctl_path(dir.path(), "s1", "main").unwrap();
+        std::fs::create_dir_all(ctl.parent().unwrap()).unwrap();
+        // A version 1 file: 64 bytes, magic, version 1, a playhead at 777.
+        let mut v1 = vec![0u8; 64];
+        v1[0..8].copy_from_slice(b"AIREDCTL");
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        v1[16..24].copy_from_slice(&2u64.to_le_bytes());
+        v1[24..32].copy_from_slice(&777u64.to_le_bytes());
+        std::fs::write(&ctl, &v1).unwrap();
+        // A reader that had the old file open keeps a consistent (stale) copy of it.
+        let old = std::fs::File::open(&ctl).unwrap();
+        let mut events = Events::open(dir.path().join("events.jsonl"));
+        let c = open_control(&ctl, &mut events).unwrap();
+        // A fresh version 2 file: 128 bytes, nothing misread from the old one.
+        let bytes = std::fs::read(&ctl).unwrap();
+        assert_eq!(bytes.len(), 128);
+        assert_eq!(&bytes[8..12], &2u32.to_le_bytes());
+        assert_eq!(c.snapshot(), None);
+        c.publish_levels(0.5, 0.5, 1);
+        assert_eq!(aired_ring::ControlBlock::open_existing(&ctl).unwrap().levels(), (0.5, 0.5, 1));
+        assert_eq!(old.metadata().unwrap().len(), 64, "the old file was moved, not rewritten");
+        let stale: Vec<_> = std::fs::read_dir(ctl.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("output-main.ctl.stale-"))
+            .collect();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(std::fs::read(stale[0].path()).unwrap(), v1);
+        let log = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        assert!(log.contains("moved aside"), "{log}");
+    }
+
+    #[test]
+    fn events_file_rotates_keeping_the_previous_one() {
+        let dir = TempDir::new();
+        let path = dir.path().join("output-main.events.jsonl");
+        let old = dir.path().join("output-main.events.jsonl.1");
+        let mut ev = Events::with_cap(path.clone(), 1_000);
+        let mut kept = Vec::new();
+        for i in 0..60u64 {
+            ev.log_fields("source", &format!(",\"block\":{i},\"source\":\"a\""));
+            kept.push(i);
+        }
+        let lines = |p: &std::path::Path| -> Vec<serde_json::Value> {
+            std::fs::read_to_string(p).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        };
+        let (now, prev) = (lines(&path), lines(&old));
+        assert!(std::fs::metadata(&path).unwrap().len() <= 1_000);
+        assert!(std::fs::metadata(&old).unwrap().len() <= 1_000);
+        assert!(!prev.is_empty());
+        // The two files hold the newest events, in order, with no gap between them.
+        let blocks: Vec<u64> = prev.iter().chain(&now).map(|v| v["block"].as_u64().unwrap()).collect();
+        let first = blocks[0];
+        assert_eq!(blocks, (first..60).collect::<Vec<_>>());
+        assert_eq!(now.last().unwrap()["kind"], "source");
+        assert_eq!(now.last().unwrap()["source"], "a");
+        // Only one previous file is kept.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

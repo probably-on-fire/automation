@@ -1,5 +1,30 @@
 //! Control blocks: each output process publishes how far it has played, and engines read the
-//! furthest playhead of all their station's outputs.
+//! furthest playhead of all their station's outputs. The output also publishes the peak level
+//! and source of the last block it fetched and its clock figures, and reads a force-fallback
+//! flag that another process (the supervisor) sets.
+//!
+//! Layout, version 2, 128 bytes, little-endian, every field an atomic of its own size:
+//!
+//! | offset | type | field |
+//! |---|---|---|
+//! | 0 | u64 | magic `AIREDCTL` |
+//! | 8 | u32 | version (2) |
+//! | 12 | u32 | pid of the output |
+//! | 16 | u64 | seqlock sequence for the playhead pair (odd while it changes) |
+//! | 24 | u64 | playhead block |
+//! | 32 | u64 | playhead wall ns |
+//! | 40 | u64 | heartbeat, wall ms |
+//! | 48 | u64 | peaks of the last fetched block: left f32 bits (low half), right (high half) |
+//! | 56 | u32 | source of the last fetched block (see [`ControlBlock::publish_levels`]) |
+//! | 60 | u32 | force fallback: 1 on, 0 off (written by the supervisor) |
+//! | 64 | u64 | clock offset, ns, as i64 (programme ahead of the clock positive) |
+//! | 72 | u32 | clock correction in force, ppm, f32 bits |
+//! | 76 | | reserved, zero |
+//!
+//! Only the playhead pair needs the seqlock; the other fields are single atomics (the two
+//! peaks share one, so they always come from the same block). A version 1 file (64 bytes)
+//! is refused by every opener (`SizeMismatch`); the output, its only creator, moves it aside
+//! and makes a version 2 one, and readers open that at their next try.
 
 use crate::mapfile::MapFile;
 use crate::{RingError, station_dir, wall_ms};
@@ -8,8 +33,8 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 const MAGIC: u64 = u64::from_le_bytes(*b"AIREDCTL");
-const VERSION: u32 = 1;
-const SIZE: u64 = 64;
+const VERSION: u32 = 2;
+const SIZE: u64 = 128;
 
 const OFF_VERSION: usize = 8;
 const OFF_PID: usize = 12;
@@ -17,6 +42,11 @@ const OFF_SEQ: usize = 16;
 const OFF_PLAYHEAD_BLOCK: usize = 24;
 const OFF_PLAYHEAD_WALL_NS: usize = 32;
 const OFF_HEARTBEAT_MS: usize = 40;
+const OFF_PEAKS: usize = 48;
+const OFF_SOURCE: usize = 56;
+const OFF_FORCE_FALLBACK: usize = 60;
+const OFF_CLOCK_OFFSET_NS: usize = 64;
+const OFF_CLOCK_PPM: usize = 72;
 
 /// How often `PlayheadWatcher` looks for new control files.
 const RELIST_EVERY: Duration = Duration::from_millis(500);
@@ -34,16 +64,31 @@ pub struct PlayheadSnapshot {
     pub playhead_wall_ns: u64,
 }
 
-/// One output's control file. Only that output publishes to it; anyone may read it.
+/// One output's control file. Only that output publishes to it; anyone may read it, and the
+/// supervisor sets its force-fallback flag.
 pub struct ControlBlock {
     map: MapFile,
 }
 
+fn init(m: &MapFile) {
+    m.u32_at(OFF_VERSION).store(VERSION, Ordering::Relaxed);
+}
+
 impl ControlBlock {
+    /// Opens the control file at `path`, creating it (and its folder) if it is missing. The
+    /// output uses this; so may anything that is happy to make the file first.
     pub fn open(path: &Path) -> Result<ControlBlock, RingError> {
-        let map = MapFile::open(path, SIZE, MAGIC, |m| {
-            m.u32_at(OFF_VERSION).store(VERSION, Ordering::Relaxed);
-        })?;
+        ControlBlock::checked(MapFile::open(path, SIZE, MAGIC, init)?)
+    }
+
+    /// Opens the control file at `path` only if it exists (a missing one is `Io` with
+    /// `NotFound`): for a process such as the supervisor that reads it and sets the
+    /// force-fallback flag, but must never be the one that makes it.
+    pub fn open_existing(path: &Path) -> Result<ControlBlock, RingError> {
+        ControlBlock::checked(MapFile::open_existing(path, SIZE, MAGIC, init)?)
+    }
+
+    fn checked(map: MapFile) -> Result<ControlBlock, RingError> {
         let version = map.u32_at(OFF_VERSION).load(Ordering::Relaxed);
         if version != VERSION {
             return Err(RingError::VersionMismatch { found: version });
@@ -105,6 +150,50 @@ impl ControlBlock {
     pub fn heartbeat(&self) {
         self.map.u64_at(OFF_HEARTBEAT_MS).store(wall_ms(), Ordering::Relaxed);
     }
+
+    /// Audio callback, once per fetched block: the block's peak absolute sample per channel
+    /// and where it came from. `source` is the byte aired-output's `Source` uses: 1 engine A,
+    /// 2 engine B, 3 fallback, 4 silence (0 = nothing published yet). Two relaxed stores.
+    pub fn publish_levels(&self, peak_l: f32, peak_r: f32, source: u8) {
+        let peaks = u64::from(peak_l.to_bits()) | (u64::from(peak_r.to_bits()) << 32);
+        self.map.u64_at(OFF_PEAKS).store(peaks, Ordering::Relaxed);
+        self.map.u32_at(OFF_SOURCE).store(u32::from(source), Ordering::Relaxed);
+    }
+
+    /// The last published (peak left, peak right, source). Reading does not reset anything:
+    /// it is the peak of the last block fetched, not a peak since the last read. The source
+    /// may be one block newer than the peaks.
+    pub fn levels(&self) -> (f32, f32, u8) {
+        let peaks = self.map.u64_at(OFF_PEAKS).load(Ordering::Relaxed);
+        let source = self.map.u32_at(OFF_SOURCE).load(Ordering::Relaxed);
+        (f32::from_bits(peaks as u32), f32::from_bits((peaks >> 32) as u32), u8::try_from(source).unwrap_or(0))
+    }
+
+    /// Supervisor: asks the output to play the fallback ahead of the engines whenever the
+    /// fallback has the block. Kept in the file, so it outlasts an output restart; a fresh
+    /// file (the old one replaced) starts with it off.
+    pub fn set_force_fallback(&self, on: bool) {
+        self.map.u32_at(OFF_FORCE_FALLBACK).store(u32::from(on), Ordering::Relaxed);
+    }
+
+    /// Whether the fallback is forced (one relaxed load: the audio callback reads it per block).
+    pub fn force_fallback(&self) -> bool {
+        self.map.u32_at(OFF_FORCE_FALLBACK).load(Ordering::Relaxed) != 0
+    }
+
+    /// Output main thread: the clock offset (ns, programme ahead of the clock positive) and the
+    /// correction in force (ppm), each time the drift estimator observes (once a second).
+    pub fn publish_clock(&self, offset_ns: i64, ppm: f32) {
+        self.map.u64_at(OFF_CLOCK_OFFSET_NS).store(offset_ns as u64, Ordering::Relaxed);
+        self.map.u32_at(OFF_CLOCK_PPM).store(ppm.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The last published (clock offset ns, ppm); (0, 0.0) until the first observation. The
+    /// two may come from consecutive observations.
+    pub fn clock(&self) -> (i64, f32) {
+        let offset = self.map.u64_at(OFF_CLOCK_OFFSET_NS).load(Ordering::Relaxed) as i64;
+        (offset, f32::from_bits(self.map.u32_at(OFF_CLOCK_PPM).load(Ordering::Relaxed)))
+    }
 }
 
 /// Finds the furthest playhead over all `output-*.ctl` files of one station.
@@ -155,7 +244,7 @@ impl PlayheadWatcher {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ctl_path;
 
@@ -205,8 +294,74 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = ctl_path(dir.path(), "s1", "main").unwrap();
         let c = ControlBlock::open(&path).unwrap();
-        c.map.u32_at(OFF_VERSION).store(2, Ordering::Relaxed);
-        assert!(matches!(ControlBlock::open(&path), Err(RingError::VersionMismatch { found: 2 })));
+        c.map.u32_at(OFF_VERSION).store(3, Ordering::Relaxed);
+        assert!(matches!(ControlBlock::open(&path), Err(RingError::VersionMismatch { found: 3 })));
+        assert!(matches!(ControlBlock::open_existing(&path), Err(RingError::VersionMismatch { found: 3 })));
+    }
+
+    /// A version 1 file as the outputs before version 2 made it: 64 bytes, magic, version 1.
+    pub(crate) fn write_v1(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = vec![0u8; 64];
+        bytes[0..8].copy_from_slice(&MAGIC.to_le_bytes());
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&777u64.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn version_1_file_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ctl_path(dir.path(), "s1", "main").unwrap();
+        write_v1(&path);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(ControlBlock::open(&path), Err(RingError::SizeMismatch { expected: 128, found: 64 })));
+        assert!(matches!(ControlBlock::open_existing(&path), Err(RingError::SizeMismatch { expected: 128, found: 64 })));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "a reader never writes a file it cannot read");
+    }
+
+    #[test]
+    fn levels_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ctl_path(dir.path(), "s1", "main").unwrap();
+        let c = ControlBlock::open(&path).unwrap();
+        assert_eq!(c.levels(), (0.0, 0.0, 0));
+        c.publish_levels(0.5, 0.25, 3);
+        assert_eq!(c.levels(), (0.5, 0.25, 3));
+        // Reading does not reset: it is the last block's peak.
+        assert_eq!(c.levels(), (0.5, 0.25, 3));
+        let other = ControlBlock::open_existing(&path).unwrap();
+        c.publish_levels(1.0, 0.0078125, 1);
+        assert_eq!(other.levels(), (1.0, 0.0078125, 1));
+        // The playhead is untouched by levels.
+        assert_eq!(c.snapshot(), None);
+    }
+
+    #[test]
+    fn force_fallback_and_clock_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ctl_path(dir.path(), "s1", "main").unwrap();
+        let output = ControlBlock::open(&path).unwrap();
+        let supervisor = ControlBlock::open_existing(&path).unwrap();
+        assert!(!output.force_fallback());
+        supervisor.set_force_fallback(true);
+        assert!(output.force_fallback());
+        supervisor.set_force_fallback(false);
+        assert!(!output.force_fallback());
+        assert_eq!(supervisor.clock(), (0, 0.0));
+        output.publish_clock(-1_234_567, 12.5);
+        assert_eq!(supervisor.clock(), (-1_234_567, 12.5));
+        output.publish_clock(i64::MAX, -0.25);
+        assert_eq!(supervisor.clock(), (i64::MAX, -0.25));
+    }
+
+    #[test]
+    fn open_existing_never_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ctl_path(dir.path(), "s1", "main").unwrap();
+        assert!(matches!(ControlBlock::open_existing(&path), Err(RingError::Io(_))));
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists(), "no folder made either");
     }
 
     #[test]

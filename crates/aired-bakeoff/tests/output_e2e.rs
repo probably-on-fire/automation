@@ -85,6 +85,7 @@ fn output_args(rt: &Path, extra: &[&str]) -> Vec<String> {
         s("null"),
         s("--device"),
         s("null"),
+        s("--tap"),
     ];
     a.extend(extra.iter().map(|x| s(x)));
     a
@@ -280,7 +281,7 @@ fn stale_ring_is_skipped_not_fatal() {
 #[test]
 fn stale_control_file_is_replaced_not_fatal() {
     // Right size with garbage magic, then a wrong size.
-    for (case, bytes) in [("garbage magic", vec![0xa5u8; 64]), ("wrong size", vec![0xa5u8; 100])] {
+    for (case, bytes) in [("garbage magic", vec![0xa5u8; 128]), ("wrong size", vec![0xa5u8; 100])] {
         let mut run = start(&[], true, |rt| {
             let ctl = ctl_path(rt, STATION, OUTPUT).unwrap();
             std::fs::create_dir_all(ctl.parent().unwrap()).unwrap();

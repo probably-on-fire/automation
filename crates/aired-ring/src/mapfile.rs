@@ -45,15 +45,38 @@ impl MapFile {
         magic: u64,
         init: impl Fn(&MapFile),
     ) -> Result<MapFile, RingError> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        MapFile::open_with(path, size, magic, init, true)
+    }
+
+    /// As [`MapFile::open`], but a missing file (or folder) is an error (`Io`, `NotFound`), never
+    /// created: for a process that uses a file only another one makes.
+    pub(crate) fn open_existing(
+        path: &Path,
+        size: u64,
+        magic: u64,
+        init: impl Fn(&MapFile),
+    ) -> Result<MapFile, RingError> {
+        MapFile::open_with(path, size, magic, init, false)
+    }
+
+    fn open_with(
+        path: &Path,
+        size: u64,
+        magic: u64,
+        init: impl Fn(&MapFile),
+        create: bool,
+    ) -> Result<MapFile, RingError> {
         let len = usize::try_from(size).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "mapping too large")
         })?;
-        // A new file is created full of real zeros (written, not a hole) and only then put in
-        // place, so a full disk is an error now, never a SIGBUS at a later store.
-        crate::files::create_zeroed(path, size)?;
+        if create {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            // A new file is created full of real zeros (written, not a hole) and only then put
+            // in place, so a full disk is an error now, never a SIGBUS at a later store.
+            crate::files::create_zeroed(path, size)?;
+        }
         // Never truncate: another process may have this file mapped.
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let check_len = |file: &File| -> Result<(), RingError> {

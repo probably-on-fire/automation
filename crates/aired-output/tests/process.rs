@@ -26,7 +26,7 @@ fn spawn_output(rt: &Path) -> Kill {
     let child = Command::new(env!("CARGO_BIN_EXE_aired-output"))
         .arg("--runtime-dir")
         .arg(rt)
-        .args(["--station", STATION, "--name", "main", "--backend", "null", "--device", "Null Output"])
+        .args(["--station", STATION, "--name", "main", "--backend", "null", "--device", "Null Output", "--tap"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         // Piped and never read: the output must not care.

@@ -19,7 +19,10 @@ pub enum Source {
 }
 
 impl Source {
-    fn from_u8(b: u8) -> Option<Source> {
+    /// The source whose byte is `b` (the byte in tap records and in the control block's
+    /// source field): 1 engine A, 2 engine B, 3 fallback, 4 silence. None for any other byte
+    /// (0 is what a control block holds before its first block).
+    pub fn from_u8(b: u8) -> Option<Source> {
         match b {
             1 => Some(Source::EngineA),
             2 => Some(Source::EngineB),
@@ -28,27 +31,54 @@ impl Source {
             _ => None,
         }
     }
+
+    /// The name in `source` events: `a`, `b`, `fallback` or `silence`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::EngineA => "a",
+            Source::EngineB => "b",
+            Source::Fallback => "fallback",
+            Source::Silence => "silence",
+        }
+    }
 }
 
-/// Builds block `index` into `out`: engine A, else engine B, else the fallback, else silence;
-/// then adds the live block if `live` has it. Finally every finite sample is clamped to
-/// [-1.0, 1.0] and every NaN or ±infinity becomes 0.0, so an engine bug can never send
-/// non-finite values or full-scale DC to the card.
+/// What [`select_block`] chose and the peak of the block it built.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Selected {
+    pub source: Source,
+    /// Peak absolute sample of the even (left) and odd (right) samples of the interleaved
+    /// block, after the live mix and the clamp: what goes on towards the card.
+    pub peak_l: f32,
+    pub peak_r: f32,
+}
+
+/// Builds block `index` into `out`: engine A, else engine B, else the fallback, else silence
+/// (with `force_fallback`: the fallback first, then A, then B, then silence); then adds the
+/// live block if `live` has it. Finally every finite sample is clamped to [-1.0, 1.0] and
+/// every NaN or ±infinity becomes 0.0, so an engine bug can never send non-finite values or
+/// full-scale DC to the card. The peaks are taken in that same last pass.
 ///
 /// `out` and `scratch` are both `block_samples()` long; `scratch` receives the live block.
 /// A source that fails part-way may scribble on `out`; the next source or the silence path
 /// overwrites all of it. No allocation, no locks, no I/O.
+#[allow(clippy::too_many_arguments)]
 pub fn select_block(
     index: u64,
     a: Option<&dyn BlockSource>,
     b: Option<&dyn BlockSource>,
     fallback: Option<&dyn BlockSource>,
     live: Option<&dyn BlockSource>,
+    force_fallback: bool,
     out: &mut [f32],
     scratch: &mut [f32],
-) -> Source {
+) -> Selected {
     debug_assert_eq!(out.len(), scratch.len(), "select_block: out and scratch differ in length");
-    let order = [(a, Source::EngineA), (b, Source::EngineB), (fallback, Source::Fallback)];
+    let order = if force_fallback {
+        [(fallback, Source::Fallback), (a, Source::EngineA), (b, Source::EngineB)]
+    } else {
+        [(a, Source::EngineA), (b, Source::EngineB), (fallback, Source::Fallback)]
+    };
     let mut chosen = Source::Silence;
     for (src, tag) in order {
         if let Some(src) = src {
@@ -68,10 +98,59 @@ pub fn select_block(
             }
         }
     }
-    for o in out.iter_mut() {
+    let mut peak = [0.0f32; 2];
+    for (i, o) in out.iter_mut().enumerate() {
         *o = if o.is_finite() { o.clamp(-1.0, 1.0) } else { 0.0 };
+        let p = &mut peak[i & 1];
+        *p = p.max(o.abs());
     }
-    chosen
+    Selected { source: chosen, peak_l: peak[0], peak_r: peak[1] }
+}
+
+/// The start of a run of consecutive blocks from one source, handed from the audio callback to
+/// the main thread, which writes it as a `source` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceChange {
+    pub block: u64,
+    pub source: Source,
+    /// Hand-overs that failed just before this one (the queue was full): what played between
+    /// the previous change and this block is not known.
+    pub lost_before: u64,
+}
+
+/// The audio callback's side of the source record: tells which fetched blocks start a run.
+#[derive(Debug, Default)]
+pub struct SourceRuns {
+    /// The last block fetched, and its source.
+    last: Option<(u64, Source)>,
+    /// Failed hand-overs since the last one that got through.
+    lost: u64,
+}
+
+impl SourceRuns {
+    pub fn new() -> SourceRuns {
+        SourceRuns::default()
+    }
+
+    /// Block `index` was fetched from `source`. If it starts a run (the first block, another
+    /// source than the block before, or not the block after the last one: a jump), a
+    /// [`SourceChange`] goes to `send`. When `send` refuses it (a full queue), the loss is
+    /// counted and the next block is sent whatever its source, carrying the count. Returns
+    /// false when a hand-over failed. No allocation.
+    pub fn fetched(&mut self, index: u64, source: Source, send: &mut dyn FnMut(SourceChange) -> bool) -> bool {
+        let continues = self.last.is_some_and(|(k, s)| s == source && index == k.wrapping_add(1));
+        self.last = Some((index, source));
+        if continues && self.lost == 0 {
+            return true;
+        }
+        if send(SourceChange { block: index, source, lost_before: self.lost }) {
+            self.lost = 0;
+            true
+        } else {
+            self.lost = self.lost.saturating_add(1);
+            false
+        }
+    }
 }
 
 /// One played block, as written to the tap file.
@@ -550,8 +629,8 @@ mod tests {
     fn prefers_engine_a() {
         let (a, b) = (src(0.1, &[7]), src(0.2, &[7]));
         let (mut out, mut scratch) = bufs();
-        let s = select_block(7, Some(&a), Some(&b), None, None, &mut out, &mut scratch);
-        assert_eq!(s, Source::EngineA);
+        let s = select_block(7, Some(&a), Some(&b), None, None, false, &mut out, &mut scratch);
+        assert_eq!(s.source, Source::EngineA);
         assert!(out.iter().all(|&x| x == 0.1));
     }
 
@@ -559,7 +638,7 @@ mod tests {
     fn falls_to_b_then_fallback_then_silence() {
         let (a, b, f) = (src(0.1, &[1, 2]), src(0.2, &[1, 3]), src(0.3, &[1, 4]));
         let (mut out, mut scratch) = bufs();
-        let mut sel = |k, out: &mut [f32]| select_block(k, Some(&a), Some(&b), Some(&f), None, out, &mut scratch);
+        let mut sel = |k, out: &mut [f32]| select_block(k, Some(&a), Some(&b), Some(&f), None, false, out, &mut scratch).source;
         assert_eq!(sel(3, &mut out), Source::EngineB);
         assert!(out.iter().all(|&x| x == 0.2));
         assert_eq!(sel(4, &mut out), Source::Fallback);
@@ -567,8 +646,107 @@ mod tests {
         assert_eq!(sel(5, &mut out), Source::Silence);
         assert!(out.iter().all(|&x| x == 0.0));
         // Missing sources count as misses.
-        assert_eq!(select_block(9, None, None, None, None, &mut out, &mut scratch), Source::Silence);
+        assert_eq!(select_block(9, None, None, None, None, false, &mut out, &mut scratch).source, Source::Silence);
         assert!(out.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn force_fallback_wins_when_fallback_ready() {
+        let (a, b, f) = (src(0.1, &[1, 2]), src(0.2, &[1, 2]), src(0.3, &[1]));
+        let (mut out, mut scratch) = bufs();
+        let s = select_block(1, Some(&a), Some(&b), Some(&f), None, true, &mut out, &mut scratch);
+        assert_eq!(s.source, Source::Fallback);
+        assert!(out.iter().all(|&x| x == 0.3));
+        // Not forced: engine A as always.
+        let s = select_block(1, Some(&a), Some(&b), Some(&f), None, false, &mut out, &mut scratch);
+        assert_eq!(s.source, Source::EngineA);
+    }
+
+    #[test]
+    fn force_fallback_without_fallback_uses_engine() {
+        let (a, b, f) = (src(0.1, &[1]), src(0.2, &[1, 2]), src(0.3, &[]));
+        let (mut out, mut scratch) = bufs();
+        // The fallback lacks the block: engine A, then B, then silence, as unforced.
+        assert_eq!(select_block(1, Some(&a), Some(&b), Some(&f), None, true, &mut out, &mut scratch).source, Source::EngineA);
+        assert!(out.iter().all(|&x| x == 0.1));
+        assert_eq!(select_block(2, Some(&a), Some(&b), Some(&f), None, true, &mut out, &mut scratch).source, Source::EngineB);
+        assert_eq!(select_block(2, Some(&a), Some(&b), None, None, true, &mut out, &mut scratch).source, Source::EngineB);
+        assert_eq!(select_block(3, Some(&a), Some(&b), Some(&f), None, true, &mut out, &mut scratch).source, Source::Silence);
+    }
+
+    #[test]
+    fn peaks_are_per_channel_after_the_mix_and_clamp() {
+        let (mut out, mut scratch) = bufs();
+        // Left 0.5, right -0.75.
+        let a = Pattern(vec![0.5, -0.75, -0.25, 0.1]);
+        let s = select_block(0, Some(&a), None, None, None, false, &mut out, &mut scratch);
+        assert_eq!((s.peak_l, s.peak_r), (0.5, 0.75));
+        // Live added on top and clamped; NaN counts as the silence it becomes.
+        let live = Pattern(vec![0.75, f32::NAN]);
+        let s = select_block(0, Some(&a), None, None, Some(&live), false, &mut out, &mut scratch);
+        assert_eq!((s.peak_l, s.peak_r), (1.0, 0.0));
+        let s = select_block(0, None, None, None, None, false, &mut out, &mut scratch);
+        assert_eq!((s.source, s.peak_l, s.peak_r), (Source::Silence, 0.0, 0.0));
+    }
+
+    #[test]
+    fn source_bytes_and_names_are_stable() {
+        for (s, b, n) in [
+            (Source::EngineA, 1u8, "a"),
+            (Source::EngineB, 2, "b"),
+            (Source::Fallback, 3, "fallback"),
+            (Source::Silence, 4, "silence"),
+        ] {
+            assert_eq!(s as u8, b);
+            assert_eq!(Source::from_u8(b), Some(s));
+            assert_eq!(s.name(), n);
+        }
+        assert_eq!(Source::from_u8(0), None);
+        assert_eq!(Source::from_u8(5), None);
+    }
+
+    #[test]
+    fn source_runs_send_only_changes() {
+        let mut runs = SourceRuns::new();
+        let mut sent = Vec::new();
+        let mut send = |c: SourceChange| {
+            sent.push(c);
+            true
+        };
+        use Source::*;
+        for (k, s) in [(10, EngineA), (11, EngineA), (12, Fallback), (13, Fallback), (14, EngineA), (20, EngineA), (21, EngineA)] {
+            assert!(runs.fetched(k, s, &mut send));
+        }
+        let got: Vec<(u64, Source, u64)> = sent.iter().map(|c| (c.block, c.source, c.lost_before)).collect();
+        // The first block, each change, and a block that does not follow the last (a jump).
+        assert_eq!(got, [(10, EngineA, 0), (12, Fallback, 0), (14, EngineA, 0), (20, EngineA, 0)]);
+    }
+
+    #[test]
+    fn source_runs_report_a_full_queue() {
+        let mut runs = SourceRuns::new();
+        let mut sent = Vec::new();
+        let mut room = true;
+        use Source::*;
+        let fetch = |runs: &mut SourceRuns, k, s, room: bool, sent: &mut Vec<SourceChange>| {
+            runs.fetched(k, s, &mut |c| {
+                if room {
+                    sent.push(c);
+                }
+                room
+            })
+        };
+        assert!(fetch(&mut runs, 1, EngineA, room, &mut sent));
+        room = false;
+        // A change that cannot be handed over: lost, and so is every block until one gets through.
+        assert!(!fetch(&mut runs, 2, Fallback, room, &mut sent));
+        assert!(!fetch(&mut runs, 3, Fallback, room, &mut sent));
+        room = true;
+        // The next block is sent although its source did not change, carrying the count.
+        assert!(fetch(&mut runs, 4, Fallback, room, &mut sent));
+        assert!(fetch(&mut runs, 5, Fallback, room, &mut sent));
+        let got: Vec<(u64, Source, u64)> = sent.iter().map(|c| (c.block, c.source, c.lost_before)).collect();
+        assert_eq!(got, [(1, EngineA, 0), (4, Fallback, 2)]);
     }
 
     #[test]
@@ -576,15 +754,15 @@ mod tests {
         let live = src(0.3, &[1, 2]);
         let (mut out, mut scratch) = bufs();
         let hi = src(0.9, &[1]);
-        assert_eq!(select_block(1, Some(&hi), None, None, Some(&live), &mut out, &mut scratch), Source::EngineA);
+        assert_eq!(select_block(1, Some(&hi), None, None, Some(&live), false, &mut out, &mut scratch).source, Source::EngineA);
         assert!(out.iter().all(|&x| x == 1.0));
         let lo = src(-0.2, &[2]);
-        select_block(2, Some(&lo), None, None, Some(&live), &mut out, &mut scratch);
+        select_block(2, Some(&lo), None, None, Some(&live), false, &mut out, &mut scratch);
         assert!(out.iter().all(|&x| (x - 0.1).abs() <= 1e-7), "{}", out[0]);
         // Live with no program: added to silence. Live missing: program untouched.
-        select_block(2, None, None, None, Some(&live), &mut out, &mut scratch);
+        select_block(2, None, None, None, Some(&live), false, &mut out, &mut scratch);
         assert!(out.iter().all(|&x| x == 0.3));
-        select_block(1, Some(&src(-1.5, &[1])), None, None, Some(&src(0.3, &[])), &mut out, &mut scratch);
+        select_block(1, Some(&src(-1.5, &[1])), None, None, Some(&src(0.3, &[])), false, &mut out, &mut scratch);
         assert!(out.iter().all(|&x| x == -1.0));
     }
 
@@ -608,7 +786,7 @@ mod tests {
         };
         // Pattern per 6 samples: NaN, +inf, -inf, 2.0, -0.5, -3.0.
         let a = Pattern(vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0, -0.5, -3.0]);
-        assert_eq!(select_block(0, Some(&a), None, None, None, &mut out, &mut scratch), Source::EngineA);
+        assert_eq!(select_block(0, Some(&a), None, None, None, false, &mut out, &mut scratch).source, Source::EngineA);
         for chunk in out.chunks_exact(6) {
             assert_eq!(chunk, [0.0, 0.0, 0.0, 1.0, -0.5, -1.0]);
         }
@@ -617,18 +795,18 @@ mod tests {
         // next to it is added and clamped normally.
         let a = Pattern(vec![f32::NEG_INFINITY, 0.9]);
         let live = Pattern(vec![f32::INFINITY, 0.3]);
-        select_block(0, Some(&a), None, None, Some(&live), &mut out, &mut scratch);
+        select_block(0, Some(&a), None, None, Some(&live), false, &mut out, &mut scratch);
         for chunk in out.chunks_exact(2) {
             assert_eq!(chunk, [0.0, 1.0]);
         }
         check(&out);
         // Non-finite live on top of finite program, and on top of silence.
         let live = Pattern(vec![f32::NAN, 0.25]);
-        select_block(0, Some(&Pattern(vec![0.5])), None, None, Some(&live), &mut out, &mut scratch);
+        select_block(0, Some(&Pattern(vec![0.5])), None, None, Some(&live), false, &mut out, &mut scratch);
         for chunk in out.chunks_exact(2) {
             assert_eq!(chunk, [0.0, 0.75]);
         }
-        select_block(0, None, None, None, Some(&live), &mut out, &mut scratch);
+        select_block(0, None, None, None, Some(&live), false, &mut out, &mut scratch);
         for chunk in out.chunks_exact(2) {
             assert_eq!(chunk, [0.0, 0.25]);
         }

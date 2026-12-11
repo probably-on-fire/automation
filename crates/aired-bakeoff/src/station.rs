@@ -60,6 +60,8 @@ impl OutputSpec {
             &self.period_frames.to_string(),
             "--first-channel",
             &self.first_channel.to_string(),
+            // The bake-off reads every played block from the tap.
+            "--tap",
         ]
         .iter()
         .map(|s| (*s).to_owned())

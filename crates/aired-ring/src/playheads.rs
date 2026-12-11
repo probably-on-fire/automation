@@ -321,6 +321,24 @@ mod tests {
     }
 
     #[test]
+    fn version_1_file_waits_until_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ctl_path(dir.path(), "s1", "main").unwrap();
+        crate::control::tests::write_v1(&path);
+        let mut ph = Playheads::new(dir.path(), "s1").unwrap();
+        // Listed but not usable: no playhead, and nothing misread from the old layout.
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(ph.latest(), None);
+        assert_eq!(ph.open_count(), 0);
+        // The output moves the old file aside and makes a version 2 one.
+        std::fs::rename(&path, dir.path().join("s1").join("output-main.ctl.stale-1")).unwrap();
+        let fresh = ControlBlock::open(&path).unwrap();
+        fresh.publish(900, 1);
+        assert!(wait_for(|| ph.latest() == Some(900)));
+        assert_eq!(ph.open_count(), 1);
+    }
+
+    #[test]
     fn helper_that_dies_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = ctl_path(dir.path(), "s1", "main").unwrap();
