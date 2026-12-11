@@ -76,14 +76,12 @@ pub fn publish(state_dir: &Path, log: &Log, from_block: u64) -> io::Result<Publi
 /// same block asks for the `from_block` the newest version already has.
 pub fn publish_reporting(state_dir: &Path, log: &Log, from_block: u64) -> io::Result<(Published, bool)> {
     validate(log).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    if let Some(newest) = unchanged(state_dir, log)? {
+        return Ok((newest, false));
+    }
     let fnv = log.fnv();
     let list = read_published(state_dir)?;
     let same_date = || list.iter().filter(|p| p.date == log.date);
-    if let Some(newest) = same_date().max_by_key(|p| p.version) {
-        if newest.fnv == fnv && load_version(state_dir, newest).is_ok() {
-            return Ok((newest.clone(), false));
-        }
-    }
     fs::create_dir_all(state_dir.join(VERSIONS_DIR))?;
     let mut version = same_date().map(|p| p.version).max().unwrap_or(0) + 1;
     let path = loop {
@@ -107,22 +105,52 @@ pub fn publish_reporting(state_dir: &Path, log: &Log, from_block: u64) -> io::Re
 }
 
 /// [`publish_reporting`], refusing a `from_block` below `floor`: the earliest block the
-/// caller's best evidence says the station may not yet have played or made ready (its PC
-/// clock, the playhead of its sound outputs, what its engines have rendered). A version in
-/// force from a block already played would rewrite what went out. Refused before anything is
-/// written, with a plain error (`InvalidInput`). Every publisher should use this one.
+/// caller's best evidence says the station may not yet have played or made ready (the
+/// playhead of its sound outputs, what its engines have rendered, else its PC clock). A
+/// version in force from a block already played would rewrite what went out. A log identical
+/// to the newest version of its date is "unchanged" (false) whatever the floor, as with
+/// [`publish_reporting`]; anything else below the floor is refused before anything is written,
+/// with a plain error (`InvalidInput`) that gives times, not blocks. Every publisher should
+/// use this one.
 pub fn publish_checked(state_dir: &Path, log: &Log, from_block: u64, floor: u64) -> io::Result<(Published, bool)> {
+    validate(log).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    if let Some(newest) = unchanged(state_dir, log)? {
+        return Ok((newest, false));
+    }
     if from_block < floor {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "the log for {} would come into force at block {from_block}, before block {floor}, which the station \
-                 may already have played; nothing was published",
-                log.date
+                "the log for {} would take over at {}, before {}, and the station may already have played that; \
+                 nothing was published. Try again",
+                log.date,
+                utc_time_of_block(from_block),
+                utc_time_of_block(floor)
             ),
         ));
     }
     publish_reporting(state_dir, log, from_block)
+}
+
+/// The newest version of the log's date, when it is identical to `log` and loads.
+fn unchanged(state_dir: &Path, log: &Log) -> io::Result<Option<Published>> {
+    let fnv = log.fnv();
+    let list = read_published(state_dir)?;
+    Ok(list
+        .into_iter()
+        .filter(|p| p.date == log.date)
+        .max_by_key(|p| p.version)
+        .filter(|newest| newest.fnv == fnv && load_version(state_dir, newest).is_ok()))
+}
+
+/// The start of 10 ms block `block` as a UTC date and time, to the second.
+pub fn utc_time_of_block(block: u64) -> String {
+    let ns = i128::from(block) * 10_000_000;
+    let format = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second] UTC");
+    time::OffsetDateTime::from_unix_timestamp_nanos(ns)
+        .ok()
+        .and_then(|t| t.format(format).ok())
+        .unwrap_or_else(|| format!("{} s after 1970", block / 100))
 }
 
 fn write_version(path: &Path, log: &Log) -> io::Result<()> {

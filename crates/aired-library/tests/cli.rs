@@ -974,7 +974,8 @@ fn import_takes_over_past_the_station_playhead() {
     dead.publish(ahead + 50_000, 0);
     let (out, from) = import_today(&dir, &["--runtime-dir", rt.to_str().unwrap()]);
     assert_eq!(from, ahead + aired_ring::MAX_LOOKAHEAD_BLOCKS + 200);
-    assert!(out.contains("250 blocks (2.5 s) past what the station is playing"), "{out}");
+    assert!(out.contains("2.5 s after what the station is playing now"), "{out}");
+    assert_plain(&out);
 }
 
 /// Without --runtime-dir, the runtime folder the station's watch was started with (recorded
@@ -991,7 +992,8 @@ fn import_finds_the_station_runtime_folder_by_itself() {
     assert_eq!(aired_library::read_runtime_dir(&dir).as_deref(), Some(rt.as_path()));
     let (out, from) = import_today(&dir, &[]);
     assert_eq!(from, ahead + 250);
-    assert!(out.contains("past what the station is playing"), "{out}");
+    assert!(out.contains("2.5 s after what the station is playing now"), "{out}");
+    assert_plain(&out);
 }
 
 /// An engine running with no sound output found (its runtime folder unknown, or the outputs
@@ -1005,28 +1007,49 @@ fn import_with_an_engine_running_goes_past_what_it_made_ready() {
     let _b = Beating::engine(&dir, "b", next - 100);
     let (out, from) = import_today(&dir, &[]);
     assert_eq!(from, next + 250);
-    assert!(out.contains("past what the station's engines have made ready"), "{out}");
+    assert!(out.contains("2.5 s after what the station's engines have made ready"), "{out}");
+    assert_plain(&out);
 }
 
 /// An engine that has just started (or opened its ring again) says it has rendered nothing
-/// (0), and one back from a stall can be far behind the clock: neither may take a log into
-/// force in the past. The PC clock's 8 s is the least, always.
+/// (0): that is no engine position, and with nothing else known the clock decides. An engine
+/// whose position is far from this computer's clock decides by its position, and the import
+/// warns, in seconds and times, that the clocks differ.
 #[test]
-fn import_never_goes_before_the_clock_whatever_an_engine_says() {
+fn import_goes_by_the_station_and_warns_when_the_clocks_differ() {
     let (_tmp, dir) = scanned_station();
+    let behind = now_block() - 100_000;
     // A different log each time, so each import publishes a new version.
-    for (a, b, song) in [(0, 0, "songs/a.wav"), (0, now_block() - 100_000, "songs/b.wav")] {
+    for (a, b, song) in [(0, 0, "songs/a.wav"), (0, behind, "songs/b.wav")] {
         let _a = Beating::engine(&dir, "a", a);
         let _b = Beating::engine(&dir, "b", b);
         fs::write(dir.join("p.m3u"), format!("{song}\n")).unwrap();
         let today = OffsetDateTime::now_utc().date();
         let start = format!("{today}T12:00:00Z");
         let before = now_block();
-        let out = ok(&run(&dir, &["import-playlist", "p.m3u", "--start", &start, "--replace"]));
-        let from = aired_log::read_published(&dir.join("state")).unwrap().last().unwrap().from_block;
+        let out = run(&dir, &["import-playlist", "p.m3u", "--start", &start, "--replace"]);
         let after = now_block();
-        assert!((before + 800..=after + 800).contains(&from), "{a}/{b}: {from} not in {before}+800..={after}+800");
-        assert!(out.contains("8 s from now by this PC's clock"), "{out}");
+        let text = ok(&out);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let from = aired_log::read_published(&dir.join("state")).unwrap().last().unwrap().from_block;
+        if b == 0 {
+            assert!((before + 800..=after + 800).contains(&from), "{from} not in {before}+800..={after}+800");
+            assert!(text.contains("8 s from now by this computer's clock"), "{text}");
+            assert!(err.is_empty(), "{err}");
+        } else {
+            assert_eq!(from, behind + 250);
+            assert!(text.contains("2.5 s after what the station's engines have made ready"), "{text}");
+            assert!(err.contains("warning: this computer's clock is") && err.contains("ahead of the station's"), "{err}");
+            assert!(err.contains("in 2.5 s") && err.contains("Check this computer's clock"), "{err}");
+        }
+        assert_plain(&format!("{text}{err}"));
+    }
+}
+
+/// Words a person never reads from Aired: its own inner names.
+fn assert_plain(text: &str) {
+    for word in ["block", "blocks", "playhead", "ring", "segment", "segments", "lease"] {
+        assert!(!text.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case(word)), "{word:?} in {text}");
     }
 }
 
@@ -1039,4 +1062,5 @@ fn import_with_no_engine_running_goes_by_the_clock() {
     let after = now_block();
     assert!((before + 800..=after + 800).contains(&from), "{from} not in {before}+800..={after}+800");
     assert!(out.contains("no engine of this station is running"), "{out}");
+    assert_plain(&out);
 }

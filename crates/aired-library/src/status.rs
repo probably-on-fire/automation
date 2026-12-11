@@ -130,6 +130,33 @@ pub fn read_status(station_dir: &Path) -> io::Result<Option<LibraryStatus>> {
     }
 }
 
+/// Removes this program's own temporary files in `<station_dir>/state` (of the status file and
+/// the runtime-folder record, from any process) last changed more than `older_than` ago: left
+/// by a program that stopped between writing one and renaming it into place. A writer at work
+/// now has a younger one. Returns how many were removed; nothing else is touched.
+pub fn remove_stale_temporary_files(station_dir: &Path, older_than: std::time::Duration) -> usize {
+    let Ok(entries) = fs::read_dir(station_dir.join("state")) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let ours = [STATUS_FILE, RUNTIME_DIR_FILE].iter().any(|f| name.strip_prefix(f).is_some_and(|rest| rest.ends_with(".tmp")));
+        if !ours {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > older_than);
+        if old && entry.file_type().is_ok_and(|t| t.is_file()) && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// The file naming the runtime folder a watch was started with, in `<station-dir>/state`.
 pub const RUNTIME_DIR_FILE: &str = "library-runtime-dir";
 
@@ -203,6 +230,31 @@ mod tests {
         // Ours are gone once renamed into place.
         let left: Vec<_> = fs::read_dir(&state).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left.len(), 4, "{left:?}");
+    }
+
+    #[test]
+    fn stale_temporary_files_of_this_program_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let make = |name: &str, aged: bool| {
+            let f = File::create(state.join(name)).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+        };
+        make("library-status.json.4242.tmp", true);
+        make("library-status.json.tmp", true);
+        make("library-runtime-dir.77.tmp", true);
+        make("library-status.json.4343.tmp", false); // a writer at work now
+        make("other.tmp", true); // not ours
+        make("library-status.json", true);
+        assert_eq!(remove_stale_temporary_files(dir.path(), std::time::Duration::from_secs(60)), 3);
+        let mut left: Vec<String> = fs::read_dir(&state).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["library-status.json", "library-status.json.4343.tmp", "other.tmp"]);
+        assert_eq!(remove_stale_temporary_files(&dir.path().join("none"), std::time::Duration::from_secs(60)), 0);
     }
 
     #[test]

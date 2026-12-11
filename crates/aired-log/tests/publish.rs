@@ -216,4 +216,22 @@ fn publish_checked_refuses_a_block_below_the_floor() {
     let (p, wrote) = publish_checked(&state, &a, 1_000, 1_000).unwrap();
     assert!(wrote);
     assert_eq!((p.version, p.from_block), (1, 1_000));
+    // The same log again is "unchanged", whatever the floor: nothing would be written.
+    assert_eq!(publish_checked(&state, &a, 5, 1_000_000).unwrap(), (p, false));
+}
+
+/// What a person reads says times, never blocks: the refusal names when the log would have
+/// taken over and the earliest time it could have.
+#[test]
+fn publish_checked_says_times_in_plain_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    // 2026-12-11 14:03:01 and 14:03:09 UTC.
+    let at = |h: u64, m: u64, sec: u64| (1_796_947_200 + h * 3600 + m * 60 + sec) * 100;
+    let e = publish_checked(&state, &log(DAY, &["a"]), at(14, 3, 1), at(14, 3, 9)).unwrap_err().to_string();
+    assert!(e.contains("2026-12-11 14:03:01 UTC") && e.contains("2026-12-11 14:03:09 UTC"), "{e}");
+    assert!(e.contains("nothing was published"), "{e}");
+    for word in ["block", "blocks", "playhead", "ring", "segment", "lease"] {
+        assert!(!e.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case(word)), "{word:?} in {e}");
+    }
 }

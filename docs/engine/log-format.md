@@ -90,24 +90,28 @@ be replaced while the station is on air.)
   repairs it. `aired-library import-playlist` writes
   `logs/` and publishes at once (`--replace` overwrites the file in `logs/`; publishing a new
   version is always allowed). Every item's time comes from `--start` alone. The version
-  is never in force from a block the station may already have played or made ready. It is
-  in force from the latest of:
-  - **8 s past the PC clock**, always (an output catching up a clock step can be about 5 s
-    ahead of the PC clock);
-  - **250 blocks (2.5 s) past the furthest playhead** of the station's sound outputs that are
-    playing (the largest look-ahead, 50 blocks, plus 200 blocks). The outputs are looked for
-    in `--runtime-dir` when it is given, else in the runtime folder the station's `watch` was
-    started with (the supervisor starts it with one, and the watch records it, as an absolute
-    path, in `state/library-runtime-dir`). An output counts as playing when its control
-    file's heartbeat is under 2 s old;
-  - **250 blocks past the furthest block the station's engines have made ready** (their
-    status records `state/status-a.bin`, `status-b.bin`, written under 2 s ago; a record
-    that says 0, an engine with nothing rendered yet, is passed over).
+  is never in force from a block the station may already have played or made ready. The
+  station's own position decides when it is known, whatever the importing computer's clock
+  says (it may be another computer, or a clock being corrected):
+  - **250 blocks (2.5 s) past the furthest of** the playhead of the station's sound outputs
+    that are playing (the largest look-ahead, 50 blocks, plus 200 blocks) and the block its
+    engines have made ready. The outputs are looked for in `--runtime-dir` when it is given,
+    else in the runtime folder the station's `watch` was started with (the supervisor starts
+    it with one, and the watch records it, as an absolute path, in
+    `state/library-runtime-dir`); an output counts as playing when its control file's
+    heartbeat is under 2 s old. The engines are read from their status records
+    (`state/status-a.bin`, `status-b.bin`, written under 2 s ago; a record that says 0, an
+    engine with nothing rendered yet, is passed over).
+  - **Only when no engine of the station is running at all: 8 s past the computer's clock.**
 
-  The command prints which of these it used, in plain words. As a last guard the version is
-  published through `aired_log::publish_checked`, which refuses it (writing nothing) when
-  its `from_block` is below the latest of the PC clock's block, the playhead plus 40 blocks
-  and what the engines have made ready.
+  The command says when the log takes over, as a UTC time, and why, in seconds (never in
+  blocks). When the computer's clock and the station's position are more than 5 s apart it
+  also prints a warning saying by how much, when the log will take over by the station's
+  clock and in how many seconds, and to check the clock or import on the station's own
+  computer. As a last guard the version is published through `aired_log::publish_checked`,
+  which answers "unchanged" for a log identical to the newest version, and otherwise refuses
+  it (writing nothing, with an error that gives times) when its `from_block` is below the
+  playhead plus 40 blocks and what the engines have made ready, or with neither, the clock.
 - **Which logs are read.** For each block the engine uses, for the dates from the day before
   the block's UTC date to two days after it, the newest version of each in force at that
   block. Item times must lie within a day of their log's date, so these four are exactly the

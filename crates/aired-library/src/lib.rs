@@ -20,7 +20,8 @@ pub use scan::{
     scan_with_space, watch_pass, watch_pass_with_space,
 };
 pub use status::{
-    ALIVE_EVERY_MS, LibraryStatus, RUNTIME_DIR_FILE, STATUS_FILE, read_runtime_dir, read_status, status_path, write_runtime_dir,
+    ALIVE_EVERY_MS, LibraryStatus, RUNTIME_DIR_FILE, STATUS_FILE, read_runtime_dir, read_status, remove_stale_temporary_files, status_path,
+    write_runtime_dir,
     write_status,
 };
 pub use store::{

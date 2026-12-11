@@ -294,6 +294,8 @@ fn cmd_watch(folders: &Folders, interval_seconds: u64, pid_at: Option<(&Path, &s
         pid_file = Some(write_pid(path)?);
     }
     let _pid_file = pid_file;
+    // Temporary status files left by a library program that stopped half-way.
+    aired_library::remove_stale_temporary_files(dir, Duration::from_secs(60));
     // For import-playlist, which finds the station's sound outputs from it.
     if let Some((runtime_dir, _)) = pid_at
         && let Err(e) = aired_library::write_runtime_dir(dir, &std::path::absolute(runtime_dir).unwrap_or(runtime_dir.to_path_buf()))
@@ -802,9 +804,8 @@ fn rfc3339(ns: u64) -> String {
 /// look-ahead a station may have, [`aired_ring::MAX_LOOKAHEAD_BLOCKS`]), plus the 2 s the
 /// supervisor leaves for a log dropped in `logs/`. 250 blocks, 2.5 s.
 const PUBLISH_PAST_PLAYHEAD_BLOCKS: u64 = aired_ring::MAX_LOOKAHEAD_BLOCKS + 200;
-/// How far past the PC clock's block a published log comes into force at the earliest,
-/// whatever the station's outputs and engines say: 8 s. (An output catching up a clock step
-/// can be about 5 s ahead of the PC clock.)
+/// How far past this computer's clock a published log comes into force when no engine of the
+/// station is running: 8 s.
 const PUBLISH_PAST_CLOCK_BLOCKS: u64 = 800;
 /// A sound output or engine whose heartbeat is older than this is not taken to be running.
 const PLAYING_HEARTBEAT_MS: u64 = 2_000;
@@ -860,6 +861,9 @@ fn furthest_rendered(state: &Path) -> Option<u64> {
 /// Past a playhead found, at the least (what an output plays next, plus a margin), whatever
 /// else is known: the floor the publisher is held to.
 const PAST_PLAYHEAD_AT_LEAST: u64 = 40;
+/// A difference between this computer's clock and the station's position beyond which the
+/// import warns (5 s).
+const CLOCK_WARNING_BLOCKS: u64 = 500;
 
 /// What was known about the station when a log was published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -879,42 +883,75 @@ struct TakeOver {
     block: u64,
     floor: u64,
     seen: Seen,
-    /// The PC clock's 8 s gave the latest block.
-    by_clock: bool,
+    /// The station's own position (the furthest playhead, else what its engines have made
+    /// ready), when one is known.
+    station: Option<u64>,
+    now_block: u64,
+}
+
+/// Blocks as seconds, in plain words ("2.5 s", "3600 s").
+fn seconds(blocks: u64) -> String {
+    if blocks % 100 == 0 { format!("{} s", blocks / 100) } else { format!("{:.1} s", blocks as f64 / 100.0) }
 }
 
 impl TakeOver {
+    /// When it takes over and why, for a person.
     fn words(self) -> String {
-        let seen = match self.seen {
-            Seen::Playing => "the station is playing",
-            Seen::Rendering => "no sound output was found playing, but an engine of the station is running",
-            Seen::Nothing => "no engine of this station is running",
-        };
-        if self.by_clock {
-            format!("8 s from now by this PC's clock ({seen})")
-        } else if self.seen == Seen::Playing {
-            "250 blocks (2.5 s) past what the station is playing".to_string()
-        } else {
-            format!("250 blocks (2.5 s) past what the station's engines have made ready ({seen})")
+        let at = aired_log::utc_time_of_block(self.block);
+        match self.seen {
+            Seen::Playing => format!("it takes over at {at}, 2.5 s after what the station is playing now"),
+            Seen::Rendering => format!(
+                "it takes over at {at}, 2.5 s after what the station's engines have made ready (no sound output was \
+                 found playing)"
+            ),
+            Seen::Nothing => {
+                format!("it takes over at {at}, 8 s from now by this computer's clock, as no engine of this station is running")
+            }
         }
+    }
+
+    /// A warning when this computer's clock and the station's position are more than 5 s
+    /// apart: the station's position decides, so the person is told when that will be.
+    fn clock_warning(self) -> Option<String> {
+        let station = self.station?;
+        let apart = self.now_block.abs_diff(station);
+        if apart <= CLOCK_WARNING_BLOCKS {
+            return None;
+        }
+        let way = if self.now_block > station { "ahead of" } else { "behind" };
+        Some(format!(
+            "warning: this computer's clock is {} {way} the station's. The station's time decides: the new log takes \
+             over at {} by the station's clock, in {}. Check this computer's clock, or import on the station's own \
+             computer.",
+            seconds(apart),
+            aired_log::utc_time_of_block(self.block),
+            seconds(self.block.saturating_sub(station)),
+        ))
     }
 }
 
-/// The block a log published now comes into force from: the latest of 250 blocks past the
-/// furthest playhead of the station's sound outputs, 250 blocks past what its engines have
-/// made ready, and 8 s past the PC clock. The floor it must not fall below is the latest of
-/// the PC clock, the playhead plus 40 blocks and what the engines have made ready.
+/// The block a log published now comes into force from. When the station's position is known
+/// (the furthest playhead of its sound outputs, else what its engines have made ready), that
+/// decides: 250 blocks past the furthest of them, whatever this computer's clock says (it may
+/// be another computer, or a clock being corrected). Only with no engine running at all, 8 s
+/// past this computer's clock. The floor it must not fall below is the playhead plus 40 blocks
+/// and what the engines have made ready, or with neither, the clock.
 fn take_over_block(now_block: u64, playhead: Option<u64>, rendered: Option<u64>) -> TakeOver {
-    let clock = now_block.saturating_add(PUBLISH_PAST_CLOCK_BLOCKS);
-    let station = playhead.max(rendered).map(|b| b.saturating_add(PUBLISH_PAST_PLAYHEAD_BLOCKS));
-    let block = station.map_or(clock, |b| b.max(clock));
-    let floor = now_block.max(playhead.map_or(0, |p| p.saturating_add(PAST_PLAYHEAD_AT_LEAST))).max(rendered.unwrap_or(0));
+    let station = playhead.max(rendered);
+    let block = match station {
+        Some(b) => b.saturating_add(PUBLISH_PAST_PLAYHEAD_BLOCKS),
+        None => now_block.saturating_add(PUBLISH_PAST_CLOCK_BLOCKS),
+    };
+    let floor = match station {
+        Some(_) => playhead.map_or(0, |p| p.saturating_add(PAST_PLAYHEAD_AT_LEAST)).max(rendered.unwrap_or(0)),
+        None => now_block,
+    };
     let seen = match (playhead, rendered) {
         (Some(_), _) => Seen::Playing,
         (None, Some(_)) => Seen::Rendering,
         (None, None) => Seen::Nothing,
     };
-    TakeOver { block, floor, seen, by_clock: station.is_none_or(|b| b < clock) }
+    TakeOver { block, floor, seen, station: playhead.or(rendered), now_block }
 }
 
 fn cmd_import(
@@ -1030,6 +1067,9 @@ fn cmd_import(
     let playhead = runtime_dir.as_deref().and_then(|rt| furthest_playhead(rt, &station));
     let take_over = take_over_block(now_block, playhead, furthest_rendered(&state));
     let from_block = take_over.block;
+    if let Some(w) = take_over.clock_warning() {
+        eprintln!("{w}");
+    }
     for (target, json, log) in out {
         let logs_dir = target.parent().expect("a log path has a folder");
         fs::create_dir_all(logs_dir).map_err(|e| format!("{}: {e}", logs_dir.display()))?;
@@ -1040,13 +1080,7 @@ fn cmd_import(
         let (p, wrote) = aired_log::publish_checked(&state, &log, from_block, take_over.floor)
             .map_err(|e| format!("publishing the log for {}: {e}", log.date))?;
         if wrote {
-            println!(
-                "published {} as version {}, in force from block {}: {}",
-                log.date,
-                p.version,
-                p.from_block,
-                take_over.words()
-            );
+            println!("published {} as version {}; {}", log.date, p.version, take_over.words());
         } else {
             println!("{} is unchanged: already published as version {}", log.date, p.version);
         }
@@ -1058,29 +1092,53 @@ fn cmd_import(
 mod tests {
     use super::*;
 
-    /// The take-over block is never before the PC clock's 8 s, whatever the outputs and
-    /// engines say, and never before the floor it is checked against.
+    /// The station's own position decides when it is known, whatever this computer's clock
+    /// says; the clock only when no engine is running. Never below the floor it is checked
+    /// against.
     #[test]
-    fn the_take_over_block_is_never_in_the_past() {
+    fn the_station_decides_the_take_over_block() {
         let now = 1_000_000;
         let t = take_over_block(now, None, None);
-        assert_eq!((t.block, t.floor, t.seen, t.by_clock), (now + 800, now, Seen::Nothing, true));
-        // A playhead ahead of the clock (catching up a clock step): 250 past it.
-        let t = take_over_block(now, Some(now + 3_000), None);
-        assert_eq!((t.block, t.floor, t.by_clock), (now + 3_250, now + 3_040, false));
-        // A playhead behind the clock: the clock wins.
-        let t = take_over_block(now, Some(now - 5_000), None);
-        assert_eq!((t.block, t.by_clock), (now + 800, true));
-        // Engines far behind: the clock wins; ahead of the playhead: 250 past them.
-        let t = take_over_block(now, None, Some(250));
-        assert_eq!((t.block, t.seen, t.by_clock), (now + 800, Seen::Rendering, true));
+        assert_eq!((t.block, t.floor, t.seen, t.station), (now + 800, now, Seen::Nothing, None));
+        assert_eq!(t.clock_warning(), None);
+        // A playhead ahead of this computer's clock, or an hour behind it: 250 past it.
+        for p in [now + 3_000, now - 360_000] {
+            let t = take_over_block(now, Some(p), None);
+            assert_eq!((t.block, t.floor, t.seen), (p + 250, p + 40, Seen::Playing));
+        }
+        // Within 5 s of the clock: no warning; beyond: a warning that says when, in seconds.
+        assert_eq!(take_over_block(now, Some(now - 500), None).clock_warning(), None);
+        let w = take_over_block(now, Some(now - 360_000), None).clock_warning().unwrap();
+        assert!(w.contains("3600 s ahead of the station's") && w.contains("in 2.5 s"), "{w}");
+        let w = take_over_block(now, Some(now + 501), None).clock_warning().unwrap();
+        assert!(w.contains("5 s behind") || w.contains("5.0 s behind"), "{w}");
+        // Engines only: 250 past what they have made ready; with an output too, the further.
+        let t = take_over_block(now, None, Some(now - 100_000));
+        assert_eq!((t.block, t.floor, t.seen), (now - 99_750, now - 100_000, Seen::Rendering));
         let t = take_over_block(now, Some(now + 1_000), Some(now + 1_200));
         assert_eq!((t.block, t.floor), (now + 1_450, now + 1_200));
         for (p, r) in [(None, None), (Some(0), None), (None, Some(1)), (Some(now + 9_000), Some(now + 9_050)), (Some(u64::MAX - 10), None)] {
             let t = take_over_block(now, p, r);
-            assert!(t.block >= t.floor && t.block >= now + 800, "{p:?} {r:?}: {t:?}");
+            assert!(t.block >= t.floor, "{p:?} {r:?}: {t:?}");
+            assert!(p.is_none_or(|p| t.block >= p.saturating_add(40)), "{p:?} {r:?}: {t:?}");
         }
     }
+
+    /// What a person reads about the take-over says times and seconds, never blocks.
+    #[test]
+    fn take_over_words_are_plain() {
+        let now = 179_694_720_000; // 2026-12-11 00:00:00 UTC
+        for (p, r) in [(None, None), (Some(now + 3_000), None), (None, Some(now - 100_000)), (Some(now - 360_000), Some(now))] {
+            let t = take_over_block(now, p, r);
+            let text = format!("{} {}", t.words(), t.clock_warning().unwrap_or_default());
+            assert!(text.contains("UTC"), "{text}");
+            for word in BANNED_WORDS {
+                assert!(!text.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case(word)), "{word:?} in {text}");
+            }
+        }
+    }
+
+    const BANNED_WORDS: [&str; 7] = ["block", "blocks", "playhead", "ring", "segment", "segments", "lease"];
 
     /// During a pass the status is written as the pass gets on, at most every half of
     /// ALIVE_EVERY_MS, so it moves at least every ALIVE_EVERY_MS while files are handled. The
