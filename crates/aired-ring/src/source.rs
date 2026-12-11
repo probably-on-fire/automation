@@ -58,7 +58,9 @@ pub struct SourceRun {
 /// the older `.1` first, can be chained) and returns its runs, in file order, each with an
 /// explicit end, following the reading rule in the aired-output program's docs (`main.rs`).
 /// What is not known (a `source_unknown` hole) is simply absent. Lines that are not JSON (a
-/// torn last line), other events and unknown source names are skipped.
+/// torn last line), other events and unknown source names are skipped. A `source_at` line
+/// with `since` (written by an output for the one killed before it) counts only for the run
+/// that began at that block ([`checkpoint_is_of`]).
 ///
 /// File order is play order. After a backward clock jump, or a restart with the clock stepped
 /// back, later runs can cover block numbers an earlier run already covered: both were played,
@@ -98,7 +100,7 @@ pub fn source_runs(lines: impl Iterator<Item = String>) -> Vec<SourceRun> {
             }
             Some("source_at") => {
                 if let (Some(o), Some(block)) = (open.as_mut(), block) {
-                    if source == Some(o.source) {
+                    if source == Some(o.source) && checkpoint_is_of(&v, o.from) {
                         o.last = o.last.max(block);
                     }
                 }
@@ -119,9 +121,54 @@ pub fn source_runs(lines: impl Iterator<Item = String>) -> Vec<SourceRun> {
     runs
 }
 
+/// Whether the `source_at` line `v` is a checkpoint of the run whose `source` line names
+/// block `run_from`. A checkpoint with no `since` (the playing output's own) belongs to the
+/// run it follows in the file. One with `since: R` was written by the next output from what
+/// the killed one left in its control file ("every block from R to here came from this
+/// source"): it belongs to the run only if that run began at R. If the killed output had
+/// changed source after its last written line, R is the block of a change that is not in the
+/// file, no run begins there, and the line counts for nothing: what it could not say for
+/// certain is left out, never guessed.
+#[cfg(feature = "events")]
+pub fn checkpoint_is_of(v: &Value, run_from: u64) -> bool {
+    match v.get("since") {
+        None => true,
+        Some(since) => since.as_u64() == Some(run_from),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recovered checkpoint (with `since`) extends the run that began at that block, and no
+    /// other: not a run of the same source that began elsewhere (the killed output changed
+    /// source after its last written line), nor one of another source.
+    #[cfg(feature = "events")]
+    #[test]
+    fn a_recovered_checkpoint_counts_only_for_the_run_it_names() {
+        let run = |lines: &[&str]| source_runs(lines.iter().map(|l| (*l).to_owned()));
+        let a = |from, to| SourceRun { from_block: from, to_block: to, source: Source::EngineA };
+        let start = r#"{"kind":"source","block":100,"source":"a","start":true}"#;
+        let own = r#"{"kind":"source_at","block":300,"source":"a"}"#;
+        let next = r#"{"kind":"source","block":9000,"source":"b","start":true}"#;
+        let b = SourceRun { from_block: 9_000, to_block: 9_001, source: Source::EngineB };
+        // The run began at 100 and the killed output says "a since 100, up to 780": counted.
+        let rec = r#"{"kind":"source_at","block":780,"source":"a","since":100,"recovered":true}"#;
+        assert_eq!(run(&[start, own, rec, next]), [a(100, 781), b]);
+        // "a since 500": a there-and-back the file does not hold. Not counted.
+        let rec = r#"{"kind":"source_at","block":780,"source":"a","since":500,"recovered":true}"#;
+        assert_eq!(run(&[start, own, rec, next]), [a(100, 301), b]);
+        // Another source's: not counted.
+        let rec = r#"{"kind":"source_at","block":780,"source":"b","since":100,"recovered":true}"#;
+        assert_eq!(run(&[start, own, rec, next]), [a(100, 301), b]);
+        // After a clean stop (the stream's own last checkpoint is later): changes nothing.
+        let rec = r#"{"kind":"source_at","block":289,"source":"a","since":100,"recovered":true}"#;
+        assert_eq!(run(&[start, own, rec, next]), [a(100, 301), b]);
+        // With no run open (a new file): nothing.
+        let rec = r#"{"kind":"source_at","block":780,"source":"a","since":100,"recovered":true}"#;
+        assert_eq!(run(&[rec, next]), [b]);
+    }
 
     #[test]
     fn source_bytes_and_names_are_stable() {

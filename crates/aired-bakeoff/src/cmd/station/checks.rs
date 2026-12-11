@@ -237,9 +237,13 @@ pub struct AiredCheck {
     pub holes: Vec<(u64, u64)>,
 }
 
-/// After a hard kill of the output its record ends at its last checkpoint (every 5 s), so a row
-/// that ended up to 5 s (plus 10 blocks of rounding) before the kill may be under-credited.
-pub const KILL_UNDER_CREDIT_BLOCKS: u64 = 510;
+/// After a hard kill of the output, the output that starts next writes the killed one's record
+/// up to 11 blocks before its last playhead (what it fetched in its last tenth of a second
+/// may not have left the device), so a row that ended up to 0.11 s (plus rounding) before the
+/// kill may be under-credited, by at most [`KILL_UNDER_CREDIT_MS`].
+pub const KILL_UNDER_CREDIT_BLOCKS: u64 = 20;
+/// The most a row the kill hit may be under-credited.
+pub const KILL_UNDER_CREDIT_MS: u64 = 150;
 
 /// The rule the record uses: some of it on air, and at most 500 ms (or a tenth) missing.
 pub fn aired_rule(on_air_ms: u64, length_ms: u64) -> bool {
@@ -250,7 +254,7 @@ pub fn aired_rule(on_air_ms: u64, length_ms: u64) -> bool {
 /// range lies inside `window`: each row's `on_air_ms` must be the count of distinct blocks of
 /// its range the tap shows played from an engine while not `stopped`, × 10; its `aired` must
 /// follow [`aired_rule`]. A row overlapping one of `kill_blocks` (an output killed hard) may
-/// show up to 5 s less, never more. There must be no gap line, and every block of `window` the
+/// show up to 0.15 s less, never more. There must be no gap line, and every block of `window` the
 /// reference has audio for must be inside some row: a block whose reference checksum is
 /// `silent` (digital silence: the engine's own between a chain that ended early and the next
 /// hard item, where nothing is scheduled) need not be.
@@ -283,7 +287,7 @@ pub fn check_aired<E: Expected + ?Sized>(
         let tap = (sb..eb).filter(|b| engine_blocks.contains(b) && !stopped(*b)).count() as u64 * 10;
         let aired = l["aired"].as_bool().unwrap_or(false);
         let kill = kill_blocks.iter().any(|k| (sb..eb + KILL_UNDER_CREDIT_BLOCKS).contains(k));
-        let credit_ok = on_air_ms == tap || (kill && on_air_ms <= tap && tap - on_air_ms <= 5_000);
+        let credit_ok = on_air_ms == tap || (kill && on_air_ms <= tap && tap - on_air_ms <= KILL_UNDER_CREDIT_MS);
         let rule_ok = aired == aired_rule(on_air_ms, (eb - sb) * 10);
         let row = RowCheck {
             item_id: l["item_id"].as_str().unwrap_or("?").to_owned(),
@@ -681,10 +685,12 @@ mod tests {
         let stopped = |b: u64| (0..50).contains(&b);
         let lines = vec![row("a", 0, 100, 500, false)];
         assert!(check_aired(&lines, &taps, &every_block, &stopped, 0..100, &[], 1).rows_bad.is_empty());
-        // A row the output kill hit may under-credit up to 5 s, never over-credit.
-        let lines = vec![row("b", 100, 200, 600, false)];
+        // A row the output kill hit may under-credit up to 0.15 s, never more, never over-credit.
+        let lines = vec![row("b", 100, 200, 800, false)];
         let c = check_aired(&lines, &taps, &every_block, &not_stopped, 0..300, &[150], 1);
         assert_eq!((c.rows_bad.len(), c.under_credited.len()), (0, 1));
+        let lines = vec![row("b", 100, 200, 600, false)];
+        assert_eq!(check_aired(&lines, &taps, &every_block, &not_stopped, 0..300, &[150], 1).rows_bad.len(), 1);
         let lines = vec![row("b", 100, 200, 1000, true)];
         assert_eq!(check_aired(&lines, &taps, &every_block, &not_stopped, 0..300, &[150], 1).rows_bad.len(), 1);
         // A block played twice counts once.

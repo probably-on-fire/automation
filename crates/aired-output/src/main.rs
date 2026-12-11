@@ -40,6 +40,17 @@
 //!   Every 5 s the main thread asks the playing stream's callback for one; the callback hands
 //!   it over behind the run start it belongs to, and only when no hand-over is missing. Also
 //!   written once when a stream ends, for its last block.
+//! - `{"kind":"source_at","block":M,"source":S,"since":R,"recovered":true}`: written at
+//!   start, ahead of this process's first `source` line, for the output that ran before it
+//!   and was killed (it had no chance to write its last checkpoint). The callback keeps the
+//!   run on air in the control file (`publish_run`: the block `R` its `source` line names,
+//!   and its source) next to the playhead `P`; the next output finds them there and, when the
+//!   source is an engine, writes this line with `M = P - 11`: every block from `R` to `M` came
+//!   from `S`. The last tenth of a second is left out: those blocks were fetched but may not
+//!   have left the device. The line counts only for a run whose `source` line names block
+//!   `R`; if the killed output changed source after the last line it wrote, no such run is
+//!   open and the line counts for nothing. Never written after a clean stop (the stream's own
+//!   last checkpoint is later).
 //! - `{"kind":"source_unknown","block":N,"lost":n}`: run starts were lost (the wait-free
 //!   hand-over queue was full), so what played after the last named block and before `N` is
 //!   not known; a `source` event for `N` follows. When the stream ended before a hand-over got
@@ -53,8 +64,13 @@
 //! - when it has `after: K`, up to and including `K`;
 //! - when it has `start` (a new stream or a new process), or is a `source_unknown` event, up
 //!   to and including the last block named by this run's own `source` or `source_at` lines;
-//! - at the end of the file, the same. For a process that was killed, that is its last
-//!   checkpoint (or a later run start): up to 5 s of what it played last is not credited.
+//! - at the end of the file, the same. For a process that was killed, that is the recovered
+//!   checkpoint the next output writes for it (about 0.1 s of what it played last is not
+//!   credited); until an output starts again, or when the killed one changed source in its
+//!   last moments, it is its last own checkpoint or a later run start (up to 5 s not credited).
+//!
+//! A `source_at` line with `since` counts only for the run whose `source` line names that
+//! block (`aired_ring::checkpoint_is_of`).
 //!
 //! Blocks not in any run (a hole after `source_unknown`, the gap of a restart or a jump) were
 //! not played or are not known. File order is play order: after a backward jump, or a restart
@@ -270,6 +286,7 @@ fn main() -> ExitCode {
         finish_process();
         return ExitCode::SUCCESS;
     };
+    recover_last_run(&control, &mut events);
     control.set_pid(std::process::id());
     // A force-fallback lease left from before this start is not this supervisor's: cleared.
     control.set_force_fallback_until(0);
@@ -389,6 +406,25 @@ fn prune_stale(path: &Path, keep: usize) {
     for (_, p) in stale.into_iter().take(excess) {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// How many blocks before the playhead a killed output's record is taken up to: what it
+/// fetched in its last tenth of a second may not have left the device.
+const RECOVER_MARGIN_BLOCKS: u64 = 11;
+
+/// Writes the last checkpoint of the output that ran before this one, from what its callback
+/// left in the control file, when it played an engine (see the module docs: `source_at` with
+/// `recovered`). Called once, before anything of this process is written there. After a
+/// clean stop the line names an earlier block than the stream's own last checkpoint and
+/// changes nothing.
+fn recover_last_run(control: &ControlBlock, events: &mut Events) {
+    let (Some(playhead), Some((since, source))) = (control.snapshot(), control.run()) else { return };
+    let Some(source) = Source::from_u8(source).filter(|s| matches!(s, Source::EngineA | Source::EngineB)) else { return };
+    let Some(block) = playhead.playhead_block.checked_sub(RECOVER_MARGIN_BLOCKS).filter(|b| *b > since) else { return };
+    events.log_fields(
+        "source_at",
+        &format!(",\"block\":{block},\"source\":\"{}\",\"since\":{since},\"recovered\":true", source.name()),
+    );
 }
 
 /// Opens the control block. Only this output writes its control file, so a stale one (another
@@ -805,20 +841,28 @@ struct SourceFeed {
     latest: Arc<AtomicU64>,
     /// Set by the main thread when a checkpoint is due.
     want_checkpoint: Arc<AtomicBool>,
+    /// The block of the last run start made (handed over or not).
+    run_from: u64,
 }
 
 impl SourceFeed {
     /// Block `index` was fetched from `source`: the run start (if any) is pushed, a failed push
     /// counted; then, if one was asked for and no hand-over is missing, a checkpoint for this
     /// block, in order behind the run start it belongs to; then the latest block stored.
-    fn fetched(&mut self, index: u64, source: Source) {
-        let SourceFeed { runs, tx, lost, latest, want_checkpoint } = self;
-        if !runs.fetched(index, source, &mut |c| tx.push(SourceItem::Change(c)).is_ok()) {
+    /// Returns the block of the run start this block belongs to (for the control file).
+    fn fetched(&mut self, index: u64, source: Source) -> u64 {
+        let SourceFeed { runs, tx, lost, latest, want_checkpoint, run_from } = self;
+        let handed = runs.fetched(index, source, &mut |c| {
+            *run_from = c.block;
+            tx.push(SourceItem::Change(c)).is_ok()
+        });
+        if !handed {
             lost.fetch_add(1, Ordering::Relaxed);
         } else if want_checkpoint.load(Ordering::Relaxed) && tx.push(SourceItem::At(index, source)).is_ok() {
             want_checkpoint.store(false, Ordering::Relaxed);
         }
         latest.store(pack_latest(index, source), Ordering::Release);
+        *run_from
     }
 }
 
@@ -857,7 +901,7 @@ impl SourceRecord {
             want_checkpoint: want_checkpoint.clone(),
             noted: 0,
         });
-        SourceFeed { runs: SourceRuns::new(), tx, lost, latest, want_checkpoint }
+        SourceFeed { runs: SourceRuns::new(), tx, lost, latest, want_checkpoint, run_from: 0 }
     }
 
     /// Writes what the callbacks handed over, oldest stream first: `source` events (with
@@ -1035,7 +1079,8 @@ impl Render {
             link.count_fetch(sel.source == Source::Silence);
             let now = clock::now_ns();
             control.publish_levels(sel.peak_l, sel.peak_r, sel.source as u8);
-            sources.fetched(index, sel.source);
+            let run_from = sources.fetched(index, sel.source);
+            control.publish_run(run_from, sel.source as u8);
             if let Some(tap) = tap.as_mut() {
                 let rec = TapRecord { block_index: index, source: sel.source, checksum: checksum(block), wall_ns: now };
                 if tap.push(rec).is_err() {
@@ -1745,6 +1790,49 @@ mod tests {
         let last = text.lines().last().unwrap();
         let v: serde_json::Value = serde_json::from_str(last).unwrap();
         assert_eq!(v["kind"], "stopped");
+    }
+
+    /// What a killed output left in its control file becomes one recovered checkpoint, 11
+    /// blocks before its playhead, only when it played an engine and the run is longer than
+    /// that; an empty control file gives nothing.
+    #[test]
+    fn a_killed_outputs_last_run_is_recovered_from_its_control_file() {
+        let dir = TempDir::new();
+        let lines = |name: &str, set: &dyn Fn(&aired_ring::ControlBlock)| {
+            let c = aired_ring::ControlBlock::open(&dir.path().join(format!("{name}.ctl"))).unwrap();
+            set(&c);
+            let path = dir.path().join(format!("{name}.jsonl"));
+            let mut ev = Events::open(path.clone());
+            super::recover_last_run(&c, &mut ev);
+            drop(ev);
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            text.lines()
+                .map(|l| {
+                    let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                    v.as_object_mut().unwrap().remove("wall_ns");
+                    v.to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines("fresh", &|_| {}), Vec::<String>::new());
+        let engine = lines("engine", &|c| {
+            c.publish_run(1_000, Source::EngineB as u8);
+            c.publish(5_001, 7);
+        });
+        assert_eq!(engine, [r#"{"block":4990,"kind":"source_at","recovered":true,"since":1000,"source":"b"}"#]);
+        let fallback = lines("fallback", &|c| {
+            c.publish_run(1_000, Source::Fallback as u8);
+            c.publish(5_001, 7);
+        });
+        assert_eq!(fallback, Vec::<String>::new());
+        // A run that began inside the margin: nothing certain to add.
+        let short = lines("short", &|c| {
+            c.publish_run(4_995, Source::EngineA as u8);
+            c.publish(5_001, 7);
+        });
+        assert_eq!(short, Vec::<String>::new());
+        // A playhead with no run (a file from before the run was published): nothing.
+        assert_eq!(lines("old", &|c| c.publish(5_001, 7)), Vec::<String>::new());
     }
 
     #[test]

@@ -297,10 +297,24 @@ fn source_runs_survive_a_kill_and_restart() {
     std::thread::sleep(Duration::from_millis(1_500));
     stop_politely(&mut out);
 
+    // The new output wrote the killed one's last checkpoint from its control file, ahead of
+    // its own first `source` line: about 1.5 s past the last block the killed one named.
+    let ev = events(&rt);
+    let recovered: Vec<usize> = ev.iter().enumerate().filter(|(_, e)| e["recovered"] == true).map(|(i, _)| i).collect();
+    assert_eq!(recovered.len(), 1, "{ev:?}");
+    let line = &ev[recovered[0]];
+    let second_start = ev.iter().rposition(|e| e["start"] == true).unwrap();
+    assert!(recovered[0] < second_start);
+    let named = line["block"].as_u64().unwrap();
+    assert_eq!((line["kind"].as_str(), line["source"].as_str()), (Some("source_at"), Some("a")));
+    assert!(named > killed_at + 100, "recovered {named}, the killed output's own last word {killed_at}");
+
     let from_events = source_runs(event_lines(&rt).into_iter());
     let from_tap = tap_runs(&taps(&rt));
-    // The run the kill cut short ends at the last block the record named before the kill
-    // (about 1.5 s after a checkpoint).
-    let cut = from_events.iter().position(|r| r.to_block == killed_at + 1).expect("no run ends at the last word");
-    assert_runs(&from_events, &from_tap, &[(cut, killed_at)], 300);
+    // The run the kill cut short ends at the recovered block: never past what was fetched
+    // (the tap can be a few blocks behind that), and at most 0.12 s short of the tap's end
+    // (it was up to 5 s before the new output wrote this line).
+    let cut = from_events.iter().position(|r| r.to_block == named + 1).expect("no run ends at the recovered block");
+    assert_eq!(line["since"].as_u64(), Some(from_events[cut].from_block));
+    assert_runs(&from_events, &from_tap, &[(cut, named)], 12);
 }

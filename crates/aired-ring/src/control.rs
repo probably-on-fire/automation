@@ -21,7 +21,8 @@
 //! | 72 | u32 | clock correction in force, ppm, f32 bits |
 //! | 76 | u32 | reserved, zero |
 //! | 80 | u64 | force-fallback lease: in force while wall ms < this (0 = none; the supervisor) |
-//! | 88 | | reserved, zero |
+//! | 88 | u64 | the run on air: its first block (top 56 bits) and source byte (low 8); 0 = none |
+//! | 96 | | reserved, zero |
 //!
 //! Only the playhead pair needs the seqlock; the other fields are single atomics (the two
 //! peaks share one, so they always come from the same block). A version 1 file (64 bytes)
@@ -49,6 +50,7 @@ pub(crate) const OFF_SOURCE: usize = 56;
 pub(crate) const OFF_CLOCK_OFFSET_NS: usize = 64;
 pub(crate) const OFF_CLOCK_PPM: usize = 72;
 pub(crate) const OFF_FORCE_FALLBACK_UNTIL_MS: usize = 80;
+const OFF_RUN: usize = 88;
 
 /// The longest force-fallback lease in force: a deadline further ahead of the output's clock
 /// than this is ignored (a clock stepped back, a bad value), so a dead supervisor can never
@@ -174,6 +176,26 @@ impl ControlBlock {
         let peaks = self.map.u64_at(OFF_PEAKS).load(Ordering::Relaxed);
         let source = self.map.u32_at(OFF_SOURCE).load(Ordering::Relaxed);
         (f32::from_bits(peaks as u32), f32::from_bits((peaks >> 32) as u32), u8::try_from(source).unwrap_or(0))
+    }
+
+    /// Audio callback, once per fetched block: the run the block belongs to in the output's
+    /// source record, as the block its `source` event names (`first_block`: where this source
+    /// began, or began again after a jump or a new stream) and the source byte. One relaxed
+    /// store of one word, so the two always belong together.
+    ///
+    /// It is for the output that starts after this one was killed: with the playhead it says
+    /// "every block from `first_block` to the playhead came from this source", which the dead
+    /// output had no chance to write to its events file (see `source_at` with `recovered` in
+    /// the aired-output program's docs).
+    pub fn publish_run(&self, first_block: u64, source: u8) {
+        self.map.u64_at(OFF_RUN).store((first_block << 8) | u64::from(source), Ordering::Relaxed);
+    }
+
+    /// The last published run: (its first block, its source byte). None before the first
+    /// block (and in a file left by a version that did not publish it).
+    pub fn run(&self) -> Option<(u64, u8)> {
+        let word = self.map.u64_at(OFF_RUN).load(Ordering::Relaxed);
+        (word != 0).then_some((word >> 8, (word & 0xff) as u8))
     }
 
     /// Supervisor: asks the output to play the fallback ahead of the engines whenever the

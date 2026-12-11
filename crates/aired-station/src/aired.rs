@@ -475,6 +475,8 @@ struct Runs {
     /// The open run: its `source` line, then its highest checkpoint.
     open: Vec<String>,
     open_source: Option<Source>,
+    /// The block the open run's `source` line names.
+    open_from: u64,
     open_at: u64,
     keep_from: u64,
     record_from: Option<u64>,
@@ -501,6 +503,7 @@ impl SourceTail {
                 closed_until: 0,
                 open: Vec::new(),
                 open_source: None,
+                open_from: 0,
                 open_at: 0,
                 keep_from,
                 record_from: None,
@@ -568,6 +571,7 @@ impl Runs {
                 }
                 self.open = vec![line];
                 self.open_source = Some(source);
+                self.open_from = block;
                 self.open_at = block;
             }
             Some("source_unknown") => {
@@ -581,7 +585,7 @@ impl Runs {
             Some("source_at") => {
                 // Only a checkpoint of the open run's source, higher than any before, counts.
                 if let (Some(block), Some(s)) = (block, source) {
-                    if self.open_source == Some(s) && block > self.open_at {
+                    if self.open_source == Some(s) && block > self.open_at && aired_ring::checkpoint_is_of(&v, self.open_from) {
                         self.open.truncate(1);
                         self.open.push(text());
                         self.open_at = block;

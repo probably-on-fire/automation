@@ -1396,6 +1396,32 @@ fn append_lines(path: &Path, lines: &[String]) {
     }
 }
 
+/// The checkpoint an output writes for the one killed before it (`since`, `recovered`) is read
+/// as `source_runs` reads it, line by line as it arrives: it counts for the run that began at
+/// that block and for no other.
+#[test]
+fn the_source_tail_takes_a_recovered_checkpoint_only_for_the_run_it_names() {
+    let rec = |block: u64, source: &str, since: u64| {
+        format!(r#"{{"wall_ns":1,"kind":"source_at","block":{block},"source":"{source}","since":{since},"recovered":true}}"#)
+    };
+    for (line, end) in [(rec(780, "a", 100), 781), (rec(780, "a", 500), 301), (rec(780, "b", 100), 301), (rec(250, "a", 100), 301)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output-main.events.jsonl");
+        let mut all = vec![src(100, "a", r#","start":true"#), at(300, "a")];
+        append_lines(&path, &all);
+        let mut tail = SourceTail::open(path.clone(), 0).unwrap();
+        let more = vec![line.clone(), src(9_000, "a", r#","start":true"#)];
+        append_lines(&path, &more[..1]);
+        tail.read_new().unwrap();
+        assert_eq!(tail.runs()[0].to_block, end, "{line}");
+        append_lines(&path, &more[1..]);
+        tail.read_new().unwrap();
+        all.extend(more);
+        assert_eq!(tail.runs(), source_runs(all.iter().cloned()), "{line}");
+        assert_eq!(tail.runs()[0].to_block, end, "{line}");
+    }
+}
+
 /// Read as it grows, across a rotation, with a line arriving in two pieces: the same runs as
 /// reading every line at once.
 #[test]
