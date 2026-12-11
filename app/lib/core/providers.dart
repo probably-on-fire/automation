@@ -16,5 +16,9 @@ final clockProvider = Provider<MonotonicClock>((ref) => StopwatchClock());
 /// Runs the reconnect backoff and the staleness tick.
 final schedulerProvider = Provider<Scheduler>((ref) => const TimerScheduler());
 
+/// The browser build's key from `/app/#key=`, taken (and removed from the address bar) by
+/// `main` before the app starts; null elsewhere.
+final browserKeyProvider = Provider<String?>((ref) => null);
+
 /// Where pairings are kept: secure storage on a device, memory in the browser build.
 final pairingStoreProvider = Provider<PairingStore>((ref) => platformPairingStore());

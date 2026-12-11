@@ -10,7 +10,13 @@ import 'live_socket.dart';
 Future<LiveSocket> openLiveSocket(Uri uri, String key) async {
   final query = uri.query.isEmpty ? 'token=$key' : '${uri.query}&token=$key';
   final channel = WebSocketChannel.connect(uri.replace(query: query));
-  await channel.ready;
+  try {
+    // A browser may wait a long time on a connection that never opens (review M10).
+    await channel.ready.timeout(const Duration(seconds: 5));
+  } on Object {
+    unawaited(channel.sink.close());
+    rethrow;
+  }
   return _ChannelSocket(channel);
 }
 

@@ -105,6 +105,11 @@ class FreshnessTracker {
   /// The latest moment the display was known to be live; it is not live after it.
   Duration? _liveUntil;
 
+  /// The app was suspended (or the clocks jumped): not live until a status arrives after it
+  /// (review I2). The steady clock may not count time asleep, so a picture from before can
+  /// look young when it is not.
+  bool _awaitingFresh = false;
+
   /// The last status with a time, for drawing the greyed picture.
   StationStatus? get lastStatus => _lastGood;
 
@@ -143,11 +148,14 @@ class FreshnessTracker {
       return;
     }
     _lastWasStarting = false;
+    _awaitingFresh = false;
     final age = status.ageMs ?? 0;
     _lastGood = status;
     _lastGoodArrival = at;
     _lastGoodAgeMs = age;
-    if (age <= notLiveAfterMs) {
+    // A negative age is impossible (contract 6: "never negative"); the model refuses it, and
+    // this keeps a stray one from stretching the live window (review I5).
+    if (age >= 0 && age <= notLiveAfterMs) {
       final until = at + Duration(milliseconds: notLiveAfterMs - age);
       final current = _liveUntil;
       if (current == null || until > current) _liveUntil = until;
@@ -158,6 +166,17 @@ class FreshnessTracker {
         _liveUntil = at - const Duration(microseconds: 1);
       }
       _reason = NotLiveReason.notSending;
+    }
+  }
+
+  /// The app was suspended or resumed, or the device's wall clock jumped against its steady
+  /// clock (a sign of sleeping): the picture on screen is of unknown age. Not live at once,
+  /// and until a status arrives after this.
+  void suspended(Duration at) {
+    _awaitingFresh = true;
+    final current = _liveUntil;
+    if (current != null && current >= at) {
+      _liveUntil = at - const Duration(microseconds: 1);
     }
   }
 
@@ -191,7 +210,7 @@ class FreshnessTracker {
         if (good == null && now - _connectedAt! <= grace) {
           return FreshnessReading(level: Freshness.starting, ageMs: ageMs, asOf: asOf);
         }
-      } else {
+      } else if (!_awaitingFresh) {
         final until = _liveUntil;
         if (until != null && now <= until) {
           return FreshnessReading(

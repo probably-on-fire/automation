@@ -2,6 +2,7 @@
 // the station PC by its settings file (contract 3.2).
 
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:aired_app/core/api/address.dart';
 import 'package:aired_app/core/api/api_client.dart';
@@ -17,6 +18,9 @@ class FakeSecretStore extends SecretPairingStore {
   Future<String?> readSecret() async => secret;
   @override
   Future<void> writeSecret(String value) async => secret = value;
+  String? aside;
+  @override
+  Future<void> keepAside(String value) async => aside = value;
 }
 
 final String token = 'c' * 64;
@@ -152,8 +156,60 @@ void main() {
       expect(source(), throwsA(isA<KeyUnavailable>()));
     });
 
+    test('M11: a Windows folder starting with a backslash is on the settings drive', () async {
+      files = {
+        r'D:\Data\Aired\aired.json': jsonEncode({'runtime_dir': r'\aired-run'}),
+        r'D:\aired-run\api-token': key,
+      };
+      expect(await finder(HostOs.windows, {'ProgramData': r'D:\Data'}).find(),
+          isA<FoundOnThisPc>());
+    });
+
+    test('M5: a key file that cannot be read is "no key", never a crash', () async {
+      final f = ThisPcFinder(
+        os: HostOs.linux,
+        environment: const {},
+        readFile: (p) async => throw const FileSystemException('in use'),
+      );
+      expect(f.keySource()(), throwsA(isA<KeyUnavailable>()));
+    });
+
     test('a browser finds nothing', () async {
       expect(await finder(HostOs.other).find(), isA<NotOnThisPc>());
     });
   });
+
+  group('M8: secret storage does not lose pairings', () {
+    final a = Pairing(address: const AiredAddress('192.168.1.5'), token: token);
+    final b = Pairing(address: const AiredAddress('192.168.1.6'), token: token);
+
+    test('two saves at once both stay', () async {
+      final store = FakeSecretStore();
+      await Future.wait([store.save(a), store.save(b)]);
+      expect((await store.all()).map((p) => p.address.host), unorderedEquals(['192.168.1.5', '192.168.1.6']));
+    });
+
+    test('a damaged secret is kept aside before the next save writes over it', () async {
+      final store = FakeSecretStore()..secret = '[{"address": "192.168.1.9", "tok';
+      expect(await store.all(), isEmpty);
+      await store.save(a);
+      expect(store.aside, '[{"address": "192.168.1.9", "tok');
+      expect((await store.all()).single.address.host, '192.168.1.5');
+    });
+
+    test('storage failing to read answers no pairings, never a crash', () async {
+      final store = ThrowingSecretStore();
+      expect(await store.all(), isEmpty);
+      await expectLater(store.save(a), throwsA(isA<PairingNotSaved>()));
+    });
+  });
+}
+
+class ThrowingSecretStore extends SecretPairingStore {
+  @override
+  Future<String?> readSecret() async => throw StateError('keychain locked');
+  @override
+  Future<void> writeSecret(String value) async => throw StateError('keychain locked');
+  @override
+  Future<void> keepAside(String value) async {}
 }

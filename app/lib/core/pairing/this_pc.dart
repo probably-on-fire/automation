@@ -135,7 +135,13 @@ class ThisPcFinder {
 
   /// A [KeySource] that reads the key again before each request (contract 3.2, step 4).
   KeySource keySource() => () async {
-        final r = await find();
+        final ThisPcResult r;
+        try {
+          r = await find();
+        } on Object {
+          // A file that could not be read (in use, no permission): no key this time.
+          throw const KeyUnavailable(Words.airedKeyMissing);
+        }
         return switch (r) {
           FoundOnThisPc(:final aired) => aired.key,
           NotOnThisPc(:final message) => throw KeyUnavailable(message),
@@ -149,9 +155,15 @@ class ThisPcFinder {
 
   /// Aired resolves relative folders in its settings against the settings file's folder.
   String _resolve(String base, String p) {
-    final absolute = os == HostOs.windows
-        ? RegExp(r'^([A-Za-z]:[\\/]|\\\\)').hasMatch(p)
-        : p.startsWith('/');
-    return absolute ? p : '$base$_sep$p';
+    if (os == HostOs.windows) {
+      if (RegExp(r'^([A-Za-z]:[\\/]|\\\\)').hasMatch(p)) return p;
+      // `\foo`: from the root of the settings file's drive, as Rust's `join` does (review M11).
+      if (p.startsWith(r'\') || p.startsWith('/')) {
+        final drive = RegExp('^[A-Za-z]:').firstMatch(base)?.group(0) ?? '';
+        return '$drive$p';
+      }
+      return '$base$_sep$p';
+    }
+    return p.startsWith('/') ? p : '$base$_sep$p';
   }
 }

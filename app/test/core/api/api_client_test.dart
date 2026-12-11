@@ -37,6 +37,7 @@ void main() {
         key: key ?? () async => 'a' * 64,
         timeout: timeout,
         clock: clock,
+        scheduler: clock,
         httpClient: httpClient ??
             MockClient((r) async {
               requests.add(r);
@@ -132,13 +133,22 @@ void main() {
       expect(r.done, isFalse);
     });
 
-    test('no answer within the timeout', () async {
+    test('no answer within the timeout (10 s, on the test clock)', () async {
+      final clock = FakeClock();
       final c = client(
-        timeout: const Duration(milliseconds: 20),
+        clock: clock,
         httpClient: MockClient((_) => Completer<http.Response>().future),
       );
-      final r = await c.status('wxyz-fm');
-      expect((r as ApiNoAnswer).kind, NoAnswerKind.timedOut);
+      expect(c.timeout, const Duration(seconds: 10));
+      ApiResult<StationStatus>? r;
+      unawaited(c.status('wxyz-fm').then((v) => r = v));
+      await settle();
+      clock.advanceMs(9999);
+      await settle();
+      expect(r, isNull, reason: 'still waiting just before 10 s');
+      clock.advanceMs(1);
+      await settle();
+      expect((r! as ApiNoAnswer).kind, NoAnswerKind.timedOut);
     });
 
     test('an answer that is not JSON', () async {

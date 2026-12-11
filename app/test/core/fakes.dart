@@ -36,6 +36,15 @@ class FakeClock implements MonotonicClock, Scheduler {
 
   void advanceMs(int ms) => advance(Duration(milliseconds: ms));
 
+  /// A wall clock that moves with this steady clock, unless the device "sleeps".
+  final DateTime _wallStart = DateTime.utc(2026, 12, 11, 12);
+  Duration _wallExtra = Duration.zero;
+  DateTime wall() => _wallStart.add(_now + _wallExtra);
+
+  /// The device slept for [by]: its wall clock moved on, its steady clock did not (as on
+  /// iOS and some Android devices).
+  void sleep(Duration by) => _wallExtra += by;
+
   int get pending => _due.length;
 
   @override

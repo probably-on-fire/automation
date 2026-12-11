@@ -31,7 +31,9 @@ class PressGuard {
   /// Aired answered (or the sender gave up).
   void answered(PressResult r) {
     _pressedAt = null;
-    if (r.accepted && r.press.request.command == 'skip') {
+    // Done, or maybe done (no answer, a 500, an unreadable 200): a second tap must not skip
+    // the next item (review M3).
+    if (r.result.done != false && r.press.request.command == 'skip') {
       _skippedAt = _clock.elapsed;
       _skippedItemId = r.press.request.fields['item_id'] as String?;
       _skippedLogDate = r.press.request.fields['log_date'] as String?;
@@ -92,6 +94,10 @@ class HoldToConfirm {
   Duration? _downAt;
   bool _spoiled = false;
 
+  /// Every pointer down on the button now: a palm left down keeps the hold spoiled until it
+  /// too is lifted (review M2).
+  final Set<int> _down = {};
+
   bool get holding => _pointer != null && !_spoiled;
 
   /// How far through the hold, 0 to 1, for drawing.
@@ -103,14 +109,14 @@ class HoldToConfirm {
   }
 
   void pointerDown(int pointer) {
-    if (_pointer != null) {
+    _down.add(pointer);
+    if (_down.length > 1 || _spoiled) {
       // A second finger or a palm: the whole hold is cancelled until every pointer is up.
       _spoiled = true;
       return;
     }
     _pointer = pointer;
     _downAt = _clock.elapsed;
-    _spoiled = false;
   }
 
   /// The pointer moved; [inside] is whether it is still inside the button.
@@ -118,13 +124,19 @@ class HoldToConfirm {
     if (pointer == _pointer && !inside) _spoiled = true;
   }
 
-  /// The pointer was lifted or cancelled. True when this completes the hold (held inside
-  /// the button for the full time with no other pointer).
+  /// The pointer was lifted. True when this completes the hold (held inside the button for
+  /// the full time with no other pointer).
   bool pointerUp(int pointer) {
-    if (pointer != _pointer) return false;
-    final done = holding && _clock.elapsed - _downAt! >= hold;
-    _reset();
+    final done = pointer == _pointer && holding && _clock.elapsed - _downAt! >= hold;
+    _lifted(pointer);
     return done;
+  }
+
+  /// The system took the pointer away (a system gesture, a scrolling parent, a call coming
+  /// in). Never confirms (review M1).
+  void pointerCancel(int pointer) {
+    if (pointer == _pointer) _spoiled = true;
+    _lifted(pointer);
   }
 
   /// A tick while held: true once, when the full time is reached with the pointer still
@@ -141,9 +153,13 @@ class HoldToConfirm {
   /// A key went down (or repeated). Keys never confirm a hold.
   bool key() => false;
 
-  void _reset() {
-    _pointer = null;
-    _downAt = null;
-    _spoiled = false;
+  void _lifted(int pointer) {
+    _down.remove(pointer);
+    if (pointer == _pointer) {
+      _pointer = null;
+      _downAt = null;
+    }
+    // Spoiled stays until every pointer is up.
+    if (_down.isEmpty) _spoiled = false;
   }
 }

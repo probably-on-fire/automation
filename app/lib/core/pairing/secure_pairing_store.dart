@@ -18,6 +18,10 @@ class SecurePairingStore extends SecretPairingStore {
   @override
   Future<void> writeSecret(String value) =>
       _storage.write(key: SecretPairingStore.secretName, value: value);
+
+  @override
+  Future<void> keepAside(String value) =>
+      _storage.write(key: SecretPairingStore.asideName, value: value);
 }
 
 /// The store for this platform: secure storage on a device; in the browser build, memory

@@ -10,6 +10,9 @@ Future<LiveSocket> openLiveSocket(Uri uri, String key) async {
     uri,
     headers: {'Authorization': 'Bearer $key'},
     connectTimeout: const Duration(seconds: 5),
+    // Pings find a connection the network dropped without closing (review I3); the silence
+    // watchdog in LiveConnection is the other half.
+    pingInterval: const Duration(seconds: 5),
   );
   await channel.ready;
   return _ChannelSocket(channel);

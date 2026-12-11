@@ -46,18 +46,30 @@ void main() {
   late Freshness level;
   late bool roles;
 
-  CommandSender sender({Duration timeout = const Duration(seconds: 10)}) => CommandSender(
+  /// The test clock: the 10 s deadline and the Try-again window run on it, never real time.
+  late FakeClock tc;
+
+  CommandSender sender() => CommandSender(
         client: AiredApiClient(
           address: const AiredAddress('192.168.1.5'),
           key: () async => 'k' * 64,
           httpClient: aired.client,
-          timeout: timeout,
+          clock: tc,
+          scheduler: tc,
         ),
         station: 'wxyz-fm',
         freshness: () => level,
         labelSourceApp: () => roles,
         ids: RequestIdMaker(Random(7)),
+        clock: tc,
       );
+
+  /// Waits out the 10 s deadline on the test clock for a send Aired never answers.
+  Future<PressResult> afterDeadline(Future<PressResult> sending) async {
+    await settle();
+    tc.advance(const Duration(seconds: 10));
+    return sending;
+  }
 
   CommandRequest skip() =>
       CommandRequest.skip(onAir.now!, reason: Words.fixedReason('Skip', 'Studio tablet'));
@@ -65,6 +77,7 @@ void main() {
   setUp(() {
     level = Freshness.live;
     roles = true;
+    tc = FakeClock();
   });
 
   group('every press gets its own request id, made at the moment of the press', () {
@@ -175,14 +188,14 @@ void main() {
   group('no answer within 10 seconds', () {
     test('says it may not have been done, and Try again resends the SAME id', () async {
       aired = PretendAired([null, 'commands.skip.duplicate']);
-      final s = sender(timeout: const Duration(milliseconds: 20));
-      final first = await s.send(s.press(skip()));
+      final s = sender();
+      final first = await afterDeadline(s.send(s.press(skip())));
       expect(first.result, isA<ApiNoAnswer<Object?>>());
       expect(first.message, 'Aired did not answer, so it may not have been done.');
       expect(first.tryAgain, TryAgain.sameId);
       final again = await s.tryAgain(first);
       expect(aired.sent[1]['request_id'], aired.sent[0]['request_id']);
-      expect(again!.accepted, isTrue);
+      expect(again.accepted, isTrue);
       expect(again.message, startsWith('Aired answered: '));
     });
 
@@ -229,7 +242,10 @@ void main() {
             type.toString().split('<').first);
         expect(r.tryAgain, again);
         expect(r.result.done, done);
-        if (again == TryAgain.nothing) expect(await s.tryAgain(r), isNull);
+        if (again == TryAgain.nothing) {
+          expect(s.tryAgainAllowed(r), TryAgain.nothing);
+          expect((await s.tryAgain(r)).result, isA<ApiNotSent<Object?>>());
+        }
         expect(aired.sent, hasLength(1), reason: 'never sent again by itself');
       });
     }
@@ -258,11 +274,11 @@ void main() {
     test('a Try again after no answer is not sent either once the display is not live',
         () async {
       aired = PretendAired([null]);
-      final s = sender(timeout: const Duration(milliseconds: 20));
-      final first = await s.send(s.press(skip()));
+      final s = sender();
+      final first = await afterDeadline(s.send(s.press(skip())));
       level = Freshness.longGone;
       final again = await s.tryAgain(first);
-      expect(again!.result, isA<ApiNotSent<Object?>>());
+      expect(again.result, isA<ApiNotSent<Object?>>());
       expect(aired.sent, hasLength(1));
     });
 

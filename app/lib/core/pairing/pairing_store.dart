@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import '../api/address.dart';
@@ -77,46 +78,88 @@ class MemoryPairingStore implements PairingStore {
 
 /// One secret holding all pairings as JSON. [SecurePairingStore] keeps it in the device's
 /// secure storage; this part is plain Dart so it is tested without a device.
+///
+/// - Changes are made one at a time, so two saves at once never lose one (review M8).
+/// - A secret that cannot be read is answered as "no pairings", and before anything is
+///   written over it, it is kept aside ([keepAside]) so the pairings in it are not lost.
+/// - Storage errors never reach a screen as a crash: reading answers nothing, and a save
+///   that could not be made throws [PairingNotSaved] for the pairing screen to say so.
 abstract class SecretPairingStore implements PairingStore {
   static const String secretName = 'aired.pairings.v1';
+  static const String asideName = 'aired.pairings.v1.damaged';
 
   Future<String?> readSecret();
   Future<void> writeSecret(String value);
 
-  Future<Map<AiredAddress, Pairing>> _load() async {
-    final text = await readSecret();
-    if (text == null || text.isEmpty) return {};
+  /// Keeps a secret that could not be read under [asideName].
+  Future<void> keepAside(String value);
+
+  Future<void> _queue = Future.value();
+
+  Future<T> _inTurn<T>(Future<T> Function() run) {
+    final done = Completer<T>();
+    _queue = _queue.then((_) async {
+      try {
+        done.complete(await run());
+      } on Object catch (e, s) {
+        done.completeError(e, s);
+      }
+    });
+    return done.future;
+  }
+
+  /// The pairings kept, and the text if it could not be read.
+  Future<(Map<AiredAddress, Pairing>, String?)> _load() async {
+    final String? text;
+    try {
+      text = await readSecret();
+    } on Object {
+      return (<AiredAddress, Pairing>{}, null);
+    }
+    if (text == null || text.isEmpty) return (<AiredAddress, Pairing>{}, null);
     try {
       final list = readList(jsonDecode(text), 'pairings', Pairing.fromJson);
-      return {for (final p in list) p.address: p};
-    } on ModelError {
-      return {};
-    } on FormatException {
-      return {};
+      return ({for (final p in list) p.address: p}, null);
+    } on Object {
+      return (<AiredAddress, Pairing>{}, text);
     }
   }
 
-  Future<void> _store(Map<AiredAddress, Pairing> byAddress) =>
-      writeSecret(jsonEncode([for (final p in byAddress.values) p.toJson()]));
-
-  @override
-  Future<List<Pairing>> all() async => (await _load()).values.toList();
-
-  @override
-  Future<Pairing?> find(AiredAddress address) async => (await _load())[address];
-
-  @override
-  Future<void> save(Pairing pairing) async {
-    final all = await _load();
-    all[pairing.address] = pairing;
-    await _store(all);
+  Future<void> _store(Map<AiredAddress, Pairing> byAddress, String? damaged) async {
+    try {
+      if (damaged != null) await keepAside(damaged);
+      await writeSecret(jsonEncode([for (final p in byAddress.values) p.toJson()]));
+    } on Object {
+      throw const PairingNotSaved();
+    }
   }
 
   @override
-  Future<void> remove(AiredAddress address) async {
-    final all = await _load();
-    if (all.remove(address) != null) await _store(all);
-  }
+  Future<List<Pairing>> all() => _inTurn(() async => (await _load()).$1.values.toList());
+
+  @override
+  Future<Pairing?> find(AiredAddress address) => _inTurn(() async => (await _load()).$1[address]);
+
+  @override
+  Future<void> save(Pairing pairing) => _inTurn(() async {
+        final (all, damaged) = await _load();
+        all[pairing.address] = pairing;
+        await _store(all, damaged);
+      });
+
+  @override
+  Future<void> remove(AiredAddress address) => _inTurn(() async {
+        final (all, damaged) = await _load();
+        if (all.remove(address) != null) await _store(all, damaged);
+      });
+}
+
+/// The device could not keep a pairing.
+class PairingNotSaved implements Exception {
+  const PairingNotSaved();
+  String get message => 'This device could not save the pairing. Try pairing again.';
+  @override
+  String toString() => 'PairingNotSaved';
 }
 
 /// The browser build's key (contract 3.2): Aired's page opens `/app/#key=<key>`. Returns the

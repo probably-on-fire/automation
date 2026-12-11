@@ -14,12 +14,26 @@ import 'live_socket.dart';
 /// is no longer good (401: signed out) from a PC that cannot be reached.
 typedef ReachProbe = Future<ApiResult<Object?>> Function();
 
+/// Reads the device's wall clock. Only ever compared with the steady clock, to notice the
+/// device sleeping; never used for any age.
+typedef WallClock = DateTime Function();
+
 /// The live status of one station for one screen (contract 7, 8.3): ONE connection per
 /// station per screen, shared by everything on it; reconnects by itself after 1 s, then more
 /// slowly, up to every 10 s, for as long as it is running; **Try now** tries at once.
 ///
 /// It owns the station's [FreshnessTracker], so the staleness state is decided here and
 /// nowhere else. It never sends a command and never polls.
+///
+/// Fix round 1:
+/// - a connection that is open but silent for [silenceLimit] is closed and opened again
+///   (review I3), and **Try now** works on such a connection;
+/// - the app being suspended or resumed ([suspended], [resumed]), or the wall clock jumping
+///   against the steady clock, makes the screen not live at once until a fresh status arrives
+///   (review I2);
+/// - at most one connection at a time, whatever the order of tries, probes and Try now
+///   (review I4);
+/// - a 401 on any request through [client] signs the screen out (review I7).
 class LiveConnection {
   LiveConnection({
     required this.station,
@@ -30,8 +44,15 @@ class LiveConnection {
     required MonotonicClock clock,
     required this._scheduler,
     this.shortForm = false,
+    WallClock? wallClock,
+    this.client,
+    this.silenceLimit = const Duration(seconds: 5),
+    this.onRediscover,
   })  : _clock = clock,
-        tracker = FreshnessTracker(createdAt: clock.elapsed);
+        _wall = wallClock ?? DateTime.now,
+        tracker = FreshnessTracker(createdAt: clock.elapsed) {
+    client?.addSignedOutListener(signedOut);
+  }
 
   /// The waits between tries: 1 s, then more slowly, up to every 10 s (contract 8.3).
   static const List<Duration> backoff = [
@@ -42,6 +63,13 @@ class LiveConnection {
     Duration(seconds: 10),
   ];
 
+  /// How often the connection checks for silence and for the clocks jumping.
+  static const Duration tickEvery = Duration(seconds: 1);
+
+  /// A difference this large between how far the wall clock and the steady clock moved in
+  /// one tick means the device slept (or its clock was set): treat it as a suspend.
+  static const Duration clockJumpLimit = Duration(seconds: 2);
+
   final String station;
   final AiredAddress address;
 
@@ -49,10 +77,22 @@ class LiveConnection {
   /// `events_short`: an older one refuses the parameters (400).
   final bool shortForm;
 
+  /// The station's API client: a 401 on any of its requests signs this screen out.
+  final AiredApiClient? client;
+
+  /// Aired sends at least one message a second (contract 7.1). Nothing at all for this long
+  /// on an open connection: it is dead though it looks open, so it is closed and reopened.
+  final Duration silenceLimit;
+
+  /// Asked to run contract section 4's steps again (the probe answered 404: the station may
+  /// have been removed or Aired replaced; contract 8.3, review M9).
+  final void Function()? onRediscover;
+
   final KeySource _key;
   final LiveSocketOpener _open;
   final ReachProbe _probe;
   final MonotonicClock _clock;
+  final WallClock _wall;
   final Scheduler _scheduler;
 
   /// The one staleness state for this station on this screen.
@@ -66,10 +106,19 @@ class LiveConnection {
   // ignore: cancel_subscriptions
   StreamSubscription<String>? _subscription;
   CancelScheduled? _retry;
+  CancelScheduled? _ticker;
   int _failures = 0;
   bool _running = false;
+  bool _suspended = false;
   bool _connecting = false;
   int _generation = 0;
+
+  /// When anything was last heard on the open connection (or when it opened).
+  Duration? _lastHeard;
+
+  /// The two clocks at the last tick, to notice a jump between them.
+  DateTime? _lastWall;
+  Duration? _lastSteady;
 
   /// The last message that could not be read, for a report.
   String? lastProblem;
@@ -81,11 +130,19 @@ class LiveConnection {
   /// reads [freshness] on its own tick, because age grows with no event at all.
   Stream<void> get changes => _changes.stream;
 
-  FreshnessReading get freshness => tracker.read(_clock.elapsed);
+  /// The staleness reading now. Checks the clocks first, so a screen woken from sleep never
+  /// shows its old picture as live, even before the next tick.
+  FreshnessReading get freshness {
+    _checkClocks();
+    return tracker.read(_clock.elapsed);
+  }
 
   StationStatus? get lastStatus => tracker.lastStatus;
 
   bool get running => _running;
+
+  /// Whether a connection is open now (it may still be silent).
+  bool get connected => _socket != null;
 
   /// When the next try is due, for tests and a "trying again in…" line; null when none.
   Duration? get nextTryIn => _nextTryIn;
@@ -100,12 +157,20 @@ class LiveConnection {
   void start() {
     if (_running) return;
     _running = true;
+    _ticker ??= _scheduler.every(tickEvery, _tick);
+    _markClocks();
     unawaited(_connect());
   }
 
-  /// **Try now**: tries at once, and starts the backoff again from 1 s.
+  /// **Try now**: tries at once, and starts the backoff again from 1 s. On a connection that
+  /// is open but not live (silent, or sending old pictures), closes it and opens a new one.
   void tryNow() {
-    if (!_running || _socket != null || _connecting) return;
+    if (!_running || _suspended || _connecting) return;
+    if (_socket != null) {
+      if (tracker.read(_clock.elapsed).level.isLive) return;
+      _reopen(NotLiveReason.notSending);
+      return;
+    }
     _cancelRetry();
     _failures = 0;
     unawaited(_connect());
@@ -115,28 +180,81 @@ class LiveConnection {
   void pairedAgain() {
     tracker.pairedAgain();
     _failures = 0;
-    if (_running && _socket == null && !_connecting) {
+    if (_running && !_suspended && _socket == null && !_connecting) {
       _cancelRetry();
       unawaited(_connect());
     }
+  }
+
+  /// A 401 from any request: signed out. The connection is closed and nothing is tried
+  /// until [pairedAgain].
+  void signedOut() {
+    if (tracker.read(_clock.elapsed).level == Freshness.signedOut) return;
+    _generation++;
+    _cancelRetry();
+    _connecting = false;
+    unawaited(_drop());
+    tracker
+      ..disconnected(_clock.elapsed, NotLiveReason.cannotReach)
+      ..signedOut();
+    _changed();
+  }
+
+  /// The app went to the background (or the screen is about to sleep): not live at once,
+  /// the connection closed, nothing tried until [resumed].
+  void suspended() {
+    _suspended = true;
+    tracker.suspended(_clock.elapsed);
+    _generation++;
+    _cancelRetry();
+    _connecting = false;
+    if (_socket != null) {
+      unawaited(_drop());
+      tracker.disconnected(_clock.elapsed, NotLiveReason.notSending);
+    }
+    _changed();
+  }
+
+  /// The app is in front again: still not live until a fresh status arrives; a new
+  /// connection is opened at once.
+  void resumed() {
+    _suspended = false;
+    tracker.suspended(_clock.elapsed);
+    _markClocks();
+    _changed();
+    if (!_running) return;
+    _generation++;
+    _cancelRetry();
+    _connecting = false;
+    _failures = 0;
+    if (_socket != null) {
+      unawaited(_drop());
+      tracker.disconnected(_clock.elapsed, NotLiveReason.notSending);
+    }
+    unawaited(_connect());
   }
 
   /// Closes the connection and stops trying.
   Future<void> stop() async {
     _running = false;
     _generation++;
+    _connecting = false;
     _cancelRetry();
+    _ticker?.call();
+    _ticker = null;
     await _drop();
   }
 
   Future<void> dispose() async {
+    client?.removeSignedOutListener(signedOut);
     await stop();
     await _statuses.close();
     await _changes.close();
   }
 
   Future<void> _connect() async {
-    if (!_running || _connecting) return;
+    if (!_running || _suspended || _connecting || _socket != null) return;
+    if (tracker.read(_clock.elapsed).level == Freshness.signedOut) return;
     _connecting = true;
     final generation = ++_generation;
     LiveSocket? socket;
@@ -146,27 +264,33 @@ class LiveConnection {
     } on Object {
       socket = null;
     }
-    _connecting = false;
-    if (generation != _generation || !_running) {
+    if (generation != _generation || !_running || _socket != null) {
+      // Overtaken (Try now, a resume, stop, signed out): this one is not used.
       if (socket != null) unawaited(socket.close());
       return;
     }
+    _connecting = false;
     if (socket == null) {
-      await _failedToOpen();
+      await _failedToOpen(generation);
       return;
     }
     _socket = socket;
+    _lastHeard = _clock.elapsed;
     tracker.opened(_clock.elapsed);
     _changed();
     _subscription = socket.messages.listen(
-      _onMessage,
+      (text) => _onMessage(generation, text),
       onError: (Object _) => _onClosed(generation),
       onDone: () => _onClosed(generation),
       cancelOnError: true,
     );
   }
 
-  void _onMessage(String text) {
+  void _onMessage(int generation, String text) {
+    if (generation != _generation) return;
+    _checkClocks();
+    if (generation != _generation) return; // the clocks jumped: this connection is gone
+    _lastHeard = _clock.elapsed;
     final StationStatus status;
     try {
       status = StationStatus.fromJson(jsonDecode(text), 'live status');
@@ -176,6 +300,9 @@ class LiveConnection {
       return;
     } on FormatException catch (e) {
       lastProblem = 'not JSON: ${e.message}';
+      return;
+    } on Object {
+      lastProblem = 'a message that could not be read';
       return;
     }
     if (status.station != station) {
@@ -190,16 +317,34 @@ class LiveConnection {
 
   void _onClosed(int generation) {
     if (generation != _generation) return;
+    _generation++;
     unawaited(_drop());
     tracker.disconnected(_clock.elapsed, NotLiveReason.notSending);
     _changed();
     _scheduleRetry();
   }
 
-  Future<void> _failedToOpen() async {
+  /// Closes the open connection and opens a new one at once.
+  void _reopen(NotLiveReason reason) {
+    _generation++;
+    _cancelRetry();
+    _failures = 0;
+    unawaited(_drop());
+    tracker.disconnected(_clock.elapsed, reason);
+    _changed();
+    unawaited(_connect());
+  }
+
+  Future<void> _failedToOpen(int generation) async {
     // Why? A key that is no longer good is answered 401 on any route.
-    final answer = await _probe();
-    if (!_running) return;
+    ApiResult<Object?> answer;
+    try {
+      answer = await _probe();
+    } on Object {
+      answer = const ApiNotSent('');
+    }
+    // Overtaken while asking (Try now, a resume, stop): the newer try decides.
+    if (generation != _generation || !_running || _socket != null || _connecting) return;
     switch (answer) {
       case ApiSignedOut():
         tracker
@@ -210,6 +355,9 @@ class LiveConnection {
       case ApiNoAnswer():
       case ApiNotSent():
         tracker.disconnected(_clock.elapsed, NotLiveReason.cannotReach);
+      case ApiRefused(status: 404):
+        tracker.disconnected(_clock.elapsed, NotLiveReason.notSending);
+        onRediscover?.call();
       default:
         tracker.disconnected(_clock.elapsed, NotLiveReason.notSending);
     }
@@ -217,8 +365,41 @@ class LiveConnection {
     _scheduleRetry();
   }
 
-  void _scheduleRetry() {
+  void _tick() {
     if (!_running) return;
+    _checkClocks();
+    final heard = _lastHeard;
+    if (_socket != null && heard != null && _clock.elapsed - heard >= silenceLimit) {
+      _reopen(NotLiveReason.notSending);
+    }
+  }
+
+  void _markClocks() {
+    _lastWall = _wall();
+    _lastSteady = _clock.elapsed;
+  }
+
+  /// Notices the device having slept: the wall clock moved much further than the steady
+  /// clock (or backwards against it). Then: not live at once, and a new connection.
+  void _checkClocks() {
+    final wall = _wall();
+    final steady = _clock.elapsed;
+    final lastWall = _lastWall;
+    final lastSteady = _lastSteady;
+    _lastWall = wall;
+    _lastSteady = steady;
+    if (lastWall == null || lastSteady == null) return;
+    final drift = wall.difference(lastWall) - (steady - lastSteady);
+    if (drift.abs() < clockJumpLimit) return;
+    tracker.suspended(steady);
+    _changed();
+    if (_running && !_suspended && _socket != null) {
+      _reopen(NotLiveReason.notSending);
+    }
+  }
+
+  void _scheduleRetry() {
+    if (!_running || _suspended) return;
     _cancelRetry();
     final wait = backoff[_failures < backoff.length ? _failures : backoff.length - 1];
     _failures++;
@@ -241,6 +422,7 @@ class LiveConnection {
     final socket = _socket;
     _subscription = null;
     _socket = null;
+    _lastHeard = null;
     await sub?.cancel();
     await socket?.close();
   }

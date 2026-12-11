@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../../words/words.dart';
+import '../core_words.dart';
 import '../json/json_fields.dart';
 import '../models/aired.dart';
 import '../models/alarm.dart';
@@ -16,6 +17,7 @@ import '../time/clock.dart';
 import 'abilities.dart';
 import 'address.dart';
 import 'answer_times.dart';
+import 'http_client.dart';
 import 'api_result.dart';
 
 /// The key could not be had (Aired's key file is missing, nothing is paired): nothing is
@@ -39,9 +41,11 @@ final RegExp datePattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
 /// Talks to one Aired's control API (contract sections 2 to 4, 6, 9, 11, 13.1, 14).
 ///
 /// It never throws to a screen: every call answers an [ApiResult]. A request that has no
-/// answer within [timeout] (10 seconds, contract 10) is given up as [ApiNoAnswer]. Reading
-/// routes may be retried freely by their callers; a command is never sent again by this
-/// class.
+/// answer within [timeout] (10 seconds, contract 10) is **aborted**, not just abandoned,
+/// and answered [ApiNoAnswer]; with the platform client's connect timeout (5 s) a request
+/// can never reach Aired after its deadline (review C1). The deadline runs on the injected
+/// [Scheduler]. Reading routes may be retried freely by their callers; a command is never
+/// sent again by this class.
 class AiredApiClient {
   AiredApiClient({
     required this.address,
@@ -49,16 +53,27 @@ class AiredApiClient {
     http.Client? httpClient,
     this.timeout = const Duration(seconds: 10),
     MonotonicClock? clock,
+    Scheduler? scheduler,
     AnswerTimes? answerTimes,
-  })  : _http = httpClient ?? http.Client(),
+  })  : _http = httpClient ?? createAiredHttpClient(),
         _clock = clock ?? StopwatchClock(),
+        _scheduler = scheduler ?? const TimerScheduler(),
         answerTimes = answerTimes ?? AnswerTimes();
 
   final AiredAddress address;
   final KeySource _key;
   final http.Client _http;
   final MonotonicClock _clock;
+  final Scheduler _scheduler;
   final Duration timeout;
+  final List<void Function()> _signedOutListeners = [];
+
+  /// Called on every 401, from any request: the station's live connection listens, so
+  /// "Signed out: any answer was 401" (contract 8.2) is decided in one place (review I7).
+  void addSignedOutListener(void Function() listener) => _signedOutListeners.add(listener);
+
+  void removeSignedOutListener(void Function() listener) =>
+      _signedOutListeners.remove(listener);
 
   /// How long answers take, for the "Slow connection" line (contract 8.6).
   final AnswerTimes answerTimes;
@@ -114,7 +129,10 @@ class AiredApiClient {
           capabilities: value.capabilities,
           me: value,
         ));
-      case ApiRefused(status: 404):
+      // 404: an Aired before contract 2. 501 `not_built`: an Aired at APP-R1's stub stage,
+      // which has the route but does not carry it out yet; the same, by contract 4's rule
+      // that a client keys off what an Aired can do (a contract question: step 2 names 404).
+      case ApiRefused(status: 404) || ApiRefused(status: 501, code: 'not_built'):
         break;
       default:
         return _same(me);
@@ -126,7 +144,7 @@ class AiredApiClient {
           generation: AiredGeneration.plan4,
           capabilities: AiredAbilities.plan4Capabilities,
         ));
-      case ApiRefused(status: 404):
+      case ApiRefused(status: 404) || ApiRefused(status: 501, code: 'not_built'):
         return const ApiOk(AiredAbilities(
           generation: AiredGeneration.asBuilt,
           capabilities: {},
@@ -189,31 +207,80 @@ class AiredApiClient {
       key = await _key();
     } on KeyUnavailable catch (e) {
       return ApiNotSent(e.message);
+    } on Object {
+      // The device's secure storage failed (a locked keychain, a damaged keystore).
+      return const ApiNotSent(CoreWords.keyUnreadable);
     }
-    final started = _clock.elapsed;
-    final http.Response response;
+    final String? encoded;
     try {
-      final request = http.Request(method, address.http(path, query))
+      encoded = body == null ? null : jsonEncode(body);
+    } on Object {
+      return ApiNotSent(Words.notSentBadValue('the command'));
+    }
+
+    final started = _clock.elapsed;
+    // The deadline both ends the wait and aborts the exchange.
+    final abort = Completer<void>();
+    final cancelDeadline = _scheduler.after(timeout, () {
+      if (!abort.isCompleted) abort.complete();
+    });
+    final http.AbortableRequest request;
+    try {
+      request = http.AbortableRequest(
+        method,
+        address.http(path, query),
+        abortTrigger: abort.future,
+      )
         ..headers['Authorization'] = 'Bearer $key'
         ..headers['Accept'] = 'application/json';
-      if (body != null) {
+      if (encoded != null) {
         request
           ..headers['Content-Type'] = 'application/json'
-          ..body = jsonEncode(body);
+          ..body = encoded;
       }
-      // One deadline for the whole exchange: sending, the headers and the body.
-      response = await _http.send(request).then(http.Response.fromStream).timeout(timeout);
-    } on TimeoutException {
-      return ApiNoAnswer(NoAnswerKind.timedOut, address: address.text, forCommand: forCommand);
-    } on Exception {
-      return ApiNoAnswer(
-        NoAnswerKind.connectionFailed,
-        address: address.text,
-        forCommand: forCommand,
-      );
+    } on Object {
+      cancelDeadline();
+      return ApiNotSent(Words.notSentBadValue('the address'));
     }
-    answerTimes.record(_clock.elapsed - started);
-    return _read(response, parse);
+
+    final Object outcome;
+    try {
+      outcome = await Future.any<Object>([
+        _http
+            .send(request)
+            .then(http.Response.fromStream)
+            .then<Object>((r) => r, onError: (Object e) => _Failed(e)),
+        abort.future.then<Object>((_) => const _TimedOut()),
+      ]);
+    } finally {
+      cancelDeadline();
+      // Done with this exchange either way: on a timeout this aborts it; after an answer
+      // it changes nothing.
+      if (!abort.isCompleted) abort.complete();
+    }
+    switch (outcome) {
+      case _TimedOut():
+        return ApiNoAnswer(NoAnswerKind.timedOut, address: address.text, forCommand: forCommand);
+      case _Failed(error: http.RequestAbortedException()):
+        return ApiNoAnswer(NoAnswerKind.timedOut, address: address.text, forCommand: forCommand);
+      case _Failed():
+        return ApiNoAnswer(
+          NoAnswerKind.connectionFailed,
+          address: address.text,
+          forCommand: forCommand,
+        );
+      case final http.Response response:
+        answerTimes.record(_clock.elapsed - started);
+        final result = _read(response, parse);
+        if (result is ApiSignedOut) {
+          for (final l in List.of(_signedOutListeners)) {
+            l();
+          }
+        }
+        return result;
+      default:
+        return const ApiUnreadable(0, 'no answer');
+    }
   }
 
   ApiResult<T> _read<T>(http.Response response, T Function(Object? body) parse) {
@@ -242,6 +309,9 @@ class AiredApiClient {
         return ApiOk(parse(json));
       } on ModelError catch (e) {
         return ApiUnreadable(status, e.message);
+      } on Object {
+        // Never throws to a screen, whatever the parser does.
+        return ApiUnreadable(status, 'the answer could not be read');
       }
     }
     if (status == 202) {
@@ -249,6 +319,8 @@ class AiredApiClient {
         return ApiAsked(CommandAsked.fromJson(json));
       } on ModelError catch (e) {
         return ApiUnreadable(status, e.message);
+      } on Object {
+        return ApiUnreadable(status, 'the answer could not be read');
       }
     }
     if (status == 401) return ApiSignedOut(errorBody());
@@ -257,6 +329,15 @@ class AiredApiClient {
     if (status >= 400) return ApiRefused(status, errorBody());
     return ApiUnreadable(status, 'HTTP $status is not an answer this route gives');
   }
+}
+
+class _TimedOut {
+  const _TimedOut();
+}
+
+class _Failed {
+  const _Failed(this.error);
+  final Object error;
 }
 
 /// The same outcome, carried to a result of another type (it holds no value).

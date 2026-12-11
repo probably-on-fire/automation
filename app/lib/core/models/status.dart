@@ -49,7 +49,7 @@ class StationStatus {
       return StationStatus(
         station: station,
         time: null,
-        ageMs: f.intOrNull('age_ms'),
+        ageMs: _age(f, required: false),
         stopped: false,
         now: null,
         next: const [],
@@ -68,7 +68,7 @@ class StationStatus {
     return StationStatus(
       station: station,
       time: time,
-      ageMs: f.integer('age_ms'),
+      ageMs: _age(f, required: true),
       stopped: f.boolean('stopped'),
       now: f.objOrNull('now') == null ? null : StatusItem.fromJson(f.raw['now'], f.at('now')),
       next: f.list('next', StatusItem.fromJson),
@@ -94,6 +94,19 @@ class StationStatus {
       live: live == null ? null : LiveStatus.fromJson(live),
       streams: f.listOrEmpty('streams', StreamState.fromJson),
     );
+  }
+
+  /// The most `age_ms` can sensibly be: a day. Anything larger, and anything negative (the
+  /// contract: "never negative"), is refused, so the live status treats the message as
+  /// unreadable and the screen as not live, instead of stretching the live window.
+  static const int maxAgeMs = 24 * 60 * 60 * 1000;
+
+  static int? _age(JsonFields f, {required bool required}) {
+    final age = required ? f.integer('age_ms') : f.intOrNull('age_ms');
+    if (age != null && (age < 0 || age > maxAgeMs)) {
+      throw ModelError(f.at('age_ms'), 'must be 0 to $maxAgeMs, got $age');
+    }
+    return age;
   }
 
   final String station;

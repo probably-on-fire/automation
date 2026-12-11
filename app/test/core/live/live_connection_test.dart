@@ -33,6 +33,7 @@ void main() {
         probe: () async => probeAnswer,
         clock: clock,
         scheduler: clock,
+        wallClock: clock.wall,
         shortForm: shortForm,
       );
 
@@ -95,7 +96,8 @@ void main() {
     c.tryNow();
     await settle();
     expect(opened, hasLength(4));
-    expect(clock.pending, 0, reason: 'the scheduled try was cancelled');
+    expect(c.nextTryIn, isNull, reason: 'the scheduled try was cancelled');
+    expect(clock.pending, 1, reason: 'only the 1 s watch tick is left');
     await c.dispose();
   });
 

@@ -109,17 +109,25 @@ class CommandRequest {
     if (w != null && (w.isEmpty || w.length > 200 || _control.hasMatch(w))) {
       return Words.notSentBadValue('the name of who pressed it');
     }
+    for (final name in fields.keys) {
+      if (reservedFields.contains(name)) return Words.notSentBadValue('the command');
+    }
     return null;
   }
+
+  /// Names only the sender writes. A command's own fields may never carry them (review M4).
+  static const Set<String> reservedFields = {'command', 'reason', 'who', 'request_id', 'source'};
 
   /// The body sent to `POST …/commands`. `"source": "app"` only to an Aired that lists
   /// `roles` (contract 3.7); otherwise no `source`.
   Map<String, Object?> body({required String requestId, required bool labelSourceApp}) => {
+        // The command's own fields first, so the sender's names always win (review M4).
+        for (final e in fields.entries)
+          if (!reservedFields.contains(e.key)) e.key: e.value,
         'command': command,
         'reason': reason,
         'who': ?who,
         'request_id': requestId,
         if (labelSourceApp) 'source': 'app',
-        ...fields,
       };
 }
