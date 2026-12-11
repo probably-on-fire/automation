@@ -20,7 +20,7 @@
 //! settings), 1 when another supervisor holds the runtime folder or the lock cannot be taken,
 //! 2 for bad arguments or settings.
 
-use aired_station::aired::{RecorderEvent, run_recorder};
+use aired_station::aired::{RecorderEvent, Runner, run_recorder};
 use aired_station::os::{self, LockError};
 use aired_station::{LOCK_FILE, Settings, Station, StationEvent, settings};
 use clap::Parser;
@@ -109,8 +109,14 @@ fn report(station: &Station, ev: &StationEvent) {
 
 /// Starts `station`'s record of what aired on a thread of its own; it ends soon after `stop`.
 fn start_recorder(station: &Station, stop: &'static AtomicBool) -> Option<std::thread::JoinHandle<()>> {
-    let (settings, runtime_dir) = (station.settings().clone(), station.runtime_dir().to_path_buf());
-    let id = settings.id.clone();
+    let id = station.settings().id.clone();
+    let runner = match Runner::for_station(station.settings(), station.runtime_dir()) {
+        Ok(r) => r,
+        Err(e) => {
+            emit(json!({"event": "aired_error", "station": id, "error": format!("cannot start the record: {e}")}));
+            return None;
+        }
+    };
     let spawned = std::thread::Builder::new().name(format!("aired-{id}")).spawn(move || {
         let report = |ev: RecorderEvent| {
             let line = match ev {
@@ -122,7 +128,7 @@ fn start_recorder(station: &Station, stop: &'static AtomicBool) -> Option<std::t
             };
             emit(line);
         };
-        run_recorder(&settings, &runtime_dir, stop, &report);
+        run_recorder(&runner, stop, &report);
     });
     match spawned {
         Ok(h) => Some(h),

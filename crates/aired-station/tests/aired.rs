@@ -8,7 +8,7 @@ use aired_render::{
     DropReason, Dropped, FRAMES_PER_BLOCK, Hold, HoldRecord, Outcome, Placed, Settings, Stretch, Timeline,
 };
 use aired_ring::{Source, SourceRun};
-use aired_station::aired::{AiredRow, Ended, MAX_BACKFILL_BLOCKS, PlayedAs, Recorder, rows};
+use aired_station::aired::{AiredRow, Ended, MAX_BACKFILL_BLOCKS, Played, PlayedAs, Recorder, rows};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -82,9 +82,14 @@ fn engine(from: u64, to: u64) -> SourceRun {
     run(from, to, Source::EngineA)
 }
 
+/// What played: `runs`, nothing stopped, the record known from block 0.
+fn played(runs: &[SourceRun]) -> Played<'_> {
+    Played { runs, holds: &[], record_from: Some(0) }
+}
+
 /// The rows of one stretch for a window that holds it all.
 fn rows_of(st: Stretch, runs: &[SourceRun], holds: &[HoldRecord]) -> Vec<AiredRow> {
-    rows(&[st], runs, holds, T - 10_000, T + 100_000)
+    rows(&[st], &Played { runs, holds, record_from: Some(0) }, T - 10_000, T + 100_000)
 }
 
 /// A 30 s spot at T, alone in its stretch.
@@ -158,6 +163,52 @@ fn fallback_400_ms_still_aired() {
 }
 
 #[test]
+fn fallback_600_ms_not_aired() {
+    let runs = [engine(T, T + 1_000), run(T + 1_000, T + 1_060, Source::Fallback), engine(T + 1_060, T + 3_000)];
+    let r = rows_of(spot(scheduled("s1", T, 3_000)), &runs, &[]);
+    assert_eq!((r[0].on_air_ms, r[0].aired, r[0].ended), (29_400, false, Ended::NotAired));
+    assert_eq!(r[0].faults, ["fallback 600 ms"]);
+}
+
+/// A 300 ms sweeper at T.
+fn sweeper() -> Stretch {
+    stretch(T, T + 30, vec![scheduled("w1", T, 30)], vec![], vec![item("w1", T, Kind::Sweeper)])
+}
+
+#[test]
+fn a_short_item_needs_to_be_on_air() {
+    // Nothing on air: not aired, whatever its length.
+    let r = rows_of(sweeper(), &[], &[]);
+    assert_eq!((r[0].on_air_ms, r[0].aired, r[0].ended), (0, false, Ended::NotAired));
+    let r = rows_of(sweeper(), &[run(T, T + 30, Source::Fallback)], &[]);
+    assert_eq!((r[0].aired, r[0].ended), (false, Ended::NotAired));
+    // All of it from an engine.
+    let r = rows_of(sweeper(), &[engine(T - 10, T + 40)], &[]);
+    assert_eq!((r[0].on_air_ms, r[0].aired, r[0].ended), (300, true, Ended::Complete));
+    // 40 ms missing is more than a tenth of it.
+    let r = rows_of(sweeper(), &[engine(T, T + 26), run(T + 26, T + 30, Source::Fallback)], &[]);
+    assert_eq!((r[0].on_air_ms, r[0].aired, r[0].ended), (260, false, Ended::NotAired));
+    // 30 ms missing is not.
+    let r = rows_of(sweeper(), &[engine(T, T + 27), run(T + 27, T + 30, Source::Fallback)], &[]);
+    assert_eq!((r[0].on_air_ms, r[0].aired), (270, true));
+}
+
+#[test]
+fn before_the_record_starts_is_no_record() {
+    // The output's record begins at T + 100 (its files rotated past, or the runtime folder
+    // was wiped): what came before is not known, not "output down".
+    let st = spot(scheduled("s1", T, 3_000));
+    let p = Played { runs: &[engine(T + 100, T + 3_000)], holds: &[], record_from: Some(T + 100) };
+    let r = rows(&[st], &p, T, T + 100_000);
+    assert_eq!((r[0].on_air_ms, r[0].aired), (29_000, false));
+    assert_eq!(r[0].faults, ["no record 1000 ms"]);
+    // No record at all.
+    let p = Played { runs: &[], holds: &[], record_from: None };
+    let r = rows(&[spot(scheduled("s1", T, 3_000))], &p, T, T + 100_000);
+    assert_eq!(r[0].faults, ["no record 30000 ms"]);
+}
+
+#[test]
 fn stopped_items_not_aired() {
     // Stopped all through: the engines play silence and the output takes it from them.
     let holds = [HoldRecord { kind: Hold::Stop, from_block: T - 10 }];
@@ -198,7 +249,7 @@ fn dropped_item_row() {
     droppable.droppable = true;
     let dropped = vec![Dropped { item_id: "s2".into(), log_date: DAY, reason: DropReason::Droppable }];
     let st = stretch(T, T + 3_000, vec![scheduled("s1", T, 3_000)], dropped, vec![item("s1", T, Kind::Song), droppable]);
-    let r = rows(std::slice::from_ref(&st), &[engine(T, T + 3_000)], &[], T + 2_000, T + 3_001);
+    let r = rows(std::slice::from_ref(&st), &played(&[engine(T, T + 3_000)]), T + 2_000, T + 3_001);
     assert_eq!(r.len(), 2, "{r:?}");
     let d = r.iter().find(|r| r.item_id == "s2").unwrap();
     assert_eq!((d.ended, d.on_air_ms, d.aired, d.kind), (Ended::Dropped, 0, false, Some(Kind::Spot)));
@@ -206,7 +257,7 @@ fn dropped_item_row() {
     assert_eq!((d.start_block, d.end_block, d.start, d.end), (T + 3_000, T + 3_000, at_block(T + 3_000), at_block(T + 3_000)));
     assert_eq!(d.path.as_deref(), Some("music/s2.wav"));
     // Written once, when the stretch ends: not in a window before its end.
-    assert!(rows(std::slice::from_ref(&st), &[], &[], T + 2_000, T + 3_000).iter().all(|r| r.item_id != "s2"));
+    assert!(rows(std::slice::from_ref(&st), &played(&[]), T + 2_000, T + 3_000).iter().all(|r| r.item_id != "s2"));
 }
 
 #[test]
@@ -222,7 +273,7 @@ fn skipped_item_row() {
 #[test]
 fn a_row_belongs_to_the_window_its_item_ends_in() {
     let st = stretch(T, T + 6_000, vec![scheduled("a", T, 3_000), scheduled("b", T + 3_000, 3_000)], vec![], vec![]);
-    let ids = |from, to| rows(std::slice::from_ref(&st), &[], &[], from, to).into_iter().map(|r| r.item_id).collect::<Vec<_>>();
+    let ids = |from, to| rows(std::slice::from_ref(&st), &played(&[]), from, to).into_iter().map(|r| r.item_id).collect::<Vec<_>>();
     assert_eq!(ids(T, T + 3_000), Vec::<String>::new());
     assert_eq!(ids(T + 3_000, T + 3_001), ["a"]);
     assert_eq!(ids(T + 3_001, T + 6_001), ["b"]);
@@ -267,10 +318,7 @@ fn write_tone(path: &Path, body_ms: u32, freq_hz: f32) {
 fn make_station(dir: &Path, l0: u64) {
     write_tone(&dir.join("audio/music/one.wav"), 8_000, 440.0);
     write_tone(&dir.join("audio/music/two.wav"), 8_000, 330.0);
-    let mut ix = Index::open_rw(dir).unwrap();
-    let report = scan_once(dir, &mut ix, Some((l0 - 30_000) * 10_000_000));
-    assert!(report.rejected.is_empty() && report.errors.is_empty(), "{report:?}");
-    drop(ix);
+    scan(dir, (l0 - 30_000) * 10_000_000);
     let start = at_block(l0);
     let items = (0..10)
         .map(|i| {
@@ -282,6 +330,13 @@ fn make_station(dir: &Path, l0: u64) {
         })
         .collect();
     publish(&dir.join("state"), &Log { station: "wtst".into(), date: start.date(), items }, 0).unwrap();
+}
+
+/// Scans the station's audio, stamping the rows `at_ns`.
+fn scan(dir: &Path, at_ns: u64) {
+    let mut ix = Index::open_rw(dir).unwrap();
+    let report = scan_once(dir, &mut ix, Some(at_ns));
+    assert!(report.rejected.is_empty() && report.errors.is_empty(), "{report:?}");
 }
 
 /// The main output played engine A from before the log to well after it.
@@ -327,10 +382,13 @@ struct Station {
 }
 
 fn station() -> Station {
+    // An hour ago, on a whole second.
+    station_at((aired_station::aired::now_block() / 100 - 3_600) * 100)
+}
+
+fn station_at(l0: u64) -> Station {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("wtst");
-    // An hour ago, on a whole second.
-    let l0 = (aired_station::aired::now_block() / 100 - 3_600) * 100;
     make_station(&dir, l0);
     let events = aired_ring::events_path(&tmp.path().join("run"), "wtst", "main").unwrap();
     write_events(&events, l0 - 1_000, l0 + 20_000);
@@ -413,4 +471,296 @@ fn the_first_run_starts_now_and_an_old_cursor_leaves_a_gap() {
         all_rows(&s.dir).iter().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|v| v["gap"] == true).collect();
     assert_eq!(gaps.len(), 1);
     assert_eq!((gaps[0]["from_block"].as_u64(), gaps[0]["reason"].as_str()), (Some(old), Some("no record kept")));
+}
+
+/// The item ids of the rows, sorted, and whether each is complete and aired.
+fn ids_complete(lines: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = lines
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["gap"] != true)
+        .map(|v| {
+            assert_eq!((v["ended"].as_str(), v["aired"].as_bool()), (Some("complete"), Some(true)), "{v}");
+            v["item_id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Moves the station's library index (and any WAL files) aside, or back: an index that
+/// cannot be opened, then one that appears whole at once.
+fn move_index(dir: &Path, aside: bool) {
+    let hidden = dir.join("index-aside");
+    fs::create_dir_all(&hidden).unwrap();
+    let (from, to) = if aside { (dir.to_path_buf(), hidden) } else { (hidden, dir.to_path_buf()) };
+    for e in fs::read_dir(&from).unwrap() {
+        let name = e.unwrap().file_name();
+        if name.to_string_lossy().starts_with(aired_library::INDEX_FILE) {
+            fs::rename(from.join(&name), to.join(&name)).unwrap();
+        }
+    }
+}
+
+fn ten() -> Vec<String> {
+    (0..10).map(|i| format!("i{i:03}")).collect()
+}
+
+#[test]
+fn no_index_holds_the_cursor() {
+    let s = station();
+    move_index(&s.dir, true);
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    for now in (s.l0..s.l0 + 12_000).step_by(1_000) {
+        let e = rec.catch_up(now).unwrap_err();
+        assert!(e.to_string().contains("index"), "{e}");
+    }
+    assert_eq!(rec.cursor(), s.l0, "a window it could not plan is never passed over");
+    assert!(all_rows(&s.dir).is_empty());
+    // The index appears: the held hours are written.
+    move_index(&s.dir, false);
+    rec.catch_up(s.l0 + 12_000).unwrap();
+    assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
+}
+
+#[test]
+fn a_gap_line_is_written_once() {
+    let s = station();
+    let now = s.l0 + 12_000;
+    let old = now - 50 * 360_000;
+    let cursor = s.dir.join("state/aired/cursor.json");
+    fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    fs::write(&cursor, format!(r#"{{"block":{old}}}"#)).unwrap();
+    let first = open(&s.dir, &s.events, now).gap().unwrap();
+    // A crash after the gap line, before the cursor was saved; started again 5 minutes on.
+    fs::write(&cursor, format!(r#"{{"block":{old}}}"#)).unwrap();
+    let rec = open(&s.dir, &s.events, now + 30_000);
+    assert_eq!(rec.gap(), Some(first), "the gap line already written is taken");
+    assert_eq!(rec.cursor(), first.1);
+    let gaps = all_rows(&s.dir).into_iter().filter(|l| l.contains("\"gap\":true")).count();
+    assert_eq!(gaps, 1);
+}
+
+#[test]
+fn an_item_over_midnight_goes_in_its_log_dates_file() {
+    // The log of the day before yesterday ends 30 s before midnight UTC... its items run on
+    // past it.
+    let today = aired_station::aired::now_block() / 8_640_000 * 8_640_000;
+    let midnight = today - 8_640_000;
+    let s = station_at(midnight - 3_000);
+    let log_date = at_block(midnight - 3_000).date();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    drive(&mut rec, s.l0, s.l0 + 12_000);
+    let dir = s.dir.join("state/aired");
+    let file = |d: Date| dir.join(format!("{:04}-{:02}-{:02}.jsonl", d.year(), u8::from(d.month()), d.day()));
+    let lines: Vec<String> = fs::read_to_string(file(log_date)).unwrap().lines().map(str::to_owned).collect();
+    assert_eq!(ids_complete(&lines), ten());
+    let crossing = lines
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["start_block"].as_u64().unwrap() < midnight && v["end_block"].as_u64().unwrap() > midnight)
+        .count();
+    assert_eq!(crossing, 1, "one item spans midnight");
+    assert!(!file(log_date.next_day().unwrap()).exists(), "nothing goes in the next day's file");
+}
+
+#[test]
+fn a_replaced_file_does_not_change_an_aired_stretch() {
+    let s = station();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    drive(&mut rec, s.l0, s.l0 + 12_000);
+    drop(rec);
+    let whole = all_rows(&s.dir);
+    // A shorter file under the same path, scanned now: a new index version, after the air time.
+    write_tone(&s.dir.join("audio/music/one.wav"), 3_000, 220.0);
+    let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    scan(&s.dir, now_ns);
+    fs::remove_dir_all(s.dir.join("state/aired")).unwrap();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    drive(&mut rec, s.l0, s.l0 + 12_000);
+    assert_eq!(all_rows(&s.dir), whole, "the stretch as it aired, not as the library is now");
+}
+
+// --- the recorder thread ------------------------------------------------------------------------
+
+use aired_station::aired::{RecorderEvent, Runner, run_recorder};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+fn runner(s: &Station, clock: fn() -> u64, hook: Option<fn(u64)>) -> Runner {
+    Runner {
+        station_dir: s.dir.clone(),
+        events_file: s.events.clone(),
+        settings: Settings::default(),
+        clock,
+        every: Duration::from_millis(1),
+        retry_after: Duration::from_millis(1),
+        before_catch_up: hook,
+    }
+}
+
+fn wait_for(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + timeout;
+    while !f() {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Sets the stop flag when dropped, so a failing assertion inside a thread scope does not
+/// wait forever for the recorder.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn cursor_of(s: &Station) -> u64 {
+    let text = fs::read_to_string(s.dir.join("state/aired/cursor.json")).unwrap_or_default();
+    serde_json::from_str::<Value>(&text).ok().and_then(|v| v["block"].as_u64()).unwrap_or(0)
+}
+
+#[test]
+fn the_runner_reports_a_missing_index_once_and_recovers() {
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    let s = station();
+    move_index(&s.dir, true);
+    NOW.store(s.l0, Ordering::SeqCst);
+    let r = runner(&s, || NOW.load(Ordering::SeqCst), None);
+    let (stop, events) = (AtomicBool::new(false), Mutex::new(Vec::new()));
+    let report = |e: RecorderEvent| events.lock().unwrap().push(e);
+    std::thread::scope(|sc| {
+        sc.spawn(|| run_recorder(&r, &stop, &report));
+        let _stop = StopOnDrop(&stop);
+        assert!(wait_for(Duration::from_secs(10), || cursor_of(&s) == s.l0), "the record did not start");
+        NOW.store(s.l0 + 6_000, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(cursor_of(&s), s.l0, "held while there is no index");
+        move_index(&s.dir, false);
+        NOW.store(s.l0 + 12_000, Ordering::SeqCst);
+        let done = wait_for(Duration::from_secs(20), || all_rows(&s.dir).len() >= 10);
+        stop.store(true, Ordering::SeqCst);
+        assert!(done, "{:?} {:?} cursor {}", all_rows(&s.dir), events.lock().unwrap(), cursor_of(&s) - s.l0);
+    });
+    assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
+    let events = events.into_inner().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(&events[0], RecorderEvent::Error(e) if e.contains("index")), "{events:?}");
+}
+
+#[test]
+fn a_panic_restarts_the_recorder_from_its_cursor() {
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    static PANIC_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
+    static PANICKED: AtomicBool = AtomicBool::new(false);
+    let s = station();
+    NOW.store(s.l0, Ordering::SeqCst);
+    PANIC_FROM.store(s.l0 + 3_000, Ordering::SeqCst);
+    let hook: fn(u64) = |cursor| {
+        if cursor >= PANIC_FROM.load(Ordering::SeqCst) && !PANICKED.swap(true, Ordering::SeqCst) {
+            panic!("injected");
+        }
+    };
+    let r = runner(&s, || NOW.load(Ordering::SeqCst), Some(hook));
+    let (stop, events) = (AtomicBool::new(false), Mutex::new(Vec::new()));
+    let report = |e: RecorderEvent| events.lock().unwrap().push(e);
+    std::thread::scope(|sc| {
+        sc.spawn(|| run_recorder(&r, &stop, &report));
+        let _stop = StopOnDrop(&stop);
+        for now in (s.l0..=s.l0 + 12_000).step_by(100) {
+            NOW.store(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let done = wait_for(Duration::from_secs(20), || cursor_of(&s) >= s.l0 + 11_000);
+        stop.store(true, Ordering::SeqCst);
+        assert!(done, "cursor {} of {}", cursor_of(&s), s.l0 + 11_000);
+    });
+    assert!(PANICKED.load(Ordering::SeqCst), "the hook never ran");
+    assert_eq!(ids_complete(&all_rows(&s.dir)), ten(), "rows missing or twice");
+    let events = events.into_inner().unwrap();
+    assert_eq!(events, [RecorderEvent::Panicked("injected".into())]);
+}
+
+// --- the output's source record -----------------------------------------------------------------
+
+use aired_ring::source_runs;
+use aired_station::aired::SourceTail;
+use std::io::Write as _;
+
+fn src(block: u64, source: &str, extra: &str) -> String {
+    format!(r#"{{"wall_ns":1,"kind":"source","block":{block},"source":"{source}"{extra}}}"#)
+}
+
+fn at(block: u64, source: &str) -> String {
+    format!(r#"{{"wall_ns":1,"kind":"source_at","block":{block},"source":"{source}"}}"#)
+}
+
+fn append_lines(path: &Path, lines: &[String]) {
+    let mut f = fs::File::options().create(true).append(true).open(path).unwrap();
+    for l in lines {
+        writeln!(f, "{l}").unwrap();
+    }
+}
+
+/// Read as it grows, across a rotation, with a line arriving in two pieces: the same runs as
+/// reading every line at once.
+#[test]
+fn the_source_tail_reads_what_source_runs_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output-main.events.jsonl");
+    let old = dir.path().join("output-main.events.jsonl.1");
+    let mut all = vec![at(50, "a"), src(100, "a", r#","start":true"#), at(150, "a"), at(200, "a"), at(120, "b"), src(250, "fallback", "")];
+    append_lines(&old, &all);
+    let more = vec![r#"{"wall_ns":1,"kind":"opened"}"#.to_owned(), at(260, "fallback"), src(300, "b", ""), src(350, "live", "")];
+    append_lines(&path, &more);
+    all.extend(more);
+    let mut tail = SourceTail::open(path.clone(), 0).unwrap();
+    assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
+    assert_eq!(tail.record_from(), Some(100));
+
+    // Half a line, then the rest.
+    let line = at(400, "b");
+    let (a, b) = line.split_at(20);
+    fs::File::options().append(true).open(&path).unwrap().write_all(a.as_bytes()).unwrap();
+    tail.read_new().unwrap();
+    assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
+    fs::File::options().append(true).open(&path).unwrap().write_all(format!("{b}\n").as_bytes()).unwrap();
+    all.push(line);
+    tail.read_new().unwrap();
+    assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
+
+    // A lost hand-over, a jump back, then a rotation: the last lines of the old file arrive
+    // with the rename, then a new file.
+    let late = vec![r#"{"wall_ns":1,"kind":"source_unknown","block":500,"lost":2}"#.to_owned(), src(500, "a", ""), src(90, "a", r#","after":600"#)];
+    append_lines(&path, &late);
+    all.extend(late);
+    fs::rename(&path, &old).unwrap();
+    let fresh = vec![at(700, "a"), src(800, "b", r#","start":true"#)];
+    append_lines(&path, &fresh);
+    all.extend(fresh);
+    tail.read_new().unwrap();
+    assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
+    assert_eq!(tail.record_from(), Some(90));
+}
+
+#[test]
+fn the_source_tail_lets_go_only_of_runs_that_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("e.jsonl");
+    let all = vec![src(100, "a", r#","start":true"#), at(150, "a"), src(200, "b", ""), at(300, "b"), src(1_000, "a", r#","after":400"#), at(1_100, "a")];
+    append_lines(&path, &all);
+    let runs = source_runs(all.iter().cloned());
+    let mut tail = SourceTail::open(path.clone(), 0).unwrap();
+    tail.forget_before(150);
+    assert_eq!(tail.runs(), runs, "the run 100..200 reaches 150");
+    tail.forget_before(450);
+    assert_eq!(tail.runs(), runs[2..], "B ended at 400 (the jump's `after`)");
+    // Opened with a keep_from: the same.
+    assert_eq!(SourceTail::open(path, 450).unwrap().runs(), runs[2..]);
 }

@@ -8,7 +8,9 @@
 //! scheduled to sound (`[start_block, end_block)`, partial blocks included); a block counts as
 //! on air when the main output took it from an engine while the station was not stopped.
 //! Fallback, silence, blocks played while stopped and blocks with no record (the output not
-//! running, a lost hand-over) do not count. A block played twice (a backward clock jump) counts
+//! running, a lost hand-over, or before the oldest event its files still hold) do not count.
+//! An item is aired when some of it was on air and no more than half a second or a tenth of
+//! it, whichever is less, is missing. A block played twice (a backward clock jump) counts
 //! once; the replay is noted.
 //!
 //! When rows are written: an item's row is worked out once, from the planner as it is then,
@@ -18,6 +20,8 @@
 //! back). The cursor (`{"block": N}`: everything ending before block N is written) is saved,
 //! temp file then rename, only after the rows it covers are appended and synced. A crash in
 //! between is undone on the next start: rows already in the files are not written again.
+//! While the library index cannot be opened (or the planner cannot answer) the cursor is
+//! held: a window is never passed over unplanned.
 //!
 //! Time the supervisor was down is filled in afterwards from the output's events (its events
 //! file and the rotated `.1` before it). The first run starts from now; a cursor more than 48 h
@@ -35,8 +39,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aired_log::{Item, Kind, Log};
 use aired_render::{
-    DropReason, FRAMES_PER_BLOCK, HoldRecord, Outcome, Placed, Planner, Settings as RenderSettings, Stretch,
-    read_holds, stopped_at,
+    COMMANDS_FILE, DropReason, FRAMES_PER_BLOCK, HoldRecord, Outcome, Placed, Planner, Settings as RenderSettings,
+    Stretch, read_holds, stopped_at,
 };
 use aired_ring::{Source, SourceRun, events_path, source_runs};
 use serde_json::{Value, json};
@@ -45,7 +49,8 @@ use time::{Date, OffsetDateTime};
 
 use crate::StationSettings;
 
-/// An item still counts as aired with this much of it missing.
+/// An item still counts as aired with this much of it missing (or a tenth of it, when that
+/// is less): see [`aired_rule`].
 pub const COVERED_GRACE_MS: u64 = 500;
 /// A row is written at the earliest this long after its range ends (2 s).
 pub const WRITE_DELAY_BLOCKS: u64 = 200;
@@ -120,10 +125,11 @@ pub struct AiredRow {
     pub ended: Ended,
     /// Blocks of its range the main output took from an engine while not stopped, × 10.
     pub on_air_ms: u64,
-    /// `on_air_ms >= scheduled length - COVERED_GRACE_MS`.
+    /// [`aired_rule`]: some of it on air, and at most 500 ms (or a tenth of it) missing.
     pub aired: bool,
     /// `fallback 1200 ms`, `silence 300 ms`, `stopped`, `output down 300 ms`,
-    /// `replayed 400 ms`, `dropped: droppable`.
+    /// `no record 300 ms` (before the oldest event the output's files hold), `replayed 400 ms`,
+    /// `dropped: droppable`.
     pub faults: Vec<String>,
 }
 
@@ -181,11 +187,29 @@ fn find_item<'a>(logs: &'a [Arc<Log>], date: Date, id: &str) -> Option<&'a Item>
     logs.iter().filter(|l| l.date == date).find_map(|l| l.items.iter().find(|i| i.id == id))
 }
 
+/// Whether an item with `on_air_ms` of `length_ms` on air counts as aired: some of it was on
+/// air, and no more than half a second or a tenth of it (whichever is less) is missing.
+pub fn aired_rule(on_air_ms: u64, length_ms: u64) -> bool {
+    on_air_ms > 0 && on_air_ms + COVERED_GRACE_MS.min(length_ms / 10) >= length_ms
+}
+
+/// What the main output played, as the record knows it.
+#[derive(Debug, Clone, Copy)]
+pub struct Played<'a> {
+    /// Its runs, in play order.
+    pub runs: &'a [SourceRun],
+    /// The stop / resume list.
+    pub holds: &'a [HoldRecord],
+    /// The first block the output's record says anything about (None: it says nothing).
+    /// Uncovered blocks before it are `no record`; after it, `output down`.
+    pub record_from: Option<u64>,
+}
+
 /// Pure: the rows of the items of `stretches` whose range ends in `[from_block, to_block)`,
 /// and of the dropped items of the stretches that end there, given what the main output
-/// played (`runs`, in play order) and the stop / resume list. Each stretch holds frames from
-/// its `from_frame`: an item of a stretch joined part-way counts only from there.
-pub fn rows(stretches: &[Stretch], runs: &[SourceRun], holds: &[HoldRecord], from_block: u64, to_block: u64) -> Vec<AiredRow> {
+/// played. Each stretch holds frames from its `from_frame`: an item of a stretch joined
+/// part-way counts only from there.
+pub fn rows(stretches: &[Stretch], played: &Played<'_>, from_block: u64, to_block: u64) -> Vec<AiredRow> {
     let window = from_block..to_block;
     let mut out = Vec::new();
     for st in stretches {
@@ -197,7 +221,7 @@ pub fn rows(stretches: &[Stretch], runs: &[SourceRun], holds: &[HoldRecord], fro
             }
             let (sb, eb) = (s / FRAMES_PER_BLOCK, e.div_ceil(FRAMES_PER_BLOCK));
             if window.contains(&eb) {
-                out.push(placed_row(st, p, (s, e), (sb, eb), runs, holds));
+                out.push(placed_row(st, p, (s, e), (sb, eb), played));
             }
         }
         if !window.contains(&tl.to_frame.div_ceil(FRAMES_PER_BLOCK)) {
@@ -248,6 +272,7 @@ struct Coverage {
     silence: u64,
     stopped: u64,
     down: u64,
+    no_record: u64,
     replayed: u64,
 }
 
@@ -256,7 +281,8 @@ const STOPPED: u8 = 2;
 const FALLBACK: u8 = 4;
 const SILENCE: u8 = 8;
 
-fn coverage(sb: u64, eb: u64, runs: &[SourceRun], holds: &[HoldRecord]) -> Coverage {
+fn coverage(sb: u64, eb: u64, played: &Played<'_>) -> Coverage {
+    let (runs, holds) = (played.runs, played.holds);
     let n = (eb - sb) as usize;
     // Whether each block is stopped: stopped_at at the range start and at each hold inside it.
     let mut stopped = vec![false; n];
@@ -289,9 +315,10 @@ fn coverage(sb: u64, eb: u64, runs: &[SourceRun], holds: &[HoldRecord]) -> Cover
             };
         }
     }
-    let mut c = Coverage { on_air: 0, fallback: 0, silence: 0, stopped: 0, down: 0, replayed: 0 };
+    let mut c = Coverage { on_air: 0, fallback: 0, silence: 0, stopped: 0, down: 0, no_record: 0, replayed: 0 };
     let mut covered = 0u64;
-    for f in flags {
+    let known_from = played.record_from.unwrap_or(u64::MAX);
+    for (k, f) in (sb..).zip(flags) {
         if f != 0 {
             covered += 1;
         }
@@ -303,6 +330,8 @@ fn coverage(sb: u64, eb: u64, runs: &[SourceRun], holds: &[HoldRecord]) -> Cover
             c.fallback += 1;
         } else if f & SILENCE != 0 {
             c.silence += 1;
+        } else if k < known_from {
+            c.no_record += 1;
         } else {
             c.down += 1;
         }
@@ -316,8 +345,7 @@ fn placed_row(
     p: &Placed,
     (s, e): (u64, u64),
     (sb, eb): (u64, u64),
-    runs: &[SourceRun],
-    holds: &[HoldRecord],
+    played: &Played<'_>,
 ) -> AiredRow {
     let played_as = match &p.role {
         Outcome::Fill => PlayedAs::Fill,
@@ -328,10 +356,9 @@ fn placed_row(
         PlayedAs::Scheduled => find_item(&st.logs, p.log_date, &p.item_id),
         _ => None,
     };
-    let c = coverage(sb, eb, runs, holds);
+    let c = coverage(sb, eb, played);
     let on_air_ms = c.on_air * MS_PER_BLOCK;
-    let length_ms = (eb - sb) * MS_PER_BLOCK;
-    let aired = on_air_ms + COVERED_GRACE_MS >= length_ms;
+    let aired = aired_rule(on_air_ms, (eb - sb) * MS_PER_BLOCK);
     let mut faults = Vec::new();
     let mut note = |what: &str, blocks: u64| {
         if blocks > 0 {
@@ -341,6 +368,7 @@ fn placed_row(
     note("fallback", c.fallback);
     note("silence", c.silence);
     note("output down", c.down);
+    note("no record", c.no_record);
     note("replayed", c.replayed);
     if c.stopped > 0 {
         faults.insert(0, "stopped".to_owned());
@@ -373,43 +401,53 @@ fn placed_row(
 
 // --- the output's source record, read as it grows ------------------------------------------
 
-/// One `source`, `source_at` or `source_unknown` line of the events file.
-struct SourceLine {
-    text: String,
-    kind: LineKind,
-    /// The source a `source` or `source_at` line names.
-    source: Option<String>,
-    /// The highest block the line names (`block`, `after`, `last_block`).
-    block: u64,
-    /// Where it ends the run before it (exclusive), when that is not the run's own last
-    /// named block: `after + 1` for a jump, `block` for a plain change, else 0.
-    ends_prev: u64,
-}
+/// Bytes read from the events file at a time.
+const CHUNK: usize = 1 << 20;
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum LineKind {
-    Source,
-    At,
-    Unknown,
-}
-
-/// The main output's source lines, read incrementally from its events file (and the rotated
-/// `.1`, at the start and when a rotation is seen). Consecutive checkpoints of one source are
-/// kept as the highest one, and lines whose runs end long before the cursor are let go, so
-/// what is kept grows with the number of source changes, not with time.
-struct EventTail {
+/// The main output's source record, read incrementally from its events file (and the rotated
+/// `.1`, at the start and when a rotation is seen), in chunks of at most 1 MiB.
+///
+/// Each line is parsed once. Runs are closed as the line that ends them arrives (by
+/// [`source_runs`] over the open run's lines and that line, so the reading rule is the one
+/// implementation); the open run is kept as its `source` line and its highest checkpoint.
+/// Closed runs that ended before `keep_from` are let go (a prefix in play order), so what is
+/// kept grows with the number of source changes since then, not with the file.
+pub struct SourceTail {
     path: PathBuf,
-    /// Bytes of the current file read so far, and the start of a line not yet complete.
+    /// Bytes of the current file read so far.
     offset: u64,
+    /// The start of a line not yet complete.
     partial: Vec<u8>,
-    lines: Vec<SourceLine>,
+    /// Inside a line too long to be a source line: skipped up to its newline.
+    skipping: bool,
+    closed: Vec<SourceRun>,
+    /// The open run: its `source` line, then its highest checkpoint.
+    open: Vec<String>,
+    open_source: Option<Source>,
+    open_at: u64,
+    keep_from: u64,
+    record_from: Option<u64>,
 }
 
-impl EventTail {
-    fn open(path: PathBuf) -> io::Result<EventTail> {
-        let mut t = EventTail { path, offset: 0, partial: Vec::new(), lines: Vec::new() };
+impl SourceTail {
+    /// Reads the events file at `path` (its `.1` first) from the start, keeping runs that end
+    /// at or after `keep_from`.
+    pub fn open(path: PathBuf, keep_from: u64) -> io::Result<SourceTail> {
+        let mut t = SourceTail {
+            path,
+            offset: 0,
+            partial: Vec::new(),
+            skipping: false,
+            closed: Vec::new(),
+            open: Vec::new(),
+            open_source: None,
+            open_at: 0,
+            keep_from,
+            record_from: None,
+        };
         t.read_file(&t.rotated(), 0)?;
         t.partial.clear();
+        t.skipping = false;
         t.offset = t.read_file(&t.path.clone(), 0)?;
         Ok(t)
     }
@@ -428,18 +466,41 @@ impl EventTail {
             Err(e) => return Err(e),
         };
         f.seek(SeekFrom::Start(from))?;
-        let mut bytes = std::mem::take(&mut self.partial);
-        let read = f.read_to_end(&mut bytes)? as u64;
-        let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        self.partial = bytes.split_off(complete);
-        for line in bytes.split(|&b| b == b'\n') {
-            self.take(line);
+        let mut buf = vec![0u8; CHUNK];
+        let mut at = from;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                return Ok(at);
+            }
+            at += n as u64;
+            let mut rest = &buf[..n];
+            while let Some(i) = rest.iter().position(|&b| b == b'\n') {
+                if self.skipping {
+                    self.skipping = false;
+                } else if self.partial.is_empty() {
+                    self.take(&rest[..i]);
+                } else {
+                    let mut line = std::mem::take(&mut self.partial);
+                    line.extend_from_slice(&rest[..i]);
+                    self.take(&line);
+                }
+                rest = &rest[i + 1..];
+            }
+            if !self.skipping {
+                self.partial.extend_from_slice(rest);
+                if self.partial.len() > CHUNK {
+                    // Far longer than any source line: not one.
+                    self.partial = Vec::new();
+                    self.skipping = true;
+                }
+            }
+            self.prune();
         }
-        Ok(from + read)
     }
 
     /// Reads what was appended since the last look.
-    fn read_new(&mut self) -> io::Result<()> {
+    pub fn read_new(&mut self) -> io::Result<()> {
         let len = match fs::metadata(&self.path) {
             Ok(m) => m.len(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
@@ -450,6 +511,7 @@ impl EventTail {
             let rotated = self.rotated();
             self.read_file(&rotated, self.offset)?;
             self.partial.clear();
+            self.skipping = false;
             self.offset = 0;
         }
         self.offset = self.read_file(&self.path.clone(), self.offset)?;
@@ -462,57 +524,74 @@ impl EventTail {
             return;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
-        let kind = match v["kind"].as_str() {
-            Some("source") => LineKind::Source,
-            Some("source_at") => LineKind::At,
-            Some("source_unknown") => LineKind::Unknown,
-            _ => return,
-        };
-        let block = ["block", "after", "last_block"].iter().filter_map(|k| v[*k].as_u64()).max().unwrap_or(0);
-        let source = v["source"].as_str().map(str::to_owned);
-        let ends_prev = match (kind, v["after"].as_u64(), v["start"].as_bool() == Some(true)) {
-            (LineKind::Source, Some(k), _) => k.saturating_add(1),
-            (LineKind::Source, None, false) => v["block"].as_u64().unwrap_or(0),
-            _ => 0,
-        };
-        let text = String::from_utf8_lossy(line).into_owned();
-        let line = SourceLine { text, kind, source, block, ends_prev };
-        if let Some(prev) = self.lines.last_mut() {
-            if kind == LineKind::At && prev.kind == LineKind::At && prev.source == line.source {
-                // Two checkpoints in a row for one source say what the higher one says.
-                if line.block >= prev.block {
-                    *prev = line;
+        let block = v["block"].as_u64();
+        let source = v["source"].as_str().and_then(Source::from_name);
+        let text = || String::from_utf8_lossy(line).into_owned();
+        match v["kind"].as_str() {
+            Some("source") => {
+                let (Some(block), Some(source)) = (block, source) else { return };
+                self.record_from = Some(self.record_from.map_or(block, |r| r.min(block)));
+                let line = text();
+                if !self.open.is_empty() {
+                    let mut runs = self.close_with(&line);
+                    // The last run is the one this line opens.
+                    runs.pop();
+                    self.closed.extend(runs);
                 }
-                return;
+                self.open = vec![line];
+                self.open_source = Some(source);
+                self.open_at = block;
             }
-        }
-        self.lines.push(line);
-    }
-
-    /// Lets go of the lines of runs that end before `keep_from`: a prefix ending just before
-    /// a `source` line, when every block named before it is earlier than `keep_from` and that
-    /// line ends the run before it no later than `keep_from`.
-    fn forget_before(&mut self, keep_from: u64) {
-        let mut cut = 0;
-        let mut max = 0u64;
-        for (i, l) in self.lines.iter().enumerate() {
-            if l.kind == LineKind::Source && i > 0 {
-                if max < keep_from && l.ends_prev <= keep_from {
-                    cut = i;
-                } else {
-                    break;
+            Some("source_unknown") => {
+                if !self.open.is_empty() {
+                    let runs = self.close_with(&text());
+                    self.closed.extend(runs);
+                    self.open.clear();
+                    self.open_source = None;
                 }
             }
-            max = max.max(l.block);
-            if max >= keep_from {
-                break;
+            Some("source_at") => {
+                // Only a checkpoint of the open run's source, higher than any before, counts.
+                if let (Some(block), Some(s)) = (block, source) {
+                    if self.open_source == Some(s) && block > self.open_at {
+                        self.open.truncate(1);
+                        self.open.push(text());
+                        self.open_at = block;
+                    }
+                }
             }
+            _ => {}
         }
-        self.lines.drain(..cut);
     }
 
-    fn runs(&self) -> Vec<SourceRun> {
-        source_runs(self.lines.iter().map(|l| l.text.clone()))
+    /// The runs of the open run's lines followed by `line`.
+    fn close_with(&self, line: &str) -> Vec<SourceRun> {
+        source_runs(self.open.iter().cloned().chain(std::iter::once(line.to_owned())))
+    }
+
+    fn prune(&mut self) {
+        let keep = self.closed.iter().position(|r| r.to_block >= self.keep_from).unwrap_or(self.closed.len());
+        if keep > 0 {
+            self.closed.drain(..keep);
+        }
+    }
+
+    /// Lets go of closed runs, in play order, while they ended before `keep_from`.
+    pub fn forget_before(&mut self, keep_from: u64) {
+        self.keep_from = keep_from;
+        self.prune();
+    }
+
+    /// The runs kept, in play order (the open run last).
+    pub fn runs(&self) -> Vec<SourceRun> {
+        let mut runs = self.closed.clone();
+        runs.extend(source_runs(self.open.iter().cloned()));
+        runs
+    }
+
+    /// The lowest block any `source` line has named (None: none yet).
+    pub fn record_from(&self) -> Option<u64> {
+        self.record_from
     }
 }
 
@@ -531,47 +610,97 @@ fn block_date(block: u64) -> Date {
 /// A row's identity: written once per (log date, item id, start block).
 type RowKey = (String, String, u64);
 
+/// The JSON lines in the last [`TAIL_BYTES`] of the day files of `dates`.
+fn tail_lines(dir: &Path, dates: impl Iterator<Item = Date>) -> io::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for d in dates {
+        let path = dir.join(format!("{}.jsonl", date_text(d)));
+        let mut f = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)?;
+        out.extend(bytes.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()));
+    }
+    Ok(out)
+}
+
+/// The dates `k` days either side of `day`.
+fn around(day: Date, k: i64) -> impl Iterator<Item = Date> {
+    (-k..=k).filter_map(move |i| day.checked_add(time::Duration::days(i)))
+}
+
 /// Keeps one station's record of what aired.
 pub struct Recorder {
     state_dir: PathBuf,
     aired_dir: PathBuf,
     planner: Planner,
-    events: EventTail,
+    events: SourceTail,
     cursor: u64,
+    holds: Vec<HoldRecord>,
+    /// The commands file's length when the holds were read (None: not there).
+    holds_len: Option<u64>,
     /// Rows found in the day files on start (a crash after an append, before the cursor was
     /// saved): not written again.
     written: HashSet<RowKey>,
-    /// A gap line written by `open`: (from_block, to_block).
+    /// The gap line of a cursor that was too old: (from_block, to_block).
     gap: Option<(u64, u64)>,
 }
 
 impl Recorder {
     /// Opens the record of the station at `station_dir` whose main output writes
     /// `events_file`. With no cursor yet it starts at `now_block`; a cursor more than 48 h old
-    /// starts 48 h back, after writing a gap line.
+    /// starts 48 h back, after writing a gap line (once: a gap line from the same cursor,
+    /// left by a crash before the cursor was saved, is taken as written).
     pub fn open(station_dir: &Path, events_file: PathBuf, settings: RenderSettings, now_block: u64) -> io::Result<Recorder> {
         let state_dir = station_dir.join("state");
         let aired_dir = state_dir.join(AIRED_DIR);
         fs::create_dir_all(&aired_dir)?;
-        let planner = Planner::open(station_dir, settings).map_err(io::Error::other)?;
-        let events = EventTail::open(events_file)?;
-        let mut rec =
-            Recorder { state_dir, aired_dir, planner, events, cursor: now_block, written: HashSet::new(), gap: None };
-        match rec.read_cursor()? {
-            None => rec.save_cursor(now_block)?,
+        let mut cursor = read_cursor(&aired_dir)?;
+        let mut gap = None;
+        match cursor {
+            None => {
+                save_cursor(&aired_dir, now_block)?;
+                cursor = Some(now_block);
+            }
             Some(c) => {
-                rec.cursor = c;
-                rec.written = rec.rows_near(c)?;
                 let oldest = now_block.saturating_sub(MAX_BACKFILL_BLOCKS);
                 if c < oldest {
-                    let gap = json!({"gap": true, "from_block": c, "to_block": oldest, "reason": "no record kept"});
-                    rec.append(&rec.aired_dir.join(format!("{}.jsonl", date_text(block_date(oldest)))), &gap.to_string())?;
-                    rec.save_cursor(oldest)?;
-                    rec.gap = Some((c, oldest));
+                    let lines = tail_lines(&aired_dir, around(block_date(oldest), 1))?;
+                    let earlier = lines
+                        .iter()
+                        .rev()
+                        .find(|v| v["gap"] == true && v["from_block"].as_u64() == Some(c))
+                        .and_then(|v| v["to_block"].as_u64());
+                    let to = match earlier {
+                        Some(to) => to,
+                        None => {
+                            let line = json!({"gap": true, "from_block": c, "to_block": oldest, "reason": "no record kept"});
+                            let path = aired_dir.join(format!("{}.jsonl", date_text(block_date(oldest))));
+                            append(&path, &format!("{line}\n"))?;
+                            oldest
+                        }
+                    };
+                    save_cursor(&aired_dir, to)?;
+                    cursor = Some(to);
+                    gap = Some((c, to));
                 }
             }
         }
-        Ok(rec)
+        let cursor = cursor.unwrap_or(now_block);
+        let mut written = HashSet::new();
+        for v in tail_lines(&aired_dir, around(block_date(cursor), 2))? {
+            if let (Some(date), Some(id), Some(start)) = (v["log_date"].as_str(), v["item_id"].as_str(), v["start_block"].as_u64()) {
+                written.insert((date.to_owned(), id.to_owned(), start));
+            }
+        }
+        let planner = Planner::open(station_dir, settings).map_err(io::Error::other)?;
+        let events = SourceTail::open(events_file, cursor.saturating_sub(KEEP_RUNS_BLOCKS))?;
+        Ok(Recorder { state_dir, aired_dir, planner, events, cursor, holds: Vec::new(), holds_len: None, written, gap })
     }
 
     /// Everything ending before this block is written.
@@ -579,20 +708,25 @@ impl Recorder {
         self.cursor
     }
 
-    /// The gap line `open` wrote, if any: (from_block, to_block).
+    /// The gap line `open` wrote (or found), if any: (from_block, to_block).
     pub fn gap(&self) -> Option<(u64, u64)> {
         self.gap
     }
 
     /// Writes the rows that are due at `now_block`, at most [`MAX_WINDOW_BLOCKS`] of them per
-    /// call, and returns the new cursor (call again while it moved by a whole window).
+    /// call, and returns the new cursor (call again while it moved by a whole window). Fails,
+    /// holding the cursor, while the library index cannot be opened or the planner cannot
+    /// answer: a window is never passed over unplanned.
     pub fn catch_up(&mut self, now_block: u64) -> io::Result<u64> {
         self.planner.refresh();
         let _ = self.planner.take_events();
         let _ = self.planner.take_new_records();
+        if !self.planner.has_index() {
+            return Err(io::Error::other("the library index cannot be opened"));
+        }
         self.events.read_new()?;
+        self.refresh_holds()?;
         let runs = self.events.runs();
-        let holds = read_holds(&self.state_dir)?;
         let recorded = runs.iter().map(|r| r.to_block).max().unwrap_or(0);
         let ready = now_block.saturating_sub(WRITE_DELAY_BLOCKS);
         let frontier = ready.min(recorded.max(now_block.saturating_sub(RECORD_WAIT_BLOCKS)));
@@ -601,7 +735,8 @@ impl Recorder {
             return Ok(self.cursor);
         }
         let stretches = self.stretches(self.cursor, to)?;
-        let rows = rows(&stretches, &runs, &holds, self.cursor, to);
+        let played = Played { runs: &runs, holds: &self.holds, record_from: self.events.record_from() };
+        let rows = rows(&stretches, &played, self.cursor, to);
         let mut by_file: HashMap<Date, String> = HashMap::new();
         for r in rows {
             let key = (date_text(r.log_date), r.item_id.clone(), r.start_block);
@@ -615,12 +750,26 @@ impl Recorder {
         let mut dates: Vec<Date> = by_file.keys().copied().collect();
         dates.sort();
         for d in dates {
-            let path = self.aired_dir.join(format!("{}.jsonl", date_text(d)));
-            self.append(&path, &by_file[&d])?;
+            append(&self.aired_dir.join(format!("{}.jsonl", date_text(d))), &by_file[&d])?;
         }
-        self.save_cursor(to)?;
+        save_cursor(&self.aired_dir, to)?;
+        self.cursor = to;
         self.events.forget_before(to.saturating_sub(KEEP_RUNS_BLOCKS));
         Ok(to)
+    }
+
+    /// Re-reads the stop / resume list when the commands file's length changed.
+    fn refresh_holds(&mut self) -> io::Result<()> {
+        let len = match fs::metadata(self.state_dir.join(COMMANDS_FILE)) {
+            Ok(m) => Some(m.len()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if len != self.holds_len {
+            self.holds = read_holds(&self.state_dir)?;
+            self.holds_len = len;
+        }
+        Ok(())
     }
 
     /// The stretches holding any frame from block `from − 1` up to block `to`, each once.
@@ -634,79 +783,49 @@ impl Recorder {
                     f = st.timeline.to_frame.max(f + 1);
                     out.push(st);
                 }
-                None => f = (f / FRAMES_PER_BLOCK + 1) * FRAMES_PER_BLOCK,
+                None => f = self.planner.no_stretch_until(f).map_err(io::Error::other)?.unwrap_or(f + 1),
             }
         }
         Ok(out)
     }
+}
 
-    /// Appends `text` to `path` with one write and syncs it. A torn last line (a crash during
-    /// a write) is ended first so the new line stays whole.
-    fn append(&self, path: &Path, text: &str) -> io::Result<()> {
-        let mut f = File::options().create(true).append(true).read(true).open(path)?;
-        let len = f.metadata()?.len();
-        let mut buf = Vec::with_capacity(text.len() + 1);
-        if len > 0 {
-            let mut last = [0u8; 1];
-            f.seek(SeekFrom::Start(len - 1))?;
-            f.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                buf.push(b'\n');
-            }
-        }
-        buf.extend_from_slice(text.as_bytes());
-        f.write_all(&buf)?;
-        f.sync_all()
-    }
-
-    fn read_cursor(&self) -> io::Result<Option<u64>> {
-        match fs::read(self.aired_dir.join(CURSOR_FILE)) {
-            Ok(b) => Ok(serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["block"].as_u64())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+/// Appends `text` to `path` with one write and syncs it. A torn last line (a crash during a
+/// write) is ended first so the new line stays whole.
+fn append(path: &Path, text: &str) -> io::Result<()> {
+    let mut f = File::options().create(true).append(true).read(true).open(path)?;
+    let len = f.metadata()?.len();
+    let mut buf = Vec::with_capacity(text.len() + 1);
+    if len > 0 {
+        let mut last = [0u8; 1];
+        f.seek(SeekFrom::Start(len - 1))?;
+        f.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            buf.push(b'\n');
         }
     }
+    buf.extend_from_slice(text.as_bytes());
+    f.write_all(&buf)?;
+    f.sync_all()
+}
 
-    fn save_cursor(&mut self, block: u64) -> io::Result<()> {
-        let tmp = self.aired_dir.join(format!("{CURSOR_FILE}.tmp"));
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(json!({ "block": block }).to_string().as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, self.aired_dir.join(CURSOR_FILE))?;
-        self.cursor = block;
-        Ok(())
+fn read_cursor(aired_dir: &Path) -> io::Result<Option<u64>> {
+    match fs::read(aired_dir.join(CURSOR_FILE)) {
+        Ok(b) => Ok(serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["block"].as_u64())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
+}
 
-    /// The rows already in the day files a window starting at `cursor` can write to (log
-    /// dates two days either side), read from the last MiB of each.
-    fn rows_near(&self, cursor: u64) -> io::Result<HashSet<RowKey>> {
-        let mut found = HashSet::new();
-        let day = block_date(cursor);
-        for k in -2..=2i64 {
-            let Some(d) = day.checked_add(time::Duration::days(k)) else { continue };
-            let path = self.aired_dir.join(format!("{}.jsonl", date_text(d)));
-            let mut f = match File::open(&path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            let len = f.metadata()?.len();
-            f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))?;
-            let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes)?;
-            for line in bytes.split(|&b| b == b'\n') {
-                let Ok(v) = serde_json::from_slice::<Value>(line) else { continue };
-                if let (Some(date), Some(id), Some(start)) =
-                    (v["log_date"].as_str(), v["item_id"].as_str(), v["start_block"].as_u64())
-                {
-                    found.insert((date.to_owned(), id.to_owned(), start));
-                }
-            }
-        }
-        Ok(found)
+/// Temp file, synced, then renamed over the cursor.
+fn save_cursor(aired_dir: &Path, block: u64) -> io::Result<()> {
+    let tmp = aired_dir.join(format!("{CURSOR_FILE}.tmp"));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(json!({ "block": block }).to_string().as_bytes())?;
+        f.sync_all()?;
     }
+    fs::rename(&tmp, aired_dir.join(CURSOR_FILE))
 }
 
 // --- the recorder thread --------------------------------------------------------------------
@@ -718,12 +837,44 @@ pub enum RecorderEvent {
     Gap { from_block: u64, to_block: u64 },
     /// Opening or catching up failed; tried again (reported once until it works again).
     Error(String),
-    /// A panic; the recorder starts again from the cursor 10 s later.
+    /// A panic; the recorder starts again from its cursor after `retry_after`.
     Panicked(String),
 }
 
-/// How long the recorder waits after a panic or a failed open.
+/// How long the recorder waits after a panic or a failed open, in production.
 pub const RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// One station's recorder thread: what it reads, and its timing.
+pub struct Runner {
+    pub station_dir: PathBuf,
+    pub events_file: PathBuf,
+    pub settings: RenderSettings,
+    /// Blocks since the epoch, now ([`now_block`]; tests pass their own clock).
+    pub clock: fn() -> u64,
+    /// How often it catches up (1 s).
+    pub every: Duration,
+    /// The wait after a panic or a failed open ([`RETRY_AFTER`]).
+    pub retry_after: Duration,
+    /// Test hook: called with the cursor before each catch-up (a test panics in it).
+    pub before_catch_up: Option<fn(u64)>,
+}
+
+impl Runner {
+    /// The runner for `station` (its main output's events file under `runtime_dir`).
+    pub fn for_station(station: &StationSettings, runtime_dir: &Path) -> io::Result<Runner> {
+        let output = station.outputs.first().ok_or_else(|| io::Error::other("the station has no output"))?;
+        let events_file = events_path(runtime_dir, &station.id, &output.name).map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(Runner {
+            station_dir: station.dir.clone(),
+            events_file,
+            settings: RenderSettings { target_lufs: station.target_lufs, ..RenderSettings::default() },
+            clock: now_block,
+            every: Duration::from_secs(1),
+            retry_after: RETRY_AFTER,
+            before_catch_up: None,
+        })
+    }
+}
 
 /// Sleeps `d` in small steps; false when `stop` was set.
 fn nap(d: Duration, stop: &AtomicBool) -> bool {
@@ -740,16 +891,15 @@ fn nap(d: Duration, stop: &AtomicBool) -> bool {
     !stop.load(Ordering::SeqCst)
 }
 
-/// Keeps `station`'s record until `stop` is set: catches up about once a second. A panic is
-/// reported and the recorder starts again from its cursor [`RETRY_AFTER`] later. Never
+/// Keeps a station's record until `stop` is set: catches up every `runner.every`. A panic is
+/// reported and the recorder starts again from its cursor `runner.retry_after` later. Never
 /// touches a process.
-pub fn run_recorder(station: &StationSettings, runtime_dir: &Path, stop: &AtomicBool, report: &(dyn Fn(RecorderEvent) + Sync)) {
+pub fn run_recorder(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEvent) + Sync)) {
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let outcome = catch_unwind(AssertUnwindSafe(|| keep_record(station, runtime_dir, stop, report)));
-        match outcome {
+        match catch_unwind(AssertUnwindSafe(|| keep_record(runner, stop, report))) {
             Ok(()) => return,
             Err(p) => {
                 let text = p
@@ -758,7 +908,7 @@ pub fn run_recorder(station: &StationSettings, runtime_dir: &Path, stop: &Atomic
                     .or_else(|| p.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "panic".to_owned());
                 report(RecorderEvent::Panicked(text));
-                if !nap(RETRY_AFTER, stop) {
+                if !nap(runner.retry_after, stop) {
                     return;
                 }
             }
@@ -766,7 +916,7 @@ pub fn run_recorder(station: &StationSettings, runtime_dir: &Path, stop: &Atomic
     }
 }
 
-fn keep_record(station: &StationSettings, runtime_dir: &Path, stop: &AtomicBool, report: &(dyn Fn(RecorderEvent) + Sync)) {
+fn keep_record(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEvent) + Sync)) {
     let mut failing = false;
     let fail = |e: String, failing: &mut bool| {
         if !*failing {
@@ -775,31 +925,24 @@ fn keep_record(station: &StationSettings, runtime_dir: &Path, stop: &AtomicBool,
         *failing = true;
     };
     let mut rec = loop {
-        let opened = station
-            .outputs
-            .first()
-            .ok_or_else(|| io::Error::other("the station has no output"))
-            .and_then(|o| events_path(runtime_dir, &station.id, &o.name).map_err(|e| io::Error::other(e.to_string())))
-            .and_then(|events| {
-                let settings = RenderSettings { target_lufs: station.target_lufs, ..RenderSettings::default() };
-                Recorder::open(&station.dir, events, settings, now_block())
-            });
-        match opened {
+        match Recorder::open(&runner.station_dir, runner.events_file.clone(), runner.settings.clone(), (runner.clock)()) {
             Ok(r) => break r,
             Err(e) => fail(format!("cannot open the record: {e}"), &mut failing),
         }
-        if !nap(RETRY_AFTER, stop) {
+        if !nap(runner.retry_after, stop) {
             return;
         }
     };
-    failing = false;
     if let Some((from_block, to_block)) = rec.gap() {
         report(RecorderEvent::Gap { from_block, to_block });
     }
     loop {
-        let now = now_block();
+        let now = (runner.clock)();
         loop {
             let before = rec.cursor();
+            if let Some(hook) = runner.before_catch_up {
+                hook(before);
+            }
             match rec.catch_up(now) {
                 Ok(c) => {
                     failing = false;
@@ -813,85 +956,8 @@ fn keep_record(station: &StationSettings, runtime_dir: &Path, stop: &AtomicBool,
                 }
             }
         }
-        if !nap(Duration::from_secs(1), stop) {
+        if !nap(runner.every, stop) {
             return;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn src(block: u64, source: &str, extra: &str) -> String {
-        format!(r#"{{"wall_ns":1,"kind":"source","block":{block},"source":"{source}"{extra}}}"#)
-    }
-
-    fn at(block: u64, source: &str) -> String {
-        format!(r#"{{"wall_ns":1,"kind":"source_at","block":{block},"source":"{source}"}}"#)
-    }
-
-    fn append(path: &Path, lines: &[String]) {
-        let mut f = File::options().create(true).append(true).open(path).unwrap();
-        for l in lines {
-            f.write_all(l.as_bytes()).unwrap();
-            f.write_all(b"\n").unwrap();
-        }
-    }
-
-    /// Read as it grows, across a rotation, with a line arriving in two pieces: the same runs
-    /// as reading every line at once, with the checkpoints folded.
-    #[test]
-    fn the_event_tail_reads_what_source_runs_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("output-main.events.jsonl");
-        let old = dir.path().join("output-main.events.jsonl.1");
-        let mut all = vec![src(100, "a", r#","start":true"#), at(150, "a"), at(200, "a"), src(250, "fallback", "")];
-        append(&old, &all);
-        let more = vec![r#"{"wall_ns":1,"kind":"opened"}"#.to_owned(), at(260, "fallback"), src(300, "b", "")];
-        append(&path, &more);
-        all.extend(more);
-        let mut tail = EventTail::open(path.clone()).unwrap();
-        assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
-        assert_eq!(tail.lines.len(), 5, "the opened line is left out and two checkpoints folded");
-
-        // Half a line, then the rest.
-        let line = at(400, "b");
-        let (a, b) = line.split_at(20);
-        File::options().append(true).open(&path).unwrap().write_all(a.as_bytes()).unwrap();
-        tail.read_new().unwrap();
-        assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
-        File::options().append(true).open(&path).unwrap().write_all(format!("{b}\n").as_bytes()).unwrap();
-        all.push(line);
-        tail.read_new().unwrap();
-        assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
-
-        // Rotated: the last lines of the old file arrive with the rename, then a new file.
-        let late = vec![src(500, "a", "")];
-        append(&path, &late);
-        all.extend(late);
-        fs::rename(&path, &old).unwrap();
-        let fresh = vec![at(600, "a")];
-        append(&path, &fresh);
-        all.extend(fresh);
-        tail.read_new().unwrap();
-        assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
-    }
-
-    #[test]
-    fn the_event_tail_lets_go_only_of_runs_that_ended() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("e.jsonl");
-        let all = vec![src(100, "a", r#","start":true"#), at(150, "a"), src(200, "b", ""), at(300, "b"), src(1_000, "a", r#","after":400"#), at(1_100, "a")];
-        append(&path, &all);
-        let mut tail = EventTail::open(path).unwrap();
-        let runs = tail.runs();
-        tail.forget_before(150);
-        assert_eq!(tail.runs(), runs, "the run 100..200 reaches 150");
-        tail.forget_before(450);
-        assert_eq!(tail.runs(), runs[2..], "B ended at 400 (the jump's `after`)");
-        assert_eq!(tail.lines.len(), 2);
-        tail.forget_before(401);
-        assert_eq!(tail.runs(), runs[2..]);
     }
 }

@@ -277,13 +277,15 @@ item, for example:
 - `start` / `end` (and the blocks): the part of the item scheduled to sound.
 - `on_air_ms`: how much of that the main output (the first in `outputs`) took from an engine
   while the station was not stopped. Fallback, silence, a stop, and time the output was not
-  running do not count. `aired` is true when no more than 500 ms is missing.
+  running do not count. `aired` is true when some of it was on air and no more than 500 ms
+  (or a tenth of the item, if that is less) is missing.
 - `played_as`: `scheduled`, `fill`, or `stand_in` (with `for_item`: a missing item replaced
   by a fill file). Fill and stand-ins carry no `kind`, `title` or `artist`.
 - `ended`: `complete`, `cut` (by a hard item or a skip after it started), `skipped` (before
   it started), `dropped` (for timing, or missing with nothing to stand in: the reason is in
   `faults`), `not_aired`.
-- `faults`: `fallback N ms`, `silence N ms`, `stopped`, `output down N ms`, `replayed N ms`
+- `faults`: `fallback N ms`, `silence N ms`, `stopped`, `output down N ms`, `no record N ms`
+  (older than anything the output's events files still hold), `replayed N ms`
   (a clock stepped back played part of it twice; it counts once), `dropped: <reason>`.
 
 A row is written a few seconds after its item ends, never changed afterwards. The record
@@ -293,7 +295,8 @@ supervisor that was not running fills in the time it was away when it starts aga
 the output's events file, which holds about two days). A record left more than 48 hours
 behind restarts 48 hours back with a line `{"gap":true,"from_block":...,"to_block":...,
 "reason":"no record kept"}`. A supervisor running for the first time starts the record at
-that moment.
+that moment. While the station's library index cannot be opened the record waits (an
+`aired_error` event says why) and catches up once it can.
 
 ### Known limits
 

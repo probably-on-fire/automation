@@ -237,6 +237,20 @@ impl Planner {
         Ok(self.found_at(frame)?.map(|f| Stretch { from_frame: f.from, timeline: f.tl, logs: f.logs.to_vec() }))
     }
 
+    /// When no stretch holds `frame`: a later frame such that none holds the frames between
+    /// (at least `frame + 1`). None when a stretch holds `frame`.
+    pub fn no_stretch_until(&mut self, frame: u64) -> Result<Option<u64>, RenderError> {
+        if self.found_at(frame)?.is_some() {
+            return Ok(None);
+        }
+        let day = day_of(frame / FRAMES_PER_BLOCK);
+        let hi = self.cached.iter().find_map(|c| match c {
+            Cached::Nothing { day: d, lo, hi } if *d == day && *lo <= frame && frame < *hi => Some(*hi),
+            _ => None,
+        });
+        Ok(Some(hi.unwrap_or(0).max(frame.saturating_add(1))))
+    }
+
     /// The log versions the stretch holding `block`'s first frame was built from (by date), so
     /// a caller can look its items up by id. With no stretch there, the versions in force at
     /// `block`.
@@ -266,7 +280,8 @@ impl Planner {
 
     // --- for the renderer ----------------------------------------------------------------
 
-    pub(crate) fn has_index(&self) -> bool {
+    /// Whether the library index is open (until it is, no stretch is ever found).
+    pub fn has_index(&self) -> bool {
         self.index.is_some()
     }
 
