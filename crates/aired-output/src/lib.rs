@@ -41,6 +41,11 @@ impl Source {
             Source::Silence => "silence",
         }
     }
+
+    /// The source a `source` event names (the inverse of [`Source::name`]).
+    pub fn from_name(name: &str) -> Option<Source> {
+        [Source::EngineA, Source::EngineB, Source::Fallback, Source::Silence].into_iter().find(|s| s.name() == name)
+    }
 }
 
 /// What [`select_block`] chose and the peak of the block it built.
@@ -116,6 +121,11 @@ pub struct SourceChange {
     /// Hand-overs that failed just before this one (the queue was full): what played between
     /// the previous change and this block is not known.
     pub lost_before: u64,
+    /// The block fetched just before this one, when this one does not follow it (a clock
+    /// jump, forwards or backwards): the previous run ended with it.
+    pub after: Option<u64>,
+    /// The first hand-over of a stream (a new process, or the device opened again).
+    pub start: bool,
 }
 
 /// The audio callback's side of the source record: tells which fetched blocks start a run.
@@ -125,6 +135,8 @@ pub struct SourceRuns {
     last: Option<(u64, Source)>,
     /// Failed hand-overs since the last one that got through.
     lost: u64,
+    /// A hand-over has got through.
+    sent_any: bool,
 }
 
 impl SourceRuns {
@@ -133,24 +145,98 @@ impl SourceRuns {
     }
 
     /// Block `index` was fetched from `source`. If it starts a run (the first block, another
-    /// source than the block before, or not the block after the last one: a jump), a
-    /// [`SourceChange`] goes to `send`. When `send` refuses it (a full queue), the loss is
-    /// counted and the next block is sent whatever its source, carrying the count. Returns
-    /// false when a hand-over failed. No allocation.
+    /// source than the block before, or not the block after the last one: a jump, which also
+    /// names that last block in `after`), a [`SourceChange`] goes to `send`. When `send`
+    /// refuses it (a full queue), the loss is counted and the next block is sent whatever its
+    /// source, carrying the count. Returns false when a hand-over failed. No allocation.
     pub fn fetched(&mut self, index: u64, source: Source, send: &mut dyn FnMut(SourceChange) -> bool) -> bool {
-        let continues = self.last.is_some_and(|(k, s)| s == source && index == k.wrapping_add(1));
+        let prev = self.last;
+        let follows = prev.is_some_and(|(k, _)| index == k.wrapping_add(1));
+        let continues = follows && prev.is_some_and(|(_, s)| s == source);
         self.last = Some((index, source));
         if continues && self.lost == 0 {
             return true;
         }
-        if send(SourceChange { block: index, source, lost_before: self.lost }) {
+        let after = if follows { None } else { prev.map(|(k, _)| k) };
+        let change = SourceChange { block: index, source, lost_before: self.lost, after, start: !self.sent_any };
+        if send(change) {
             self.lost = 0;
+            self.sent_any = true;
             true
         } else {
             self.lost = self.lost.saturating_add(1);
             false
         }
     }
+}
+
+/// A run of consecutive blocks played from one source, as read back from the events file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceRun {
+    pub from_block: u64,
+    /// The block after the run's last one (exclusive).
+    pub to_block: u64,
+    pub source: Source,
+}
+
+/// Reads the source record out of the output's events-file lines (both files of a rotation,
+/// the older `.1` first, can be chained) and returns its runs, in file order, each with an
+/// explicit end, following the reading rule in the aired-output program's docs (`main.rs`).
+/// What is not known (a `source_unknown` hole) is simply absent. Lines that are not JSON (a
+/// torn last line), other events and unknown source names are skipped.
+pub fn source_runs(lines: impl Iterator<Item = String>) -> Vec<SourceRun> {
+    /// The open run: its first block, source, and the last block known to have played in it.
+    struct Open {
+        from: u64,
+        source: Source,
+        last: u64,
+    }
+    let close = |runs: &mut Vec<SourceRun>, o: Open, end: u64| {
+        // A run holds at least its first block.
+        runs.push(SourceRun { from_block: o.from, to_block: end.max(o.from.saturating_add(1)), source: o.source });
+    };
+    let mut runs = Vec::new();
+    let mut open: Option<Open> = None;
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        let block = v["block"].as_u64();
+        let source = v["source"].as_str().and_then(Source::from_name);
+        match v["kind"].as_str() {
+            Some("source") => {
+                let (Some(block), Some(source)) = (block, source) else { continue };
+                if let Some(o) = open.take() {
+                    let end = if v["start"].as_bool() == Some(true) {
+                        o.last.saturating_add(1)
+                    } else if let Some(k) = v["after"].as_u64() {
+                        k.saturating_add(1)
+                    } else {
+                        block
+                    };
+                    close(&mut runs, o, end);
+                }
+                open = Some(Open { from: block, source, last: block });
+            }
+            Some("source_at") => {
+                if let (Some(o), Some(block)) = (open.as_mut(), block) {
+                    if source == Some(o.source) {
+                        o.last = o.last.max(block);
+                    }
+                }
+            }
+            Some("source_unknown") => {
+                if let Some(o) = open.take() {
+                    let end = o.last.saturating_add(1);
+                    close(&mut runs, o, end);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(o) = open.take() {
+        let end = o.last.saturating_add(1);
+        close(&mut runs, o, end);
+    }
+    runs
 }
 
 /// One played block, as written to the tap file.
@@ -650,15 +736,24 @@ mod tests {
         assert!(out.iter().all(|&x| x == 0.0));
     }
 
+    /// A control block with a force-fallback lease until wall ms `until`.
+    fn leased(until: u64) -> (tempfile::TempDir, ControlBlock) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = ControlBlock::open(&aired_ring::ctl_path(dir.path(), "s1", "main").unwrap()).unwrap();
+        ctl.set_force_fallback_until(until);
+        (dir, ctl)
+    }
+
     #[test]
     fn force_fallback_wins_when_fallback_ready() {
         let (a, b, f) = (src(0.1, &[1, 2]), src(0.2, &[1, 2]), src(0.3, &[1]));
         let (mut out, mut scratch) = bufs();
-        let s = select_block(1, Some(&a), Some(&b), Some(&f), None, true, &mut out, &mut scratch);
+        let (_dir, ctl) = leased(10_000);
+        let s = select_block(1, Some(&a), Some(&b), Some(&f), None, ctl.force_fallback(9_000), &mut out, &mut scratch);
         assert_eq!(s.source, Source::Fallback);
         assert!(out.iter().all(|&x| x == 0.3));
-        // Not forced: engine A as always.
-        let s = select_block(1, Some(&a), Some(&b), Some(&f), None, false, &mut out, &mut scratch);
+        // The lease has run out (nobody cleared it): engine A as always.
+        let s = select_block(1, Some(&a), Some(&b), Some(&f), None, ctl.force_fallback(10_000), &mut out, &mut scratch);
         assert_eq!(s.source, Source::EngineA);
     }
 
@@ -666,12 +761,15 @@ mod tests {
     fn force_fallback_without_fallback_uses_engine() {
         let (a, b, f) = (src(0.1, &[1]), src(0.2, &[1, 2]), src(0.3, &[]));
         let (mut out, mut scratch) = bufs();
+        let (_dir, ctl) = leased(10_000);
+        let force = ctl.force_fallback(9_000);
+        assert!(force);
         // The fallback lacks the block: engine A, then B, then silence, as unforced.
-        assert_eq!(select_block(1, Some(&a), Some(&b), Some(&f), None, true, &mut out, &mut scratch).source, Source::EngineA);
+        assert_eq!(select_block(1, Some(&a), Some(&b), Some(&f), None, force, &mut out, &mut scratch).source, Source::EngineA);
         assert!(out.iter().all(|&x| x == 0.1));
-        assert_eq!(select_block(2, Some(&a), Some(&b), Some(&f), None, true, &mut out, &mut scratch).source, Source::EngineB);
-        assert_eq!(select_block(2, Some(&a), Some(&b), None, None, true, &mut out, &mut scratch).source, Source::EngineB);
-        assert_eq!(select_block(3, Some(&a), Some(&b), Some(&f), None, true, &mut out, &mut scratch).source, Source::Silence);
+        assert_eq!(select_block(2, Some(&a), Some(&b), Some(&f), None, force, &mut out, &mut scratch).source, Source::EngineB);
+        assert_eq!(select_block(2, Some(&a), Some(&b), None, None, force, &mut out, &mut scratch).source, Source::EngineB);
+        assert_eq!(select_block(3, Some(&a), Some(&b), Some(&f), None, force, &mut out, &mut scratch).source, Source::Silence);
     }
 
     #[test]
@@ -705,21 +803,36 @@ mod tests {
         assert_eq!(Source::from_u8(5), None);
     }
 
+    fn sent(runs: &mut SourceRuns, blocks: &[(u64, Source)]) -> Vec<(u64, Source, Option<u64>, bool)> {
+        let mut sent = Vec::new();
+        for &(k, s) in blocks {
+            assert!(runs.fetched(k, s, &mut |c| {
+                sent.push((c.block, c.source, c.after, c.start));
+                true
+            }));
+        }
+        sent
+    }
+
     #[test]
     fn source_runs_send_only_changes() {
-        let mut runs = SourceRuns::new();
-        let mut sent = Vec::new();
-        let mut send = |c: SourceChange| {
-            sent.push(c);
-            true
-        };
         use Source::*;
-        for (k, s) in [(10, EngineA), (11, EngineA), (12, Fallback), (13, Fallback), (14, EngineA), (20, EngineA), (21, EngineA)] {
-            assert!(runs.fetched(k, s, &mut send));
-        }
-        let got: Vec<(u64, Source, u64)> = sent.iter().map(|c| (c.block, c.source, c.lost_before)).collect();
-        // The first block, each change, and a block that does not follow the last (a jump).
-        assert_eq!(got, [(10, EngineA, 0), (12, Fallback, 0), (14, EngineA, 0), (20, EngineA, 0)]);
+        let mut runs = SourceRuns::new();
+        let got = sent(&mut runs, &[(10, EngineA), (11, EngineA), (12, Fallback), (13, Fallback), (14, EngineA), (15, EngineA)]);
+        // The first block (marked as a start), then each change; each follows the block before.
+        assert_eq!(got, [(10, EngineA, None, true), (12, Fallback, None, false), (14, EngineA, None, false)]);
+    }
+
+    #[test]
+    fn source_runs_name_the_block_before_a_jump() {
+        use Source::*;
+        let mut runs = SourceRuns::new();
+        // Forward: same source, but block 20 does not follow 11: a new run, after 11.
+        let got = sent(&mut runs, &[(10, EngineA), (11, EngineA), (20, EngineA), (21, Fallback)]);
+        assert_eq!(got, [(10, EngineA, None, true), (20, EngineA, Some(11), false), (21, Fallback, None, false)]);
+        // Backward: block 5 after 21.
+        let got = sent(&mut runs, &[(22, Fallback), (5, Fallback), (6, Fallback)]);
+        assert_eq!(got, [(5, Fallback, Some(22), false)]);
     }
 
     #[test]
@@ -747,6 +860,99 @@ mod tests {
         assert!(fetch(&mut runs, 5, Fallback, room, &mut sent));
         let got: Vec<(u64, Source, u64)> = sent.iter().map(|c| (c.block, c.source, c.lost_before)).collect();
         assert_eq!(got, [(1, EngineA, 0), (4, Fallback, 2)]);
+    }
+
+    /// One events-file line.
+    fn ev(kind: &str, members: &str) -> String {
+        format!("{{\"wall_ns\":1,\"kind\":\"{kind}\"{members}}}")
+    }
+
+    fn src_ev(block: u64, source: &str, extra: &str) -> String {
+        ev("source", &format!(",\"block\":{block},\"source\":\"{source}\"{extra}"))
+    }
+
+    fn at_ev(block: u64, source: &str) -> String {
+        ev("source_at", &format!(",\"block\":{block},\"source\":\"{source}\""))
+    }
+
+    fn run(from_block: u64, to_block: u64, source: Source) -> SourceRun {
+        SourceRun { from_block, to_block, source }
+    }
+
+    fn runs_of(lines: &[String]) -> Vec<SourceRun> {
+        source_runs(lines.iter().cloned())
+    }
+
+    #[test]
+    fn source_runs_parse_plain_changes() {
+        use Source::*;
+        let lines = [
+            ev("opened", ",\"detail\":\"x\""),
+            src_ev(100, "a", ",\"start\":true"),
+            at_ev(140, "a"),
+            src_ev(150, "fallback", ""),
+            src_ev(170, "b", ""),
+            src_ev(171, "silence", ""),
+            at_ev(300, "silence"),
+        ];
+        // The last run ends after the last block named (a checkpoint here).
+        assert_eq!(runs_of(&lines), [run(100, 150, EngineA), run(150, 170, Fallback), run(170, 171, EngineB), run(171, 301, Silence)]);
+    }
+
+    #[test]
+    fn source_runs_parse_jumps() {
+        use Source::*;
+        // Forward: A played 100..=120, then 700 onwards.
+        let lines = [src_ev(100, "a", ",\"start\":true"), src_ev(700, "a", ",\"after\":120"), at_ev(750, "a")];
+        assert_eq!(runs_of(&lines), [run(100, 121, EngineA), run(700, 751, EngineA)]);
+        // Backward: A played 100..=900, then from 300 again (the next event's block is lower).
+        let lines = [src_ev(100, "a", ",\"start\":true"), at_ev(600, "a"), src_ev(300, "a", ",\"after\":900"), src_ev(310, "fallback", "")];
+        assert_eq!(runs_of(&lines), [run(100, 901, EngineA), run(300, 310, EngineA), run(310, 311, Fallback)]);
+    }
+
+    #[test]
+    fn source_runs_parse_a_reopen_and_a_crash() {
+        use Source::*;
+        // A device reopened: the stream's end was checkpointed at 260; the new stream starts.
+        let lines = [src_ev(100, "a", ",\"start\":true"), at_ev(260, "a"), ev("device_lost", ",\"detail\":\"x\""), src_ev(400, "a", ",\"start\":true")];
+        assert_eq!(runs_of(&lines), [run(100, 261, EngineA), run(400, 401, EngineA)]);
+        // A crash: the last word from the old process is the checkpoint at 1000 (or a later
+        // event's block); the restarted process starts its own record.
+        let lines = [
+            src_ev(100, "a", ",\"start\":true"),
+            at_ev(500, "a"),
+            at_ev(1000, "a"),
+            src_ev(1040, "fallback", ""),
+            src_ev(5000, "b", ",\"start\":true"),
+        ];
+        assert_eq!(runs_of(&lines), [run(100, 1040, EngineA), run(1040, 1041, Fallback), run(5000, 5001, EngineB)]);
+    }
+
+    #[test]
+    fn source_runs_leave_out_what_was_lost() {
+        use Source::*;
+        // The queue overflowed: what played after the checkpoint at 130 and before 400 is
+        // unknown, so A's run ends at 130 and nothing covers the hole.
+        let lines = [
+            src_ev(100, "a", ",\"start\":true"),
+            at_ev(130, "a"),
+            ev("source_unknown", ",\"block\":400,\"lost\":12"),
+            src_ev(400, "fallback", ""),
+            at_ev(450, "fallback"),
+            // A stream that ended with hand-overs lost: its last run ends at its last word.
+            ev("source_unknown", ",\"lost\":3,\"last_block\":470"),
+        ];
+        assert_eq!(runs_of(&lines), [run(100, 131, EngineA), run(400, 451, Fallback)]);
+    }
+
+    #[test]
+    fn source_runs_ignore_a_torn_last_line_and_strangers() {
+        use Source::*;
+        let mut lines = vec![src_ev(100, "a", ",\"start\":true"), src_ev(120, "b", ""), src_ev(130, "live", ""), at_ev(140, "b")];
+        let torn = src_ev(150, "fallback", "");
+        lines.push(torn[..torn.len() - 9].to_owned());
+        // "live" is not a source: the line is skipped like any line that is not understood.
+        assert_eq!(runs_of(&lines), [run(100, 120, EngineA), run(120, 141, EngineB)]);
     }
 
     #[test]

@@ -24,28 +24,63 @@
 //! when the offset was over 5 s and the output restarted on the clock. Each observation's
 //! offset and correction also go to the control block (`publish_clock`), for a live view.
 //!
-//! Which source played is kept as runs: `{"wall_ns", "kind":"source", "block":N,
-//! "source":"a|b|fallback|silence"}` is written when a block starts a run, that is the first
-//! block of each stream (so a restarted process, or a reopened device, begins its own record),
-//! every block whose source differs from the block before, and a block that does not follow the
-//! one before (a clock jump). A run lasts until the block before the next `source` event's
-//! block. The audio callback hands those starts to the main thread over a small wait-free
-//! queue; if it was ever full, `{"kind":"source_unknown", "block":N, "lost":n}` comes before the
-//! next `source` event (what played between the previous event and block N is not known), or
-//! `{"kind":"source_unknown", "lost":n}` without a block when the stream ended first. Every
-//! fetched block's peak level and source also go to the control block (`publish_levels`), and
-//! the callback reads the control block's force-fallback flag for every block. The per-block
+//! # The source record
+//!
+//! Which source played each block is kept in the events file as runs of consecutive blocks
+//! from one source. Every line starts with `"wall_ns"` and `"kind"`; source names are `a`,
+//! `b`, `fallback` and `silence`. A block number is "named" by a line when it is that line's
+//! `block`, `after` or `last_block`.
+//!
+//! - `{"kind":"source","block":N,"source":S}` opens a run of `S` at block `N`. It is written
+//!   for the first block of every stream with `"start":true` (each process start and each
+//!   device reopen begins its own record this way), for every block whose source differs from
+//!   the block before, and for a block that does not follow the one before (a clock jump,
+//!   either way), which then also carries `"after":K`, the last block played before it.
+//! - `{"kind":"source_at","block":M,"source":S}`, a checkpoint: block `M` played from `S`.
+//!   Every 5 s the main thread asks the playing stream's callback for one; the callback hands
+//!   it over behind the run start it belongs to, and only when no hand-over is missing. Also
+//!   written once when a stream ends, for its last block.
+//! - `{"kind":"source_unknown","block":N,"lost":n}`: run starts were lost (the wait-free
+//!   hand-over queue was full), so what played after the last named block and before `N` is
+//!   not known; a `source` event for `N` follows. When the stream ended before a hand-over got
+//!   through, it is `{"kind":"source_unknown","lost":n,"last_block":L}` instead (`L` is the
+//!   stream's last block, and what played since the last named block is not known).
+//!
+//! Reading rule: a run opened by a `source` event at block `N` contains `N` and lasts until
+//! the next `source` or `source_unknown` event (in file order):
+//! - when that is a `source` event with no `after` and no `start`, up to the block before
+//!   its `block`;
+//! - when it has `after: K`, up to and including `K`;
+//! - when it has `start` (a new stream or a new process), or is a `source_unknown` event, up
+//!   to and including the last block named by this run's own `source` or `source_at` lines;
+//! - at the end of the file, the same. For a process that was killed, that is its last
+//!   checkpoint (or a later run start): up to 5 s of what it played last is not credited.
+//!
+//! Blocks not in any run (a hole after `source_unknown`, the gap of a restart or a jump) were
+//! not played or are not known. `aired_output::source_runs` implements this rule.
+//!
+//! Every fetched block's peak level and source also go to the control block (`publish_levels`),
+//! and the callback compares the control block's force-fallback lease with its clock reading
+//! for every block; the output clears the lease when it opens its control file. The per-block
 //! tap file is written only with `--tap` (tests and measurements).
 //!
-//! The events file is rotated once, to `<name>.1` (replacing the previous `.1`), when it would
-//! grow past 50 MB, so the last 50 to 100 MB of events are kept.
+//! The events file is rotated once, to `<name>.1` (the rename replaces the previous `.1`; if it
+//! fails both files stay as they are and the rename is tried again a minute later), when it
+//! would grow past 50 MiB, so the last 50 to 100 MiB of events are kept. To keep that span
+//! long, the frequent events are limited: `xruns` at most once a second (deltas summed),
+//! checkpoints every 5 s, `stream_error` once a second. Checkpoints come to about 1.4 MB a
+//! day; a card with xruns every second adds about 7 MB a day, so the two files still hold
+//! more than 48 hours of them. What is not limited is the record itself: a source that changes every few blocks for
+//! hours (an engine flapping at its look-ahead edge) writes a `source` line per change, about
+//! 90 bytes, and at more than about 3 changes a second over two days pushes the oldest
+//! events out of both files in less than 48 hours.
 //!
 //! It prints only through aired-proc's logger (never the std print macros, which panic on a
 //! closed pipe), and stops cleanly on the shared stop signals (a Windows log-off is ignored).
 
 use aired_output::clock::{self, ClockLink, Correction, DriftEstimator, Resampler};
 use aired_output::{
-    Cursor, Live, SourceChange, SourceRuns, TAP_RECORD_BYTES, TapRecord, checksum, on_clock, select_block,
+    Cursor, Live, Source, SourceChange, SourceRuns, TAP_RECORD_BYTES, TapRecord, checksum, on_clock, select_block,
     start_position,
 };
 use aired_proc::say;
@@ -63,7 +98,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -71,6 +106,10 @@ use std::time::{Duration, Instant};
 const TAP_CAPACITY: usize = 8192;
 /// Source-run queue capacity: 10 s of a new run every block; drained every 50 ms.
 const SOURCE_QUEUE_CAPACITY: usize = 1024;
+/// How often the latest block handed over is written as a `source_at` checkpoint.
+const SOURCE_CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
+/// At most one `xruns` event this often; the deltas in between are summed into the next.
+const XRUNS_EVERY: Duration = Duration::from_secs(1);
 /// The events file is rotated to `.1` when it would grow past this.
 const EVENTS_MAX_BYTES: u64 = 50 * 1024 * 1024;
 /// After a failed rotation (Windows: a viewer holds the file), the wait before trying again.
@@ -222,6 +261,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     control.set_pid(std::process::id());
+    // A force-fallback lease left from before this start is not this supervisor's: cleared.
+    control.set_force_fallback_until(0);
     control.heartbeat();
 
     let geometry = Geometry::program(args.sample_rate);
@@ -249,10 +290,10 @@ fn main() -> ExitCode {
         events,
         tap: out_tap,
         taps: Vec::new(),
-        source_queues: Vec::new(),
+        sources: SourceRecord::default(),
         xruns: Arc::new(AtomicU64::new(0)),
         overflow: Arc::new(AtomicU64::new(0)),
-        last_xruns: 0,
+        xrun_report: XrunReport::default(),
         last_overflow: 0,
         backends: Vec::new(),
         first: None,
@@ -470,13 +511,10 @@ impl Events {
         let mut old = self.path.clone().into_os_string();
         old.push(".1");
         let old = PathBuf::from(old);
-        // Closed first; `rename` replaces an existing `.1` on Unix, Windows needs it removed.
+        // Closed first (Windows). `rename` replaces an existing `.1` on Windows too; `.1` is
+        // never deleted on its own, so a failed rename leaves both files as they were.
         self.file = None;
-        let renamed = match std::fs::remove_file(&old) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => std::fs::rename(&self.path, &old),
-        };
-        match renamed {
+        match std::fs::rename(&self.path, &old) {
             Ok(()) => {
                 self.rotate_after = None;
                 self.good_len = None;
@@ -724,13 +762,175 @@ impl FirstCallback {
     }
 }
 
-/// The main thread's end of one stream's source-run queue.
-struct SourceQueue {
-    rx: rtrb::Consumer<SourceChange>,
-    /// Hand-overs the callback could not make (the queue was full).
+/// The latest block handed over and its source in one word: the block in the top 56 bits (a
+/// block number reaches 2^56 after 22 million years), the source byte in the low 8; 0 = none.
+fn pack_latest(block: u64, source: Source) -> u64 {
+    (block << 8) | u64::from(source as u8)
+}
+
+fn unpack_latest(word: u64) -> Option<(u64, Source)> {
+    Source::from_u8((word & 0xff) as u8).map(|s| (word >> 8, s))
+}
+
+/// What the callback hands to the main thread for the source record.
+#[derive(Debug, Clone, Copy)]
+enum SourceItem {
+    /// A run starts.
+    Change(SourceChange),
+    /// A checkpoint the main thread asked for: this block played from this source.
+    At(u64, Source),
+}
+
+/// The audio callback's end of one stream's source record. Wait-free, no allocation.
+struct SourceFeed {
+    runs: SourceRuns,
+    tx: rtrb::Producer<SourceItem>,
+    /// Run starts that did not fit in the queue.
     lost: Arc<AtomicU64>,
-    /// How many of those were reported by a later `source_unknown` event.
+    /// The latest block fetched and its source (`pack_latest`), for the stream's end.
+    latest: Arc<AtomicU64>,
+    /// Set by the main thread when a checkpoint is due.
+    want_checkpoint: Arc<AtomicBool>,
+}
+
+impl SourceFeed {
+    /// Block `index` was fetched from `source`: the run start (if any) is pushed, a failed push
+    /// counted; then, if one was asked for and no hand-over is missing, a checkpoint for this
+    /// block, in order behind the run start it belongs to; then the latest block stored.
+    fn fetched(&mut self, index: u64, source: Source) {
+        let SourceFeed { runs, tx, lost, latest, want_checkpoint } = self;
+        if !runs.fetched(index, source, &mut |c| tx.push(SourceItem::Change(c)).is_ok()) {
+            lost.fetch_add(1, Ordering::Relaxed);
+        } else if want_checkpoint.load(Ordering::Relaxed) && tx.push(SourceItem::At(index, source)).is_ok() {
+            want_checkpoint.store(false, Ordering::Relaxed);
+        }
+        latest.store(pack_latest(index, source), Ordering::Release);
+    }
+}
+
+/// The main thread's end of one stream's source record.
+struct SourceQueue {
+    rx: rtrb::Consumer<SourceItem>,
+    lost: Arc<AtomicU64>,
+    latest: Arc<AtomicU64>,
+    want_checkpoint: Arc<AtomicBool>,
+    /// How many losses were reported by a `source_unknown` event.
     noted: u64,
+}
+
+/// Writes the source record: run starts, checkpoints, holes and stream ends (see the module
+/// docs). Main thread only.
+#[derive(Default)]
+struct SourceRecord {
+    /// One queue per opened stream, oldest first; dropped once its stream is gone and drained.
+    queues: Vec<SourceQueue>,
+    /// The next checkpoint is asked for at this time (None: at the next pass).
+    checkpoint_due: Option<Instant>,
+    /// The block of the last checkpoint written (none is written twice for one block).
+    last_checkpoint: Option<u64>,
+}
+
+impl SourceRecord {
+    /// A queue for a new stream; the callback gets the feed.
+    fn new_stream(&mut self, capacity: usize) -> SourceFeed {
+        let (tx, rx) = rtrb::RingBuffer::new(capacity);
+        let (lost, latest) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let want_checkpoint = Arc::new(AtomicBool::new(false));
+        self.queues.push(SourceQueue {
+            rx,
+            lost: lost.clone(),
+            latest: latest.clone(),
+            want_checkpoint: want_checkpoint.clone(),
+            noted: 0,
+        });
+        SourceFeed { runs: SourceRuns::new(), tx, lost, latest, want_checkpoint }
+    }
+
+    /// Writes what the callbacks handed over, oldest stream first: `source` events (with
+    /// `source_unknown` before one that follows lost hand-overs) and `source_at` checkpoints,
+    /// in the order the callback made them, and each ended stream's last block. Asks the
+    /// newest stream for a checkpoint every `SOURCE_CHECKPOINT_EVERY`.
+    fn drain(&mut self, events: &mut Events, now: Instant) {
+        let last_checkpoint = &mut self.last_checkpoint;
+        self.queues.retain_mut(|q| {
+            // Ended first: once abandoned nothing more arrives, so `latest` is final.
+            let ended = q.rx.is_abandoned();
+            let latest = unpack_latest(q.latest.load(Ordering::Acquire));
+            while let Ok(item) = q.rx.pop() {
+                match item {
+                    SourceItem::Change(c) => {
+                        if c.lost_before > 0 {
+                            q.noted = q.noted.saturating_add(c.lost_before);
+                            events.log_fields("source_unknown", &format!(",\"block\":{},\"lost\":{}", c.block, c.lost_before));
+                        }
+                        let mut m = format!(",\"block\":{},\"source\":\"{}\"", c.block, c.source.name());
+                        if let Some(k) = c.after {
+                            m.push_str(&format!(",\"after\":{k}"));
+                        }
+                        if c.start {
+                            m.push_str(",\"start\":true");
+                        }
+                        events.log_fields("source", &m);
+                    }
+                    SourceItem::At(b, s) => {
+                        if *last_checkpoint != Some(b) {
+                            events.log_fields("source_at", &format!(",\"block\":{b},\"source\":\"{}\"", s.name()));
+                            *last_checkpoint = Some(b);
+                        }
+                    }
+                }
+            }
+            if !(ended && q.rx.is_empty()) {
+                return true;
+            }
+            // The stream's last block; unknown since the last named block if hand-overs were
+            // lost after it.
+            let hole = q.lost.load(Ordering::Relaxed).saturating_sub(q.noted);
+            match (latest, hole) {
+                (Some((b, _)), n) if n > 0 => {
+                    events.log_fields("source_unknown", &format!(",\"lost\":{n},\"last_block\":{b}"))
+                }
+                (None, n) if n > 0 => events.log_fields("source_unknown", &format!(",\"lost\":{n}")),
+                (Some((b, s)), _) if *last_checkpoint != Some(b) => {
+                    events.log_fields("source_at", &format!(",\"block\":{b},\"source\":\"{}\"", s.name()));
+                    *last_checkpoint = Some(b);
+                }
+                _ => {}
+            }
+            false
+        });
+        if self.checkpoint_due.is_none_or(|t| now >= t) {
+            if let Some(q) = self.queues.last() {
+                q.want_checkpoint.store(true, Ordering::Relaxed);
+                self.checkpoint_due = Some(now + SOURCE_CHECKPOINT_EVERY);
+            }
+        }
+    }
+}
+
+/// Rate limit for `xruns` events: at most one line per `XRUNS_EVERY`, deltas summed.
+#[derive(Default)]
+struct XrunReport {
+    /// The total last reported.
+    reported: u64,
+    logged_at: Option<Instant>,
+}
+
+impl XrunReport {
+    /// (delta, total) to log now, if the total moved and a line is allowed (`last`: the final
+    /// report, always allowed).
+    fn due(&mut self, total: u64, now: Instant, last: bool) -> Option<(u64, u64)> {
+        if total == self.reported {
+            return None;
+        }
+        if !last && self.logged_at.is_some_and(|t| now.duration_since(t) < XRUNS_EVERY) {
+            return None;
+        }
+        let delta = total.wrapping_sub(self.reported);
+        self.reported = total;
+        self.logged_at = Some(now);
+        Some((delta, total))
+    }
 }
 
 /// Everything the audio callback owns. Built fresh for each stream.
@@ -746,12 +946,8 @@ struct Render {
     /// With `--tap` only.
     tap: Option<rtrb::Producer<TapRecord>>,
     overflow: Arc<AtomicU64>,
-    /// Which fetched blocks start a run of one source.
-    runs: SourceRuns,
-    /// Run starts out to the main thread.
-    source_tx: rtrb::Producer<SourceChange>,
-    /// Run starts that did not fit in the queue.
-    source_lost: Arc<AtomicU64>,
+    /// The source record's hand-over to the main thread.
+    sources: SourceFeed,
     /// Changes the programme's speed by a few ppm to keep it on the clock.
     resampler: Resampler,
     /// Stereo programme frames between the resampler and the device's channels.
@@ -788,9 +984,7 @@ impl Render {
             scratch,
             tap,
             overflow,
-            runs,
-            source_tx,
-            source_lost,
+            sources,
             resampler,
             program,
             device_channels,
@@ -819,13 +1013,14 @@ impl Render {
         }
         let ratio = link.ratio();
         let [a, b, fallback, live_src] = [0, 1, 2, 3].map(|i| src(live.source(i)));
+        // The force-fallback lease is compared with this callback's clock reading.
+        let now_ms = now / 1_000_000;
         let mut next = |index: u64, block: &mut [f32]| {
-            let sel = select_block(index, a, b, fallback, live_src, control.force_fallback(), block, scratch);
+            let force = control.force_fallback(now_ms);
+            let sel = select_block(index, a, b, fallback, live_src, force, block, scratch);
             let now = clock::now_ns();
             control.publish_levels(sel.peak_l, sel.peak_r, sel.source as u8);
-            if !runs.fetched(index, sel.source, &mut |c| source_tx.push(c).is_ok()) {
-                source_lost.fetch_add(1, Ordering::Relaxed);
-            }
+            sources.fetched(index, sel.source);
             if let Some(tap) = tap.as_mut() {
                 let rec = TapRecord { block_index: index, source: sel.source, checksum: checksum(block), wall_ns: now };
                 if tap.push(rec).is_err() {
@@ -946,11 +1141,11 @@ struct Output {
     /// One tap queue per opened stream, oldest first; a queue is dropped once its producer
     /// is gone and it is drained.
     taps: Vec<rtrb::Consumer<TapRecord>>,
-    /// One source-run queue per opened stream, oldest first, dropped as `taps` are.
-    source_queues: Vec<SourceQueue>,
+    /// The source record (one queue per opened stream).
+    sources: SourceRecord,
     xruns: Arc<AtomicU64>,
     overflow: Arc<AtomicU64>,
-    last_xruns: u64,
+    xrun_report: XrunReport,
     last_overflow: u64,
     /// Backends are created once and kept, so their state survives reopens.
     backends: Vec<(BackendKind, Box<dyn Backend>)>,
@@ -1061,8 +1256,7 @@ impl Output {
             } else {
                 (None, None)
             };
-            let (source_tx, source_rx) = rtrb::RingBuffer::new(SOURCE_QUEUE_CAPACITY);
-            let source_lost = Arc::new(AtomicU64::new(0));
+            let sources = self.sources.new_stream(SOURCE_QUEUE_CAPACITY);
             let link = Arc::new(ClockLink::new());
             let mut render = Render {
                 // The start block is chosen in the first callback. Cannot panic:
@@ -1075,9 +1269,7 @@ impl Output {
                 scratch: vec![0.0; self.geometry.block_samples()],
                 tap: producer,
                 overflow: self.overflow.clone(),
-                runs: SourceRuns::new(),
-                source_tx,
-                source_lost: source_lost.clone(),
+                sources,
                 resampler: Resampler::new(),
                 program: vec![0.0; PROGRAM_FRAMES * 2],
                 device_channels: usize::from(channels),
@@ -1104,7 +1296,6 @@ impl Output {
                 Err(e) => return Err(format!("{name}: {:?} on {:?}: {e}", dev.name, dev.host_api)),
             };
             self.taps.extend(consumer);
-            self.source_queues.push(SourceQueue { rx: source_rx, lost: source_lost, noted: 0 });
             stream.start().map_err(|e| format!("{name}: starting {:?}: {e}", dev.name))?;
             self.first = Some(first);
             self.clock = Some(StreamClock::new(link, self.args.sample_rate));
@@ -1208,13 +1399,8 @@ impl Output {
             self.first = None;
             self.events.log("first_callback", &format!("{{\"start_block\":{block},\"wall_ns\":{at}}}"));
         }
-        self.drain_sources();
-        let x = self.xruns.load(Ordering::Relaxed);
-        if x != self.last_xruns {
-            let d = x.wrapping_sub(self.last_xruns);
-            self.events.log("xruns", &format!("{{\"delta\":{d},\"total\":{x}}}"));
-            self.last_xruns = x;
-        }
+        self.sources.drain(&mut self.events, Instant::now());
+        self.report_xruns(false);
         let o = self.overflow.load(Ordering::Relaxed);
         if o != self.last_overflow {
             let d = o.wrapping_sub(self.last_overflow);
@@ -1288,6 +1474,7 @@ impl Output {
             match ControlBlock::open(&self.ctl_path) {
                 Ok(c) => {
                     c.set_pid(std::process::id());
+                    c.set_force_fallback_until(0);
                     // Carry the playhead over, so readers of the new file see it at once.
                     if let Some(s) = self.live.control().snapshot() {
                         c.publish(s.playhead_block, s.playhead_wall_ns);
@@ -1349,31 +1536,6 @@ impl Output {
         }
     }
 
-    /// Writes the run starts the audio callbacks handed over as `source` events, oldest stream
-    /// first, with a `source_unknown` event wherever hand-overs were lost.
-    fn drain_sources(&mut self) {
-        let events = &mut self.events;
-        self.source_queues.retain_mut(|q| {
-            let abandoned = q.rx.is_abandoned();
-            while let Ok(c) = q.rx.pop() {
-                if c.lost_before > 0 {
-                    q.noted = q.noted.saturating_add(c.lost_before);
-                    events.log_fields("source_unknown", &format!(",\"block\":{},\"lost\":{}", c.block, c.lost_before));
-                }
-                events.log_fields("source", &format!(",\"block\":{},\"source\":\"{}\"", c.block, c.source.name()));
-            }
-            if abandoned && q.rx.is_empty() {
-                // The stream ended with hand-overs lost after its last event.
-                let lost = q.lost.load(Ordering::Relaxed).saturating_sub(q.noted);
-                if lost > 0 {
-                    events.log_fields("source_unknown", &format!(",\"lost\":{lost}"));
-                }
-                return false;
-            }
-            true
-        });
-    }
-
     /// Stops and drops the stream, then a last housekeeping pass (drains the tap, logs the
     /// remaining xrun and tap-overflow counts), then logs `stopped`.
     fn finish(&mut self, stream: Option<Box<dyn OutputStream>>) {
@@ -1382,7 +1544,16 @@ impl Output {
             drop(s);
         }
         self.housekeeping();
+        self.report_xruns(true);
         self.events.log("stopped", "stop requested");
+    }
+
+    /// An `xruns` event if the count moved, at most once a second (`last`: now, whatever).
+    fn report_xruns(&mut self, last: bool) {
+        let x = self.xruns.load(Ordering::Relaxed);
+        if let Some((d, x)) = self.xrun_report.due(x, Instant::now(), last) {
+            self.events.log("xruns", &format!("{{\"delta\":{d},\"total\":{x}}}"));
+        }
     }
 }
 
@@ -1413,8 +1584,9 @@ fn backend_for<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Events, FirstCallback, STALE_CONTROL_KEEP, STALL_TICKS, STREAM_ERROR_EVERY, StallWatch,
-        StreamErrors, TAP_RECORD_BYTES, TapFile, open_control, prune_stale,
+        Events, FirstCallback, SOURCE_CHECKPOINT_EVERY, STALE_CONTROL_KEEP, STALL_TICKS, STREAM_ERROR_EVERY,
+        SourceRecord, StallWatch, StreamErrors, TAP_RECORD_BYTES, TapFile, XRUNS_EVERY, XrunReport, open_control,
+        prune_stale,
     };
     use std::time::{Duration, Instant};
 
@@ -1578,6 +1750,171 @@ mod tests {
         assert_eq!(std::fs::read(stale[0].path()).unwrap(), v1);
         let log = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
         assert!(log.contains("moved aside"), "{log}");
+    }
+
+    fn lines(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    fn kinds_and_fields(path: &std::path::Path) -> Vec<String> {
+        lines(path)
+            .iter()
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                v.as_object_mut().unwrap().remove("wall_ns");
+                v.to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn source_record_writes_starts_jumps_checkpoints_and_ends() {
+        use aired_output::{SourceRun, source_runs};
+        let dir = TempDir::new();
+        let path = dir.path().join("events.jsonl");
+        let mut ev = Events::open(path.clone());
+        let mut rec = SourceRecord::default();
+        let t0 = Instant::now();
+        let mut feed = rec.new_stream(1024);
+        for k in 10..=12 {
+            feed.fetched(k, Source::EngineA);
+        }
+        feed.fetched(13, Source::Fallback);
+        // The first pass asks for a checkpoint; the callback adds it at its next block.
+        rec.drain(&mut ev, t0);
+        for k in 14..=16 {
+            feed.fetched(k, Source::Fallback);
+        }
+        rec.drain(&mut ev, t0 + Duration::from_secs(1)); // writes the checkpoint at 14
+        for k in 17..=20 {
+            feed.fetched(k, Source::Fallback);
+        }
+        rec.drain(&mut ev, t0 + Duration::from_secs(2)); // not due: nothing asked
+        rec.drain(&mut ev, t0 + SOURCE_CHECKPOINT_EVERY); // due: asks
+        // A clock jump back: the run start, then the checkpoint behind it; then the stream ends.
+        feed.fetched(5, Source::Fallback);
+        feed.fetched(6, Source::Fallback);
+        drop(feed);
+        rec.drain(&mut ev, t0 + SOURCE_CHECKPOINT_EVERY);
+        // A new stream.
+        let mut feed = rec.new_stream(1024);
+        feed.fetched(900, Source::EngineB);
+        rec.drain(&mut ev, t0 + SOURCE_CHECKPOINT_EVERY);
+        assert_eq!(
+            kinds_and_fields(&path),
+            [
+                r#"{"block":10,"kind":"source","source":"a","start":true}"#,
+                r#"{"block":13,"kind":"source","source":"fallback"}"#,
+                r#"{"block":14,"kind":"source_at","source":"fallback"}"#,
+                r#"{"after":20,"block":5,"kind":"source","source":"fallback"}"#,
+                r#"{"block":5,"kind":"source_at","source":"fallback"}"#,
+                r#"{"block":6,"kind":"source_at","source":"fallback"}"#,
+                r#"{"block":900,"kind":"source","source":"b","start":true}"#,
+            ]
+        );
+        let run = |from_block, to_block, source| SourceRun { from_block, to_block, source };
+        assert_eq!(
+            source_runs(lines(&path).into_iter()),
+            [run(10, 13, Source::EngineA), run(13, 21, Source::Fallback), run(5, 7, Source::Fallback), run(900, 901, Source::EngineB)]
+        );
+    }
+
+    #[test]
+    fn source_record_marks_lost_hand_overs() {
+        use aired_output::{SourceRun, source_runs};
+        let dir = TempDir::new();
+        let path = dir.path().join("events.jsonl");
+        let mut ev = Events::open(path.clone());
+        let mut rec = SourceRecord::default();
+        let t0 = Instant::now();
+        let mut feed = rec.new_stream(2);
+        feed.fetched(100, Source::EngineA);
+        rec.drain(&mut ev, t0); // source 100; a checkpoint asked for
+        // 101's run start and the checkpoint fill the queue of two; three hand-overs are lost.
+        for (k, s) in [(101, Source::Fallback), (102, Source::EngineA), (103, Source::Fallback), (104, Source::EngineA)] {
+            feed.fetched(k, s);
+        }
+        rec.drain(&mut ev, t0 + SOURCE_CHECKPOINT_EVERY); // asks again, while the hole is open
+        // The next block gets through whatever its source, carrying the count; only then may
+        // the checkpoint follow.
+        feed.fetched(105, Source::EngineA);
+        rec.drain(&mut ev, t0 + SOURCE_CHECKPOINT_EVERY);
+        feed.fetched(106, Source::EngineA);
+        drop(feed);
+        rec.drain(&mut ev, t0 + SOURCE_CHECKPOINT_EVERY);
+        assert_eq!(
+            kinds_and_fields(&path),
+            [
+                r#"{"block":100,"kind":"source","source":"a","start":true}"#,
+                r#"{"block":101,"kind":"source","source":"fallback"}"#,
+                r#"{"block":101,"kind":"source_at","source":"fallback"}"#,
+                r#"{"block":105,"kind":"source_unknown","lost":3}"#,
+                r#"{"block":105,"kind":"source","source":"a"}"#,
+                r#"{"block":105,"kind":"source_at","source":"a"}"#,
+                r#"{"block":106,"kind":"source_at","source":"a"}"#,
+            ]
+        );
+        let run = |from_block, to_block, source| SourceRun { from_block, to_block, source };
+        // The fallback's run ends at its last named block; nothing covers 102 to 104.
+        assert_eq!(
+            source_runs(lines(&path).into_iter()),
+            [run(100, 101, Source::EngineA), run(101, 102, Source::Fallback), run(105, 107, Source::EngineA)]
+        );
+    }
+
+    #[test]
+    fn source_record_stream_end_names_the_last_block_after_a_loss() {
+        let dir = TempDir::new();
+        let path = dir.path().join("events.jsonl");
+        let mut ev = Events::open(path.clone());
+        let mut rec = SourceRecord::default();
+        let mut feed = rec.new_stream(1);
+        feed.fetched(10, Source::EngineA);
+        feed.fetched(11, Source::Fallback); // lost
+        feed.fetched(12, Source::Fallback); // lost too: the hole stays open
+        drop(feed);
+        rec.drain(&mut ev, Instant::now());
+        assert_eq!(
+            kinds_and_fields(&path),
+            [
+                r#"{"block":10,"kind":"source","source":"a","start":true}"#,
+                r#"{"kind":"source_unknown","last_block":12,"lost":2}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn xruns_are_reported_at_most_once_a_second() {
+        let mut x = XrunReport::default();
+        let t0 = Instant::now();
+        assert_eq!(x.due(0, t0, false), None);
+        assert_eq!(x.due(3, t0, false), Some((3, 3)));
+        assert_eq!(x.due(5, t0 + Duration::from_millis(50), false), None);
+        assert_eq!(x.due(9, t0 + Duration::from_millis(900), false), None);
+        // The deltas held back are summed into the next line.
+        assert_eq!(x.due(10, t0 + XRUNS_EVERY, false), Some((7, 10)));
+        assert_eq!(x.due(10, t0 + 3 * XRUNS_EVERY, false), None);
+        // At the end, whatever is left is reported at once.
+        assert_eq!(x.due(12, t0 + 3 * XRUNS_EVERY + Duration::from_millis(1), true), Some((2, 12)));
+    }
+
+    #[test]
+    fn events_rotation_that_fails_keeps_both_files_and_retries_later() {
+        let dir = TempDir::new();
+        let path = dir.path().join("output-main.events.jsonl");
+        // Something the rename cannot replace sits at `.1` (a folder with a file in it).
+        let old = dir.path().join("output-main.events.jsonl.1");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("keep"), b"x").unwrap();
+        let mut ev = Events::with_cap(path.clone(), 300);
+        for i in 0..20u64 {
+            ev.log_fields("source", &format!(",\"block\":{i},\"source\":\"a\""));
+        }
+        assert!(old.join("keep").exists(), ".1 was deleted");
+        let got = lines(&path);
+        // Every event is still written, in the current file; one failure noted, not retried at once.
+        assert_eq!(got.iter().filter(|l| l.contains("\"kind\":\"source\"")).count(), 20);
+        assert_eq!(got.iter().filter(|l| l.contains("events_rotate_failed")).count(), 1, "{got:?}");
     }
 
     #[test]

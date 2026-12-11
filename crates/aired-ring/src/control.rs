@@ -1,7 +1,7 @@
 //! Control blocks: each output process publishes how far it has played, and engines read the
 //! furthest playhead of all their station's outputs. The output also publishes the peak level
 //! and source of the last block it fetched and its clock figures, and reads a force-fallback
-//! flag that another process (the supervisor) sets.
+//! lease that another process (the supervisor) sets.
 //!
 //! Layout, version 2, 128 bytes, little-endian, every field an atomic of its own size:
 //!
@@ -16,10 +16,12 @@
 //! | 40 | u64 | heartbeat, wall ms |
 //! | 48 | u64 | peaks of the last fetched block: left f32 bits (low half), right (high half) |
 //! | 56 | u32 | source of the last fetched block (see [`ControlBlock::publish_levels`]) |
-//! | 60 | u32 | force fallback: 1 on, 0 off (written by the supervisor) |
+//! | 60 | u32 | reserved, zero |
 //! | 64 | u64 | clock offset, ns, as i64 (programme ahead of the clock positive) |
 //! | 72 | u32 | clock correction in force, ppm, f32 bits |
-//! | 76 | | reserved, zero |
+//! | 76 | u32 | reserved, zero |
+//! | 80 | u64 | force-fallback lease: in force while wall ms < this (0 = none; the supervisor) |
+//! | 88 | | reserved, zero |
 //!
 //! Only the playhead pair needs the seqlock; the other fields are single atomics (the two
 //! peaks share one, so they always come from the same block). A version 1 file (64 bytes)
@@ -44,9 +46,9 @@ const OFF_PLAYHEAD_WALL_NS: usize = 32;
 const OFF_HEARTBEAT_MS: usize = 40;
 const OFF_PEAKS: usize = 48;
 const OFF_SOURCE: usize = 56;
-const OFF_FORCE_FALLBACK: usize = 60;
 const OFF_CLOCK_OFFSET_NS: usize = 64;
 const OFF_CLOCK_PPM: usize = 72;
+const OFF_FORCE_FALLBACK_UNTIL_MS: usize = 80;
 
 /// How often `PlayheadWatcher` looks for new control files.
 const RELIST_EVERY: Duration = Duration::from_millis(500);
@@ -65,7 +67,7 @@ pub struct PlayheadSnapshot {
 }
 
 /// One output's control file. Only that output publishes to it; anyone may read it, and the
-/// supervisor sets its force-fallback flag.
+/// supervisor sets its force-fallback lease.
 pub struct ControlBlock {
     map: MapFile,
 }
@@ -83,7 +85,7 @@ impl ControlBlock {
 
     /// Opens the control file at `path` only if it exists (a missing one is `Io` with
     /// `NotFound`): for a process such as the supervisor that reads it and sets the
-    /// force-fallback flag, but must never be the one that makes it.
+    /// force-fallback lease, but must never be the one that makes it.
     pub fn open_existing(path: &Path) -> Result<ControlBlock, RingError> {
         ControlBlock::checked(MapFile::open_existing(path, SIZE, MAGIC, init)?)
     }
@@ -170,15 +172,20 @@ impl ControlBlock {
     }
 
     /// Supervisor: asks the output to play the fallback ahead of the engines whenever the
-    /// fallback has the block. Kept in the file, so it outlasts an output restart; a fresh
-    /// file (the old one replaced) starts with it off.
-    pub fn set_force_fallback(&self, on: bool) {
-        self.map.u32_at(OFF_FORCE_FALLBACK).store(u32::from(on), Ordering::Relaxed);
+    /// fallback has the block, until wall-clock millisecond `wall_ms` (0 clears it at once).
+    ///
+    /// It is a lease, so a supervisor that dies cannot leave the station on the fallback: the
+    /// supervisor renews it every second with now + 5 s, and it runs out by itself 5 s after
+    /// the last renewal. The output clears it whenever it opens its control file (at start and
+    /// when the file is replaced), so a renewal is needed within a second of that too.
+    pub fn set_force_fallback_until(&self, wall_ms: u64) {
+        self.map.u64_at(OFF_FORCE_FALLBACK_UNTIL_MS).store(wall_ms, Ordering::Relaxed);
     }
 
-    /// Whether the fallback is forced (one relaxed load: the audio callback reads it per block).
-    pub fn force_fallback(&self) -> bool {
-        self.map.u32_at(OFF_FORCE_FALLBACK).load(Ordering::Relaxed) != 0
+    /// Whether the fallback is forced at wall-clock millisecond `now_wall_ms`: true while it is
+    /// before the lease's end. One relaxed load (the audio callback asks once per block).
+    pub fn force_fallback(&self, now_wall_ms: u64) -> bool {
+        now_wall_ms < self.map.u64_at(OFF_FORCE_FALLBACK_UNTIL_MS).load(Ordering::Relaxed)
     }
 
     /// Output main thread: the clock offset (ns, programme ahead of the clock positive) and the
@@ -343,11 +350,19 @@ pub(crate) mod tests {
         let path = ctl_path(dir.path(), "s1", "main").unwrap();
         let output = ControlBlock::open(&path).unwrap();
         let supervisor = ControlBlock::open_existing(&path).unwrap();
-        assert!(!output.force_fallback());
-        supervisor.set_force_fallback(true);
-        assert!(output.force_fallback());
-        supervisor.set_force_fallback(false);
-        assert!(!output.force_fallback());
+        assert!(!output.force_fallback(1_000));
+        // A lease until wall ms 5_000: in force before it, over from it on, nobody clearing it.
+        supervisor.set_force_fallback_until(5_000);
+        assert!(output.force_fallback(1_000));
+        assert!(output.force_fallback(4_999));
+        assert!(!output.force_fallback(5_000));
+        assert!(!output.force_fallback(u64::MAX));
+        // Renewed, then cleared.
+        supervisor.set_force_fallback_until(9_000);
+        assert!(output.force_fallback(6_000));
+        supervisor.set_force_fallback_until(0);
+        assert!(!output.force_fallback(0));
+        assert!(!output.force_fallback(6_000));
         assert_eq!(supervisor.clock(), (0, 0.0));
         output.publish_clock(-1_234_567, 12.5);
         assert_eq!(supervisor.clock(), (-1_234_567, 12.5));
