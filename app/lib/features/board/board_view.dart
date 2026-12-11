@@ -219,3 +219,50 @@ List<StatusItem> playNowChoices(StationStatus status) {
       if (hard == null || item.started.instant.isBefore(hard.instant)) item,
   ];
 }
+
+/// Whether the app's own font can draw every letter of [text].
+///
+/// The browser build carries one font (Roboto: Latin, Greek, Cyrillic) and fetches nothing
+/// from the internet, so a letter outside it is drawn as an empty box. This is a careful
+/// guess by script, erring towards "cannot": it decides only whether a question also names
+/// the item by its time ([itemByTime]), never whether something is shown.
+bool fontCanDraw(String text) {
+  for (final r in text.runes) {
+    final ok = (r >= 0x20 && r <= 0x7E) || // Basic Latin
+        (r >= 0xA0 && r <= 0x24F) || // Latin-1, Latin Extended A and B
+        (r >= 0x370 && r <= 0x3FF) || // Greek
+        (r >= 0x400 && r <= 0x4FF) || // Cyrillic
+        (r >= 0x1E00 && r <= 0x1EFF) || // Latin Extended Additional
+        (r >= 0x2010 && r <= 0x2027) || // dashes, quotes, bullets, ellipsis
+        r == 0x2030 || // per mille
+        r == 0x2039 ||
+        r == 0x203A || // single angle quotes
+        r == 0x20AC || // euro
+        r == 0x2122; // trade mark
+    if (!ok) return false;
+  }
+  return true;
+}
+
+/// An item named without its title: what it is and when ("the song that started at
+/// 3:12:15 pm"), in the station's own time as Aired wrote it.
+String itemByTime(StatusItem item, {required bool onAir}) {
+  final what = switch (item.kind) {
+    'song' => BoardWords.kindSong, // not shown
+    'spot' => BoardWords.kindSpot, // not shown
+    'id' => BoardWords.kindId, // not shown
+    'fill' => BoardWords.kindFill, // not shown
+    _ => BoardWords.kindItem,
+  };
+  final time = Words.clockTime(item.started.wallClock, seconds: true);
+  return onAir ? BoardWords.startedAt(what, time) : BoardWords.plannedFor(what, time);
+}
+
+/// How a question names [item]: its title, and, when the title may not be drawn whole,
+/// also what it is and when, so the person can still tell what they are confirming.
+String itemNamed(StatusItem item, {required bool onAir}) {
+  final title = itemTitle(item);
+  return fontCanDraw(title)
+      ? BoardWords.quoted(title)
+      : BoardWords.quotedWithTime(title, itemByTime(item, onAir: onAir));
+}

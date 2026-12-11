@@ -25,7 +25,7 @@ export '../core/fakes.dart';
 
 /// A pretend Aired for one station.
 class PretendStation {
-  PretendStation({this.onStationPc = false}) {
+  PretendStation({this.onStationPc = false, this.deviceClockWrongBy = Duration.zero}) {
     client = AiredApiClient(
       address: address,
       key: () async => 'b' * 64,
@@ -45,7 +45,7 @@ class PretendStation {
       ),
       clock: clock,
       scheduler: clock,
-      wallClock: clock.wall,
+      wallClock: () => clock.wall().add(deviceClockWrongBy),
       onStationPc: onStationPc,
       openSocket: openSocket,
     );
@@ -54,6 +54,10 @@ class PretendStation {
 
   static const AiredAddress address = AiredAddress('192.168.1.5');
   final bool onStationPc;
+
+  /// How far the device's own clock is from the fake one (which is itself hours away
+  /// from the station's time in the examples).
+  final Duration deviceClockWrongBy;
   final FakeClock clock = FakeClock();
   final List<FakeLiveSocket> sockets = [];
   bool reachable = true;
@@ -77,6 +81,9 @@ class PretendStation {
     '/alarms': 'alarms.active',
     '/aired': 'aired.get',
   };
+
+  /// A whole body that answers a GET instead of an example, by the end of its path.
+  final Map<String, Object?> getBodies = {};
 
   /// Audit lines put in front of the example's (newest last), to make a request "found".
   final List<Map<String, Object?>> auditExtra = [];
@@ -109,6 +116,9 @@ class PretendStation {
     final path = request.url.path;
     gets.add(path);
     final asked = request.url.hasQuery ? '$path?${request.url.query}' : path;
+    for (final end in getBodies.keys) {
+      if (asked.endsWith(end)) return _json(getBodies[end], 200);
+    }
     for (final end in getAnswers.keys) {
       if (asked.endsWith(end)) {
         final name = getAnswers[end]!;

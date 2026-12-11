@@ -52,12 +52,21 @@ void main() {
     }
   });
 
-  test('Back to log, Let Aired take over: on, with the same added line', () {
+  test('Back to log, Let Aired take over: on, with a line that says what they ask for '
+      '(never "stop the station")', () {
     for (final c in [AiredControl.backToLog, AiredControl.letAiredTakeOver]) {
       for (final l in notLiveLevels) {
         expect(controlState(c, l).enabled, isTrue);
-        expect(controlState(c, l).line, Words.safeControlNotLive);
+        expect(controlState(c, l).line,
+            'The display is not live. Aired will still be asked to go back to the log.');
       }
+    }
+  });
+
+  test('End remote: on, with its own line', () {
+    for (final l in notLiveLevels) {
+      expect(controlState(AiredControl.endRemote, l).enabled, isTrue);
+      expect(controlState(AiredControl.endRemote, l).line, Words.endRemoteNotLive);
     }
   });
 

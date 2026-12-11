@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:aired_app/app.dart';
 import 'package:aired_app/build_info.dart';
 import 'package:aired_app/core/api/address.dart';
+import 'package:aired_app/core/pairing/browser_key.dart';
 import 'package:aired_app/core/pairing/pairing_store.dart';
 import 'package:aired_app/core/providers.dart';
 import 'package:aired_app/features/board/board_words.dart';
@@ -16,6 +17,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'features/support.dart';
+import 'ui/support.dart' show spoken;
 
 void main() {
   late PretendStation aired;
@@ -91,7 +93,18 @@ void main() {
     await run(tester, null);
     await tester.enterText(find.byType(EditableText).at(0), '192.168.1.5');
     await tester.enterText(find.byType(EditableText).at(1), 'b' * 64);
-    expect(tester.widget<EditableText>(find.byType(EditableText).at(1)).obscureText, isTrue);
+    // The key is never drawn (a dot for each letter), and the field is an ordinary one
+    // with autofill off, so no browser offers to save it as a password.
+    final field = tester.widget<EditableText>(find.byType(EditableText).at(1));
+    expect(field.controller, isA<SecretTextController>());
+    expect(field.obscureText, isFalse);
+    expect(field.autofillHints, isNull);
+    final drawn = field.controller.buildTextSpan(
+      context: tester.element(find.byType(EditableText).at(1)),
+      withComposing: false,
+    );
+    expect(drawn.toPlainText(), SecretTextController.dot * 64);
+    expect(spoken(tester), isNot(contains('b' * 64)));
     await tap(tester, BoardWords.connect);
     await tester.pump();
     await tester.pump();
@@ -249,6 +262,52 @@ void main() {
     expect(find.text(BoardWords.skip), findsOneWidget);
   });
 
+  group('the key that arrives with the address (contract 3.2)', () {
+    test('a key the bootstrap script handed over is taken, its hand-over entry blanked at '
+        'once, and kept for the session', () {
+      final page = FakePage()..session[arrivingKeySessionName] = 'a' * 64;
+      expect(takeArrivingKey(page), 'a' * 64);
+      expect(page.session[arrivingKeySessionName], '');
+      expect(page.session[browserKeySessionName], 'a' * 64);
+      // A reload: the kept key.
+      expect(takeArrivingKey(page), 'a' * 64);
+    });
+
+    test('a newly arrived key wins over one kept from earlier', () {
+      final page = FakePage()
+        ..session[browserKeySessionName] = 'a' * 64
+        ..session[arrivingKeySessionName] = 'c' * 64;
+      expect(takeArrivingKey(page), 'c' * 64);
+      expect(page.session[browserKeySessionName], 'c' * 64);
+    });
+
+    test('something that is not a key is blanked and not used', () {
+      final page = FakePage()..session[arrivingKeySessionName] = 'not a key';
+      expect(takeArrivingKey(page), isNull);
+      expect(page.session[arrivingKeySessionName], '');
+      expect(page.session.containsKey(browserKeySessionName), isFalse);
+    });
+
+    test('a key still in the address (the script did not run) is taken out of it', () {
+      final page = FakePage()..fragment = 'key=${'d' * 64}';
+      expect(takeArrivingKey(page), 'd' * 64);
+      expect(page.dropped, 1);
+    });
+
+    test('the bootstrap script takes the key out of the address before the app is loaded',
+        () {
+      final js = File('web/flutter_bootstrap.js').readAsStringSync();
+      final strip = js.indexOf('history.replaceState(');
+      final load = js.indexOf('_flutter.loader.load(');
+      expect(strip, greaterThan(0));
+      expect(load, greaterThan(strip), reason: 'the key leaves the address bar first');
+      expect(js, contains('"$arrivingKeySessionName"'));
+      expect(js.contains('console.'), isFalse, reason: 'nothing is logged');
+      // Its own text and Flutter's two placeholders are all there is before the loader.
+      expect(js.trimLeft().startsWith('// FIRST'), isTrue);
+    });
+  });
+
   test('the address of the page that served the app is the address of its Aired', () {
     expect(addressOfPage(Uri.parse('http://192.168.1.5:8787/app/'))?.text, '192.168.1.5:8787');
     expect(addressOfPage(Uri.parse('http://127.0.0.1:8788/app/#x'))?.text, '127.0.0.1:8788');
@@ -261,4 +320,24 @@ void main() {
     expect(match, isNotNull);
     expect(appVersion, match!.group(1));
   });
+}
+
+/// A pretend browser page.
+class FakePage implements BrowserPage {
+  @override
+  String fragment = '';
+  final Map<String, String> session = {};
+  int dropped = 0;
+
+  @override
+  void dropFragment() {
+    dropped++;
+    fragment = '';
+  }
+
+  @override
+  String? readSession(String name) => session[name];
+
+  @override
+  void writeSession(String name, String value) => session[name] = value;
 }

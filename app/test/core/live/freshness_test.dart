@@ -112,8 +112,10 @@ void main() {
     test('on-air controls off; Stop and Back to log on, with the warning line', () {
       expect(controlState(AiredControl.skip, Freshness.notLive).enabled, isFalse);
       expect(controlState(AiredControl.stop, Freshness.notLive).enabled, isTrue);
-      expect(controlState(AiredControl.backToLog, Freshness.notLive).line,
+      expect(controlState(AiredControl.stop, Freshness.notLive).line,
           'The display is not live. Aired will still be asked to stop the station.');
+      expect(controlState(AiredControl.backToLog, Freshness.notLive).line,
+          'The display is not live. Aired will still be asked to go back to the log.');
     });
 
     test('controls come back by themselves when a live status arrives', () {

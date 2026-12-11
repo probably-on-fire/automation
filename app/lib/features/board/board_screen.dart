@@ -66,6 +66,10 @@ class BoardScreen extends StatelessWidget {
               if (alarmLabel != null)
                 BigButton.local(
                   label: alarmLabel,
+                  // An old count is not the present: it says when it was right.
+                  detail: moment.rules.showAsOf && moment.asOfWords != null
+                      ? Words.asOf(moment.asOfWords!)
+                      : null,
                   shape: urgent != null ? AiredShape.triangle : AiredShape.diamond,
                   onPressed: onOpenAlarms,
                 ),
@@ -90,6 +94,7 @@ class BoardScreen extends StatelessWidget {
             alarmLabel: alarmLabel,
             onOpenAlarms: onOpenAlarms,
           ),
+          fixed: _SafeStrip(moment: moment, controller: controller),
         );
       },
     );
@@ -269,7 +274,7 @@ class _OnAir extends StatelessWidget {
         children: [
           Semantics(
             container: true,
-            liveRegion: true,
+            // Not announced on every song: the bands and the alarms announce what matters.
             label: [headline.word, headline.line].join(Words.pause),
             excludeSemantics: true,
             child: Column(
@@ -394,7 +399,6 @@ class _Controls extends StatelessWidget {
     final status = moment.status;
     final onAirItem = live ? headline?.item : null;
     final asking = controller.question != null || controller.choosingPlayNow;
-    final stopped = live && (status?.stopped ?? false);
     final choices = live && status != null && onAirItem != null
         ? playNowChoices(status)
         : const <StatusItem>[];
@@ -420,9 +424,58 @@ class _Controls extends StatelessWidget {
     );
     final whatsWrong = BigButton.local(
       label: BoardWords.whatsWrong,
-      detail: alarmLabel ?? BoardWords.noAlarms,
+      // An old count is not the present: not live, it says when it was right; with
+      // nothing from Aired yet, it says nothing is known.
+      detail: moment.status == null
+          ? BoardWords.alarmsNotKnown
+          : moment.rules.showAsOf && moment.asOfWords != null
+              ? BoardWords.countAsOf(
+                  alarmLabel ?? BoardWords.noAlarms,
+                  Words.asOf(moment.asOfWords!),
+                )
+              : alarmLabel ?? BoardWords.noAlarms,
       onPressed: onOpenAlarms,
     );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ControlsLine(controlState(AiredControl.skip, level)),
+        if (controller.slowConnection)
+          Padding(
+            padding: EdgeInsets.only(bottom: look.gap * 0.5),
+            child: Text(Words.slowConnection, style: look.small),
+          ),
+        if (controller.choosingPlayNow)
+          _PlayNowList(controller: controller, level: level, choices: choices)
+        else if (controller.question != null)
+          _Question(controller: controller, question: controller.question!, level: level),
+        SizedBox(height: look.gap * 0.5),
+        Wrap(
+          spacing: look.gap,
+          runSpacing: look.gap,
+          children: [skip, playNow, whatsWrong],
+        ),
+        _Result(controller: controller, level: level),
+      ],
+    );
+  }
+}
+
+/// STOP and BACK TO LOG, in the strip that never scrolls away (design 9.1: "an emergency
+/// stop must not be hidden"), at every window size and text size.
+class _SafeStrip extends StatelessWidget {
+  const _SafeStrip({required this.moment, required this.controller});
+
+  final StationMoment moment;
+  final BoardController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final look = AiredTheme.of(context);
+    final level = moment.level;
+    final live = level.isLive;
+    final stopped = live && (moment.status?.stopped ?? false);
     // Stop is always on the board. Once the station is stopped there is nothing more for
     // it to do, so it reads as off; while the display is not live it stays on (the screen
     // cannot know), and Aired answers.
@@ -457,38 +510,32 @@ class _Controls extends StatelessWidget {
       onPressed: backOn && controller.armed(AiredControl.backToLog) ? controller.backToLog : null,
     );
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        ControlsLine(controlState(AiredControl.skip, level)),
-        if (controller.slowConnection)
-          Padding(
-            padding: EdgeInsets.only(bottom: look.gap * 0.5),
-            child: Text(Words.slowConnection, style: look.small),
-          ),
-        if (controller.choosingPlayNow)
-          _PlayNowList(controller: controller, level: level, choices: choices)
-        else if (controller.question != null)
-          _Question(controller: controller, question: controller.question!, level: level),
-        SizedBox(height: look.gap * 0.5),
-        Wrap(
-          spacing: look.gap,
-          runSpacing: look.gap,
-          children: [skip, playNow, whatsWrong],
-        ),
-        SizedBox(height: look.gap),
-        Wrap(
-          spacing: look.gap,
-          runSpacing: look.gap,
-          crossAxisAlignment: WrapCrossAlignment.start,
+    final scale = MediaQuery.textScalerOf(context).scale(1);
+    return LayoutBuilder(
+      builder: (context, box) {
+        // Side by side where there is room for two; otherwise one above the other, so
+        // each keeps the full width to be pressed.
+        if (box.maxWidth < 440 * scale) {
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [stop, SizedBox(height: look.gap), back],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ConstrainedBox(constraints: const BoxConstraints(maxWidth: 420), child: stop),
-            back,
+            Flexible(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 460),
+                child: stop,
+              ),
+            ),
+            SizedBox(width: look.gap),
+            Flexible(child: back),
           ],
-        ),
-        _Result(controller: controller, level: level),
-      ],
+        );
+      },
     );
   }
 }
@@ -573,7 +620,9 @@ class _PlayNowList extends StatelessWidget {
               for (final item in choices)
                 BigButton(
                   label: itemTitle(item),
-                  detail: Words.clockTime(item.started.wallClock, seconds: true),
+                  // Always with its planned time and what it is, so the choice can be
+                  // told apart even when a title cannot be drawn.
+                  detail: itemByTime(item, onAir: false),
                   control: AiredControl.playNow,
                   level: level,
                   onPressed: () => controller.pickPlayNow(item),
@@ -617,7 +666,7 @@ class _Result extends StatelessWidget {
           Semantics(
             container: true,
             liveRegion: true,
-            label: result.message,
+            label: controller.resultText,
             excludeSemantics: true,
             child: DecoratedBox(
               decoration: BoxDecoration(
@@ -637,7 +686,7 @@ class _Result extends StatelessWidget {
                     SizedBox(width: look.gap),
                     Expanded(
                       child: Text(
-                        result.message,
+                        controller.resultText ?? result.message,
                         style: look.body.copyWith(
                           color: tone?.fg ?? c.text,
                           fontWeight: FontWeight.w700,

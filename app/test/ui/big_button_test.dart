@@ -77,7 +77,7 @@ void main() {
         onPressed: () => presses++,
       ),
     );
-    expect(find.text(Words.safeControlNotLive), findsOneWidget);
+    expect(find.text(Words.backToLogNotLive), findsOneWidget);
     await tester.tap(find.text('BACK TO LOG'));
     expect(presses, 1);
   });

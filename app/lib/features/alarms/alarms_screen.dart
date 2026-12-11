@@ -46,6 +46,7 @@ class AlarmsScreen extends StatefulWidget {
 
 class _AlarmsScreenState extends State<AlarmsScreen> {
   CancelScheduled? _poll;
+  StreamSubscription<void>? _changes;
   List<AlarmHistoryEvent>? _history;
   bool _historyUnread = false;
   List<AiredItemRow> _lastAired = const [];
@@ -59,11 +60,16 @@ class _AlarmsScreenState extends State<AlarmsScreen> {
     super.initState();
     unawaited(_read());
     _poll = _session.scheduler.every(AlarmsScreen.readEvery, () => unawaited(_read()));
+    // The first read waits for the display to be live.
+    _changes = _session.connection.changes.listen((_) {
+      if (_history == null && !_historyUnread) unawaited(_read());
+    });
   }
 
   @override
   void dispose() {
     _poll?.call();
+    unawaited(_changes?.cancel());
     super.dispose();
   }
 
@@ -87,6 +93,8 @@ class _AlarmsScreenState extends State<AlarmsScreen> {
           _lastAired = aired.value.rows.whereType<AiredItemRow>().toList().reversed.take(5).toList();
         }
       });
+    } on Object {
+      if (mounted) setState(() => _historyUnread = true);
     } finally {
       _reading = false;
     }
@@ -100,9 +108,6 @@ class _AlarmsScreenState extends State<AlarmsScreen> {
         final moment = StationMoment(_session, reading, status);
         if (moment.rules.fullScreenSignedOut) {
           return SignedOutScreen(station: _session.stationName, onPairAgain: widget.onPairAgain);
-        }
-        if (_history == null && !_historyUnread && !_reading && moment.level.isLive) {
-          unawaited(_read());
         }
         final look = AiredTheme.of(context);
         final alarms = worstFirst(status?.alarms ?? const []);

@@ -10,6 +10,10 @@ import 'core/api/address.dart';
 import 'core/api/api_client.dart';
 import 'core/live/live_connection.dart';
 import 'core/live/live_socket.dart';
+import 'core/pairing/browser_key.dart';
+import 'core/pairing/browser_key_io.dart'
+    if (dart.library.js_interop) 'core/pairing/browser_key_web.dart' // not shown
+    as browser;
 import 'core/pairing/pairing_store.dart';
 import 'core/pairing/this_pc.dart';
 import 'core/providers.dart';
@@ -84,6 +88,31 @@ AiredAddress? addressOfPage(Uri page) {
   if (page.host.isEmpty) return null;
   final host = page.host.contains(':') ? '[${page.host}]' : page.host;
   return AiredAddress.tryParse('$host:${page.port}');
+}
+
+/// Where `web/flutter_bootstrap.js` leaves a key it took out of the address bar, in the
+/// tab's own session storage, for the app to take over.
+const String arrivingKeySessionName = 'aired.key.arriving'; // not shown
+
+/// The browser build's key at start-up (contract 3.2). Null when there is none, or when
+/// this is not a browser.
+///
+/// 1. A key still in the address (the bootstrap script did not run) is taken out of the
+///    address bar and the history by the app core, and kept for the session.
+/// 2. A key the bootstrap script handed over is taken, **its hand-over entry is blanked at
+///    once**, and it is kept where the core keeps the session's key. It wins over a key
+///    kept from earlier: it is the newer one.
+/// 3. Otherwise the key kept for this browser session (a reload).
+String? takeArrivingKey([BrowserPage? page]) {
+  final p = page ?? browser.thisPage();
+  if (p == null) return null;
+  final kept = takeBrowserKey(p);
+  final arriving = p.readSession(arrivingKeySessionName);
+  if (arriving == null || arriving.isEmpty) return kept;
+  p.writeSession(arrivingKeySessionName, '');
+  if (keyFromFragment('key=$arriving') == null) return kept; // not shown
+  p.writeSession(browserKeySessionName, arriving);
+  return arriving;
 }
 
 enum _Stage { looking, asking, running }
@@ -202,6 +231,14 @@ class _AiredAppState extends ConsumerState<AiredApp> with WidgetsBindingObserver
     }
     switch (opening) {
       case SessionOpened(:final session):
+        // Opened while the app is not in front (a background tab, or hidden meanwhile):
+        // the picture is not being looked at, so it is not live until the app is shown.
+        final state = WidgetsBinding.instance.lifecycleState;
+        if (state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.paused ||
+            state == AppLifecycleState.detached) {
+          session.suspended();
+        }
         _set(() {
           _busy = false;
           _session = session;
@@ -231,6 +268,11 @@ class _AiredAppState extends ConsumerState<AiredApp> with WidgetsBindingObserver
     }
     _address = address.text;
     await _open(address, () async => typed);
+    if (_stage == _Stage.running && kIsWeb) {
+      // Kept for this browser session, as a key that came with the address is: a reload
+      // does not ask again.
+      browser.thisPage()?.writeSession(browserKeySessionName, typed);
+    }
     if (_stage == _Stage.running && !kIsWeb) {
       // Remembered for next time (the browser build keeps a key for its session only).
       try {
@@ -291,6 +333,8 @@ class _AiredAppState extends ConsumerState<AiredApp> with WidgetsBindingObserver
             busy: _busy,
             // Only when the page really came without its key.
             browser: kIsWeb && ref.read(browserKeyProvider) == null,
+            // A browser page can only talk to the Aired that served it.
+            addressLocked: kIsWeb && _address.isNotEmpty,
             onConnect: _connect,
           );
         },
@@ -410,6 +454,7 @@ class ConnectScreen extends StatefulWidget {
     this.message,
     this.busy = false,
     this.browser = false,
+    this.addressLocked = false,
   });
 
   /// The address to start with (the page's own, in a browser).
@@ -417,6 +462,9 @@ class ConnectScreen extends StatefulWidget {
   final String? message;
   final bool busy;
   final bool browser;
+
+  /// The address cannot be changed (the browser build: the page's own Aired).
+  final bool addressLocked;
   final void Function(String address, String key) onConnect;
 
   @override
@@ -425,7 +473,7 @@ class ConnectScreen extends StatefulWidget {
 
 class _ConnectScreenState extends State<ConnectScreen> {
   late final TextEditingController _address = TextEditingController(text: widget.address);
-  final TextEditingController _key = TextEditingController();
+  final TextEditingController _key = SecretTextController();
 
   @override
   void dispose() {
@@ -469,13 +517,16 @@ class _ConnectScreenState extends State<ConnectScreen> {
                     label: BoardWords.addressLabel,
                     hint: BoardWords.addressHint,
                     controller: _address,
+                    readOnly: widget.addressLocked,
+                    keyboardType: TextInputType.url,
                     onSubmitted: _go,
                   ),
                   SizedBox(height: look.gap),
                   PlainField(
                     label: BoardWords.keyLabel,
                     controller: _key,
-                    secret: true,
+                    // A keyboard that does not suggest or learn what is typed.
+                    keyboardType: TextInputType.visiblePassword,
                     onSubmitted: _go,
                   ),
                   SizedBox(height: look.pad),
@@ -505,6 +556,24 @@ class _ConnectScreenState extends State<ConnectScreen> {
   }
 }
 
+/// Holds a key being typed and draws a dot for each letter of it instead of the letter.
+///
+/// Used in place of Flutter's `obscureText`, on purpose: in a browser `obscureText` makes
+/// an `<input type="password">`, which browsers offer to save in their password manager.
+/// With this, the field is an ordinary one with autofill off, and the key is still never
+/// drawn on the screen.
+class SecretTextController extends TextEditingController {
+  static const String dot = '\u2022';
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) =>
+      TextSpan(style: style, text: dot * text.length);
+}
+
 /// One line of typing with its label above it, built on the widgets library alone.
 class PlainField extends StatefulWidget {
   const PlainField({
@@ -512,7 +581,8 @@ class PlainField extends StatefulWidget {
     required this.label,
     required this.controller,
     this.hint,
-    this.secret = false,
+    this.readOnly = false,
+    this.keyboardType = TextInputType.text,
     this.onSubmitted,
   });
 
@@ -520,8 +590,8 @@ class PlainField extends StatefulWidget {
   final String? hint;
   final TextEditingController controller;
 
-  /// A key: what is typed is not shown.
-  final bool secret;
+  final bool readOnly;
+  final TextInputType keyboardType;
   final VoidCallback? onSubmitted;
 
   @override
@@ -551,6 +621,7 @@ class _PlainFieldState extends State<PlainField> {
   Widget build(BuildContext context) {
     final look = AiredTheme.of(context);
     final c = look.colours;
+    final secret = widget.controller is SecretTextController;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -561,6 +632,10 @@ class _PlainFieldState extends State<PlainField> {
         Semantics(
           textField: true,
           label: widget.label,
+          // A key is never read out: the reader is told it is hidden.
+          obscured: secret,
+          excludeSemantics: secret,
+          onTap: secret ? _focus.requestFocus : null,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: _focus.requestFocus,
@@ -582,10 +657,14 @@ class _PlainFieldState extends State<PlainField> {
                   cursorColor: c.text,
                   backgroundCursorColor: c.muted,
                   selectionColor: c.note.bg,
-                  obscureText: widget.secret,
+                  readOnly: widget.readOnly,
                   autocorrect: false,
                   enableSuggestions: false,
-                  keyboardType: TextInputType.visiblePassword,
+                  enableIMEPersonalizedLearning: false,
+                  // Never offered to the browser's or the device's autofill or password
+                  // manager (a key is not a password to be saved and offered elsewhere).
+                  autofillHints: null,
+                  keyboardType: widget.keyboardType,
                   onSubmitted: (_) => widget.onSubmitted?.call(),
                 ),
               ),

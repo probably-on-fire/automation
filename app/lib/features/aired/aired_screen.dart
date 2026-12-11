@@ -44,11 +44,16 @@ class AiredScreen extends StatefulWidget {
 
 class _AiredScreenState extends State<AiredScreen> {
   CancelScheduled? _poll;
+  StreamSubscription<void>? _changes;
   AiredDay? _day;
   String? _problem;
   bool _onlyProblems = false;
   bool _reading = false;
   bool _asked = false;
+
+  /// The rows as shown (newest first, filtered): worked out once per read or toggle, not
+  /// on every redraw.
+  List<AiredRow> _rows = const [];
 
   StationSession get _session => widget.session;
 
@@ -57,12 +62,22 @@ class _AiredScreenState extends State<AiredScreen> {
     super.initState();
     unawaited(_read());
     _poll = _session.scheduler.every(AiredScreen.readEvery, () => unawaited(_read()));
+    // The first read waits for the display to be live.
+    _changes = _session.connection.changes.listen((_) {
+      if (!_asked) unawaited(_read());
+    });
   }
 
   @override
   void dispose() {
     _poll?.call();
+    unawaited(_changes?.cancel());
     super.dispose();
+  }
+
+  void _show() {
+    final all = _day?.rows.reversed ?? const <AiredRow>[];
+    _rows = (_onlyProblems ? all.where(isProblem) : all).toList();
   }
 
   Future<void> _read() async {
@@ -84,7 +99,10 @@ class _AiredScreenState extends State<AiredScreen> {
           default:
             _problem = BoardWords.airedUnread;
         }
+        _show();
       });
+    } on Object {
+      if (mounted) setState(() => _problem = BoardWords.airedUnread);
     } finally {
       _reading = false;
     }
@@ -92,53 +110,71 @@ class _AiredScreenState extends State<AiredScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // The list is rebuilt only when what it depends on changes (greyed, the "as of" time,
+    // the station's zone), not four times a second; the header and the band keep time by
+    // themselves. The list itself is lazy: only the rows on screen are built.
     return SessionBuilder(
       session: _session,
+      only: (reading, status) {
+        final m = StationMoment(_session, reading, status);
+        return (
+          m.rules.fullScreenSignedOut,
+          m.rules.greyed,
+          m.rules.showAsOf ? m.asOfWords : null,
+          m.zone,
+        );
+      },
       builder: (context, reading, status) {
         final moment = StationMoment(_session, reading, status);
         if (moment.rules.fullScreenSignedOut) {
           return SignedOutScreen(station: _session.stationName, onPairAgain: widget.onPairAgain);
         }
-        // The first read waits for the display to be live.
-        if (!_asked && moment.level.isLive) unawaited(_read());
         final look = AiredTheme.of(context);
         final day = _day;
         final problem = _problem;
-        final all = day == null ? const <AiredRow>[] : day.rows.reversed.toList();
-        final rows = _onlyProblems ? all.where(isProblem).toList() : all;
+        final rows = _rows;
+        final greyed = moment.rules.greyed;
+        final lead = <Widget>[
+          if (greyed && moment.rules.showAsOf && moment.asOfWords != null)
+            AsOf(greyed: true, time: moment.asOfWords, child: const SizedBox.shrink()),
+          if (day != null) Text(BoardWords.airedFor(day.date), style: look.small),
+          if (problem != null)
+            Semantics(liveRegion: true, child: Text(problem, style: look.body)),
+          if (day == null && problem == null) Text(BoardWords.reading, style: look.small),
+          if (day != null && rows.isEmpty)
+            Text(
+              _onlyProblems ? BoardWords.airedNoProblems : BoardWords.airedNone,
+              style: look.body,
+            ),
+          SizedBox(height: look.gap),
+        ];
         return AiredPage(
-          header: StationHeader(
-            moment: moment,
-            title: BoardWords.airedTitle,
-            actions: [
-              BigButton.local(label: BoardWords.back, onPressed: widget.onBack, autofocus: true),
-              BigButton.local(
-                label: _onlyProblems ? BoardWords.airedEverything : BoardWords.airedOnlyProblems,
-                onPressed: () => setState(() => _onlyProblems = !_onlyProblems),
-              ),
-            ],
-          ),
-          band: TopBand(bands: [moment.freshnessBand]),
-          body: AsOf(
-            greyed: moment.rules.greyed,
-            time: moment.rules.showAsOf ? moment.asOfWords : null,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (day != null) Text(BoardWords.airedFor(day.date), style: look.small),
-                if (problem != null)
-                  Semantics(liveRegion: true, child: Text(problem, style: look.body)),
-                if (day == null && problem == null) Text(BoardWords.reading, style: look.small),
-                if (day != null && rows.isEmpty)
-                  Text(
-                    _onlyProblems ? BoardWords.airedNoProblems : BoardWords.airedNone,
-                    style: look.body,
-                  ),
-                SizedBox(height: look.gap),
-                for (final row in rows) _row(row, moment, look),
+          header: SessionBuilder(
+            session: _session,
+            builder: (context, reading, status) => StationHeader(
+              moment: StationMoment(_session, reading, status),
+              title: BoardWords.airedTitle,
+              actions: [
+                BigButton.local(label: BoardWords.back, onPressed: widget.onBack, autofocus: true),
+                BigButton.local(
+                  label: _onlyProblems ? BoardWords.airedEverything : BoardWords.airedOnlyProblems,
+                  onPressed: () => setState(() {
+                    _onlyProblems = !_onlyProblems;
+                    _show();
+                  }),
+                ),
               ],
             ),
           ),
+          band: SessionBuilder(
+            session: _session,
+            builder: (context, reading, status) =>
+                TopBand(bands: [StationMoment(_session, reading, status).freshnessBand]),
+          ),
+          itemCount: lead.length + rows.length,
+          itemBuilder: (context, i) => i < lead.length
+              ? lead[i]
+              : AsOf(greyed: greyed, child: _row(rows[i - lead.length], moment, look)),
         );
       },
     );

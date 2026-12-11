@@ -207,8 +207,8 @@ class ControlState {
   final bool enabled;
 
   /// Off: why ("Not connected: these are off until the live display is back."). On while
-  /// not live: the added warning ("The display is not live. Aired will still be asked to
-  /// stop the station."). Null otherwise.
+  /// not live: the added warning, naming what this control asks for ("The display is not
+  /// live. Aired will still be asked to stop the station."). Null otherwise.
   final String? line;
 }
 
@@ -224,7 +224,16 @@ ControlState controlState(AiredControl control, Freshness level) {
   return switch (control.kind) {
     ControlKind.actsOnPicture =>
       const ControlState(enabled: false, line: Words.controlsOffNotLive),
-    ControlKind.makesSafe => const ControlState(enabled: true, line: Words.safeControlNotLive),
+    // Each says what Aired will still be asked to do: its own line, never another's
+    // (review APP-A3 I1: Back to log must not say "stop the station").
+    ControlKind.makesSafe => ControlState(
+        enabled: true,
+        line: switch (control) {
+          AiredControl.backToLog || AiredControl.letAiredTakeOver => Words.backToLogNotLive,
+          AiredControl.endRemote => Words.endRemoteNotLive,
+          _ => Words.safeControlNotLive,
+        },
+      ),
     ControlKind.declines => const ControlState(enabled: true),
     ControlKind.onThisDevice => const ControlState(enabled: true),
   };

@@ -58,6 +58,10 @@ abstract final class Words {
       'Not connected: these are off until the live display is back.';
   static const String safeControlNotLive =
       'The display is not live. Aired will still be asked to stop the station.';
+  static const String backToLogNotLive =
+      'The display is not live. Aired will still be asked to go back to the log.';
+  static const String endRemoteNotLive =
+      'The display is not live. Aired will still be asked to take the remote off air.';
   static const String notSentNotLive = 'Not sent: the display is not live.';
   static const String notSentSignedOut =
       'Not sent: this screen is no longer paired with the station.';

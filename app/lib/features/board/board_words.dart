@@ -51,6 +51,8 @@ abstract final class BoardWords {
   }
 
   static const String noAlarms = 'No alarms';
+  static const String alarmsNotKnown = 'Not known yet';
+  static String countAsOf(String count, String asOf) => '$count, $asOf';
 
   // ---- The menu (design 8.0: Simple mode) ----
   static const String menuBoard = 'Board';
@@ -106,20 +108,29 @@ abstract final class BoardWords {
   static const String alreadyStopped = 'The station is stopped';
   static const String stopSentence =
       'Stop the station? It will be SILENT until someone presses Back to log.';
-  static String skipQuestion(String title) => 'Skip "$title"?';
+  /// [named] is the item as `quoted` or `quotedWithTime` gives it.
+  static String skipQuestion(String named) => 'Skip $named?';
+  static String quoted(String title) => '"$title"';
+  static String quotedWithTime(String title, String byTime) => '"$title" ($byTime)';
+  static String startedAt(String what, String time) => 'the $what that started at $time';
+  static String plannedFor(String what, String time) => 'the $what planned for $time';
+  static const String kindSong = 'song';
+  static const String kindSpot = 'spot';
+  static const String kindId = 'station ID';
+  static const String kindFill = 'fill';
+  static const String kindItem = 'item';
   static const String skipYes = 'Skip it';
-  static String skipAgainQuestion(String title) => 'Send Skip "$title" again?';
+  static String skipAgainQuestion(String named) => 'Send Skip $named again?';
   static const String playNowChoose = 'Play which item now? Everything before it is skipped.';
   static const String playNowNothing =
       'There is nothing left to play in this part of the log.';
-  static String playNowQuestion(String title) =>
-      'Play "$title" now? Everything before it is skipped.';
+  static String playNowQuestion(String named) =>
+      'Play $named now? Everything before it is skipped.';
   static const String playNowYes = 'Play it';
-  static String playNowAgainQuestion(String title) => 'Send Play "$title" now again?';
+  static String playNowAgainQuestion(String named) => 'Send Play $named now again?';
   static const String sendAgain = 'Send it again';
   static const String close = 'Close';
-  static String itemGone(String title) =>
-      '"$title" is no longer on air, so nothing was sent.';
+  static String itemGone(String named) => '$named is no longer on air, so nothing was sent.';
   static const String reasonSkip = 'Skip';
   static const String reasonPlayNow = 'Play now';
   static const String reasonStop = 'Stop';
@@ -128,8 +139,9 @@ abstract final class BoardWords {
   // ---- The result line (design 8.1, 9.3; contract 10) ----
   static const String checkWhatHappened = 'Check what happened';
   static const String checking = 'Asking Aired what happened…';
-  static String confirmAgain(String control) =>
-      'Aired did not answer. To send it again, use $control again now.';
+  static String confirmAgain(String control) => 'To send it again, use $control again now.';
+  static const String nothingLeftToSendAgain =
+      'That item is no longer on air or coming up, so there is nothing to send again.';
 
   // ---- Alarms (design 8.7) ----
   static const String alarmsTitle = 'Alarms';
@@ -157,7 +169,31 @@ abstract final class BoardWords {
 
   // ---- What aired (design 8.6; contract 14) ----
   static const String airedTitle = 'What aired';
-  static String airedFor(String date) => 'Log date $date, newest first';
+  static String airedFor(String date) => 'Log of ${logDate(date)}, newest first';
+
+  /// A log date as Aired writes it (`2026-12-11`) in words: "11 December 2026". Anything
+  /// else is shown as it is.
+  static String logDate(String date) {
+    final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch(date);
+    final month = m == null ? 0 : int.parse(m.group(2)!);
+    if (m == null || month < 1 || month > 12) return date;
+    return '${int.parse(m.group(3)!)} ${_months[month - 1]} ${m.group(1)}';
+  }
+
+  static const List<String> _months = [
+    'January',
+    'February',
+    'March',
+    'April',
+    'May',
+    'June',
+    'July',
+    'August',
+    'September',
+    'October',
+    'November',
+    'December',
+  ];
   static const String airedNone = 'Nothing has aired yet for this log date.';
   static const String airedNoRecord = 'There is no record of what aired for this log date yet.';
   static const String airedUnread = 'What aired could not be read. It will be tried again.';

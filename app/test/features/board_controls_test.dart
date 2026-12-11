@@ -55,7 +55,7 @@ void main() {
     testWidgets('asks once, naming the item; nothing is sent before the Yes', (tester) async {
       await show(tester);
       await tap(tester, BoardWords.skip);
-      expect(find.text(BoardWords.skipQuestion('Blue Sky Morning')), findsOneWidget);
+      expect(find.text(BoardWords.skipQuestion('"Blue Sky Morning"')), findsOneWidget);
       expect(aired.commands, isEmpty);
       await tap(tester, BoardWords.skipYes);
       expect(aired.commands, hasLength(1));
@@ -67,7 +67,7 @@ void main() {
       expect(sent['reason'], isA<String>());
       expect(sent['source'], 'app');
       expect(find.text(answered('commands.skip')), findsOneWidget);
-      expect(find.text(BoardWords.skipQuestion('Blue Sky Morning')), findsNothing);
+      expect(find.text(BoardWords.skipQuestion('"Blue Sky Morning"')), findsNothing);
     });
 
     testWidgets('No sends nothing', (tester) async {
@@ -75,7 +75,7 @@ void main() {
       await tap(tester, BoardWords.skip);
       await tap(tester, Words.no);
       expect(aired.commands, isEmpty);
-      expect(find.text(BoardWords.skipQuestion('Blue Sky Morning')), findsNothing);
+      expect(find.text(BoardWords.skipQuestion('"Blue Sky Morning"')), findsNothing);
     });
 
     testWidgets('while the question is open the other on-air buttons are off', (tester) async {
@@ -96,7 +96,7 @@ void main() {
       expect(find.textContaining(Words.sending), findsWidgets);
       await tester.tap(button(BoardWords.skip).first, warnIfMissed: false);
       await tester.pump();
-      expect(find.text(BoardWords.skipQuestion('Blue Sky Morning')), findsNothing);
+      expect(find.text(BoardWords.skipQuestion('"Blue Sky Morning"')), findsNothing);
       expect(aired.commands, hasLength(1));
     });
 
@@ -132,7 +132,7 @@ void main() {
       await tap(tester, BoardWords.skip);
       await aired.send(tester, scenarioStatus('scenario.silent', 3));
       expect(find.text(BoardWords.skipYes), findsNothing);
-      expect(find.text(BoardWords.itemGone('Blue Sky Morning')), findsOneWidget);
+      expect(find.text(BoardWords.itemGone('"Blue Sky Morning"')), findsOneWidget);
       expect(aired.commands, isEmpty);
     });
 
@@ -157,7 +157,7 @@ void main() {
       expect(find.text(BoardWords.playNowChoose), findsOneWidget);
       expect(aired.commands, isEmpty);
       await tap(tester, 'Take It Slow');
-      expect(find.text(BoardWords.playNowQuestion('Take It Slow')), findsOneWidget);
+      expect(find.text(BoardWords.playNowQuestion('"Take It Slow"')), findsOneWidget);
       expect(aired.commands, isEmpty);
       await tap(tester, BoardWords.playNowYes);
       final sent = aired.commands.single;
@@ -272,7 +272,7 @@ void main() {
       await tap(tester, Words.tryAgain);
       await tester.pump();
       expect(aired.commands, hasLength(1), reason: 'Try again itself sends nothing');
-      expect(find.text(BoardWords.skipAgainQuestion('Blue Sky Morning')), findsOneWidget);
+      expect(find.text(BoardWords.skipAgainQuestion('"Blue Sky Morning"')), findsOneWidget);
       await tap(tester, BoardWords.sendAgain);
       await tester.pump();
       expect(aired.commands, hasLength(2));

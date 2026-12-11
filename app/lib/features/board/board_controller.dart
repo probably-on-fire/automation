@@ -5,6 +5,7 @@ import '../../core/commands/command_sender.dart';
 import '../../core/commands/press_rules.dart';
 import '../../core/core_words.dart';
 import '../../core/live/freshness.dart';
+import '../../core/live/interruption.dart';
 import '../../core/live/screen_rules.dart';
 import '../../core/models/status.dart';
 import '../../words/words.dart';
@@ -23,6 +24,7 @@ class ResultLine {
     this.tone, {
     this.last,
     this.checking = false,
+    this.whileRepeatOffered,
   });
 
   /// The sentence, exactly: Aired's own, or the app core's.
@@ -34,6 +36,10 @@ class ResultLine {
 
   /// Aired's record is being asked what happened.
   final bool checking;
+
+  /// A sentence added only while the same request may still be sent again ("To send it
+  /// again, use STOP again now."): once that is no longer true it is not shown.
+  final String? whileRepeatOffered;
 }
 
 /// The one question the board asks before a control that changes what is on air
@@ -56,13 +62,13 @@ class BoardQuestion {
   String? closedLine;
 
   String get text {
-    final title = itemTitle(item);
+    final named = itemNamed(item, onAir: control == AiredControl.skip);
     if (control == AiredControl.skip) {
-      return repeat == null ? BoardWords.skipQuestion(title) : BoardWords.skipAgainQuestion(title);
+      return repeat == null ? BoardWords.skipQuestion(named) : BoardWords.skipAgainQuestion(named);
     }
     return repeat == null
-        ? BoardWords.playNowQuestion(title)
-        : BoardWords.playNowAgainQuestion(title);
+        ? BoardWords.playNowQuestion(named)
+        : BoardWords.playNowAgainQuestion(named);
   }
 
   String get yes {
@@ -79,7 +85,14 @@ class BoardQuestion {
 ///   request id) is made at the moment of the Yes.
 /// - **Stop** is confirmed by the hold; **Back to log** is one tap.
 /// - A question left open follows the display: not live, or the item gone, and it becomes
-///   a line saying nothing was sent.
+///   a line saying nothing was sent. This does not wait for the screen to be drawn: the
+///   controller hears the live connection's interruptions itself (the app hidden or shown,
+///   the device's clock jumping, the display going live or not live) and closes the
+///   question at once, so a question asked before the app was hidden can never be
+///   answered Yes after it, however fast the connection comes back.
+/// - After "busy" one tap on **Try again** sends again with no second question. That is
+///   deliberate: the person confirmed seconds ago, the sender allows it once and only
+///   within 10 s of the answer, and Aired still checks the item.
 /// - After no answer: **Try again** first asks Aired's own record. If that shows the
 ///   request, its outcome is shown. Otherwise the same request may be sent once more, but
 ///   only after the control's own confirmation again (the question, the hold, the tap).
@@ -96,6 +109,7 @@ class BoardController extends ChangeNotifier {
       _guards[c] = PressGuard(session.clock);
     }
     session.addLeftScreenListener(_leftScreen);
+    session.connection.addInterruptionListener(_interrupted);
   }
 
   final StationSession session;
@@ -106,6 +120,10 @@ class BoardController extends ChangeNotifier {
   final Map<AiredControl, RepeatOffer> _repeats = {};
   bool _disposed = false;
 
+  /// Counts the times the person left the board, so an answer that arrives after they
+  /// left is not shown as an open question when they come back.
+  int _left = 0;
+
   BoardQuestion? _question;
   bool _choosing = false;
   ResultLine? _result;
@@ -115,6 +133,18 @@ class BoardController extends ChangeNotifier {
   /// The list of items for **Play now** is open.
   bool get choosingPlayNow => _choosing;
   ResultLine? get result => _result;
+
+  /// The result line's words now.
+  String? get resultText {
+    final r = _result;
+    if (r == null) return null;
+    final extra = r.whileRepeatOffered;
+    if (extra == null || r.last == null) return r.message;
+    final control = r.last!.press.request.control;
+    final offered =
+        _repeats.containsKey(control) && _sender.tryAgainAllowed(r.last!) == TryAgain.sameId;
+    return offered ? [r.message, extra].join(Words.space) : r.message;
+  }
 
   CommandSender get _sender => session.sender;
 
@@ -159,7 +189,10 @@ class BoardController extends ChangeNotifier {
     final stillThere = q.control == AiredControl.skip
         ? q.item.sameItemAs(Headline.of(status).item)
         : status.next.any(q.item.sameItemAs);
-    if (!stillThere) q.closedLine = BoardWords.itemGone(itemTitle(q.item));
+    if (!stillThere) {
+      q.closedLine =
+          BoardWords.itemGone(itemNamed(q.item, onAir: q.control == AiredControl.skip));
+    }
   }
 
   // ---- Skip this ----
@@ -268,9 +301,15 @@ class BoardController extends ChangeNotifier {
       return;
     }
     // No answer: ask Aired's record first; nothing is sent here.
+    final left = _left;
     _show(ResultLine(BoardWords.checking, ResultTone.unknown, last: last, checking: true));
     final check = await _sender.checkRepeat(last);
     if (_disposed) return;
+    if (left != _left) {
+      // The person left the board meanwhile: nothing is offered on their return.
+      _show(ResultLine(last.message, ResultTone.unknown, last: last));
+      return;
+    }
     final found = check.found;
     if (found != null) {
       _show(_lookedUp(found, last));
@@ -284,20 +323,27 @@ class BoardController extends ChangeNotifier {
     // The same request may be sent once more, after the control's own confirmation.
     if (control == AiredControl.skip || control == AiredControl.playNow) {
       final item = _itemOf(last.press.request);
-      if (item != null) {
-        // Its confirmation is the question, naming the same item.
-        _choosing = false;
-        _question = BoardQuestion._(control, item, repeat: offer);
+      if (item == null) {
+        // The item is no longer on screen: there is nothing left to send again.
+        _show(ResultLine(
+          [check.message, BoardWords.nothingLeftToSendAgain].join(Words.space),
+          ResultTone.unknown,
+        ));
+        return;
       }
-      // When the item is no longer on screen there is nothing left to send again.
-      _show(ResultLine(check.message, ResultTone.unknown, last: last));
+      // Its confirmation is the question, naming the same item. While it is open the
+      // line offers nothing else.
+      _choosing = false;
+      _question = BoardQuestion._(control, item, repeat: offer);
+      _show(ResultLine(check.message, ResultTone.unknown));
     } else {
       _repeats[control] = offer;
       final name = control == AiredControl.stop ? BoardWords.stop : BoardWords.backToLog;
       _show(ResultLine(
-        [check.message, BoardWords.confirmAgain(name)].join(Words.space),
+        check.message,
         ResultTone.unknown,
         last: last,
+        whileRepeatOffered: BoardWords.confirmAgain(name),
       ));
     }
   }
@@ -369,7 +415,29 @@ class BoardController extends ChangeNotifier {
   /// The fixed, true reason sent with an on-air button (contract 9.5).
   String _reason(String control) => Words.fixedReason(control, session.screenName);
 
+  /// The live connection says the link between what was on screen and now is broken: the
+  /// app was hidden or shown, the device's clock jumped, or the display went live or not
+  /// live. An open question can no longer be answered Yes, whatever the screen has drawn.
+  void _interrupted(Interruption kind) {
+    if (_disposed) return;
+    var changed = _repeats.isNotEmpty;
+    _repeats.clear();
+    final q = _question;
+    if (q != null && q.closedLine == null) {
+      q._open.follow(Freshness.notLive);
+      q.closedLine = Words.notSentNotLive;
+      changed = true;
+    }
+    if (_choosing) {
+      _choosing = false;
+      _result = const ResultLine(Words.notSentNotLive, ResultTone.problem);
+      changed = true;
+    }
+    if (changed) notifyListeners();
+  }
+
   void _leftScreen() {
+    _left++;
     // The sender has already killed every Try again and unsent press; close what is open.
     _question = null;
     _choosing = false;
@@ -386,6 +454,7 @@ class BoardController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     session.removeLeftScreenListener(_leftScreen);
+    session.connection.removeInterruptionListener(_interrupted);
     super.dispose();
   }
 }

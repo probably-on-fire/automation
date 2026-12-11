@@ -19,6 +19,12 @@ cd "$(dirname "$0")/.."
 FLUTTER="${FLUTTER:-flutter}"
 OUT="${1:-build/web}"
 
+if [ ! -f .dart_tool/package_config.json ] || [ pubspec.yaml -nt .dart_tool/package_config.json ]; then
+  echo "build_web: pubspec.yaml is newer than the packages last fetched." >&2
+  echo "build_web: run 'flutter pub get' first (this script downloads nothing)." >&2
+  exit 1
+fi
+
 nice -n 15 "$FLUTTER" build web --release --no-pub \
   --base-href /app/ \
   --no-web-resources-cdn \
@@ -38,6 +44,10 @@ rm -f "$OUT"/canvaskit/skwasm* "$OUT"/canvaskit/wimp* \
       "$OUT"/flutter.js "$OUT"/flutter.js.map "$OUT"/.last_build_id
 rmdir "$OUT"/canvaskit/webparagraph 2>/dev/null || true
 
+# The folder the app looks in for letters its own font does not have. It is empty: a
+# request there is answered "not found" rather than with some other page.
+mkdir -p "$OUT/fonts-not-bundled"
+
 # Checks on what was built. Each failure names what is wrong.
 fail() { echo "build_web: $1" >&2; exit 1; }
 [ -f "$OUT/index.html" ] || fail "no index.html was built"
@@ -51,7 +61,16 @@ grep -q 'fontFallbackBaseUrl' "$OUT/flutter_bootstrap.js" \
   || fail "the build would fetch fonts from the internet"
 grep -q '"family":"Roboto"' "$OUT/assets/FontManifest.json" \
   || fail "the font is not in the folder"
+# The key leaves the address bar before the app's own code is loaded.
+strip_at=$(grep -n 'aired.key.arriving' "$OUT/flutter_bootstrap.js" | head -1 | cut -d: -f1 || true)
+load_at=$(grep -n '_flutter.loader.load(' "$OUT/flutter_bootstrap.js" | tail -1 | cut -d: -f1 || true)
+[ -n "$strip_at" ] && [ -n "$load_at" ] && [ "$strip_at" -lt "$load_at" ] \
+  || fail "flutter_bootstrap.js does not take the key out of the address bar first"
+[ -d "$OUT/fonts-not-bundled" ] || fail "the folder for missing letters is not there"
 if grep -qi '<script[^>]*>[^<]' "$OUT/index.html"; then fail "index.html has an inline script"; fi
 if grep -Eqi '(src|href)="https?://' "$OUT/index.html"; then fail "index.html loads something from another server"; fi
 
+echo "Note: this build carries one font (Latin, Greek, Cyrillic). A title in another"
+echo "      script (Japanese, Arabic, emoji) is drawn as empty boxes; questions then also"
+echo "      name the item by its time. Bundling more fonts needs the owner's approval."
 echo "Built $OUT ($(du -sh "$OUT" | cut -f1)). Serve it with: aired-mock --app-dir $OUT"

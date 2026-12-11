@@ -18,8 +18,19 @@ import 'station_session.dart';
 /// Rebuilds its child whenever the station's picture may have changed: on every event of
 /// the live connection, and on a steady tick, because a picture ages with no event at all.
 /// The staleness reading always comes from the session's one connection.
+///
+/// - The tick does nothing when the connection spoke within the last tick: a live screen
+///   is redrawn by Aired's own four messages a second, not eight times.
+/// - With [only], the child is rebuilt only when what [only] picks out has changed (the
+///   staleness level, say), so a long list is not rebuilt four times a second.
 class SessionBuilder extends StatefulWidget {
-  const SessionBuilder({super.key, required this.session, required this.builder, this.also});
+  const SessionBuilder({
+    super.key,
+    required this.session,
+    required this.builder,
+    this.also,
+    this.only,
+  });
 
   /// How often a screen looks again with nothing heard: four times a second, the pace of
   /// Aired's own status.
@@ -29,6 +40,9 @@ class SessionBuilder extends StatefulWidget {
 
   /// Something else whose changes also redraw the screen (the board's controller).
   final Listenable? also;
+
+  /// What this part depends on. Null: everything (rebuilt on every event and tick).
+  final Object? Function(FreshnessReading reading, StationStatus? status)? only;
   final Widget Function(BuildContext context, FreshnessReading reading, StationStatus? status)
       builder;
 
@@ -39,6 +53,8 @@ class SessionBuilder extends StatefulWidget {
 class _SessionBuilderState extends State<SessionBuilder> {
   StreamSubscription<void>? _changes;
   CancelScheduled? _tick;
+  Duration? _heardAt;
+  Object? _picked;
 
   @override
   void initState() {
@@ -47,15 +63,22 @@ class _SessionBuilderState extends State<SessionBuilder> {
   }
 
   void _listen() {
-    _changes = widget.session.connection.changes.listen((_) => _again());
-    _tick = widget.session.scheduler.every(SessionBuilder.tick, _again);
-    widget.also?.addListener(_again);
+    _changes = widget.session.connection.changes.listen((_) {
+      _heardAt = widget.session.clock.elapsed;
+      _again();
+    });
+    _tick = widget.session.scheduler.every(SessionBuilder.tick, () {
+      final heard = _heardAt;
+      if (heard != null && widget.session.clock.elapsed - heard < SessionBuilder.tick) return;
+      _again();
+    });
+    widget.also?.addListener(_redraw);
   }
 
   void _unlisten(SessionBuilder from) {
     unawaited(_changes?.cancel());
     _tick?.call();
-    from.also?.removeListener(_again);
+    from.also?.removeListener(_redraw);
   }
 
   @override
@@ -73,13 +96,25 @@ class _SessionBuilderState extends State<SessionBuilder> {
     super.dispose();
   }
 
+  Object? _pick() {
+    final connection = widget.session.connection;
+    return widget.only?.call(connection.freshness, connection.lastStatus);
+  }
+
   void _again() {
+    if (!mounted) return;
+    if (widget.only != null && _pick() == _picked) return;
+    setState(() {});
+  }
+
+  void _redraw() {
     if (mounted) setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
     final connection = widget.session.connection;
+    _picked = _pick();
     return widget.builder(context, connection.freshness, connection.lastStatus);
   }
 }
@@ -176,7 +211,8 @@ class StationHeader extends StatelessWidget {
             ),
             Semantics(
               container: true,
-              liveRegion: true,
+              // Not announced by itself: a link that flickers between LIVE and SLOW would
+              // talk all day. Going not live is announced by the band.
               label: word,
               excludeSemantics: true,
               child: Row(
@@ -206,35 +242,80 @@ class StationHeader extends StatelessWidget {
   }
 }
 
-/// The frame of a screen: the header, the one band, what scrolls, and what stays fixed at
-/// the bottom (design 8: "the top band and the main controls stay fixed, the rest scrolls").
+/// The frame of a screen (design 8: "the top band and the main controls stay fixed, the
+/// rest scrolls").
+///
+/// - [band] is always fixed at the top.
+/// - [fixed] is a strip at the bottom that can **never** scroll away, at any window size or
+///   text size: the board puts STOP and BACK TO LOG there (design 9.1: an emergency stop
+///   must not be hidden). When there is not room for it at its natural size it is drawn
+///   smaller, down to what fits in two fifths of the height; it is never cut off.
+/// - Where there is room, [header] stays fixed too and [footer] (the other controls) is
+///   fixed as well: beside the strip on a wide screen, above it on a narrower one. On a phone, a short window or with very large text, the header, the
+///   body and the footer scroll as one page between the band and the strip.
+/// - The middle is either [body], or a lazy list ([itemCount], [itemBuilder]) that builds
+///   only the rows on screen.
 class AiredPage extends StatelessWidget {
   const AiredPage({
     super.key,
     required this.header,
-    required this.body,
+    this.body,
     this.band,
     this.footer,
-  });
+    this.fixed,
+    this.itemCount,
+    this.itemBuilder,
+  }) : assert((body == null) != (itemBuilder == null)); // a body or a list, not both
 
   final Widget header;
   final Widget? band;
-  final Widget body;
+  final Widget? body;
   final Widget? footer;
+  final Widget? fixed;
+  final int? itemCount;
+  final Widget Function(BuildContext context, int index)? itemBuilder;
 
   /// Wider than this, a screen lays out side by side (design 8: Wide).
   static const double wideFrom = 900;
 
-  /// Narrower than this (a phone), or shorter than [shortBelow] times the text size, only
-  /// the band stays fixed and the rest scrolls as one page.
+  /// Narrower than this (a phone), or shorter than [shortBelow] times the text size, the
+  /// header and the footer scroll with the body.
   static const double smallBelow = 600;
-  static const double shortBelow = 700;
+  static const double shortBelow = 560;
+
+  /// The most of the height each fixed part may take where the header and the footer
+  /// are fixed too. Together they are less than the whole, so nothing can ever be pushed
+  /// off the screen; a part that needs more scrolls inside itself, except the strip,
+  /// which is drawn smaller.
+  static const double headerShare = 0.2;
+  static const double bandShare = 0.18;
+  static const double footerShare = 0.3;
+  static const double fixedShare = 0.3;
+
+  /// On a wide screen the footer and the strip share one fixed area, side by side.
+  static const double controlsShare = 0.5;
+  static const double stripWidthShare = 0.4;
+
+  /// On a small screen only the band and the strip are fixed.
+  static const double bandShareSmall = 0.3;
+  static const double fixedShareSmall = 0.5;
+  static const double fixedShareVerySmall = 0.6;
+
+  /// The text size inside the fixed strip: the person's own ([chosen]), but no more than
+  /// the window has room for, and never below the ordinary size because of this.
+  static double stripTextScale(double chosen, Size window) {
+    final room = [window.height / 520, window.width / 300].reduce((a, b) => a < b ? a : b);
+    final most = room < 1 ? 1.0 : room;
+    return chosen < most ? chosen : most;
+  }
 
   @override
   Widget build(BuildContext context) {
     final look = AiredTheme.of(context);
     final foot = footer;
     final top = band;
+    final strip = fixed;
+    final list = itemBuilder;
     final scale = MediaQuery.textScalerOf(context).scale(1);
     Widget controls(Widget child) => DecoratedBox(
           decoration: BoxDecoration(
@@ -248,58 +329,147 @@ class AiredPage extends StatelessWidget {
       child: SafeArea(
         child: LayoutBuilder(
           builder: (context, box) {
-            // A phone, or a short window, or very large text: there is not room to keep
-            // both the header and the controls fixed. Then only the band stays fixed (it
-            // is the warning), and everything else scrolls as one page.
             final small =
                 box.maxWidth < smallBelow || box.maxHeight < shortBelow * scale;
-            if (small) {
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (top != null)
-                    ConstrainedBox(
-                      constraints: BoxConstraints(maxHeight: box.maxHeight * 0.45),
-                      child: SingleChildScrollView(child: top),
+            // The strip, drawn [wide] wide and at most [high] high. Never scrolled and
+            // never cut off. Where the window is too small for the chosen text size, the
+            // strip's sentences are set smaller first (never below the ordinary size), so
+            // that the buttons keep a size a finger can press; only then is the whole
+            // strip drawn smaller.
+            Widget stripBox(Widget strip, {required double wide, required double high}) =>
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: high),
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: look.pad,
+                      vertical: look.gap * 0.75,
                     ),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          header,
-                          Padding(padding: EdgeInsets.all(look.pad), child: body),
-                          if (foot != null)
-                            controls(Padding(padding: EdgeInsets.all(look.pad), child: foot)),
-                        ],
+                    child: MediaQuery(
+                      data: MediaQuery.of(context).copyWith(
+                        textScaler: TextScaler.linear(
+                          stripTextScale(scale, Size(wide, box.maxHeight)),
+                        ),
+                      ),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.topLeft,
+                        child: SizedBox(width: wide - look.pad * 2, child: strip),
                       ),
                     ),
                   ),
-                ],
+                );
+            final sideBySide = !small && box.maxWidth >= wideFrom && foot != null;
+            final Widget? bottom = strip == null || sideBySide
+                ? null
+                : controls(
+                    stripBox(
+                      strip,
+                      wide: box.maxWidth,
+                      high: box.maxHeight *
+                          (!small
+                              ? fixedShare
+                              : box.maxHeight < 480
+                                  ? fixedShareVerySmall
+                                  : fixedShareSmall),
+                    ),
+                  );
+            final Widget? bandBox = top == null
+                ? null
+                : ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: box.maxHeight * (small ? bandShareSmall : bandShare),
+                    ),
+                    child: SingleChildScrollView(child: top),
+                  );
+            if (small) {
+              final Widget middle;
+              if (list != null) {
+                middle = ListView.builder(
+                  itemCount: itemCount! + 1,
+                  itemBuilder: (context, i) => i == 0
+                      ? header
+                      : Padding(
+                          padding: EdgeInsets.symmetric(horizontal: look.pad),
+                          child: list(context, i - 1),
+                        ),
+                );
+              } else {
+                middle = SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      header,
+                      Padding(padding: EdgeInsets.all(look.pad), child: body),
+                      if (foot != null)
+                        controls(Padding(padding: EdgeInsets.all(look.pad), child: foot)),
+                    ],
+                  ),
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [?bandBox, Expanded(child: middle), ?bottom],
               );
             }
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                header,
-                ?top,
-                Expanded(
-                  child: SingleChildScrollView(
-                    padding: EdgeInsets.all(look.pad),
-                    child: body,
-                  ),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: box.maxHeight * headerShare),
+                  child: SingleChildScrollView(child: header),
                 ),
-                if (foot != null)
+                ?bandBox,
+                Expanded(
+                  child: list != null
+                      ? ListView.builder(
+                          padding: EdgeInsets.all(look.pad),
+                          itemCount: itemCount,
+                          itemBuilder: list,
+                        )
+                      : SingleChildScrollView(
+                          padding: EdgeInsets.all(look.pad),
+                          child: body,
+                        ),
+                ),
+                if (foot != null && strip != null && sideBySide)
+                  // A wide screen: all the controls in one fixed area, the on-air ones
+                  // on the left and the strip on the right.
+                  controls(
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: box.maxHeight * controlsShare),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: SingleChildScrollView(
+                              padding: EdgeInsets.all(look.pad),
+                              child: foot,
+                            ),
+                          ),
+                          SizedBox(
+                            width: box.maxWidth * stripWidthShare,
+                            child: stripBox(
+                              strip,
+                              wide: box.maxWidth * stripWidthShare,
+                              high: box.maxHeight * controlsShare,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                else if (foot != null)
                   controls(
                     ConstrainedBox(
                       // The controls never take the whole screen, however large the text.
-                      constraints: BoxConstraints(maxHeight: box.maxHeight * 0.5),
+                      constraints: BoxConstraints(maxHeight: box.maxHeight * footerShare),
                       child: SingleChildScrollView(
                         padding: EdgeInsets.all(look.pad),
                         child: foot,
                       ),
                     ),
                   ),
+                ?bottom,
               ],
             );
           },

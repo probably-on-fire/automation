@@ -2,6 +2,7 @@
 // that exist carry them, against the contract's example files.
 
 import 'package:aired_app/core/live/freshness.dart';
+import 'package:aired_app/features/aired/aired_rows.dart';
 import 'package:aired_app/features/aired/aired_screen.dart';
 import 'package:aired_app/features/alarms/alarms_screen.dart';
 import 'package:aired_app/features/board/board_words.dart';
@@ -131,6 +132,46 @@ void main() {
       final older = tester.getTopLeft(find.textContaining('Acme Tyres')).dy;
       expect(newest, lessThan(older));
       expect(aired.gets.where((p) => p.endsWith('/aired')), hasLength(1));
+    });
+
+    test('the log date is said in words', () {
+      expect(BoardWords.airedFor('2026-12-11'), 'Log of 11 December 2026, newest first');
+      expect(BoardWords.logDate('2026-01-05'), '5 January 2026');
+      expect(BoardWords.logDate('something else'), 'something else');
+    });
+
+    testWidgets('a whole day of rows: only the rows on screen are built, and a status '
+        'four times a second rebuilds none of them (I5)', (tester) async {
+      final day = exampleBody('aired.get')! as Map<String, Object?>;
+      final rows = day['rows']! as List<Object?>;
+      aired.getBodies['/aired'] = {
+        'date': day['date'],
+        'rows': [for (var i = 0; i < 400; i++) ...rows],
+      };
+      await show(tester, whatAired());
+      await aired.live(tester);
+      await tester.pump();
+      final total = rows.length * 400;
+      final built = find.byType(AiredItemLine).evaluate().toList();
+      expect(built, isNotEmpty);
+      expect(built.length, lessThan(60), reason: 'of $total rows');
+      // Live status keeps coming: the rows on screen are the very same ones, not rebuilt.
+      final before = built.map((e) => e.widget).toList();
+      for (var i = 0; i < 8; i++) {
+        aired.clock.advanceMs(250);
+        aired.sockets.last.send(statusBody('ws.status.on-air'));
+        await tester.pump();
+      }
+      final after = find.byType(AiredItemLine).evaluate().map((e) => e.widget).toList();
+      expect(after.length, before.length);
+      for (var i = 0; i < after.length; i++) {
+        expect(identical(after[i], before[i]), isTrue, reason: 'row $i was rebuilt');
+      }
+      // The header's clock still keeps time.
+      expect(tester.takeException(), isNull);
+      // And when the display stops being live, every row is greyed.
+      await aired.pass(tester, const Duration(milliseconds: 3500));
+      expect(find.textContaining('as of'), findsWidgets);
     });
 
     testWidgets('Only problems hides what played in full', (tester) async {
