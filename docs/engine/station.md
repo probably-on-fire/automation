@@ -278,8 +278,9 @@ published for its date changes nothing. As with any reload, a stretch already on
 finishes under the log it started with. A file that is not valid raises the `log-invalid`
 alarm, once (again only if the file changes), and is not loaded; a file larger than 20 MB is
 not even read ("too large to be a log"). Deleting or renaming a bad file clears its alarm
-(a renamed file is a new file, checked once it has settled). The supervisor only reads the
-files in `logs/`: it never changes, moves or deletes them.
+(a renamed file is a new file, checked once it has settled). A folder that cannot be read
+for a moment changes nothing (it is read again a second later). The supervisor only reads
+the files in `logs/`: it never changes, moves or deletes them.
 
 Every file in `logs/` is checked again each time the supervisor starts: one identical to the
 newest version published for its date changes nothing, but any other is published as a new
@@ -308,7 +309,9 @@ themselves: when the problem is gone, or after the time given below. A superviso
 starts clears every alarm its predecessor left active (`"reason":"supervisor restarted"`,
 with the count the alarm had: the active alarms' counts are kept in
 `state/alarms-active.json`) and raises again whatever is still wrong, so no alarm is ever
-stuck. The status page (a later step) shows the active ones.
+stuck. The status page (a later step) shows the active ones. The history is written by the
+supervisor's slow watcher, about once a second, never by the part that keeps the silence
+switch: a slow disk can delay the history, never the switch.
 
 | Key | Severity | Raised when | Cleared when |
 |---|---|---|---|
@@ -320,7 +323,7 @@ stuck. The status page (a later step) shows the active ones.
 | `crash-loop:<process>` | critical | a process died for the third time within a minute | a minute without a death |
 | `unknown-process:<process>` | critical | a copy of a process runs that this supervisor cannot vouch for, so nothing is started in its place (see "Adopting") | that process is started or adopted |
 | `item-skipped:<id>` | warning | the engines decided to skip an item (its file made them crash twice) | an hour later |
-| `file-rejected:<path>` | warning | the library cannot use a file in `audio/` (the reason is in the text) | the file is taken in, or removed |
+| `file-rejected:<path>` | warning | the library cannot use a file in `audio/` (the reason is in the text; at most the 200 newest; a file not converted for lack of room is `disk-low` instead) | the file is taken in, or removed (an index that cannot be read keeps it) |
 | `file-missing:<id>` | warning | an item's file is not in the library (a fill file stood in, the item was left out) or is not the one the library knows | an hour later |
 | `log-invalid:<file>` | warning | a log in `logs/` is not valid, not this station's, not the date of its name, or over 20 MB | a valid one of that name is loaded, or the file is deleted or renamed |
 | `disk-low` | critical | the disk of the station's audio store has under 2 GB free, or the library could not convert a file for lack of room | over 3 GB free (however many failed reads came between) |
@@ -359,7 +362,9 @@ engines' own level cannot be read for 10 s the watch switches back and counts ag
 there. The switch is a lease the supervisor renews every second; if the supervisor stops or
 dies, it runs out by itself within 5 s and the station plays the engines again. A
 supervisor that starts while a lease is still in force keeps it (and the `silence` alarm),
-so a restart does not put a silent programme back on air for another `silence_seconds`.
+so a restart does not put a silent programme back on air for another `silence_seconds`; it
+keeps it while the output's heartbeat is fresh and, from half a second after the start, its
+playhead is seen moving.
 
 ### What aired
 

@@ -260,6 +260,8 @@ fn rejected_lists_only_paths_whose_newest_row_is_rejected() {
     // Removed: not a rejection.
     ix.append(&ok_row("songs/gone.wav", 1, 500, 96_000)).unwrap();
     ix.append(&rejected_row("songs/gone.wav", 2, 600, aired_library::REMOVED)).unwrap();
+    // Not converted for lack of room: the disk's business, not the file's.
+    ix.append(&rejected_row("songs/roomless.wav", 1, 650, aired_library::DISK_FULL)).unwrap();
     for i in 0..3 {
         ix.append(&rejected_row(&format!("ads/bad{i}.wav"), 1, 700 + i, "not audio")).unwrap();
     }
@@ -273,6 +275,7 @@ fn rejected_lists_only_paths_whose_newest_row_is_rejected() {
     let (rows, count) = ix.rejected(2).unwrap();
     assert_eq!((rows.len(), count), (2, 4));
     assert_eq!((rows[0].path.as_str(), rows[1].path.as_str()), ("ads/bad2.wav", "ads/bad1.wav"));
+    assert_eq!(ix.rejected_for(aired_library::DISK_FULL).unwrap(), 1);
     // Read-only too.
     drop(ix);
     let ro = Index::open_ro(&dir).unwrap();

@@ -24,10 +24,17 @@
 //! keeps its last level and source in its control file; that is never taken for silence, and
 //! a force in place ends at once. Every decision of a look is [`SilenceGate::decide`], pure.
 //!
+//! **Nothing waits on the lease.** The live watch never waits for the alarms' lock and never
+//! writes the alarm history: its alarm changes are kept in order ([`AlarmOps`]) and applied
+//! when the lock is free (`try_lock`), and the history lines and counts they make are written
+//! to disk by the slow watch, outside the lock ([`Alarms::take_writes`]). Each look writes the
+//! lease before anything else in that turn of the loop. The slow watch never reads a file or
+//! the library index while it holds the lock either: it reads first, then locks to apply.
+//!
 //! A watcher that panics raises `supervisor-error` and starts again 10 s later.
 
 use crate::aired::RecorderEvent;
-use crate::alarms::{Alarms, LeaseWrite, Look, Severity, SilenceAction, SilenceGate};
+use crate::alarms::{AlarmOps, AlarmSink, Alarms, LeaseWrite, Look, Seen, Severity, SilenceAction, SilenceGate};
 use crate::logs::{LogFolder, LogFolderEvent};
 use crate::procs::Kind;
 use crate::settings::StationSettings;
@@ -41,7 +48,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -191,12 +198,14 @@ impl Watch {
         self.tx.clone()
     }
 
-    /// Waits for the watchers to end (after `stop`).
+    /// Waits for the watchers to end (after `stop`), then writes what alarm history is left.
     pub fn join(self) {
         drop(self.tx);
         for t in self.threads {
             let _ = t.join();
         }
+        let writes = lock(&self.alarms).take_writes();
+        writes.write();
     }
 }
 
@@ -277,6 +286,11 @@ struct Live {
     deaths: HashMap<String, Instant>,
     last_second: Option<Instant>,
     block: Vec<f32>,
+    /// The first look's instant: the playhead can be "not yet known" for [`MOVED_WITHIN`]
+    /// after it.
+    first_look: Option<Instant>,
+    /// Alarm changes not yet applied (the live watch never waits for the alarms' lock).
+    ops: AlarmOps,
 }
 
 impl Live {
@@ -325,6 +339,8 @@ impl Live {
             deaths: HashMap::new(),
             last_second: None,
             block: Vec::new(),
+            first_look: None,
+            ops: AlarmOps::default(),
         };
         live.open_views();
         live
@@ -334,36 +350,54 @@ impl Live {
     /// still in force on an output (a supervisor restarted within its 5 s) is kept, the watch
     /// starting forced; otherwise nothing is forced and `silence` is cleared. `on-fallback` is
     /// cleared: raised afresh if it is still so.
-    fn resume(&mut self, alarms: &Mutex<Alarms>) {
+    fn resume(&mut self) {
         let wall = wall_ms();
         let in_force = self.outputs.iter().any(|o| o.lease.as_ref().is_some_and(|l| l.in_force(wall)));
-        let mut a = lock(alarms);
-        a.clear("on-fallback");
+        self.ops.clear("on-fallback");
         if in_force && self.station.silence_seconds > 0 {
             self.gate.resume_forced();
-            a.hold("silence", Severity::Critical, &self.silence_text());
+            let text = self.silence_text();
+            self.ops.hold("silence", Severity::Critical, &text);
         } else {
             if in_force {
                 self.set_leases(0);
             }
-            a.clear("silence");
+            self.ops.clear("silence");
         }
     }
 
     fn run(&mut self, alarms: &Mutex<Alarms>, rx: &Receiver<WatchMsg>, stop: &AtomicBool) {
-        self.resume(alarms);
-        self.read_events_start(alarms);
+        self.resume();
+        self.read_events_start();
+        self.apply_ops(alarms);
         while !stop.load(Ordering::SeqCst) {
             let now = Instant::now();
+            // The lease first: nothing before it in this turn waits for a lock or a disk.
+            self.look(now);
             while let Ok(msg) = rx.try_recv() {
-                self.message(alarms, msg, now);
+                self.message(msg, now);
             }
-            self.look(alarms, now);
             if self.last_second.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
                 self.last_second = Some(now);
-                self.every_second(alarms, now);
+                self.every_second(now);
             }
+            self.apply_ops(alarms);
             std::thread::sleep(LOOK_EVERY);
+        }
+        // Ending: what is left is applied (waiting for the lock no longer matters).
+        self.ops.apply(&mut lock(alarms));
+    }
+
+    /// Applies the alarm changes made so far if the alarms' lock is free; else they wait for
+    /// the next look, in order.
+    fn apply_ops(&mut self, alarms: &Mutex<Alarms>) {
+        if self.ops.is_empty() {
+            return;
+        }
+        match alarms.try_lock() {
+            Ok(mut a) => self.ops.apply(&mut a),
+            Err(TryLockError::Poisoned(p)) => self.ops.apply(&mut p.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
         }
     }
 
@@ -411,8 +445,9 @@ impl Live {
 
     /// One look at the levels: what the silence gate decides, written to the leases and the
     /// `silence` alarm whatever it is (nothing here returns before that), then `on-fallback`.
-    fn look(&mut self, alarms: &Mutex<Alarms>, now: Instant) {
+    fn look(&mut self, now: Instant) {
         let wall = wall_ms();
+        let first = *self.first_look.get_or_insert(now);
         let main = self.outputs.first().and_then(|o| o.view.as_ref());
         let levels = main.map(ControlView::levels);
         let alive = main.is_some_and(|v| v.heartbeat_ms() != 0 && wall.saturating_sub(v.heartbeat_ms()) <= OBSERVE_HEARTBEAT_MS);
@@ -424,7 +459,17 @@ impl Live {
             self.last_playhead = Some(p);
         }
         let moving = self.moved_at.is_some_and(|t| now.saturating_duration_since(t) <= MOVED_WITHIN);
-        let observable = alive && moving && levels.is_some() && playhead.is_some();
+        let seen = if !(alive && levels.is_some() && playhead.is_some()) {
+            Seen::No
+        } else if moving {
+            Seen::Yes
+        } else if self.moved_at.is_none() && now.saturating_duration_since(first) <= MOVED_WITHIN {
+            // Just started: one sample of the playhead is not enough to see it move.
+            Seen::NotYetKnown
+        } else {
+            Seen::No
+        };
+        let observable = seen == Seen::Yes;
         let (peak_db, engine_peak_db) = match (observable, levels, playhead) {
             (true, Some((pl, pr, _)), Some(p)) => {
                 let engine = self.engine_peak(p).map(db);
@@ -449,7 +494,7 @@ impl Live {
         let look = Look {
             stopped: playhead.is_some_and(|p| stopped_at(&self.holds, p)),
             engine_source: source.is_some_and(is_engine),
-            observable,
+            observable: seen,
             peak_db,
             engine_peak_db,
             now,
@@ -461,26 +506,26 @@ impl Live {
             LeaseWrite::Leave => {}
         }
         match action {
-            SilenceAction::ForceFallback => lock(alarms).raise("silence", Severity::Critical, &self.silence_text()),
-            SilenceAction::Release => lock(alarms).clear("silence"),
+            SilenceAction::ForceFallback => {
+                let text = self.silence_text();
+                self.ops.raise("silence", Severity::Critical, &text);
+            }
+            SilenceAction::Release => self.ops.clear("silence"),
             // Kept true: a lease that opened since, or one that no longer opens.
             SilenceAction::None if lease == LeaseWrite::Renew => {
-                lock(alarms).hold("silence", Severity::Critical, &self.silence_text());
+                let text = self.silence_text();
+                self.ops.hold("silence", Severity::Critical, &text);
             }
             SilenceAction::None => {}
         }
-        self.on_fallback(alarms, source.filter(|_| observable), now);
+        self.on_fallback(source.filter(|_| observable), now);
     }
 
     /// `on-fallback`: the main output (seen playing) on the fallback or silence it was not
-    /// forced to. Raised once each time it happens; cleared after 2 s back on an engine.
-    fn on_fallback(&mut self, alarms: &Mutex<Alarms>, source: Option<u8>, now: Instant) {
-        let Some(source) = source else {
-            self.fallback_since = None;
-            self.fallback_raised = false;
-            self.engine_since = None;
-            return;
-        };
+    /// forced to. Raised once each time it happens; cleared after 2 s back on an engine. While
+    /// the output is not seen playing (None) nothing changes: a flicker is not a new time.
+    fn on_fallback(&mut self, source: Option<u8>, now: Instant) {
+        let Some(source) = source else { return };
         if is_fallback(source) && !self.gate.forced() {
             self.engine_since = None;
             let since = *self.fallback_since.get_or_insert(now);
@@ -493,7 +538,7 @@ impl Live {
                 } else {
                     "The station is playing its fallback audio because the engines have no audio for this moment."
                 };
-                lock(alarms).raise("on-fallback", Severity::Critical, text);
+                self.ops.raise("on-fallback", Severity::Critical, text);
                 self.fallback_raised = true;
             }
         } else if is_engine(source) {
@@ -501,7 +546,7 @@ impl Live {
             self.fallback_raised = false;
             let since = *self.engine_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= OFF_FALLBACK_AFTER {
-                lock(alarms).clear("on-fallback");
+                self.ops.clear("on-fallback");
             }
         } else {
             self.fallback_since = None;
@@ -524,14 +569,14 @@ impl Live {
         }
     }
 
-    fn every_second(&mut self, alarms: &Mutex<Alarms>, now: Instant) {
+    fn every_second(&mut self, now: Instant) {
         self.open_views();
         self.refresh_holds();
-        self.read_events(alarms);
+        self.read_events();
         let grace_over = now.saturating_duration_since(self.started) >= START_GRACE;
         let wall = wall_ms();
         let fresh = |hb: u64| hb != 0 && wall.saturating_sub(hb) <= HEARTBEAT_FRESH_MS;
-        let mut a = lock(alarms);
+        let mut a = std::mem::take(&mut self.ops);
         for (i, o) in self.outputs.iter_mut().enumerate() {
             let key = format!("output-down:{}", o.name);
             let alive = o.view.as_ref().is_some_and(|v| fresh(v.heartbeat_ms()));
@@ -579,6 +624,7 @@ impl Live {
             }
         }
         a.expire(OffsetDateTime::now_utc());
+        self.ops = a;
     }
 
     /// Reads the stop list again when the file's length changed (kept as it was when it
@@ -597,7 +643,7 @@ impl Live {
     // --- events files ---------------------------------------------------------------------
 
     /// On start: the last part of every events file, lines of the last 60 s only.
-    fn read_events_start(&mut self, alarms: &Mutex<Alarms>) {
+    fn read_events_start(&mut self) {
         let mut lines = Vec::new();
         for (i, o) in self.outputs.iter_mut().enumerate() {
             if let Some(t) = o.events.as_mut() {
@@ -607,10 +653,10 @@ impl Live {
         for e in &mut self.engines {
             let _ = e.events.read_last(START_TAIL_BYTES, &mut |l: &[u8]| lines.push((None, l.to_vec())));
         }
-        self.take_lines(alarms, lines, Some(self.since_ns));
+        self.take_lines(lines, Some(self.since_ns));
     }
 
-    fn read_events(&mut self, alarms: &Mutex<Alarms>) {
+    fn read_events(&mut self) {
         let mut lines = Vec::new();
         for (i, o) in self.outputs.iter_mut().enumerate() {
             if let Some(t) = o.events.as_mut() {
@@ -622,12 +668,12 @@ impl Live {
         }
         // Every new line, whatever its time: after the clock steps back they carry times
         // older than the start.
-        self.take_lines(alarms, lines, None);
+        self.take_lines(lines, None);
     }
 
     /// Lines read, each with the output it is from (None: an engine); with `since`, lines
     /// older than it (wall ns) are left out.
-    fn take_lines(&mut self, alarms: &Mutex<Alarms>, lines: Vec<(Option<usize>, Vec<u8>)>, since: Option<u64>) {
+    fn take_lines(&mut self, lines: Vec<(Option<usize>, Vec<u8>)>, since: Option<u64>) {
         // Most lines are of other kinds: only these are parsed.
         const WANTED: [&str; 9] = [
             "device_lost",
@@ -654,13 +700,13 @@ impl Live {
         for (output, v) in parsed {
             let kind = v["kind"].as_str().unwrap_or("");
             match output {
-                Some(i) => self.output_line(alarms, i, kind),
-                None => engine_line(&mut lock(alarms), kind, &v),
+                Some(i) => self.output_line(i, kind),
+                None => engine_line(&mut self.ops, kind, &v),
             }
         }
     }
 
-    fn output_line(&mut self, alarms: &Mutex<Alarms>, i: usize, kind: &str) {
+    fn output_line(&mut self, i: usize, kind: &str) {
         let o = &mut self.outputs[i];
         match kind {
             "device_lost" => o.device_lost = true,
@@ -671,7 +717,7 @@ impl Live {
                     o.name
                 );
                 // Every output sees the same step: one occurrence.
-                lock(alarms).hold_for("clock-jump", Severity::Warning, &text, HOUR);
+                self.ops.hold_for("clock-jump", Severity::Warning, &text, HOUR);
             }
             _ => {}
         }
@@ -679,8 +725,8 @@ impl Live {
 
     // --- the supervisor's events ----------------------------------------------------------
 
-    fn message(&mut self, alarms: &Mutex<Alarms>, msg: WatchMsg, now: Instant) {
-        let mut a = lock(alarms);
+    fn message(&mut self, msg: WatchMsg, now: Instant) {
+        let mut a = std::mem::take(&mut self.ops);
         match msg {
             WatchMsg::Station(events) => {
                 let failed: HashSet<String> = events
@@ -696,9 +742,10 @@ impl Live {
             }
             WatchMsg::Recorder(ev) => recorder_event(&mut a, ev),
         }
+        self.ops = a;
     }
 
-    fn station_event(&mut self, a: &mut Alarms, ev: &StationEvent, failed: &HashSet<String>, now: Instant) {
+    fn station_event(&mut self, a: &mut AlarmOps, ev: &StationEvent, failed: &HashSet<String>, now: Instant) {
         match ev {
             StationEvent::Started { kind, .. } => {
                 a.clear(&format!("unknown-process:{}", kind.label()));
@@ -749,7 +796,7 @@ fn capitalised(s: &str) -> String {
 
 /// One line of an engine's events file. Both engines render the same programme and say the
 /// same things: what one says while the alarm is active is not counted again.
-fn engine_line(a: &mut Alarms, kind: &str, v: &Value) {
+fn engine_line(a: &mut impl AlarmSink, kind: &str, v: &Value) {
     let item = v["item_id"].as_str().unwrap_or("?");
     let path = v["path"].as_str();
     match kind {
@@ -781,7 +828,7 @@ fn engine_line(a: &mut Alarms, kind: &str, v: &Value) {
 }
 
 /// One event of the record of what aired.
-fn recorder_event(a: &mut Alarms, ev: RecorderEvent) {
+fn recorder_event(a: &mut impl AlarmSink, ev: RecorderEvent) {
     match ev {
         RecorderEvent::Error(e) => {
             a.raise("record-held", Severity::Warning, &format!("The record of what aired is waiting: {e}."));
@@ -855,6 +902,13 @@ fn disk_alarms(a: &mut Alarms, free: Result<u64, String>, disk_full: bool) {
     }
 }
 
+/// Writes the alarm history lines and counts waiting in the set, outside its lock (the lock
+/// is held only to take them).
+fn write_history(alarms: &Mutex<Alarms>) {
+    let writes = lock(alarms).take_writes();
+    writes.write();
+}
+
 // --- the slow watch ------------------------------------------------------------------------
 
 struct Slow {
@@ -882,11 +936,13 @@ impl Slow {
     fn run(&mut self, alarms: &Mutex<Alarms>, stop: &AtomicBool) {
         while !stop.load(Ordering::SeqCst) {
             let now = Instant::now();
+            write_history(alarms);
             self.logs(alarms);
             if self.last_library.is_none_or(|t| now.saturating_duration_since(t) >= LIBRARY_EVERY) {
                 self.last_library = Some(now);
                 self.library(alarms);
             }
+            write_history(alarms);
             if !nap(Duration::from_secs(1), stop) {
                 return;
             }
@@ -922,6 +978,9 @@ impl Slow {
         }
     }
 
+    /// The library's alarms and the disk's. Everything is read first (the index, the status
+    /// file, the free space, and a copy of the active keys taken under a short lock); the lock
+    /// is then taken again only to apply.
     fn library(&mut self, alarms: &Mutex<Alarms>) {
         let dir = &self.station.dir;
         if self.index.is_none() && dir.join(aired_library::INDEX_FILE).exists() {
@@ -936,41 +995,36 @@ impl Slow {
             }
             None => None,
         };
+        let disk_full_rows = self.index.as_ref().and_then(|ix| ix.rejected_for(aired_library::DISK_FULL).ok()).unwrap_or(0);
         let status = aired_library::read_status(dir).ok().flatten();
         let store = dir.join(aired_library::STORE_DIR);
         let free = aired_library::free_bytes(if store.is_dir() { &store } else { dir }).map_err(|e| e.to_string());
-        let mut a = lock(alarms);
-        let mut disk_full = status.is_some_and(|s| s.disk_full > 0);
+        let disk_full = status.is_some_and(|s| s.disk_full > 0) || disk_full_rows > 0;
+        let mut raise = Vec::new();
+        let mut clear = Vec::new();
         if let Some((rows, count)) = rejected {
             let mut listed = HashSet::new();
             for r in &rows {
                 if let aired_library::Status::Rejected(why) = &r.status {
-                    if why == aired_library::DISK_FULL {
-                        disk_full = true;
-                    } else {
-                        let key = format!("file-rejected:{}", r.path);
-                        let text = format!("The library could not use the audio file {}: {why}.", r.path);
-                        a.hold(&key, Severity::Warning, &text);
-                        listed.insert(key);
-                    }
+                    let key = format!("file-rejected:{}", r.path);
+                    raise.push((key.clone(), format!("The library could not use the audio file {}: {why}.", r.path)));
+                    listed.insert(key);
                 }
             }
+            let active = lock(alarms).keys_with("file-rejected:");
             let all_listed = count <= rows.len() as u64;
-            for key in a.keys_with("file-rejected:") {
-                if listed.contains(&key) {
-                    continue;
-                }
-                // Not among the newest listed: still rejected only if there are more than
-                // were listed and its newest row says so.
-                let path = &key["file-rejected:".len()..];
-                let still = !all_listed
-                    && self.index.as_ref().and_then(|ix| ix.lookup(path, u64::MAX).ok().flatten()).is_some_and(|r| {
-                        !r.is_removed() && matches!(&r.status, aired_library::Status::Rejected(w) if w != aired_library::DISK_FULL)
-                    });
-                if !still {
-                    a.clear(&key);
-                }
-            }
+            let index = self.index.as_ref();
+            clear = rejected_to_clear(&active, &listed, all_listed, |path| match index {
+                Some(ix) => ix.lookup(path, u64::MAX).map_err(|e| e.to_string()),
+                None => Err("the index is not open".to_owned()),
+            });
+        }
+        let mut a = lock(alarms);
+        for (key, text) in &raise {
+            a.hold(key, Severity::Warning, text);
+        }
+        for key in &clear {
+            a.clear(key);
         }
         if let Some(s) = status {
             if s.held_removals > 0 {
@@ -985,6 +1039,30 @@ impl Slow {
         }
         disk_alarms(&mut a, free, disk_full);
     }
+}
+
+/// Which of the `active` `file-rejected:` keys to clear, given the keys `listed` by the newest
+/// rejected rows. Everything listed: every other key. Some not listed (over the limit): those
+/// whose newest row, looked up, shows the file usable, removed, or waiting for room (the
+/// disk's business). A lookup that fails or finds nothing keeps the alarm.
+fn rejected_to_clear(
+    active: &[String],
+    listed: &HashSet<String>,
+    all_listed: bool,
+    lookup: impl Fn(&str) -> Result<Option<aired_library::Row>, String>,
+) -> Vec<String> {
+    active
+        .iter()
+        .filter(|key| !listed.contains(*key))
+        .filter(|key| {
+            all_listed
+                || lookup(&key["file-rejected:".len()..]).ok().flatten().is_some_and(|r| match &r.status {
+                    aired_library::Status::Ok => true,
+                    aired_library::Status::Rejected(why) => r.is_removed() || why == aired_library::DISK_FULL,
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1012,23 +1090,32 @@ mod tests {
         let mut live = Live::new(&st, &dir.path().join("run"));
         let now = Instant::now();
         let msg = |v: Vec<StationEvent>| WatchMsg::Station(v);
-        live.message(&alarms, msg(vec![StationEvent::Unknown { kind: Kind::EngineA, pid: 7 }]), now);
-        live.message(&alarms, msg(vec![StationEvent::WatchGap { ms: 4_000 }]), now);
+        live.message(msg(vec![StationEvent::Unknown { kind: Kind::EngineA, pid: 7 }]), now);
+        live.apply_ops(&alarms);
+        live.message(msg(vec![StationEvent::WatchGap { ms: 4_000 }]), now);
+        live.apply_ops(&alarms);
         assert_eq!(keys(&alarms), ["unknown-process:engine-a"]);
-        live.message(&alarms, msg(vec![StationEvent::WatchGap { ms: 6_000 }]), now);
-        live.message(&alarms, msg(vec![StationEvent::Adopted { kind: Kind::EngineA, pid: 7 }]), now);
+        live.message(msg(vec![StationEvent::WatchGap { ms: 6_000 }]), now);
+        live.apply_ops(&alarms);
+        live.message(msg(vec![StationEvent::Adopted { kind: Kind::EngineA, pid: 7 }]), now);
+        live.apply_ops(&alarms);
         assert_eq!(keys(&alarms), ["supervisor-stalled"]);
         // A start whose record failed in the same tick keeps its alarm; the next good one clears it.
         let fail = StationEvent::RecordFailed { kind: Kind::Fallback, pid: 9, error: "disk full".into() };
-        live.message(&alarms, msg(vec![StationEvent::Started { kind: Kind::Fallback, pid: 9 }, fail]), now);
+        live.message(msg(vec![StationEvent::Started { kind: Kind::Fallback, pid: 9 }, fail]), now);
+        live.apply_ops(&alarms);
         assert!(lock(&alarms).is_active("record-failed:fallback"));
-        live.message(&alarms, msg(vec![StationEvent::Started { kind: Kind::Fallback, pid: 10 }]), now);
+        live.message(msg(vec![StationEvent::Started { kind: Kind::Fallback, pid: 10 }]), now);
+        live.apply_ops(&alarms);
         assert!(!lock(&alarms).is_active("record-failed:fallback"));
         // A crash loop clears after a minute without a death.
-        live.message(&alarms, msg(vec![StationEvent::CrashLoop(Kind::EngineB)]), now);
-        live.every_second(&alarms, now + Duration::from_secs(59));
+        live.message(msg(vec![StationEvent::CrashLoop(Kind::EngineB)]), now);
+        live.apply_ops(&alarms);
+        live.every_second(now + Duration::from_secs(59));
+        live.apply_ops(&alarms);
         assert!(lock(&alarms).is_active("crash-loop:engine-b"));
-        live.every_second(&alarms, now + Duration::from_secs(61));
+        live.every_second(now + Duration::from_secs(61));
+        live.apply_ops(&alarms);
         assert!(!lock(&alarms).is_active("crash-loop:engine-b"));
     }
 
@@ -1069,10 +1156,12 @@ mod tests {
         write("a", line(now_ns - 3_000_000_000, "no_log") + &line(now_ns - 1_000_000_000, "item_start"));
         write("b", line(now_ns - 2_000_000_000, "no_log"));
         let mut live = Live::new(&st, &dir.path().join("run"));
-        live.read_events_start(&alarms);
+        live.read_events_start();
+        live.apply_ops(&alarms);
         assert!(keys(&alarms).is_empty(), "{:?}", keys(&alarms));
         write("b", line(aired_ring::wall_ns(), "late_state"));
-        live.read_events(&alarms);
+        live.read_events();
+        live.apply_ops(&alarms);
         assert_eq!(keys(&alarms), ["late-state"]);
     }
 
@@ -1095,7 +1184,8 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         let alarms = Mutex::new(Alarms::open(&state, Some("wtst")));
         let mut live = Live::new(&st, &dir.path().join("run"));
-        live.read_events_start(&alarms);
+        live.read_events_start();
+        live.apply_ops(&alarms);
         // The clock was stepped back two minutes: new lines carry older times than the start.
         let back = aired_ring::wall_ns() - 120_000_000_000;
         let mut f = std::fs::OpenOptions::new()
@@ -1104,10 +1194,12 @@ mod tests {
             .open(aired_engine::engine_events_path(&state, "a"))
             .unwrap();
         writeln!(f, "{{\"wall_ns\":{back},\"block\":1,\"kind\":\"no_log\"}}").unwrap();
-        live.read_events(&alarms);
+        live.read_events();
+        live.apply_ops(&alarms);
         assert_eq!(keys(&alarms), ["no-log"]);
         writeln!(f, "{{\"wall_ns\":{},\"block\":2,\"kind\":\"item_start\",\"item_id\":\"x\"}}", back + 1).unwrap();
-        live.read_events(&alarms);
+        live.read_events();
+        live.apply_ops(&alarms);
         assert!(keys(&alarms).is_empty(), "{:?}", keys(&alarms));
     }
 
@@ -1121,7 +1213,8 @@ mod tests {
         // After a panic the watch starts again 10 s later: its lease has run out.
         let _c = main_control(dir.path());
         let mut live = Live::new(&st, &dir.path().join("run"));
-        live.resume(&alarms);
+        live.resume();
+        live.apply_ops(&alarms);
         assert!(!live.gate.forced());
         assert!(keys(&alarms).is_empty(), "{:?}", keys(&alarms));
     }
@@ -1134,11 +1227,13 @@ mod tests {
         let c = main_control(dir.path());
         c.set_force_fallback_until(wall_ms() + 4_000);
         let mut live = Live::new(&st, &dir.path().join("run"));
-        live.resume(&alarms);
+        live.resume();
+        live.apply_ops(&alarms);
         assert!(live.gate.forced());
         assert!(lock(&alarms).is_active("silence"));
         // The output has no heartbeat: it cannot be judged, so the force ends at once.
-        live.look(&alarms, Instant::now());
+        live.look(Instant::now());
+        live.apply_ops(&alarms);
         assert!(!c.force_fallback(wall_ms()));
         assert!(!live.gate.forced());
         assert!(!lock(&alarms).is_active("silence"));
@@ -1153,7 +1248,8 @@ mod tests {
             c.publish_levels(peak, peak, source);
             let block = if moving { NEXT.fetch_add(10, Ordering::SeqCst) } else { NEXT.load(Ordering::SeqCst) };
             c.publish(block, aired_ring::wall_ns());
-            live.look(alarms, t + LOOK_EVERY * k);
+            live.look(t + LOOK_EVERY * k);
+            live.apply_ops(alarms);
         }
         t + LOOK_EVERY * n
     }
@@ -1229,5 +1325,268 @@ mod tests {
         // The library says the disk is full: low whatever the free space reads.
         disk_alarms(&mut a, Ok(5 * GB), true);
         assert!(a.is_active("disk-low"));
+    }
+
+    /// The station's main output and engine A, played by a thread as the real ones would:
+    /// alive, an engine on air, silent, the playhead moving with the wall clock. It notes
+    /// whether a lease, once in force, ever ran out.
+    struct FakeOutput {
+        stop: Arc<AtomicBool>,
+        forced: Arc<AtomicBool>,
+        lapsed: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl FakeOutput {
+        fn start(dir: &Path) -> FakeOutput {
+            let c = main_control(dir);
+            let ring = ring_path(&dir.join("run"), "wtst", Role::EngineA).unwrap();
+            let g = aired_ring::Geometry::program(48_000);
+            let mut w = aired_ring::RingWriter::open(&ring, g).unwrap();
+            let (stop, forced, lapsed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (st, fo, la) = (stop.clone(), forced.clone(), lapsed.clone());
+            let thread = std::thread::spawn(move || {
+                let silent = vec![0.0f32; g.block_samples()];
+                while !st.load(Ordering::SeqCst) {
+                    let block = aired_ring::wall_ns() / 10_000_000;
+                    w.write_block(block, &silent);
+                    w.heartbeat();
+                    c.heartbeat();
+                    c.publish_levels(0.0, 0.0, 1);
+                    c.publish(block, aired_ring::wall_ns());
+                    if c.force_fallback(wall_ms()) {
+                        fo.store(true, Ordering::SeqCst);
+                    } else if fo.load(Ordering::SeqCst) {
+                        la.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            FakeOutput { stop, forced, lapsed, thread: Some(thread) }
+        }
+    }
+
+    impl Drop for FakeOutput {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    fn quick_station(dir: &Path) -> StationSettings {
+        let text = format!(
+            r#"{{"runtime_dir": "run", "stations": [{{"id": "wtst", "dir": "{}", "silence_seconds": 1, "outputs": [{{"name": "main", "backend": "null", "device": "x"}}]}}]}}"#,
+            dir.join("wtst").display()
+        );
+        crate::settings::parse(&text, dir).unwrap().stations.remove(0)
+    }
+
+    fn wait(timeout: Duration, f: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + timeout;
+        while !f() {
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// The alarms held up by another thread for 6 s while the watch forces the fallback: the
+    /// lease keeps being renewed, and the alarm changes made meanwhile land afterwards, in order.
+    #[test]
+    fn the_lease_is_renewed_while_the_alarms_are_held_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = quick_station(dir.path());
+        let state = st.dir.join("state");
+        let alarms = Arc::new(Mutex::new(Alarms::open(&state, Some("wtst"))));
+        let out = FakeOutput::start(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let live = {
+            let (st, run, al, stop) = (st.clone(), dir.path().join("run"), alarms.clone(), stop.clone());
+            std::thread::spawn(move || Live::new(&st, &run).run(&al, &rx, &stop))
+        };
+        // The slow watch's part: writes the history, on a disk that takes 2 s for each write.
+        lock(&alarms).set_write_delay(Duration::from_secs(2));
+        let flusher = {
+            let (al, stop) = (alarms.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    write_history(&al);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        let forced = wait(Duration::from_secs(10), || out.forced.load(Ordering::SeqCst));
+        if !forced {
+            stop.store(true, Ordering::SeqCst);
+        }
+        assert!(forced, "the silence was never forced");
+        {
+            let _held = lock(&alarms);
+            tx.send(WatchMsg::Station(vec![StationEvent::Unknown { kind: Kind::EngineA, pid: 7 }])).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            tx.send(WatchMsg::Station(vec![StationEvent::Adopted { kind: Kind::EngineA, pid: 7 }])).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            tx.send(WatchMsg::Station(vec![StationEvent::CrashLoop(Kind::EngineB)])).unwrap();
+            std::thread::sleep(Duration::from_millis(5_400));
+        }
+        let applied = wait(Duration::from_secs(3), || lock(&alarms).is_active("crash-loop:engine-b"));
+        // And while the slow disk writes what that made.
+        std::thread::sleep(Duration::from_secs(3));
+        stop.store(true, Ordering::SeqCst);
+        live.join().unwrap();
+        flusher.join().unwrap();
+        let lapsed = out.lapsed.load(Ordering::SeqCst);
+        drop(out);
+        assert!(!lapsed, "the lease ran out while the alarms were held up");
+        assert!(applied, "{:?}", keys(&alarms));
+        let mut a = lock(&alarms);
+        a.set_write_delay(Duration::ZERO);
+        a.flush();
+        let lines: Vec<(String, String)> = std::fs::read_to_string(a.history_path())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .map(|v| (v["event"].as_str().unwrap().to_owned(), v["key"].as_str().unwrap().to_owned()))
+            .filter(|(_, k)| k != "silence")
+            .collect();
+        let want = [("raised", "unknown-process:engine-a"), ("cleared", "unknown-process:engine-a"), ("raised", "crash-loop:engine-b")];
+        assert_eq!(lines, want.map(|(e, k)| (e.to_owned(), k.to_owned())));
+    }
+
+    /// The main output and engine A as a test drives them look by look.
+    struct Driven {
+        c: aired_ring::ControlBlock,
+        w: aired_ring::RingWriter,
+        block: u64,
+    }
+
+    impl Driven {
+        fn new(dir: &Path) -> Driven {
+            let c = main_control(dir);
+            let ring = ring_path(&dir.join("run"), "wtst", Role::EngineA).unwrap();
+            let w = aired_ring::RingWriter::open(&ring, aired_ring::Geometry::program(48_000)).unwrap();
+            Driven { c, w, block: aired_ring::wall_ns() / 10_000_000 }
+        }
+
+        /// `n` looks 100 ms apart from `t`: the output alive (or not), its playhead moving (or
+        /// not), playing `source` at `out` while the engines' audio at the playhead is at
+        /// `engine` (peak). The instant after the last look.
+        #[allow(clippy::too_many_arguments)]
+        fn looks(&mut self, live: &mut Live, alarms: &Mutex<Alarms>, t: Instant, n: u32, alive: bool, moving: bool, source: u8, out: f32, engine: f32) -> Instant {
+            let samples = vec![engine; aired_ring::Geometry::program(48_000).block_samples()];
+            for k in 0..n {
+                if moving {
+                    self.block += 10;
+                }
+                self.w.write_block(self.block, &samples);
+                self.w.heartbeat();
+                if alive {
+                    self.c.heartbeat();
+                }
+                self.c.publish_levels(out, out, source);
+                self.c.publish(self.block, aired_ring::wall_ns());
+                live.look(t + LOOK_EVERY * k);
+                live.apply_ops(alarms);
+            }
+            t + LOOK_EVERY * n
+        }
+    }
+
+    #[test]
+    fn a_lease_in_force_at_start_is_kept_while_the_output_plays_until_the_programme_is_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let mut d = Driven::new(dir.path());
+        d.c.set_force_fallback_until(wall_ms() + 4_000);
+        let mut live = Live::new(&st, &dir.path().join("run"));
+        live.resume();
+        live.apply_ops(&alarms);
+        // The output plays the fallback (its source while forced); the engines are still silent.
+        let t = d.looks(&mut live, &alarms, Instant::now(), 30, true, true, 3, 0.5, 0.0);
+        assert!(live.gate.forced(), "released though the output plays and the programme is silent");
+        assert!(lock(&alarms).is_active("silence"));
+        assert!(d.c.force_fallback(wall_ms() + 4_500), "the lease was not renewed");
+        // The programme is heard again: released after 2 s.
+        let t = d.looks(&mut live, &alarms, t, 19, true, true, 3, 0.5, 0.5);
+        assert!(live.gate.forced(), "released before 2 s");
+        d.looks(&mut live, &alarms, t, 3, true, true, 3, 0.5, 0.5);
+        assert!(!live.gate.forced());
+        assert!(!d.c.force_fallback(wall_ms()));
+        assert!(!lock(&alarms).is_active("silence"));
+    }
+
+    #[test]
+    fn a_lease_in_force_at_start_ends_when_the_playhead_never_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let mut d = Driven::new(dir.path());
+        d.c.set_force_fallback_until(wall_ms() + 4_000);
+        let mut live = Live::new(&st, &dir.path().join("run"));
+        live.resume();
+        live.apply_ops(&alarms);
+        let t0 = Instant::now();
+        // A fresh heartbeat but a stuck playhead: not yet known for 500 ms, kept meanwhile.
+        let t = d.looks(&mut live, &alarms, t0, 6, true, false, 3, 0.5, 0.0);
+        assert!(live.gate.forced() && d.c.force_fallback(wall_ms()), "released before 500 ms");
+        d.looks(&mut live, &alarms, t, 1, true, false, 3, 0.5, 0.0);
+        assert!(!live.gate.forced());
+        assert!(!d.c.force_fallback(wall_ms()));
+        assert!(!lock(&alarms).is_active("silence"));
+    }
+
+    #[test]
+    fn a_flicker_of_the_output_is_not_a_new_time_on_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let mut d = Driven::new(dir.path());
+        let mut live = Live::new(&st, &dir.path().join("run"));
+        let t0 = Instant::now();
+        live.started = t0 - START_GRACE;
+        let t = d.looks(&mut live, &alarms, t0, 30, true, true, 3, 0.5, 0.0);
+        assert_eq!(count(&alarms, "on-fallback"), Some(1));
+        // Its playhead stops for a second (not seen playing), then it plays the fallback on.
+        let t = d.looks(&mut live, &alarms, t, 10, true, false, 3, 0.5, 0.0);
+        d.looks(&mut live, &alarms, t, 30, true, true, 3, 0.5, 0.0);
+        assert_eq!(count(&alarms, "on-fallback"), Some(1));
+    }
+
+    #[test]
+    fn a_rejected_file_alarm_clears_only_on_proof() {
+        let row = |status: aired_library::Status| aired_library::Row {
+            path: "x".into(),
+            version: 2,
+            effective_ns: 1,
+            status,
+            size: 1,
+            mtime_ns: 1,
+            category: String::new(),
+            analysis: None,
+            store_file: None,
+        };
+        let active: Vec<String> = ["ok", "bad", "broken-index", "gone", "roomless", "listed"]
+            .iter()
+            .map(|p| format!("file-rejected:{p}"))
+            .collect();
+        let listed: HashSet<String> = HashSet::from(["file-rejected:listed".to_owned()]);
+        let lookup = |path: &str| match path {
+            "ok" => Ok(Some(row(aired_library::Status::Ok))),
+            "bad" => Ok(Some(row(aired_library::Status::Rejected("too short".into())))),
+            "gone" => Ok(Some(row(aired_library::Status::Rejected(aired_library::REMOVED.into())))),
+            "roomless" => Ok(Some(row(aired_library::Status::Rejected(aired_library::DISK_FULL.into())))),
+            _ => Err("database is locked".to_owned()),
+        };
+        // More rejected than listed: only a lookup that shows it no longer rejected clears.
+        assert_eq!(rejected_to_clear(&active, &listed, false, lookup), ["file-rejected:ok", "file-rejected:gone", "file-rejected:roomless"]);
+        // All listed: every other key clears, no lookup needed.
+        let never = |_: &str| -> Result<Option<aired_library::Row>, String> { panic!("looked up") };
+        assert_eq!(rejected_to_clear(&active, &listed, true, never).len(), 5);
     }
 }

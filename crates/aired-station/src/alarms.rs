@@ -87,11 +87,75 @@ struct Active {
 }
 
 /// One station's active alarms and their history file.
+///
+/// Raising and clearing never touch the disk: the history lines and the counts wait in the
+/// set until [`Alarms::take_writes`] hands them over, to be written by whoever does the
+/// station's slow work ([`HistoryWrites::write`], without holding the set's lock), or
+/// [`Alarms::flush`]. So a thread that must never wait on a disk (the live watch, which keeps
+/// the lease) can change alarms. Dropping the set writes what is still waiting.
 pub struct Alarms {
     path: PathBuf,
     station: Option<String>,
     active: BTreeMap<String, Active>,
     limit: u64,
+    pending: Vec<Value>,
+    counts_changed: bool,
+    delay: Option<Duration>,
+}
+
+/// History lines and counts handed over by [`Alarms::take_writes`], to be written.
+pub struct HistoryWrites {
+    path: PathBuf,
+    limit: u64,
+    lines: Vec<Value>,
+    counts: Option<BTreeMap<String, u32>>,
+    delay: Option<Duration>,
+}
+
+impl HistoryWrites {
+    /// Nothing to write.
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.counts.is_none()
+    }
+
+    /// Appends each line with one write (the file moved to `.1` first when a line would take
+    /// it past the limit), then replaces the counts file. Failures are let go: the alarms
+    /// themselves are kept in memory.
+    pub fn write(self) {
+        if self.is_empty() {
+            return;
+        }
+        if let Some(d) = self.delay {
+            std::thread::sleep(d);
+        }
+        let mut rotated = self.path.clone().into_os_string();
+        rotated.push(".1");
+        for line in &self.lines {
+            let mut bytes = line.to_string().into_bytes();
+            bytes.push(b'\n');
+            let len = fs::metadata(&self.path).map_or(0, |m| m.len());
+            if len > 0 && len + bytes.len() as u64 > self.limit {
+                // Replaces the previous `.1`; the current file is never removed before this.
+                let _ = fs::rename(&self.path, &rotated);
+            }
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                let _ = f.write(&bytes);
+            }
+        }
+        if let Some(counts) = self.counts {
+            let path = self.path.with_file_name(COUNTS_FILE);
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, json!(counts).to_string()).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
+impl Drop for Alarms {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 fn time_text(t: OffsetDateTime) -> String {
@@ -105,11 +169,14 @@ impl Alarms {
     /// and the alarms are kept in memory all the same.
     pub fn open(state_dir: &Path, station: Option<&str>) -> Alarms {
         let _ = fs::create_dir_all(state_dir);
-        let a = Alarms {
+        let mut a = Alarms {
             path: state_dir.join(ALARMS_FILE),
             station: station.map(str::to_owned),
             active: BTreeMap::new(),
             limit: HISTORY_MAX_BYTES,
+            pending: Vec::new(),
+            counts_changed: false,
+            delay: None,
         };
         let now = OffsetDateTime::now_utc();
         let counts = a.read_counts();
@@ -117,9 +184,11 @@ impl Alarms {
             let mut line = a.line(now, "cleared", &key);
             line["count"] = json!(counts.get(&key).copied().unwrap_or(1).max(1));
             line["reason"] = json!(RESTART_REASON);
-            a.write(&line);
+            a.write(line);
         }
         a.write_counts();
+        // Written before any watcher runs.
+        a.flush();
         a
     }
 
@@ -132,15 +201,27 @@ impl Alarms {
         fs::read(self.counts_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    /// Writes the active alarms' counts (a temporary file renamed over the old one), so the
-    /// next supervisor's clear can write them. A failure is let go.
-    fn write_counts(&self) {
-        let counts: BTreeMap<&str, u32> = self.active.iter().map(|(k, a)| (k.as_str(), a.alarm.count)).collect();
-        let path = self.counts_path();
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json!(counts).to_string()).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
+    /// The active alarms' counts are to be written again (a temporary file renamed over the
+    /// old one), so the next supervisor's clear can write them.
+    fn write_counts(&mut self) {
+        self.counts_changed = true;
+    }
+
+    /// Hands over the history lines and the counts waiting to be written, in order.
+    pub fn take_writes(&mut self) -> HistoryWrites {
+        let counts = std::mem::take(&mut self.counts_changed)
+            .then(|| self.active.iter().map(|(k, a)| (k.clone(), a.alarm.count)).collect());
+        HistoryWrites { path: self.path.clone(), limit: self.limit, lines: std::mem::take(&mut self.pending), counts, delay: self.delay }
+    }
+
+    /// Writes what is waiting, now (on this thread).
+    pub fn flush(&mut self) {
+        self.take_writes().write();
+    }
+
+    /// TEST ONLY: every write of the history takes `d` longer (a slow disk).
+    pub fn set_write_delay(&mut self, d: Duration) {
+        self.delay = Some(d);
     }
 
     /// TEST ONLY: rotates the history at `bytes` instead of [`HISTORY_MAX_BYTES`].
@@ -189,19 +270,9 @@ impl Alarms {
         json!({"time": time_text(at), "event": event, "key": key, "station": self.station})
     }
 
-    /// Appends one line with one write; moves the file to `.1` first when the line would take
-    /// it past the limit. A failure is let go: the alarm itself is still kept in memory.
-    fn write(&self, line: &Value) {
-        let mut bytes = line.to_string().into_bytes();
-        bytes.push(b'\n');
-        let len = fs::metadata(&self.path).map_or(0, |m| m.len());
-        if len > 0 && len + bytes.len() as u64 > self.limit {
-            // Replaces the previous `.1`; the current file is never removed before this.
-            let _ = fs::rename(&self.path, self.rotated());
-        }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
-            let _ = f.write(&bytes);
-        }
+    /// One history line, to be written.
+    fn write(&mut self, line: Value) {
+        self.pending.push(line);
     }
 
     /// Raises `key`. Already active: counted, its text updated (and its severity raised if
@@ -235,7 +306,7 @@ impl Alarms {
         let mut line = self.line(now, "raised", key);
         line["severity"] = json!(severity.name());
         line["text"] = json!(text);
-        self.write(&line);
+        self.write(line);
         let alarm = Alarm {
             key: key.to_owned(),
             station: self.station.clone(),
@@ -265,7 +336,7 @@ impl Alarms {
         let Some(a) = self.active.remove(key) else { return };
         let mut line = self.line(OffsetDateTime::now_utc(), "cleared", key);
         line["count"] = json!(a.alarm.count);
-        self.write(&line);
+        self.write(line);
         self.write_counts();
     }
 
@@ -294,6 +365,90 @@ impl Alarms {
     }
 }
 
+/// Where alarm changes go: the set itself, or [`AlarmOps`] waiting to be applied to it.
+pub trait AlarmSink {
+    fn raise(&mut self, key: &str, severity: Severity, text: &str);
+    fn raise_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration);
+    fn hold(&mut self, key: &str, severity: Severity, text: &str);
+    fn hold_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration);
+    fn clear(&mut self, key: &str);
+}
+
+impl AlarmSink for Alarms {
+    fn raise(&mut self, key: &str, severity: Severity, text: &str) {
+        Alarms::raise(self, key, severity, text);
+    }
+    fn raise_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
+        Alarms::raise_for(self, key, severity, text, lasts);
+    }
+    fn hold(&mut self, key: &str, severity: Severity, text: &str) {
+        Alarms::hold(self, key, severity, text);
+    }
+    fn hold_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
+        Alarms::hold_for(self, key, severity, text, lasts);
+    }
+    fn clear(&mut self, key: &str) {
+        Alarms::clear(self, key);
+    }
+}
+
+enum Op {
+    Raise { key: String, severity: Severity, text: String, clears_at: Option<OffsetDateTime>, counted: bool },
+    Clear(String),
+    Expire(OffsetDateTime),
+}
+
+/// Alarm changes made by a thread that must never wait for the set's lock (the live watch):
+/// kept in order and applied when the lock is free ([`AlarmOps::apply`]). A while is measured
+/// from when the change was made.
+#[derive(Default)]
+pub struct AlarmOps(Vec<Op>);
+
+impl AlarmOps {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Clears what is raised for a while and is due at `now` (see [`Alarms::expire`]).
+    pub fn expire(&mut self, now: OffsetDateTime) {
+        self.0.push(Op::Expire(now));
+    }
+
+    /// Applies the changes to `alarms`, in the order they were made.
+    pub fn apply(&mut self, alarms: &mut Alarms) {
+        for op in self.0.drain(..) {
+            match op {
+                Op::Raise { key, severity, text, clears_at, counted } => alarms.raise_until(&key, severity, &text, clears_at, counted),
+                Op::Clear(key) => alarms.clear(&key),
+                Op::Expire(now) => alarms.expire(now),
+            }
+        }
+    }
+
+    fn push(&mut self, key: &str, severity: Severity, text: &str, lasts: Option<Duration>, counted: bool) {
+        let clears_at = lasts.map(|d| OffsetDateTime::now_utc() + d);
+        self.0.push(Op::Raise { key: key.to_owned(), severity, text: text.to_owned(), clears_at, counted });
+    }
+}
+
+impl AlarmSink for AlarmOps {
+    fn raise(&mut self, key: &str, severity: Severity, text: &str) {
+        self.push(key, severity, text, None, true);
+    }
+    fn raise_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
+        self.push(key, severity, text, Some(lasts), true);
+    }
+    fn hold(&mut self, key: &str, severity: Severity, text: &str) {
+        self.push(key, severity, text, None, false);
+    }
+    fn hold_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
+        self.push(key, severity, text, Some(lasts), false);
+    }
+    fn clear(&mut self, key: &str) {
+        self.0.push(Op::Clear(key.to_owned()));
+    }
+}
+
 // --- the silence watch ---------------------------------------------------------------------
 
 /// One look of the live watch, as plain values: what [`SilenceGate::decide`] judges.
@@ -303,14 +458,27 @@ pub struct Look {
     pub stopped: bool,
     /// The main output plays an engine.
     pub engine_source: bool,
-    /// The main output is running and playing: its heartbeat is fresh and its playhead moves.
-    pub observable: bool,
+    /// Whether the main output is seen running and playing.
+    pub observable: Seen,
     /// The main output's loudest peak of the last second, dBFS (NaN: unknown).
     pub peak_db: f32,
     /// The engines' own loudest peak of the last second at the playhead, dBFS; None when it
     /// cannot be read.
     pub engine_peak_db: Option<f32>,
     pub now: Instant,
+}
+
+/// Whether the main output is seen playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// Its heartbeat is fresh and its playhead moves.
+    Yes,
+    /// Its heartbeat is stale, its playhead does not move, or its levels cannot be read.
+    No,
+    /// Its heartbeat is fresh but the watch has just started and has not yet seen the
+    /// playhead move (it takes two looks). The caller gives this for at most 500 ms after the
+    /// watch starts. Nothing is counted; a force in place is kept and renewed.
+    NotYetKnown,
 }
 
 /// What to write in the outputs' leases after a look.
@@ -355,9 +523,10 @@ impl SilenceGate {
 
     /// One look: what the silence watch does, and what to write in the leases.
     ///
-    /// - stopped, or the main output not seen playing (stale heartbeat, a playhead that does
-    ///   not move, an unknown level): not judged; the count starts again and a force ends at
-    ///   once;
+    /// - stopped, or the main output not seen playing ([`Seen::No`]: a stale heartbeat, a
+    ///   playhead that does not move; or an unknown level): not judged; the count starts again
+    ///   and a force ends at once;
+    /// - [`Seen::NotYetKnown`] (just started): nothing counts, a force in place is kept;
     /// - not forced: counted only while the output plays an engine;
     /// - forced: judged by the engines' own level whatever the output plays; that level
     ///   unreadable (or NaN) for over [`UNREADABLE_RELEASE_AFTER`] ends the force, and the
@@ -368,9 +537,16 @@ impl SilenceGate {
     pub fn decide(&mut self, look: &Look) -> (SilenceAction, LeaseWrite) {
         let now = look.now;
         let engine = look.engine_peak_db.filter(|d| !d.is_nan());
-        let action = if look.stopped || !look.observable || look.peak_db.is_nan() {
+        let action = if look.stopped || look.observable == Seen::No || (look.observable == Seen::Yes && look.peak_db.is_nan()) {
             self.unreadable_since = None;
             self.watch.pause()
+        } else if look.observable == Seen::NotYetKnown {
+            // Not judged yet: a force in place is kept (and renewed below); nothing counts.
+            if self.watch.forced() {
+                SilenceAction::None
+            } else {
+                self.watch.pause()
+            }
         } else if self.watch.forced() {
             match engine {
                 Some(e) => {

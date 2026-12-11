@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aired_media::{Analysis, CueSource, Tags};
+use crate::scan::DISK_FULL;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 /// The index file inside a station directory.
@@ -298,19 +299,28 @@ impl Index {
         Ok(stmt.query_map([], read_row)?.collect::<Result<_, _>>()?)
     }
 
-    /// The paths whose newest row is rejected (not removed): at most `limit` of those rows,
-    /// newest first, and how many there are in all. For the supervisor's `file-rejected`
-    /// alarms, so it never reads every row of the library.
+    /// The paths whose newest row is rejected (not removed, nor for lack of room: those are
+    /// [`Index::rejected_for`]`(DISK_FULL)`): at most `limit` of those rows, newest first, and
+    /// how many there are in all. For the supervisor's `file-rejected` alarms, so it never
+    /// reads every row of the library.
     pub fn rejected(&self, limit: usize) -> Result<(Vec<Row>, u64), IndexError> {
-        const NEWEST_REJECTED: &str = "FROM files f WHERE f.status = 'rejected' AND f.reason IS NOT ?1 \
+        const NEWEST_REJECTED: &str = "FROM files f WHERE f.status = 'rejected' AND f.reason IS NOT ?1 AND f.reason IS NOT ?2 \
              AND f.version = (SELECT MAX(g.version) FROM files g WHERE g.path = f.path)";
-        let sql = format!("SELECT {COLUMNS} {NEWEST_REJECTED} ORDER BY f.effective_ns DESC, f.path LIMIT ?2");
+        let sql = format!("SELECT {COLUMNS} {NEWEST_REJECTED} ORDER BY f.effective_ns DESC, f.path LIMIT ?3");
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = stmt.query_map(params![REMOVED, limit], read_row)?.collect::<Result<_, _>>()?;
+        let rows = stmt.query_map(params![REMOVED, DISK_FULL, limit], read_row)?.collect::<Result<_, _>>()?;
         let mut stmt = self.conn.prepare_cached(&format!("SELECT COUNT(*) {NEWEST_REJECTED}"))?;
-        let count: i64 = stmt.query_row(params![REMOVED], |r| r.get(0))?;
+        let count: i64 = stmt.query_row(params![REMOVED, DISK_FULL], |r| r.get(0))?;
         Ok((rows, u64::try_from(count).unwrap_or(0)))
+    }
+
+    /// How many paths' newest row is rejected for exactly `reason`.
+    pub fn rejected_for(&self, reason: &str) -> Result<u64, IndexError> {
+        let sql = "SELECT COUNT(*) FROM files f WHERE f.status = 'rejected' AND f.reason = ?1 \
+             AND f.version = (SELECT MAX(g.version) FROM files g WHERE g.path = f.path)";
+        let count: i64 = self.conn.prepare_cached(sql)?.query_row(params![reason], |r| r.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     /// The newest row of every path as of `as_of_ns`, whatever its status, sorted by path.

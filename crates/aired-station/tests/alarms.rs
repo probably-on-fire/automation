@@ -3,7 +3,8 @@
 
 use aired_log::{Item, Kind, Log, Segue, Timing, to_json};
 use aired_station::alarms::{
-    ALARMS_FILE, Alarms, LeaseWrite, Look, Severity, SilenceAction, SilenceGate, SilenceWatch, UNREADABLE_RELEASE_AFTER,
+    ALARMS_FILE, AlarmOps, AlarmSink, Alarms, LeaseWrite, Look, Seen, Severity, SilenceAction, SilenceGate, SilenceWatch,
+    UNREADABLE_RELEASE_AFTER,
 };
 use aired_station::logs::{LogFolder, LogFolderEvent};
 use serde_json::Value;
@@ -31,6 +32,7 @@ fn raise_twice_counts_once() {
     assert_eq!((active[0].key.as_str(), active[0].count, active[0].cleared), ("engine-down:a", 2, None));
     assert_eq!(active[0].station.as_deref(), Some("wtst"));
     assert_eq!(active[0].severity, Severity::Warning);
+    a.flush();
     let lines = history(dir.path());
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!((lines[0]["event"].as_str(), lines[0]["key"].as_str()), (Some("raised"), Some("engine-down:a")));
@@ -49,6 +51,7 @@ fn clear_writes_history() {
     a.clear("no-log");
     a.clear("never-raised");
     assert!(a.active().is_empty());
+    a.flush();
     let lines = history(dir.path());
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!((lines[1]["event"].as_str(), lines[1]["key"].as_str()), (Some("cleared"), Some("no-log")));
@@ -56,6 +59,7 @@ fn clear_writes_history() {
     // Raised again after the clear: a new alarm, a new line.
     a.raise("no-log", Severity::Critical, "There is no log for now.");
     assert_eq!(a.active()[0].count, 1);
+    a.flush();
     assert_eq!(history(dir.path()).len(), 3);
 }
 
@@ -90,6 +94,7 @@ fn an_alarm_raised_for_a_while_clears_itself() {
     assert_eq!(a.active().len(), 1);
     a.expire(now + Duration::from_secs(3601));
     assert!(a.active().is_empty());
+    a.flush();
     assert_eq!(history(dir.path()).last().unwrap()["event"], "cleared");
 }
 
@@ -98,6 +103,7 @@ fn the_history_is_rotated_never_lost() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = Alarms::open(dir.path(), None);
     a.raise("k0", Severity::Info, "Something to note.");
+    a.flush();
     // Room for three lines a file: six lines rotate once. (Lines differ by a few bytes: the
     // time's fraction of a second is written without trailing zeros.)
     let line = fs::metadata(dir.path().join(ALARMS_FILE)).unwrap().len();
@@ -106,6 +112,7 @@ fn the_history_is_rotated_never_lost() {
     for i in 1..6 {
         a.raise(&format!("k{i}"), Severity::Info, "Something to note.");
     }
+    a.flush();
     let rotated = dir.path().join(format!("{ALARMS_FILE}.1"));
     let old = fs::read_to_string(&rotated).unwrap().lines().count();
     assert_eq!((old, history(dir.path()).len()), (3, 3));
@@ -127,6 +134,7 @@ fn held_conditions_count_occurrences_not_looks() {
     }
     let active = a.active();
     assert_eq!((active[0].count, active[0].text.as_str()), (1, "1.7 GB free."));
+    a.flush();
     assert_eq!(history(dir.path()).len(), 1);
     // Raised twice for real: counted, and held after that changes nothing.
     a.raise("disk-low", Severity::Critical, "1.6 GB free.");
@@ -138,6 +146,38 @@ fn held_conditions_count_occurrences_not_looks() {
     a.expire(OffsetDateTime::now_utc() + Duration::from_secs(60));
     assert!(a.is_active("clock-jump"));
     assert_eq!(a.active().iter().find(|x| x.key == "clock-jump").unwrap().count, 1);
+}
+
+#[test]
+fn alarm_changes_reach_the_disk_only_when_written_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Alarms::open(dir.path(), Some("wtst"));
+    // Changes made elsewhere, applied later in the order they were made.
+    let mut ops = AlarmOps::default();
+    ops.raise("unknown-process:engine-a", Severity::Critical, "A copy runs.");
+    ops.clear("unknown-process:engine-a");
+    ops.raise_for("crash-loop:engine-b", Severity::Critical, "B keeps stopping.", Duration::from_secs(60));
+    ops.hold("crash-loop:engine-b", Severity::Critical, "B keeps stopping.");
+    assert!(a.active().is_empty());
+    ops.apply(&mut a);
+    assert!(ops.is_empty());
+    assert_eq!(a.active().iter().map(|x| (x.key.as_str(), x.count)).collect::<Vec<_>>(), [("crash-loop:engine-b", 1)]);
+    // Nothing on the disk until the writes are handed over and written.
+    assert!(history(dir.path()).is_empty());
+    let writes = a.take_writes();
+    assert!(!writes.is_empty());
+    assert!(a.take_writes().is_empty(), "handed over once");
+    writes.write();
+    let lines: Vec<(String, String)> = history(dir.path())
+        .iter()
+        .map(|l| (l["event"].as_str().unwrap().to_owned(), l["key"].as_str().unwrap().to_owned()))
+        .collect();
+    let want = [("raised", "unknown-process:engine-a"), ("cleared", "unknown-process:engine-a"), ("raised", "crash-loop:engine-b")];
+    assert_eq!(lines, want.map(|(e, k)| (e.to_owned(), k.to_owned())));
+    // What is still waiting when the set is dropped is written then.
+    a.clear("crash-loop:engine-b");
+    drop(a);
+    assert_eq!(history(dir.path()).len(), 4);
 }
 
 #[test]
@@ -238,7 +278,7 @@ fn look(t0: Instant, ms: u64, peak: f32, engine: Option<f32>) -> Look {
     Look {
         stopped: false,
         engine_source: true,
-        observable: true,
+        observable: Seen::Yes,
         peak_db: peak,
         engine_peak_db: engine,
         now: t0 + Duration::from_millis(ms),
@@ -313,7 +353,7 @@ fn gate_a_source_other_than_an_engine_is_not_counted() {
 fn gate_an_output_not_seen_playing_is_not_judged() {
     let t0 = Instant::now();
     let mut g = SilenceGate::new(20, -60.0);
-    let unseen = |ms| Look { observable: false, ..look(t0, ms, SILENT, None) };
+    let unseen = |ms| Look { observable: Seen::No, ..look(t0, ms, SILENT, None) };
     // A dead or stuck output keeps its last levels: never counted as silence.
     assert_eq!(run(&mut g, 0, 60_000, unseen), []);
     // 15 s silent, one look not seen, 15 s more: the count started again.
@@ -351,6 +391,31 @@ fn gate_an_unreadable_engine_level_releases_after_10_s_and_counts_again() {
     // Still silent: forced again after another 20 s.
     let d = run(&mut g, ms_after + 200, ms_after + 20_400, blind);
     assert_eq!(d, [(ms_after + 20_200, SilenceAction::ForceFallback, LeaseWrite::Renew)]);
+}
+
+#[test]
+fn gate_not_yet_known_counts_nothing_and_keeps_a_force() {
+    let t0 = Instant::now();
+    // Not forced: the first looks after a start (the playhead not seen moving yet) count nothing.
+    let mut g = SilenceGate::new(1, -60.0);
+    let unknown = |ms| Look { observable: Seen::NotYetKnown, ..look(t0, ms, f32::NAN, None) };
+    assert_eq!(run(&mut g, 0, 5_000, unknown), []);
+    // Resumed forced: kept and renewed every second, never released for it.
+    let mut g = SilenceGate::new(20, -60.0);
+    g.resume_forced();
+    let d = run(&mut g, 0, 2_100, unknown);
+    assert_eq!(
+        d,
+        [
+            (0, SilenceAction::None, LeaseWrite::Renew),
+            (1_000, SilenceAction::None, LeaseWrite::Renew),
+            (2_000, SilenceAction::None, LeaseWrite::Renew)
+        ]
+    );
+    assert!(g.forced());
+    // Then seen not playing: released at once.
+    let no = |ms| Look { observable: Seen::No, ..look(t0, ms, SILENT, None) };
+    assert_eq!(run(&mut g, 2_100, 2_200, no), [(2_100, SilenceAction::Release, LeaseWrite::Release)]);
 }
 
 #[test]
@@ -497,6 +562,31 @@ fn a_deleted_or_renamed_log_is_reported_gone() {
     // The renamed file is a new file, judged once it has settled.
     let ev = f.poll(t + 1_100, t + 1_100, 30);
     assert!(matches!(ev.as_slice(), [LogFolderEvent::Invalid { file, .. }] if file == "old-2026-12-12.json"), "{ev:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_reports_nothing_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, dir) = folder();
+    fs::write(dir.join("logs/2026-12-11.json"), to_json(&log_for("kxyz", "Other"))).unwrap();
+    let mut f = LogFolder::new(&dir, "wtst");
+    let t = 180_000_000_000;
+    assert!(f.poll(t, t, 30).is_empty());
+    assert_eq!(f.poll(t + 500, t + 500, 30).len(), 1);
+    let logs = dir.join("logs");
+    fs::set_permissions(&logs, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::read_dir(&logs).is_err();
+    let ev = f.poll(t + 600, t + 600, 30);
+    fs::set_permissions(&logs, fs::Permissions::from_mode(0o755)).unwrap();
+    if unreadable {
+        assert!(ev.is_empty(), "a failed look reports nothing: {ev:?}");
+    }
+    // Tried again next time: the file is still there and still handled.
+    assert!(f.poll(t + 700, t + 700, 30).is_empty());
+    // A folder that is not there at all has no files: they are gone.
+    fs::remove_dir_all(&logs).unwrap();
+    assert_eq!(f.poll(t + 800, t + 800, 30), [LogFolderEvent::Gone { file: "2026-12-11.json".into() }]);
 }
 
 #[test]

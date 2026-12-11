@@ -122,19 +122,32 @@ impl LogFolder {
     }
 
     /// One look at the folder at block `now_block`: every file seen before and no longer there
-    /// is reported [`LogFolderEvent::Gone`] (once); every `*.json` file that has stood still
+    /// is reported [`LogFolderEvent::Gone`] (once; a missing folder has no files, but a folder
+    /// that cannot be read reports nothing and is looked at again next time); every `*.json` file that has stood still
     /// for [`SETTLE_BLOCKS`] and was not handled in that state is read and published from
-    /// [`from_block`]`(playhead, lookahead)`. A missing folder is an empty one (its files are
-    /// gone). A file over [`MAX_LOG_BYTES`] is reported invalid without being read.
+    /// [`from_block`]`(playhead, lookahead)`. A file over [`MAX_LOG_BYTES`] is reported invalid without being read.
     pub fn poll(&mut self, now_block: u64, playhead: u64, lookahead: u64) -> Vec<LogFolderEvent> {
         let mut present = Vec::new();
         let mut due = Vec::new();
-        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries.collect::<Vec<_>>(),
+            // No folder: no files (those seen before are gone).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            // It cannot be read now: nothing is known, nothing reported; tried again next time.
+            Err(_) => return Vec::new(),
+        };
+        for entry in entries {
+            // An entry that cannot be read: nothing is known (it is not gone either).
+            let Ok(entry) = entry else { return Vec::new() };
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.ends_with(".json") {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(meta) = entry.metadata() else {
+                // Seen but not measurable now: kept as it was.
+                present.push(name);
+                continue;
+            };
             if !meta.is_file() {
                 continue;
             }
