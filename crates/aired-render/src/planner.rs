@@ -30,7 +30,8 @@
 //! A version whose file cannot be read, or does not hash to its listed fnv, counts as absent
 //! (the newest readable one before it is used) and is reported once
 //! ([`RenderEvent::LogUnreadable`]). A failed read (not a bad file) is tried again at each
-//! [`Planner::refresh`] (a renderer: once per second of block time).
+//! [`Planner::refresh`] (a renderer: once per second of block time), and so is a file that is
+//! not there at all.
 //!
 //! What the planner keeps between calls (loaded versions, built stretches, takeover points) is
 //! only a cache of the rule. A change keeps what it cannot affect, so that a command or a
@@ -158,9 +159,8 @@ pub struct Planner {
     list_len: Option<u64>,
     list_failing: bool,
     loaded: HashMap<(Date, u32), Arc<Log>>,
-    /// Versions that count as absent; true when the read failed (tried again at a refresh)
-    /// rather than the file being bad.
-    absent: HashMap<(Date, u32), bool>,
+    /// Versions that count as absent, and why.
+    absent: HashMap<(Date, u32), Absent>,
     skips: Vec<Skip>,
     skips_len: Option<u64>,
     skips_failing: bool,
@@ -265,10 +265,16 @@ impl Planner {
     }
 
     /// A log version in force at some block of `[from_block, to_block)` that counts as absent
-    /// because reading it failed (an I/O error, tried again at each refresh), not because it
-    /// is bad. Bad versions (fnv or parse) are passed over as the engines pass over them.
+    /// because reading its file failed (an I/O error other than "not found": tried again at
+    /// each refresh), so what the engines read of it is not known. Bad versions (fnv or parse)
+    /// and versions whose file is not there are passed over, as the engines pass over them.
+    ///
+    /// Checked at `from_block`, at every list `from_block` inside the range and at every UTC
+    /// midnight inside it (where the dates read change): what is in force only changes there.
     pub fn unread_version_in(&mut self, from_block: u64, to_block: u64) -> Option<(Date, u32)> {
         let mut points: Vec<u64> = self.list.iter().map(|p| p.from_block).filter(|&b| b > from_block && b < to_block).collect();
+        let day = BLOCKS_PER_SECOND * 86_400;
+        points.extend((from_block / day + 1..).map(|d| d * day).take_while(|&b| b < to_block));
         points.push(from_block);
         points.sort_unstable();
         points.dedup();
@@ -279,10 +285,10 @@ impl Planner {
             let usable: Vec<Published> = self
                 .list
                 .iter()
-                .filter(|p| dates.contains(&p.date) && self.absent.get(&(p.date, p.version)) != Some(&false))
+                .filter(|p| dates.contains(&p.date) && !matches!(self.absent.get(&(p.date, p.version)), Some(Absent::Bad | Absent::Missing)))
                 .cloned()
                 .collect();
-            let unread = in_force(&usable, block).into_iter().map(|p| (p.date, p.version)).find(|k| self.absent.get(k) == Some(&true));
+            let unread = in_force(&usable, block).into_iter().map(|p| (p.date, p.version)).find(|k| self.absent.get(k) == Some(&Absent::Unread));
             if unread.is_some() {
                 return unread;
             }
@@ -379,11 +385,11 @@ impl Planner {
         true
     }
 
-    /// Tries again the versions whose read failed (not those that were bad). True when one
-    /// loaded now (every cached answer is then dropped).
+    /// Tries again the versions whose read failed or whose file was not there (not those that
+    /// were bad). True when one loaded now (every cached answer is then dropped).
     pub(crate) fn retry_absent(&mut self) -> bool {
         let mut changed = false;
-        let retry: Vec<(Date, u32)> = self.absent.iter().filter(|(_, io)| **io).map(|(k, _)| *k).collect();
+        let retry: Vec<(Date, u32)> = self.absent.iter().filter(|(_, why)| **why != Absent::Bad).map(|(k, _)| *k).collect();
         for key in retry {
             let Some(p) = self.list.iter().find(|p| (p.date, p.version) == key).cloned() else {
                 continue;
@@ -603,7 +609,12 @@ impl Planner {
                         Err(e) => {
                             // Nothing cached was built from it (it was never loaded), so the
                             // cache stays valid.
-                            self.absent.insert(key, matches!(e, LogError::Io(_)));
+                            let why = match e {
+                                LogError::Io(_) => Absent::Unread,
+                                LogError::NotFound(_) => Absent::Missing,
+                                _ => Absent::Bad,
+                            };
+                            self.absent.insert(key, why);
                             if self.reported_versions.insert(key) {
                                 let (log_date, version, reason) = (p.date, p.version, e.to_string());
                                 self.events.push(RenderEvent::LogUnreadable { block, log_date, version, reason });
@@ -646,6 +657,17 @@ impl Planner {
             Cached::Nothing { hi, .. } => *hi < s,
         });
     }
+}
+
+/// Why a listed version counts as absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Absent {
+    /// Its file does not parse or does not hash to its listed fnv (not tried again).
+    Bad,
+    /// Its file is not there (tried again at each refresh).
+    Missing,
+    /// Reading its file failed otherwise (tried again at each refresh).
+    Unread,
 }
 
 /// The UTC date of a block.

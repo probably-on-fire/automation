@@ -681,6 +681,8 @@ pub struct Recorder {
     written: HashSet<RowKey>,
     /// The gap line of a cursor that was too old: (from_block, to_block).
     gap: Option<(u64, u64)>,
+    /// That gap line, until [`Recorder::take_gap`] hands it out.
+    new_gap: Option<(u64, u64)>,
 }
 
 impl Recorder {
@@ -701,7 +703,7 @@ impl Recorder {
             Some((mut c, pending)) => {
                 if let Some(to) = pending.filter(|&to| to > c) {
                     // A gap line was being written when the last run stopped: it is written
-                    // unless its day file does not end with it.
+                    // now unless its day file already has it.
                     let same = |v: &Value| v["gap"] == true && v["from_block"].as_u64() == Some(c) && v["to_block"].as_u64() == Some(to);
                     if !tail_lines(&aired_dir, std::iter::once(block_date(to)))?.iter().any(same) {
                         write_gap(&aired_dir, c, to)?;
@@ -710,14 +712,9 @@ impl Recorder {
                     gap = Some((c, to));
                     c = to;
                 }
-                let oldest = now_block.saturating_sub(MAX_BACKFILL_BLOCKS);
-                if c < oldest {
-                    // Declared in the cursor first, so a crash cannot leave a second line.
-                    save_cursor(&aired_dir, c, Some(oldest))?;
-                    write_gap(&aired_dir, c, oldest)?;
-                    save_cursor(&aired_dir, oldest, None)?;
-                    gap = Some((gap.map_or(c, |(from, _)| from), oldest));
-                    c = oldest;
+                if let Some((_, to)) = skip_old(&aired_dir, c, now_block)? {
+                    gap = Some((gap.map_or(c, |(from, _)| from), to));
+                    c = to;
                 }
                 c
             }
@@ -730,7 +727,7 @@ impl Recorder {
         }
         let planner = Planner::open(station_dir, settings).map_err(io::Error::other)?;
         let events = SourceTail::open(events_file, cursor.saturating_sub(KEEP_RUNS_BLOCKS))?;
-        Ok(Recorder { state_dir, aired_dir, planner, events, cursor, holds: Vec::new(), holds_len: None, written, gap })
+        Ok(Recorder { state_dir, aired_dir, planner, events, cursor, holds: Vec::new(), holds_len: None, written, gap, new_gap: gap })
     }
 
     /// Everything ending before this block is written.
@@ -738,19 +735,35 @@ impl Recorder {
         self.cursor
     }
 
-    /// The gap line `open` wrote (or found), if any: (from_block, to_block).
+    /// The last gap line written (or found by `open`), if any: (from_block, to_block).
     pub fn gap(&self) -> Option<(u64, u64)> {
         self.gap
     }
 
+    /// The gap line written since the last call (by `open` or by a hold that lasted over
+    /// 48 h), once.
+    pub fn take_gap(&mut self) -> Option<(u64, u64)> {
+        self.new_gap.take()
+    }
+
     /// Writes the rows that are due at `now_block`, at most [`MAX_WINDOW_BLOCKS`] of them per
     /// call, and returns the new cursor (call again while it moved by a whole window). Fails,
-    /// holding the cursor, while the library index cannot be opened or the planner cannot
-    /// answer: a window is never passed over unplanned.
+    /// holding the cursor, while the library index cannot be opened, the planner cannot
+    /// answer, or state the engines read cannot be read: a window is never passed over
+    /// unplanned. A cursor more than 48 h behind first moves on after a gap line
+    /// ([`Recorder::take_gap`]), so a hold never lasts for ever.
     pub fn catch_up(&mut self, now_block: u64) -> io::Result<u64> {
         // The output's record is read even while the cursor is held, so a rotation in the
         // meantime loses nothing.
         self.events.read_new()?;
+        // A hold never lasts for ever: a cursor left more than 48 h behind moves on as at
+        // `open`, after a gap line.
+        if let Some(g) = skip_old(&self.aired_dir, self.cursor, now_block)? {
+            self.cursor = g.1;
+            self.gap = Some(g);
+            self.new_gap = Some(g);
+            self.events.forget_before(g.1.saturating_sub(KEEP_RUNS_BLOCKS));
+        }
         self.refresh_holds()?;
         self.planner.refresh();
         // What its events report (an unreadable list, skip list or version) is asked of its
@@ -818,13 +831,22 @@ impl Recorder {
     }
 
     /// The stretches holding any frame from block `from − 1` up to block `to`, each once.
+    ///
+    /// Each one is what played from where the one before it ended, as an engine meets it: the
+    /// stretch holding a frame can be built from a wider set of logs than the one before it
+    /// (after a UTC midnight the logs of a further date are read) and start before that frame,
+    /// so one met after another is taken as joined part-way there, and what the one before it
+    /// already covered is not reported twice.
     fn stretches(&mut self, from: u64, to: u64) -> io::Result<Vec<Stretch>> {
-        let mut out = Vec::new();
+        let mut out: Vec<Stretch> = Vec::new();
         let end = to.saturating_mul(FRAMES_PER_BLOCK);
         let mut f = from.saturating_sub(1).saturating_mul(FRAMES_PER_BLOCK);
         while f < end {
             match self.planner.stretch_holding(f).map_err(io::Error::other)? {
-                Some(st) => {
+                Some(mut st) => {
+                    if !out.is_empty() {
+                        st.from_frame = st.from_frame.max(f);
+                    }
                     f = st.timeline.to_frame.max(f + 1);
                     out.push(st);
                 }
@@ -852,6 +874,20 @@ fn append(path: &Path, text: &str) -> io::Result<()> {
     buf.extend_from_slice(text.as_bytes());
     f.write_all(&buf)?;
     f.sync_all()
+}
+
+/// A cursor more than 48 h behind `now_block` moves to 48 h back: the move is declared in the
+/// cursor first, so a crash cannot leave a second line, then the gap line is written and the
+/// cursor saved. Returns the gap (from_block, to_block) when it moved.
+fn skip_old(aired_dir: &Path, cursor: u64, now_block: u64) -> io::Result<Option<(u64, u64)>> {
+    let oldest = now_block.saturating_sub(MAX_BACKFILL_BLOCKS);
+    if cursor >= oldest {
+        return Ok(None);
+    }
+    save_cursor(aired_dir, cursor, Some(oldest))?;
+    write_gap(aired_dir, cursor, oldest)?;
+    save_cursor(aired_dir, oldest, None)?;
+    Ok(Some((cursor, oldest)))
 }
 
 /// The cursor, and the end of a gap line being written (`gap_to`), if any.
@@ -992,17 +1028,21 @@ fn keep_record(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEven
             return;
         }
     };
-    if let Some((from_block, to_block)) = rec.gap() {
-        report(RecorderEvent::Gap { from_block, to_block });
-    }
     loop {
         let now = (runner.clock)();
         loop {
+            if let Some((from_block, to_block)) = rec.take_gap() {
+                report(RecorderEvent::Gap { from_block, to_block });
+            }
             let before = rec.cursor();
             if let Some(hook) = runner.before_catch_up {
                 hook(before);
             }
-            match rec.catch_up(now) {
+            let result = rec.catch_up(now);
+            if let Some((from_block, to_block)) = rec.take_gap() {
+                report(RecorderEvent::Gap { from_block, to_block });
+            }
+            match result {
                 Ok(c) => {
                     failing = false;
                     if c < before.saturating_add(MAX_WINDOW_BLOCKS) || stop.load(Ordering::SeqCst) {

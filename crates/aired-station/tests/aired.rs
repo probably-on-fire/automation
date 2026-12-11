@@ -656,6 +656,65 @@ fn a_corrupt_log_version_is_passed_over_as_the_engines_do() {
     assert!(titles(&s).iter().all(|t| t.starts_with("Title")), "version 1's items: {:?}", titles(&s));
 }
 
+/// A listed version whose file was removed from outside is passed over by the engines (they
+/// play the version before it): the record follows it the same way, with no hold.
+#[test]
+fn a_log_version_whose_file_is_gone_is_passed_over_as_the_engines_do() {
+    let s = station();
+    let v2 = publish_v2(&s);
+    fs::remove_file(&v2).unwrap();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    for now in (s.l0 + 1_000..=s.l0 + 12_000).step_by(1_000) {
+        rec.catch_up(now).unwrap();
+    }
+    assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
+    assert!(titles(&s).iter().all(|t| t.starts_with("Title")), "version 1's items: {:?}", titles(&s));
+}
+
+/// A version of a date two days on is read from the next UTC midnight (the dates read change
+/// there), though it was in force long before the window: unreadable, it holds the cursor
+/// from that midnight.
+/// A station whose log ends 30 s before a UTC midnight, with the log of the date two days on
+/// already published (read from that midnight on; its one item is hours later). Returns the
+/// station, the midnight and that log's version file.
+fn station_over_midnight_with_a_later_log() -> (Station, u64, PathBuf) {
+    let today = aired_station::aired::now_block() / 8_640_000 * 8_640_000;
+    let midnight = today - 8_640_000;
+    let s = station_at(midnight - 3_000);
+    let d2 = at_block(midnight).date().next_day().unwrap();
+    let mut far = item("x001", midnight + 2_160_000, Kind::Song);
+    far.audio = Some("music/one.wav".into());
+    far.timing = Timing::Hard;
+    let p = publish(&s.dir.join("state"), &Log { station: "wtst".into(), date: d2, items: vec![far] }, 0).unwrap();
+    let path = aired_log::version_path(&s.dir.join("state"), p.date, p.version);
+    (s, midnight, path)
+}
+
+/// A catch-up over that midnight in one window meets a stretch built before it and one built
+/// after it (from more logs, starting at the same place): each item is written once.
+#[test]
+fn a_catch_up_over_a_midnight_writes_each_item_once() {
+    let (s, _, _) = station_over_midnight_with_a_later_log();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    rec.catch_up(s.l0 + 12_000).unwrap();
+    assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
+}
+
+#[test]
+fn a_version_read_from_a_midnight_inside_the_window_is_checked() {
+    let (s, midnight, path) = station_over_midnight_with_a_later_log();
+    block_file(&path);
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    rec.catch_up(s.l0 + 1_000).unwrap();
+    let e = rec.catch_up(s.l0 + 6_000).unwrap_err();
+    assert!(e.to_string().contains("cannot be read"), "{e}");
+    assert!(rec.cursor() <= midnight, "{}", rec.cursor() as i64 - midnight as i64);
+    unblock_file(&path);
+    rec.catch_up(s.l0 + 12_000).unwrap();
+    for e in fs::read_dir(s.dir.join("state/aired")).unwrap() { let e=e.unwrap(); eprintln!("{:?}", e.path()); for l in fs::read_to_string(e.path()).unwrap().lines() { let v: Value = serde_json::from_str(l).unwrap(); eprintln!("  {} {} {} {}", v["item_id"], v["log_date"], v["start_block"].as_u64().map(|b| b as i64 - midnight as i64).unwrap_or(0), v["title"]); } }
+    assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
+}
+
 #[test]
 fn events_are_read_through_a_hold_and_a_rotation() {
     let s = station();
@@ -806,6 +865,39 @@ fn the_runner_reports_a_missing_index_once_and_recovers() {
     let events = events.into_inner().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert!(matches!(&events[0], RecorderEvent::Error(e) if e.contains("index")), "{events:?}");
+}
+
+/// A hold never lasts for ever: once the cursor is more than 48 h behind, the record moves on
+/// after a gap line (as at a start), and goes on holding while the cause lasts.
+#[test]
+fn a_hold_over_48_hours_moves_on_after_a_gap_line() {
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    let s = station();
+    let list = s.dir.join("state").join(aired_log::LOGS_LIST);
+    block_file(&list);
+    NOW.store(s.l0, Ordering::SeqCst);
+    let r = runner(&s, || NOW.load(Ordering::SeqCst), None);
+    let (stop, events) = (AtomicBool::new(false), Mutex::new(Vec::new()));
+    let report = |e: RecorderEvent| events.lock().unwrap().push(e);
+    let later = s.l0 + MAX_BACKFILL_BLOCKS + 360_000;
+    std::thread::scope(|sc| {
+        sc.spawn(|| run_recorder(&r, &stop, &report));
+        let _stop = StopOnDrop(&stop);
+        assert!(wait_for(Duration::from_secs(10), || cursor_of(&s) == s.l0), "the record did not start");
+        NOW.store(s.l0 + 47 * 360_000, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(cursor_of(&s), s.l0, "held");
+        NOW.store(later, Ordering::SeqCst);
+        let moved = wait_for(Duration::from_secs(10), || cursor_of(&s) == later - MAX_BACKFILL_BLOCKS);
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::SeqCst);
+        assert!(moved, "cursor {}", cursor_of(&s));
+    });
+    assert_eq!(cursor_of(&s), later - MAX_BACKFILL_BLOCKS, "moved once, then held again");
+    assert_eq!(gap_lines(&s), [(s.l0, later - MAX_BACKFILL_BLOCKS)]);
+    let events = events.into_inner().unwrap();
+    assert!(matches!(&events[..], [RecorderEvent::Error(_), RecorderEvent::Gap { from_block, to_block }]
+        if *from_block == s.l0 && *to_block == later - MAX_BACKFILL_BLOCKS), "{events:?}");
 }
 
 #[test]

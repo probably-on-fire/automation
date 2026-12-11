@@ -94,6 +94,9 @@ fn publish_numbers_versions_and_is_idempotent() {
     fs::write(&path, text).unwrap();
     assert!(matches!(load_version(&state, &p2), Err(LogError::FnvMismatch { .. })), "{:?}", load_version(&state, &p2));
     fs::remove_file(&path).unwrap();
+    assert!(matches!(load_version(&state, &p2), Err(LogError::NotFound(_))));
+    // Any other read failure is an I/O error.
+    fs::create_dir(&path).unwrap();
     assert!(matches!(load_version(&state, &p2), Err(LogError::Io(_))));
 }
 

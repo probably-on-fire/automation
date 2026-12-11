@@ -112,6 +112,9 @@ pub enum LogError {
     Empty,
     /// A published version's file could not be read.
     Io(String),
+    /// A published version's file is not there (removed from outside: `publish` writes it
+    /// before listing it, and nothing deletes listed versions).
+    NotFound(String),
     /// A published version's file does not hash to the fnv its list line names.
     FnvMismatch { expected: u64, found: u64 },
 }
@@ -140,7 +143,7 @@ impl fmt::Display for LogError {
                 "item {i:?}: time is too far from the log's date (allowed: from the day before to the day after, UTC)"
             ),
             LogError::Empty => write!(f, "log has no items"),
-            LogError::Io(m) => write!(f, "{m}"),
+            LogError::Io(m) | LogError::NotFound(m) => write!(f, "{m}"),
             LogError::FnvMismatch { expected, found } => write!(
                 f,
                 "the file does not match its published version (fnv {found:016x}, listed as {expected:016x})"

@@ -299,9 +299,12 @@ that moment. While the station's library index, the list of published logs, the 
 the command file, or a log version in force cannot be read, the record waits (an
 `aired_error` event says why) and catches up once it can: the engines may have read what
 the supervisor cannot, so a record written without it could name the wrong items. A log
-version that can be read but is corrupt is passed over as the engines pass it over (the
-version before it is used). The output's events are read all the while, so a rotation of
-its events file during the wait loses nothing.
+version that is corrupt, or whose file is not there at all, is passed over as the engines
+pass it over (the version before it is used), with no wait. Rows written after a wait
+reflect what could be read when it ended; that matches what played only when the failure
+was the supervisor's alone. A wait never lasts for ever: once the record is more than 48
+hours behind, it moves on with a gap line as at a start. The output's events are read all
+the while, so a rotation of its events file during the wait loses nothing.
 
 ### Known limits
 

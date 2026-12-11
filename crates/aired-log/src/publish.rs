@@ -172,7 +172,10 @@ fn parse_line(line: &[u8]) -> Option<Published> {
 /// `p.fnv`.
 pub fn load_version(state_dir: &Path, p: &Published) -> Result<Log, LogError> {
     let path = version_path(state_dir, p.date, p.version);
-    let json = fs::read_to_string(&path).map_err(|e| LogError::Io(format!("{}: {e}", path.display())))?;
+    let json = fs::read_to_string(&path).map_err(|e| {
+        let m = format!("{}: {e}", path.display());
+        if e.kind() == io::ErrorKind::NotFound { LogError::NotFound(m) } else { LogError::Io(m) }
+    })?;
     let log = parse(&json)?;
     let found = log.fnv();
     if log.date != p.date || found != p.fnv {
