@@ -1287,8 +1287,9 @@ fn dumps_are_off_by_default() {
     let me = unsafe { libc::getuid() };
     for (extra, want_limit, want_owner) in [(&[][..], "0 0", 0), (&["--crash-dumps"][..], "1048576 unlimited", me)] {
         let mut kids = Kids::default();
-        let i = kids.add(spawn(extra));
+        // Counted before the spawn: a quick engine can write `started` before the next line runs.
         let n = count(&s.kinds("a"), "started");
+        let i = kids.add(spawn(extra));
         assert!(wait_until(Duration::from_secs(10), || count(&s.kinds("a"), "started") > n), "{extra:?}: never started");
         let pid = kids.0[i].id();
         let mut want = want_limit.to_string();
@@ -1304,24 +1305,39 @@ fn dumps_are_off_by_default() {
         assert_eq!(owner(pid), want_owner, "{extra:?}: /proc/{pid}/status owner");
         kids.kill(i);
     }
-    // Dies in a decoder call for "two", read ahead: gone within 500 ms, no core file.
+    // Dies in a decoder call for "two", read ahead: gone within 500 ms, no core file. The
+    // child is waited for by a thread blocked in `wait`, which notes the moment it returns, so
+    // the time measured runs from the abort (the record naming "two", seen within about a
+    // millisecond) to the reap, however busy the machine is between the test's own looks.
     let state = s.station.join("state");
-    let mut kids = Kids::default();
-    let i = kids.add(spawn(&["--test-abort-on-item", "two"]));
+    let child = spawn(&["--test-abort-on-item", "two"]);
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let mut child = child;
+        let status = child.wait();
+        let _ = tx.send((Instant::now(), status));
+    });
     let mut entered = None;
     let mut reaped = None;
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(20);
     while reaped.is_none() && Instant::now() < end {
         if entered.is_none()
             && aired_engine::InflightRecord::open(&state, "a").is_ok_and(|r| r.decoding().is_some_and(|d| d.1 == "two"))
         {
             entered = Some(Instant::now());
         }
-        if let Ok(Some(status)) = kids.0[i].try_wait() {
-            reaped = Some((Instant::now(), status));
+        if let Ok((at, status)) = rx.try_recv() {
+            reaped = Some((at, status.unwrap()));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    if reaped.is_none() {
+        // Not reaped yet, so the pid is still this child's: kill it before failing.
+        // SAFETY: plain integers; an unreaped child's pid cannot have been reused.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    waiter.join().unwrap();
     let (at, status) = reaped.expect("the engine never died");
     // A quick abort can fall between two looks; the record outlives the process, so it still
     // says where it died. A dump helper would keep it unreaped for a second or more with the
@@ -1331,8 +1347,11 @@ fn dumps_are_off_by_default() {
         assert_eq!(rec.decoding().map(|d| d.1), Some("two".to_string()), "the record never named two");
         at
     });
-    assert!(at.duration_since(entered) < Duration::from_millis(500), "reaped {:?} after the abort", at.duration_since(entered));
+    let took = at.saturating_duration_since(entered);
+    assert!(took < Duration::from_millis(500), "reaped {took:?} after the abort");
     use std::os::unix::process::ExitStatusExt;
+    // No dump was even started (the kernel sets this flag when it hands one to a helper).
+    assert!(!status.core_dumped(), "a core dump was taken");
     assert_eq!(status.signal(), Some(libc::SIGABRT));
     let cores: Vec<_> = fs::read_dir(cwd.path()).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
     assert!(cores.is_empty(), "left {cores:?}");
