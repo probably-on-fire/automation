@@ -511,7 +511,8 @@ fn no_index_holds_the_cursor() {
     let s = station();
     move_index(&s.dir, true);
     let mut rec = open(&s.dir, &s.events, s.l0);
-    for now in (s.l0..s.l0 + 12_000).step_by(1_000) {
+    // (At the start the window is still empty: nothing to hold.)
+    for now in (s.l0 + 1_000..s.l0 + 12_000).step_by(1_000) {
         let e = rec.catch_up(now).unwrap_err();
         assert!(e.to_string().contains("index"), "{e}");
     }
@@ -523,6 +524,16 @@ fn no_index_holds_the_cursor() {
     assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
 }
 
+/// The gap lines of the record, as (from_block, to_block), in file order.
+fn gap_lines(s: &Station) -> Vec<(u64, u64)> {
+    all_rows(&s.dir)
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["gap"] == true)
+        .map(|v| (v["from_block"].as_u64().unwrap(), v["to_block"].as_u64().unwrap()))
+        .collect()
+}
+
 #[test]
 fn a_gap_line_is_written_once() {
     let s = station();
@@ -532,13 +543,156 @@ fn a_gap_line_is_written_once() {
     fs::create_dir_all(cursor.parent().unwrap()).unwrap();
     fs::write(&cursor, format!(r#"{{"block":{old}}}"#)).unwrap();
     let first = open(&s.dir, &s.events, now).gap().unwrap();
-    // A crash after the gap line, before the cursor was saved; started again 5 minutes on.
-    fs::write(&cursor, format!(r#"{{"block":{old}}}"#)).unwrap();
-    let rec = open(&s.dir, &s.events, now + 30_000);
-    assert_eq!(rec.gap(), Some(first), "the gap line already written is taken");
-    assert_eq!(rec.cursor(), first.1);
-    let gaps = all_rows(&s.dir).into_iter().filter(|l| l.contains("\"gap\":true")).count();
-    assert_eq!(gaps, 1);
+    assert_eq!(first, (old, now - MAX_BACKFILL_BLOCKS));
+    // A crash after the gap line was written, before the cursor moved past it (the cursor
+    // still declares it); started again three days later.
+    fs::write(&cursor, format!(r#"{{"block":{old},"gap_to":{}}}"#, first.1)).unwrap();
+    let later = now + 3 * 8_640_000;
+    let rec = open(&s.dir, &s.events, later);
+    assert_eq!(rec.cursor(), later - MAX_BACKFILL_BLOCKS);
+    let gaps = gap_lines(&s);
+    assert_eq!(gaps, [first, (first.1, later - MAX_BACKFILL_BLOCKS)], "the first line once, then the new hole after it");
+    // A crash after the cursor declared a gap, before its line was written: written then.
+    fs::write(&cursor, format!(r#"{{"block":{},"gap_to":{}}}"#, later - MAX_BACKFILL_BLOCKS, later - MAX_BACKFILL_BLOCKS + 500)).unwrap();
+    let rec = open(&s.dir, &s.events, later);
+    assert_eq!(rec.cursor(), later - MAX_BACKFILL_BLOCKS + 500);
+    assert_eq!(gap_lines(&s).len(), 3);
+}
+
+// --- holding the cursor while the station's files cannot be read ---------------------------------
+
+/// Puts a folder where the file at `path` was (moved aside): reading it fails, on every system.
+fn block_file(path: &Path) {
+    if path.exists() {
+        fs::rename(path, path.with_extension("aside")).unwrap();
+    }
+    fs::create_dir_all(path).unwrap();
+}
+
+fn unblock_file(path: &Path) {
+    fs::remove_dir(path).unwrap();
+    let aside = path.with_extension("aside");
+    if aside.exists() {
+        fs::rename(aside, path).unwrap();
+    }
+}
+
+/// A recorder opened while `path` cannot be read holds its cursor and writes nothing; once it
+/// can be read the held window is written, every item once.
+fn holds_while_unreadable(s: &Station, path: &Path, what: &str) {
+    block_file(path);
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    // (At the start the window is still empty: nothing to hold.)
+    for now in (s.l0 + 1_000..s.l0 + 12_000).step_by(1_000) {
+        let e = rec.catch_up(now).unwrap_err();
+        assert!(e.to_string().contains(what), "{e}");
+    }
+    assert_eq!(rec.cursor(), s.l0);
+    assert!(all_rows(&s.dir).is_empty(), "{:?}", all_rows(&s.dir));
+    unblock_file(path);
+    rec.catch_up(s.l0 + 12_000).unwrap();
+    assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
+}
+
+#[test]
+fn an_unreadable_log_list_holds_the_cursor() {
+    let s = station();
+    holds_while_unreadable(&s, &s.dir.join("state").join(aired_log::LOGS_LIST), "published logs");
+}
+
+#[test]
+fn an_unreadable_skip_list_holds_the_cursor() {
+    let s = station();
+    fs::write(s.dir.join("state").join(aired_render::SKIPS_FILE), "").unwrap();
+    holds_while_unreadable(&s, &s.dir.join("state").join(aired_render::SKIPS_FILE), "skip list");
+}
+
+#[test]
+fn an_unreadable_commands_file_holds_the_cursor() {
+    let s = station();
+    holds_while_unreadable(&s, &s.dir.join("state").join(aired_render::COMMANDS_FILE), "command");
+}
+
+/// Publishes version 2 of the station's log, in force from the start, with other titles.
+fn publish_v2(s: &Station) -> PathBuf {
+    let start = at_block(s.l0);
+    let items = (0..10)
+        .map(|i| {
+            let mut it = item(&format!("i{i:03}"), s.l0, Kind::Song);
+            it.audio = Some(if i % 2 == 0 { "music/one.wav" } else { "music/two.wav" }.into());
+            it.timing = if i == 0 { Timing::Hard } else { Timing::None };
+            it.title = Some(format!("New {i}"));
+            it
+        })
+        .collect();
+    let p = publish(&s.dir.join("state"), &Log { station: "wtst".into(), date: start.date(), items }, 0).unwrap();
+    assert_eq!(p.version, 2);
+    aired_log::version_path(&s.dir.join("state"), p.date, p.version)
+}
+
+fn titles(s: &Station) -> Vec<String> {
+    let mut t: Vec<String> =
+        all_rows(&s.dir).iter().map(|l| serde_json::from_str::<Value>(l).unwrap()["title"].as_str().unwrap().to_owned()).collect();
+    t.sort();
+    t
+}
+
+#[test]
+fn a_log_version_that_cannot_be_read_holds_the_cursor() {
+    let s = station();
+    let v2 = publish_v2(&s);
+    holds_while_unreadable(&s, &v2, "cannot be read");
+    assert!(titles(&s).iter().all(|t| t.starts_with("New")), "{:?}", titles(&s));
+}
+
+#[test]
+fn a_corrupt_log_version_is_passed_over_as_the_engines_do() {
+    let s = station();
+    let v2 = publish_v2(&s);
+    fs::write(&v2, "{ not a log").unwrap();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    drive(&mut rec, s.l0, s.l0 + 12_000);
+    assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
+    assert!(titles(&s).iter().all(|t| t.starts_with("Title")), "version 1's items: {:?}", titles(&s));
+}
+
+#[test]
+fn events_are_read_through_a_hold_and_a_rotation() {
+    let s = station();
+    // The output's record starts in a file that will be rotated during the hold.
+    write_events(&s.events, s.l0 - 1_000, s.l0 + 4_000);
+    move_index(&s.dir, true);
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    assert!(rec.catch_up(s.l0 + 1_000).is_err());
+    // More of the run, then a rotation, then a new file longer than the old one was.
+    let mut tail = fs::read_to_string(&s.events).unwrap();
+    // A second of fallback the recorder learns of only from this file.
+    tail.push_str(&(src(s.l0 + 4_100, "fallback", "") + "\n"));
+    tail.push_str(&(src(s.l0 + 4_200, "a", "") + "\n"));
+    tail.push_str(&format!("{{\"wall_ns\":4,\"kind\":\"source_at\",\"block\":{},\"source\":\"a\"}}\n", s.l0 + 6_000));
+    fs::write(&s.events, &tail).unwrap();
+    let mut old = s.events.clone().into_os_string();
+    old.push(".1");
+    fs::rename(&s.events, &old).unwrap();
+    let mut fresh = String::new();
+    fresh.push_str(&format!("{{\"wall_ns\":5,\"kind\":\"source\",\"block\":{},\"source\":\"a\",\"start\":true}}\n", s.l0 + 6_001));
+    for k in 0..40 {
+        fresh.push_str(&format!("{{\"wall_ns\":6,\"kind\":\"xruns\",\"count\":{k}}}\n"));
+    }
+    fresh.push_str(&format!("{{\"wall_ns\":7,\"kind\":\"source_at\",\"block\":{},\"source\":\"a\"}}\n", s.l0 + 20_000));
+    fs::write(&s.events, fresh).unwrap();
+    assert!(rec.catch_up(s.l0 + 3_000).is_err());
+    // Rotated again: the first file is gone; only what was read during the hold has it.
+    fs::rename(&s.events, &old).unwrap();
+    fs::write(&s.events, format!("{{\"wall_ns\":8,\"kind\":\"source_at\",\"block\":{},\"source\":\"a\"}}\n", s.l0 + 21_000)).unwrap();
+    assert!(rec.catch_up(s.l0 + 4_000).is_err());
+    move_index(&s.dir, false);
+    rec.catch_up(s.l0 + 12_000).unwrap();
+    // The fallback, from the first file, is in the record; every item is there once.
+    let rows: Vec<Value> = all_rows(&s.dir).iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 10);
+    let faults: Vec<String> = rows.iter().flat_map(|r| r["faults"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_owned())).collect();
+    assert_eq!(faults, ["fallback 1000 ms"], "{rows:?}");
 }
 
 #[test]
@@ -747,6 +901,27 @@ fn the_source_tail_reads_what_source_runs_reads() {
     tail.read_new().unwrap();
     assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
     assert_eq!(tail.record_from(), Some(90));
+}
+
+/// A rotation is seen by file identity: a new file already longer than the old one was is
+/// read from its start.
+#[test]
+fn a_new_file_longer_than_the_old_one_is_read_from_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output-main.events.jsonl");
+    let mut all = vec![src(100, "a", r#","start":true"#), at(200, "a")];
+    append_lines(&path, &all);
+    let mut tail = SourceTail::open(path.clone(), 0).unwrap();
+    let mut old = path.clone().into_os_string();
+    old.push(".1");
+    fs::rename(&path, &old).unwrap();
+    let mut fresh = vec![src(300, "b", r#","start":true"#)];
+    fresh.extend((0..40).map(|k| format!(r#"{{"wall_ns":1,"kind":"xruns","count":{k}}}"#)));
+    fresh.push(at(900, "b"));
+    append_lines(&path, &fresh);
+    all.extend(fresh);
+    tail.read_new().unwrap();
+    assert_eq!(tail.runs(), source_runs(all.iter().cloned()));
 }
 
 #[test]

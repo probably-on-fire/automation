@@ -42,7 +42,7 @@ use aired_render::{
     COMMANDS_FILE, DropReason, FRAMES_PER_BLOCK, HoldRecord, Outcome, Placed, Planner, Settings as RenderSettings,
     Stretch, read_holds, stopped_at,
 };
-use aired_ring::{Source, SourceRun, events_path, source_runs};
+use aired_ring::{FileId, Source, SourceRun, events_path, source_runs};
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
@@ -414,13 +414,16 @@ const CHUNK: usize = 1 << 20;
 /// kept grows with the number of source changes since then, not with the file.
 pub struct SourceTail {
     path: PathBuf,
-    /// Bytes of the current file read so far.
+    /// Bytes of the current file read so far, and which file that is (None: none read yet).
     offset: u64,
+    file_id: Option<FileId>,
     /// The start of a line not yet complete.
     partial: Vec<u8>,
     /// Inside a line too long to be a source line: skipped up to its newline.
     skipping: bool,
     closed: Vec<SourceRun>,
+    /// The highest end of any closed run (pruned ones included).
+    closed_until: u64,
     /// The open run: its `source` line, then its highest checkpoint.
     open: Vec<String>,
     open_source: Option<Source>,
@@ -436,9 +439,11 @@ impl SourceTail {
         let mut t = SourceTail {
             path,
             offset: 0,
+            file_id: None,
             partial: Vec::new(),
             skipping: false,
             closed: Vec::new(),
+            closed_until: 0,
             open: Vec::new(),
             open_source: None,
             open_at: 0,
@@ -448,7 +453,7 @@ impl SourceTail {
         t.read_file(&t.rotated(), 0)?;
         t.partial.clear();
         t.skipping = false;
-        t.offset = t.read_file(&t.path.clone(), 0)?;
+        (t.offset, t.file_id) = t.read_file(&t.path.clone(), 0)?;
         Ok(t)
     }
 
@@ -458,20 +463,22 @@ impl SourceTail {
         PathBuf::from(p)
     }
 
-    /// Reads `path` from `from` to its end; returns where it stopped (`from` if missing).
-    fn read_file(&mut self, path: &Path, from: u64) -> io::Result<u64> {
+    /// Reads `path` from `from` to its end; returns where it stopped (`from` if missing) and
+    /// which file it read.
+    fn read_file(&mut self, path: &Path, from: u64) -> io::Result<(u64, Option<FileId>)> {
         let mut f = match File::open(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(from),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((from, None)),
             Err(e) => return Err(e),
         };
+        let id = FileId::of_file(&f).ok();
         f.seek(SeekFrom::Start(from))?;
         let mut buf = vec![0u8; CHUNK];
         let mut at = from;
         loop {
             let n = f.read(&mut buf)?;
             if n == 0 {
-                return Ok(at);
+                return Ok((at, id));
             }
             at += n as u64;
             let mut rest = &buf[..n];
@@ -499,22 +506,31 @@ impl SourceTail {
         }
     }
 
-    /// Reads what was appended since the last look.
+    /// Reads what was appended since the last look. A rotation (the path names another file,
+    /// or a shorter one) is seen however long ago it happened: the rest of the file read
+    /// before is read from `.1` when that is still it, then the new file from its start.
     pub fn read_new(&mut self) -> io::Result<()> {
-        let len = match fs::metadata(&self.path) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        let (len, now_id) = match fs::metadata(&self.path) {
+            Ok(m) => (m.len(), FileId::of_path(&self.path).ok()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (0, None),
             Err(e) => return Err(e),
         };
-        if len < self.offset {
-            // Rotated: the file we were reading is now `.1`; finish it, then start the new one.
+        let replaced = matches!((self.file_id, now_id), (Some(was), Some(now)) if was != now);
+        if replaced || len < self.offset {
             let rotated = self.rotated();
-            self.read_file(&rotated, self.offset)?;
+            if self.file_id.is_none() || FileId::of_path(&rotated).ok() == self.file_id {
+                self.read_file(&rotated, self.offset)?;
+            }
             self.partial.clear();
             self.skipping = false;
             self.offset = 0;
+            self.file_id = None;
         }
-        self.offset = self.read_file(&self.path.clone(), self.offset)?;
+        let (end, id) = self.read_file(&self.path.clone(), self.offset)?;
+        self.offset = end;
+        if id.is_some() {
+            self.file_id = id;
+        }
         Ok(())
     }
 
@@ -536,7 +552,7 @@ impl SourceTail {
                     let mut runs = self.close_with(&line);
                     // The last run is the one this line opens.
                     runs.pop();
-                    self.closed.extend(runs);
+                    self.close(runs);
                 }
                 self.open = vec![line];
                 self.open_source = Some(source);
@@ -545,7 +561,7 @@ impl SourceTail {
             Some("source_unknown") => {
                 if !self.open.is_empty() {
                     let runs = self.close_with(&text());
-                    self.closed.extend(runs);
+                    self.close(runs);
                     self.open.clear();
                     self.open_source = None;
                 }
@@ -564,6 +580,11 @@ impl SourceTail {
         }
     }
 
+    fn close(&mut self, runs: Vec<SourceRun>) {
+        self.closed_until = runs.iter().map(|r| r.to_block).fold(self.closed_until, u64::max);
+        self.closed.extend(runs);
+    }
+
     /// The runs of the open run's lines followed by `line`.
     fn close_with(&self, line: &str) -> Vec<SourceRun> {
         source_runs(self.open.iter().cloned().chain(std::iter::once(line.to_owned())))
@@ -580,6 +601,17 @@ impl SourceTail {
     pub fn forget_before(&mut self, keep_from: u64) {
         self.keep_from = keep_from;
         self.prune();
+    }
+
+    /// The runs kept that reach into `[from_block, to_block)`, in play order.
+    pub fn runs_overlapping(&self, from_block: u64, to_block: u64) -> Vec<SourceRun> {
+        let open = source_runs(self.open.iter().cloned());
+        self.closed.iter().chain(&open).filter(|r| r.to_block > from_block && r.from_block < to_block).copied().collect()
+    }
+
+    /// The block after the last one the record names (0: none).
+    pub fn recorded_until(&self) -> u64 {
+        source_runs(self.open.iter().cloned()).iter().map(|r| r.to_block).fold(self.closed_until, u64::max)
     }
 
     /// The runs kept, in play order (the open run last).
@@ -660,38 +692,36 @@ impl Recorder {
         let state_dir = station_dir.join("state");
         let aired_dir = state_dir.join(AIRED_DIR);
         fs::create_dir_all(&aired_dir)?;
-        let mut cursor = read_cursor(&aired_dir)?;
         let mut gap = None;
-        match cursor {
+        let cursor = match read_cursor(&aired_dir)? {
             None => {
-                save_cursor(&aired_dir, now_block)?;
-                cursor = Some(now_block);
+                save_cursor(&aired_dir, now_block, None)?;
+                now_block
             }
-            Some(c) => {
+            Some((mut c, pending)) => {
+                if let Some(to) = pending.filter(|&to| to > c) {
+                    // A gap line was being written when the last run stopped: it is written
+                    // unless its day file does not end with it.
+                    let same = |v: &Value| v["gap"] == true && v["from_block"].as_u64() == Some(c) && v["to_block"].as_u64() == Some(to);
+                    if !tail_lines(&aired_dir, std::iter::once(block_date(to)))?.iter().any(same) {
+                        write_gap(&aired_dir, c, to)?;
+                    }
+                    save_cursor(&aired_dir, to, None)?;
+                    gap = Some((c, to));
+                    c = to;
+                }
                 let oldest = now_block.saturating_sub(MAX_BACKFILL_BLOCKS);
                 if c < oldest {
-                    let lines = tail_lines(&aired_dir, around(block_date(oldest), 1))?;
-                    let earlier = lines
-                        .iter()
-                        .rev()
-                        .find(|v| v["gap"] == true && v["from_block"].as_u64() == Some(c))
-                        .and_then(|v| v["to_block"].as_u64());
-                    let to = match earlier {
-                        Some(to) => to,
-                        None => {
-                            let line = json!({"gap": true, "from_block": c, "to_block": oldest, "reason": "no record kept"});
-                            let path = aired_dir.join(format!("{}.jsonl", date_text(block_date(oldest))));
-                            append(&path, &format!("{line}\n"))?;
-                            oldest
-                        }
-                    };
-                    save_cursor(&aired_dir, to)?;
-                    cursor = Some(to);
-                    gap = Some((c, to));
+                    // Declared in the cursor first, so a crash cannot leave a second line.
+                    save_cursor(&aired_dir, c, Some(oldest))?;
+                    write_gap(&aired_dir, c, oldest)?;
+                    save_cursor(&aired_dir, oldest, None)?;
+                    gap = Some((gap.map_or(c, |(from, _)| from), oldest));
+                    c = oldest;
                 }
+                c
             }
-        }
-        let cursor = cursor.unwrap_or(now_block);
+        };
         let mut written = HashSet::new();
         for v in tail_lines(&aired_dir, around(block_date(cursor), 2))? {
             if let (Some(date), Some(id), Some(start)) = (v["log_date"].as_str(), v["item_id"].as_str(), v["start_block"].as_u64()) {
@@ -718,16 +748,22 @@ impl Recorder {
     /// holding the cursor, while the library index cannot be opened or the planner cannot
     /// answer: a window is never passed over unplanned.
     pub fn catch_up(&mut self, now_block: u64) -> io::Result<u64> {
+        // The output's record is read even while the cursor is held, so a rotation in the
+        // meantime loses nothing.
+        self.events.read_new()?;
+        self.refresh_holds()?;
         self.planner.refresh();
+        // What its events report (an unreadable list, skip list or version) is asked of its
+        // state below: the events come once per outage, a hold must last as long as it.
         let _ = self.planner.take_events();
         let _ = self.planner.take_new_records();
         if !self.planner.has_index() {
             return Err(io::Error::other("the library index cannot be opened"));
         }
-        self.events.read_new()?;
-        self.refresh_holds()?;
-        let runs = self.events.runs();
-        let recorded = runs.iter().map(|r| r.to_block).max().unwrap_or(0);
+        if let Some(why) = self.planner.unreadable_state() {
+            return Err(io::Error::other(why));
+        }
+        let recorded = self.events.recorded_until();
         let ready = now_block.saturating_sub(WRITE_DELAY_BLOCKS);
         let frontier = ready.min(recorded.max(now_block.saturating_sub(RECORD_WAIT_BLOCKS)));
         let to = frontier.min(self.cursor.saturating_add(MAX_WINDOW_BLOCKS));
@@ -735,6 +771,13 @@ impl Recorder {
             return Ok(self.cursor);
         }
         let stretches = self.stretches(self.cursor, to)?;
+        let first = stretches.iter().map(|s| s.from_frame / FRAMES_PER_BLOCK).fold(self.cursor.saturating_sub(1), u64::min);
+        if let Some((date, version)) = self.planner.unread_version_in(first, to) {
+            // The engines may have read it: what the recorder would build without it is not
+            // what played.
+            return Err(io::Error::other(format!("version {version} of the log for {} cannot be read", date_text(date))));
+        }
+        let runs = self.events.runs_overlapping(first, to);
         let played = Played { runs: &runs, holds: &self.holds, record_from: self.events.record_from() };
         let rows = rows(&stretches, &played, self.cursor, to);
         let mut by_file: HashMap<Date, String> = HashMap::new();
@@ -752,21 +795,23 @@ impl Recorder {
         for d in dates {
             append(&self.aired_dir.join(format!("{}.jsonl", date_text(d))), &by_file[&d])?;
         }
-        save_cursor(&self.aired_dir, to)?;
+        save_cursor(&self.aired_dir, to, None)?;
         self.cursor = to;
         self.events.forget_before(to.saturating_sub(KEEP_RUNS_BLOCKS));
         Ok(to)
     }
 
     /// Re-reads the stop / resume list when the commands file's length changed.
+    /// An error (held: the stops in the window are not known) names the file.
     fn refresh_holds(&mut self) -> io::Result<()> {
+        let unreadable = |e: io::Error| io::Error::new(e.kind(), format!("the command file cannot be read: {e}"));
         let len = match fs::metadata(self.state_dir.join(COMMANDS_FILE)) {
             Ok(m) => Some(m.len()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+            Err(e) => return Err(unreadable(e)),
         };
         if len != self.holds_len {
-            self.holds = read_holds(&self.state_dir)?;
+            self.holds = read_holds(&self.state_dir).map_err(unreadable)?;
             self.holds_len = len;
         }
         Ok(())
@@ -809,20 +854,34 @@ fn append(path: &Path, text: &str) -> io::Result<()> {
     f.sync_all()
 }
 
-fn read_cursor(aired_dir: &Path) -> io::Result<Option<u64>> {
+/// The cursor, and the end of a gap line being written (`gap_to`), if any.
+fn read_cursor(aired_dir: &Path) -> io::Result<Option<(u64, Option<u64>)>> {
     match fs::read(aired_dir.join(CURSOR_FILE)) {
-        Ok(b) => Ok(serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["block"].as_u64())),
+        Ok(b) => Ok(serde_json::from_slice::<Value>(&b)
+            .ok()
+            .and_then(|v| v["block"].as_u64().map(|c| (c, v["gap_to"].as_u64())))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Temp file, synced, then renamed over the cursor.
-fn save_cursor(aired_dir: &Path, block: u64) -> io::Result<()> {
+/// Appends a gap line to the day file of `to_block`'s date.
+fn write_gap(aired_dir: &Path, from_block: u64, to_block: u64) -> io::Result<()> {
+    let line = json!({"gap": true, "from_block": from_block, "to_block": to_block, "reason": "no record kept"});
+    append(&aired_dir.join(format!("{}.jsonl", date_text(block_date(to_block)))), &format!("{line}\n"))
+}
+
+/// Temp file, synced, then renamed over the cursor. `gap_to`: a gap line to `gap_to` is
+/// about to be written.
+fn save_cursor(aired_dir: &Path, block: u64, gap_to: Option<u64>) -> io::Result<()> {
     let tmp = aired_dir.join(format!("{CURSOR_FILE}.tmp"));
+    let mut v = json!({ "block": block });
+    if let Some(to) = gap_to {
+        v["gap_to"] = json!(to);
+    }
     {
         let mut f = File::create(&tmp)?;
-        f.write_all(json!({ "block": block }).to_string().as_bytes())?;
+        f.write_all(v.to_string().as_bytes())?;
         f.sync_all()?;
     }
     fs::rename(&tmp, aired_dir.join(CURSOR_FILE))

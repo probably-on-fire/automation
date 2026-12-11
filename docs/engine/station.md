@@ -295,10 +295,20 @@ supervisor that was not running fills in the time it was away when it starts aga
 the output's events file, which holds about two days). A record left more than 48 hours
 behind restarts 48 hours back with a line `{"gap":true,"from_block":...,"to_block":...,
 "reason":"no record kept"}`. A supervisor running for the first time starts the record at
-that moment. While the station's library index cannot be opened the record waits (an
-`aired_error` event says why) and catches up once it can.
+that moment. While the station's library index, the list of published logs, the skip list,
+the command file, or a log version in force cannot be read, the record waits (an
+`aired_error` event says why) and catches up once it can: the engines may have read what
+the supervisor cannot, so a record written without it could name the wrong items. A log
+version that can be read but is corrupt is passed over as the engines pass it over (the
+version before it is used). The output's events are read all the while, so a rotation of
+its events file during the wait loses nothing.
 
 ### Known limits
+
+- Rebuilding or replacing a station's `library.sqlite` while the station runs makes the record
+  of earlier stretches read `dropped: missing` if the supervisor restarts before they are
+  written (the files they were built from are no longer in the index as it was then).
+  `aired-library scan --effective-ns` is a test-only option: never use it on a live station.
 
 - On Windows, a station's processes share the supervisor's console. Closing that console
   window stops them too (they stop cleanly). Run the supervisor without a console window

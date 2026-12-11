@@ -251,6 +251,45 @@ impl Planner {
         Ok(Some(hi.unwrap_or(0).max(frame.saturating_add(1))))
     }
 
+    /// Why the planner's answers may not be what the engines play by: the published list or
+    /// the skip list could not be read at the last refresh, so the one read before (for a new
+    /// planner, none) is still in use. None when both were read.
+    pub fn unreadable_state(&self) -> Option<&'static str> {
+        if self.list_failing {
+            Some("the list of published logs cannot be read")
+        } else if self.skips_failing {
+            Some("the skip list cannot be read")
+        } else {
+            None
+        }
+    }
+
+    /// A log version in force at some block of `[from_block, to_block)` that counts as absent
+    /// because reading it failed (an I/O error, tried again at each refresh), not because it
+    /// is bad. Bad versions (fnv or parse) are passed over as the engines pass over them.
+    pub fn unread_version_in(&mut self, from_block: u64, to_block: u64) -> Option<(Date, u32)> {
+        let mut points: Vec<u64> = self.list.iter().map(|p| p.from_block).filter(|&b| b > from_block && b < to_block).collect();
+        points.push(from_block);
+        points.sort_unstable();
+        points.dedup();
+        for block in points {
+            // Loads what is in force there, marking what cannot be read.
+            let _ = self.in_force_at(block);
+            let dates = window(day_of(block));
+            let usable: Vec<Published> = self
+                .list
+                .iter()
+                .filter(|p| dates.contains(&p.date) && self.absent.get(&(p.date, p.version)) != Some(&false))
+                .cloned()
+                .collect();
+            let unread = in_force(&usable, block).into_iter().map(|p| (p.date, p.version)).find(|k| self.absent.get(k) == Some(&true));
+            if unread.is_some() {
+                return unread;
+            }
+        }
+        None
+    }
+
     /// The log versions the stretch holding `block`'s first frame was built from (by date), so
     /// a caller can look its items up by id. With no stretch there, the versions in force at
     /// `block`.
