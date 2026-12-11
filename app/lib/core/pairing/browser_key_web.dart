@@ -32,7 +32,14 @@ class _WebPage implements BrowserPage {
       final history = _object(globalContext, 'history');
       if (location == null || history == null) return;
       final address = '${_string(location, 'pathname')}${_string(location, 'search')}';
-      history.callMethod<JSAny?>('replaceState'.toJS, null, ''.toJS, address.toJS);
+      // `callMethodVarArgs`, not `callMethod`: `callMethod` leaves out every argument from
+      // the first null one on, so a null state made this `history.replaceState()` with no
+      // arguments at all, which the browser refuses, and the key stayed in the address bar
+      // (found by running the browser build in a real browser, track APP-A3).
+      history.callMethodVarArgs<JSAny?>(
+        'replaceState'.toJS,
+        <JSAny?>[history['state'], ''.toJS, address.toJS],
+      );
     } on Object {
       // Nothing more can be done; the key is still not shown by the app.
     }
