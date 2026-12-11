@@ -12,6 +12,7 @@ import 'package:aired_app/core/drafts/draft_publisher.dart';
 import 'package:aired_app/core/drafts/draft_store.dart';
 import 'package:aired_app/core/drafts/log_draft.dart';
 import 'package:aired_app/core/drafts/log_edit.dart';
+import 'package:aired_app/core/live/freshness.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -68,7 +69,7 @@ void main() {
 
     test('remove, add, move and change fields', () {
       var d = start();
-      d = edited(d, const RemoveItem('b'));
+      d = edited(d, RemoveItem('b'));
       d = edited(d, InsertItem(item('x'), after: 'a'));
       d = edited(d, const MoveItem('c'));
       d = edited(d, SetFields('a', {'timing': 'hard'}, before: {'timing': 'none'}));
@@ -80,19 +81,19 @@ void main() {
 
     test('an edit that does not fit is refused and changes nothing', () {
       final d = start();
-      final (same, problem) = d.edit(const RemoveItem('zz'));
+      final (same, problem) = d.edit(RemoveItem('zz'));
       expect(problem, contains('zz'));
       expect(identical(same, d), isTrue);
     });
 
     test('undo and redo step through the edits', () {
-      var d = edited(start(), const RemoveItem('a'));
-      d = edited(d, const RemoveItem('b'));
+      var d = edited(start(), RemoveItem('a'));
+      d = edited(d, RemoveItem('b'));
       final u = d.undo();
       expect(ids(u.log), ['b', 'c']);
       expect(ids(u.undo().log), ['a', 'b', 'c']);
       expect(ids(u.undo().redo().redo().log), ['c']);
-      expect(edited(u, const RemoveItem('c')).canRedo, isFalse);
+      expect(edited(u, RemoveItem('c')).canRedo, isFalse);
     });
 
     test('kept small: edits, not copies of the day (review N9)', () {
@@ -119,7 +120,7 @@ void main() {
   group('"Apply my changes to the new version" (review N3)', () {
     test("replays the person's edits onto the other version, keeping its changes", () {
       // Mine: remove b, add x after c.
-      var mine = edited(start(), const RemoveItem('b'));
+      var mine = edited(start(), RemoveItem('b'));
       mine = edited(mine, InsertItem(item('x'), after: 'c'));
       // Sam's version 4: added n first, and changed c.
       final sams = day(['n', 'a', 'b', item('c', {'timing': 'hard'})]);
@@ -132,7 +133,7 @@ void main() {
     });
 
     test('each edit that no longer fits is listed, and left out', () {
-      var mine = edited(start(), const RemoveItem('b'));
+      var mine = edited(start(), RemoveItem('b'));
       mine = edited(mine, InsertItem(item('x'), after: 'c'));
       mine = edited(mine, SetFields('a', {'timing': 'hard'}, before: {'timing': 'none'}));
       // Sam removed b and c, and made a soft.
@@ -153,6 +154,38 @@ void main() {
     });
   });
 
+  group('fix round 3: conflicts found by value (R5, R6)', () {
+    test('R6: removing an item someone else changed is a conflict, not done', () {
+      final mine = edited(start(), RemoveItem('b'));
+      final sams = day(['a', item('b', {'timing': 'hard'}), 'c']);
+      final r = mine.rebaseOnto(version: 4, log: sams);
+      expect(r.dropped.single.$2, startsWith('Someone else changed Title b'));
+      expect(ids(r.draft.log), ['a', 'b', 'c']);
+    });
+
+    test('R6: removing an item nobody changed still applies', () {
+      final mine = edited(start(), RemoveItem('b'));
+      final r = mine.rebaseOnto(version: 4, log: day(['n', 'a', 'b', 'c']));
+      expect(r.dropped, isEmpty);
+      expect(ids(r.draft.log), ['n', 'a', 'c']);
+    });
+
+    test('R5: list and object fields compare by value', () {
+      final d = start([item('a', {'tags': ['x', 'y'], 'cue': {'in': 1.5}}), 'b']);
+      final changed = edited(d, SetFields('a', {'tags': ['z']}, before: {'tags': ['x', 'y']}));
+      final back = LogDraft.fromJson(jsonDecode(jsonEncode(changed.toJson())), 'draft');
+      expect(back.changes, 1, reason: 'a reloaded draft is not "damaged"');
+      final r = back.rebaseOnto(version: 4, log: day([item('a', {'tags': ['x', 'y']}), 'b']));
+      expect(r.dropped, isEmpty, reason: 'equal lists are equal');
+      final removed = edited(d, RemoveItem('a'));
+      final r2 = removed.rebaseOnto(
+          version: 4, log: day([item('a', {'tags': ['x', 'y'], 'cue': {'in': 1.5}}), 'b']));
+      expect(r2.dropped, isEmpty);
+      expect(jsonEquals([1, {'a': 2}], [1.0, {'a': 2}]), isTrue);
+      expect(jsonEquals({'a': 1}, {'a': 1, 'b': null}), isFalse);
+    });
+  });
+
   for (final (name, make) in <(String, DraftStore Function())>[
     ('in memory', MemoryDraftStore.new),
     ('on a shelf', () => ShelfDraftStore(MemoryTextShelf())),
@@ -162,7 +195,7 @@ void main() {
         final store = make();
         const key = DraftKey('wxyz-fm', '2026-12-11');
         expect(await store.load(key), isNull);
-        expect(await store.save(edited(start(), const RemoveItem('a'))), isTrue);
+        expect(await store.save(edited(start(), RemoveItem('a'))), isTrue);
         expect(ids((await store.load(key))!.log), ['b', 'c']);
         expect(await store.list(), [key]);
         await store.discard(key);
@@ -175,7 +208,7 @@ void main() {
   group('on a shelf (what survives the app closing)', () {
     test('a new store on the same shelf reads the draft back', () async {
       final shelf = MemoryTextShelf();
-      await ShelfDraftStore(shelf).save(edited(start(), const RemoveItem('a')));
+      await ShelfDraftStore(shelf).save(edited(start(), RemoveItem('a')));
       final again = ShelfDraftStore(shelf);
       expect(ids((await again.load(const DraftKey('wxyz-fm', '2026-12-11')))!.log), ['b', 'c']);
     });
@@ -196,8 +229,8 @@ void main() {
     test('saves are made one at a time, in order', () async {
       final store = ShelfDraftStore(SlowShelf());
       await Future.wait([
-        store.save(edited(start(), const RemoveItem('a'))),
-        store.save(edited(start(), const RemoveItem('b'))),
+        store.save(edited(start(), RemoveItem('a'))),
+        store.save(edited(start(), RemoveItem('b'))),
       ]);
       final kept = await store.load(const DraftKey('wxyz-fm', '2026-12-11'));
       expect(ids(kept!.log), ['a', 'c']);
@@ -227,6 +260,8 @@ void main() {
               return http.Response(jsonEncode(body), status);
             }),
           ),
+          station: 'wxyz-fm',
+          freshness: () => Freshness.live,
           labelSourceApp: () => true,
           store: store,
         );
@@ -238,7 +273,7 @@ void main() {
 
     test('sends the whole day with its base version; on success the draft goes', () async {
       answers = [(200, exampleBody('log.put'))];
-      final d = edited(start(), const RemoveItem('b'));
+      final d = edited(start(), RemoveItem('b'));
       await store.save(d);
       final r = await publisher().publish(d, reason: 'Programme change', who: 'Sam');
       expect(r, isA<Published>());
@@ -253,7 +288,7 @@ void main() {
 
     test('"someone else published" is a stop: nothing sent again, the draft kept', () async {
       answers = [(409, exampleBody('log.put.409-newer-version'))];
-      final d = edited(start(), const RemoveItem('b'));
+      final d = edited(start(), RemoveItem('b'));
       await store.save(d);
       final r = await publisher().publish(d, reason: 'Programme change');
       expect(r, isA<NewerVersion>());

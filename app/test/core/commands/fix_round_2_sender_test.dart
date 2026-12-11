@@ -93,7 +93,7 @@ void main() {
       level = Freshness.notLive; // Stop is on even while not live
       expect(s.tryAgainAllowed(first), TryAgain.nothing);
       final again = await s.tryAgain(first);
-      expect(again.message, CoreWords.tooLateToTryAgain);
+      expect(again.result, isA<ApiNotSent<Object?>>());
       expect(station.sent, hasLength(1));
     });
 
@@ -128,12 +128,12 @@ void main() {
       });
     }
 
-    test('a staleness change does not kill a same-id repeat (it only asks)', () async {
+    test('a staleness change kills a same-id repeat too (fix round 3, R2)', () async {
       station = Station([null]);
       final s = sender();
       final first = await unanswered(s.send(s.press(stop())));
       s.interrupted(Interruption.stalenessChanged);
-      expect(s.tryAgainAllowed(first), TryAgain.sameId);
+      expect(s.tryAgainAllowed(first), TryAgain.nothing);
     });
 
     test('a press made before a suspend is never sent', () async {
@@ -313,8 +313,8 @@ void main() {
       expect((await s.lookUp(first)).outcome, LookedUp.unknown);
       clock.advance(const Duration(seconds: 10)); // 20 s after the press
       final r = await s.lookUp(first);
-      expect(r.outcome, LookedUp.notReceived);
-      expect(r.message, CoreWords.lookedUpNotReceived);
+      expect(r.outcome, LookedUp.noRecord);
+      expect(r.message, CoreWords.lookedUpNoRecord);
     });
 
     test('works after the Try-again window too', () async {

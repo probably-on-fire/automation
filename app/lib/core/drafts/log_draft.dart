@@ -87,9 +87,11 @@ class LogDraft {
 
   /// The draft with [edit] made, or why it cannot be made (then the draft is unchanged).
   (LogDraft, String?) edit(LogEdit edit) {
-    final problem = edit.applyTo(_items(log));
+    final items = _items(log);
+    final made = edit.captured(items);
+    final problem = made.applyTo(items);
     if (problem != null) return (this, problem);
-    return (_with(edits: [...edits, edit], redo: const []), null);
+    return (_with(edits: [...edits, made], redo: const []), null);
   }
 
   /// One step back; this draft when there is none.

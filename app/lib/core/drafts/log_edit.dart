@@ -14,7 +14,7 @@ sealed class LogEdit {
     final f = JsonFields.of(json, path);
     final op = f.str('op');
     return switch (op) {
-      'remove' => RemoveItem(f.str('id')),
+      'remove' => RemoveItem(f.str('id'), before: f.objOrNull('before')?.raw),
       'insert' => InsertItem(f.rawObject('item'), after: f.strOrNull('after')),
       'move' => MoveItem(f.str('id'), after: f.strOrNull('after')),
       'set' => SetFields(f.str('id'), f.rawObject('to'), before: f.rawObject('before')),
@@ -27,9 +27,33 @@ sealed class LogEdit {
   /// A plain sentence naming the edit, for "These changes no longer fit".
   String get describe;
 
+  /// This edit with what it needs to notice someone else's change filled in from [items]
+  /// (the day it is made on). Most edits need nothing.
+  LogEdit captured(List<Map<String, Object?>> items) => this;
+
   /// Applies this edit to [items] (the log's `items`, changed in place). Returns why it
   /// does not fit, or null when it was applied.
   String? applyTo(List<Map<String, Object?>> items);
+}
+
+/// JSON values compared by value: lists and objects deeply (review R5).
+bool jsonEquals(Object? a, Object? b) {
+  if (a is Map<Object?, Object?> && b is Map<Object?, Object?>) {
+    if (a.length != b.length) return false;
+    for (final e in a.entries) {
+      if (!b.containsKey(e.key) || !jsonEquals(e.value, b[e.key])) return false;
+    }
+    return true;
+  }
+  if (a is List<Object?> && b is List<Object?>) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!jsonEquals(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is num && b is num) return a == b;
+  return a == b;
 }
 
 int _indexOf(List<Map<String, Object?>> items, String id) =>
@@ -46,21 +70,35 @@ int _insertAt(List<Map<String, Object?>> items, String? after) {
 String _name(Map<String, Object?> item) =>
     (item['title'] as String?) ?? (item['id'] as String?) ?? 'an item';
 
-/// **Remove** a row.
+/// **Remove** a row. [before] is the item as the person saw it when they removed it; if
+/// someone else has changed it since, the removal is a conflict, not done (review R6).
 class RemoveItem extends LogEdit {
-  const RemoveItem(this.id);
+  RemoveItem(this.id, {Map<String, Object?>? before})
+      : before = before == null ? null : Map.unmodifiable(before);
   final String id;
+  final Map<String, Object?>? before;
 
   @override
-  Map<String, Object?> toJson() => {'op': 'remove', 'id': id};
+  Map<String, Object?> toJson() => {'op': 'remove', 'id': id, 'before': before};
 
   @override
   String get describe => 'Remove $id';
 
   @override
+  LogEdit captured(List<Map<String, Object?>> items) {
+    final i = _indexOf(items, id);
+    return before != null || i < 0 ? this : RemoveItem(id, before: items[i]);
+  }
+
+  @override
   String? applyTo(List<Map<String, Object?>> items) {
     final i = _indexOf(items, id);
     if (i < 0) return '$id is no longer in the log, so it could not be removed.';
+    final seen = before;
+    if (seen != null && !jsonEquals(items[i], seen)) {
+      return 'Someone else changed ${_name(items[i])}, so it was not removed. '
+          'Remove it again if it should go.';
+    }
     items.removeAt(i);
     return null;
   }
@@ -141,7 +179,7 @@ class SetFields extends LogEdit {
     final item = items[i];
     for (final field in to.keys) {
       final now = item[field];
-      if (now != before[field] && now != to[field]) {
+      if (!jsonEquals(now, before[field]) && !jsonEquals(now, to[field])) {
         return 'Someone else changed $field of ${_name(item)}, so your change was not made.';
       }
     }

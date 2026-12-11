@@ -91,17 +91,16 @@ void main() {
   });
 
   group('C1 and I1: after no answer, only the same id, and only for a minute', () {
-    test('no answer: outcome unknown; Try again asks with the same id', () async {
-      station = Station([null, 'commands.skip.duplicate']);
+    test('no answer: outcome unknown; only a same-id repeat may follow', () async {
+      station = Station([null]);
       final s = sender();
       final first = await unanswered(s.send(s.press(skip())));
       expect(first.outcomeUnknown, isTrue);
       expect(first.message, Words.noAnswer);
       clock.advance(const Duration(seconds: 30));
       expect(s.tryAgainAllowed(first), TryAgain.sameId);
-      final again = await s.tryAgain(first);
-      expect(station.ids, [station.ids.first, station.ids.first]);
-      expect(again.accepted, isTrue, reason: "Aired's answer shows what actually happened");
+      expect((await s.tryAgain(first)).message, CoreWords.confirmToRepeat);
+      expect(station.sent, hasLength(1));
     });
 
     test('the same press can never be sent again by send(): no fresh send after a timeout',
@@ -127,7 +126,6 @@ void main() {
       expect(s.tryAgainAllowed(first), TryAgain.nothing);
       final late = await s.tryAgain(first);
       expect(late.result, isA<ApiNotSent<Object?>>());
-      expect(late.message, CoreWords.tooLateToTryAgain);
       expect(station.sent, hasLength(1), reason: 'the press is dead; a new press is needed');
     });
 
@@ -175,17 +173,13 @@ void main() {
       expect(station.sent, hasLength(1));
     });
 
-    test('Try again while the same press is still out: refused', () async {
-      station = Station([null, 'hold:commands.skip.duplicate']);
+    test('Try again taps after no answer send nothing, however many', () async {
+      station = Station([null]);
       final s = sender();
       final first = await unanswered(s.send(s.press(skip())));
-      final again1 = s.tryAgain(first);
-      final again2 = await s.tryAgain(first);
-      expect(again2.message, CoreWords.stillWaiting);
-      await settle();
-      station.release();
-      expect((await again1).accepted, isTrue);
-      expect(station.sent, hasLength(2));
+      await s.tryAgain(first);
+      await s.tryAgain(first);
+      expect(station.sent, hasLength(1));
     });
 
     test('after "busy", Try again with a new id happens once only', () async {

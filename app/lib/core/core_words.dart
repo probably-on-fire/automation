@@ -24,9 +24,25 @@ abstract final class CoreWords {
       'Aired did not do it${error == null || error.isEmpty ? '' : ': $error'}.';
   static String lookedUpOther(String result) =>
       'Aired received it; its record says "$result". Look at what is on air.';
-  static const String lookedUpNotReceived =
-      'Aired has no record of receiving it, so it was not done. Press the button again if '
-      'it is still needed.';
+  static const String lookedUpNoRecord =
+      'Aired has no record of it. Look at what is on air before pressing again.';
+
+  static String publishedAs(int? version) =>
+      version == null ? 'Published.' : 'Published as version $version.';
+
+  /// A publish whose answer was lost had in fact been published.
+  static String publishedEarlier(int? version) =>
+      'Your earlier publish did go through${version == null ? '' : ' as version $version'}. '
+      'Nothing more was changed.';
+
+  /// The newer version is the person's own earlier publish.
+  static String newerIsYours(int? version) =>
+      'Your earlier publish did go through${version == null ? '' : ' as version $version'}. '
+      'Your later changes are kept as a draft.';
+
+  /// After no answer: a repeat with the same id is a send, so it is confirmed again.
+  static const String confirmToRepeat =
+      'Aired did not answer. To send it again, confirm the button again.';
 
   /// The "Try again" after "busy" was used once already for that answer.
   static const String alreadyTriedAgain =

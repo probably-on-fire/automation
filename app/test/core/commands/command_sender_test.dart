@@ -186,17 +186,17 @@ void main() {
   });
 
   group('no answer within 10 seconds', () {
-    test('says it may not have been done, and Try again resends the SAME id', () async {
-      aired = PretendAired([null, 'commands.skip.duplicate']);
+    test('says it may not have been done; a plain Try again tap sends nothing', () async {
+      aired = PretendAired([null]);
       final s = sender();
       final first = await afterDeadline(s.send(s.press(skip())));
       expect(first.result, isA<ApiNoAnswer<Object?>>());
       expect(first.message, 'Aired did not answer, so it may not have been done.');
       expect(first.tryAgain, TryAgain.sameId);
       final again = await s.tryAgain(first);
-      expect(aired.sent[1]['request_id'], aired.sent[0]['request_id']);
-      expect(again.accepted, isTrue);
-      expect(again.message, startsWith('Aired answered: '));
+      expect(again.result, isA<ApiNotSent<Object?>>(),
+          reason: 'a same-id repeat needs the control confirmed again (fix round 3)');
+      expect(aired.sent, hasLength(1));
     });
 
     test('a connection that fails is treated the same', () async {
