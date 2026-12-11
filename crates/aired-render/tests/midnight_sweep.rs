@@ -763,9 +763,6 @@ fn publish_next_day_under_running_no_hard_item() {
     assert_publish_clean(Shape_::NoHardUnderRun);
 }
 
-// --- rendered blocks, from real audio, for a sample of zones --------------------------------
-
-/// A station with real (tone) audio, scanned: two songs of about 20 s and fill.
 // --- a second version while a stretch cut by the first is on air ------------------------------
 
 /// What the second version does with the hard item the first one added at time H.
@@ -797,8 +794,9 @@ fn edited_log(shape: Shape_, zone: Zone, hard: Option<OffsetDateTime>) -> Log {
 
 /// Day `ON_AIR_DAY` is on air; at 12:07 local a version edits it and adds a hard item at
 /// 12:22 (H), which cuts the stretch on air; then a second version does `second`. Returns
-/// what failed.
-fn check_second_publish(lib: &Lib, reference: &Lib, shape: Shape_, zone: Zone, second: Second) -> Vec<String> {
+/// what failed, and how many frames with something on air were compared with what the first
+/// log alone plays (0 when the check gave up before comparing).
+fn check_second_publish(lib: &Lib, reference: &Lib, shape: Shape_, zone: Zone, second: Second) -> (Vec<String>, usize) {
     let mut failures = Vec::new();
     let state = lib.dir.join("state");
     let p1 = zone.midnight(ON_AIR_DAY) + Duration::hours(12) + Duration::minutes(7);
@@ -837,7 +835,7 @@ fn check_second_publish(lib: &Lib, reference: &Lib, shape: Shape_, zone: Zone, s
     let cut = ran.stretch_holding(hf - 1).unwrap();
     if cut.as_ref().map(|s| (s.to_frame, s.timeline.to_frame)) != Some((hf, hf)) {
         failures.push(format!("the first version did not cut the stretch on air at its hard item: {:?}", cut.map(|s| (s.to_frame, s.timeline.to_frame))));
-        return failures;
+        return (failures, 0);
     }
     // What it said while only that version was known, for the frames before the second.
     let before: Vec<(u64, Sounding)> = frames.iter().filter(|f| **f < b2 * FPB).map(|&f| (f, sounding(&mut ran, f))).collect();
@@ -880,8 +878,10 @@ fn check_second_publish(lib: &Lib, reference: &Lib, shape: Shape_, zone: Zone, s
         failures.push(format!("the stretch on air should end at frame {ends} ({:+} from the hard item): {:?}", ends as i64 - hf as i64, holding.map(|s| (s.to_frame, s.timeline.from_frame))));
     }
     let faded = if second == Second::Removed { 0 } else { fade };
+    let mut compared = 0;
     for (i, &f) in frames.iter().enumerate().filter(|(_, f)| **f < ends) {
         let got = sounding(&mut fresh, f);
+        compared += usize::from(!want1[i].is_empty());
         let ok = if f < ends - faded {
             got == want1[i]
         } else {
@@ -902,7 +902,7 @@ fn check_second_publish(lib: &Lib, reference: &Lib, shape: Shape_, zone: Zone, s
     if let Some(t) = new_h {
         check_hard_start(&mut fresh, "added", v3.date, t, true, &mut failures);
     }
-    failures
+    (failures, compared)
 }
 
 fn assert_second_publish_clean(shape: Shape_) {
@@ -910,11 +910,11 @@ fn assert_second_publish_clean(shape: Shape_) {
     let zones = [-480, -300, -210, 0, 60, 330, 600, 840].map(Zone::fixed);
     let seconds = [Second::Removed, Second::RemovedInsideTheFade, Second::MovedLater, Second::MovedEarlier];
     let mut failed = Vec::new();
-    let mut judged = 0;
     for zone in zones {
         for second in seconds {
-            let failures = check_second_publish(&lib, &reference, shape, zone, second);
-            judged += 1;
+            let (failures, compared) = check_second_publish(&lib, &reference, shape, zone, second);
+            // A cell that compared nothing on air has not passed.
+            assert!(compared >= 20 || !failures.is_empty(), "{shape:?} {} {second:?}: only {compared} frames with something on air were compared", zone.name());
             eprintln!("SECOND {shape:?} {} {second:?}: {}", zone.name(), if failures.is_empty() { "pass" } else { "FAIL" });
             for f in failures.iter().take(3) {
                 eprintln!("    {f}");
@@ -924,7 +924,6 @@ fn assert_second_publish_clean(shape: Shape_) {
             }
         }
     }
-    assert_eq!(judged, 32);
     assert!(failed.is_empty(), "{shape:?}: a second version over a cut stretch fails for {failed:?} (see the SECOND lines)");
 }
 
@@ -958,6 +957,9 @@ fn second_version_over_a_cut_under_running_no_hard_item() {
     assert_second_publish_clean(Shape_::NoHardUnderRun);
 }
 
+// --- rendered blocks, from real audio, for a sample of zones --------------------------------
+
+/// A station with real (tone) audio, scanned: two songs of about 20 s and fill.
 fn real_station() -> (TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("sweep");

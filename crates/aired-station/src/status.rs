@@ -434,11 +434,14 @@ pub fn edit_waits(planner: &mut Planner, from_block: u64) -> Option<(u64, String
     Some((until, text))
 }
 
-/// Holds or clears `log-edit-waits`. `waiting` is the version waiting so far (the block it
-/// takes over at, the alarm's text); `handed_in` is `Some` when a version was handed in since
-/// the last look, with what [`edit_waits`] says of the newest. The alarm is held from the
-/// hand-in until the playhead (`block`) reaches the takeover, and cleared then, or as soon
-/// as a newer version is handed in that does not wait.
+/// Holds or clears `log-edit-waits`. `waiting` is what is waiting so far (the block the
+/// versions in force take over at, the alarm's text); `handed_in` is `Some` when a version
+/// was handed in since the last look, with what [`edit_waits`] says at the newest one's
+/// first block. That answer compares everything in force with what is on air, so it covers
+/// every edit still waiting, not only the newest hand-in: `None` there means nothing in
+/// force differs from what is on air before the takeover (or the versions in force are on
+/// air), and only then is the alarm cleared early. Otherwise it is held until the playhead
+/// (`block`) reaches the takeover.
 pub fn edit_waits_alarm(waiting: &mut Option<(u64, String)>, handed_in: Option<Option<(u64, String)>>, block: u64, alarms: &mut Alarms) {
     if let Some(newest) = handed_in {
         *waiting = newest;

@@ -402,17 +402,23 @@ impl Planner {
         }
     }
 
-    /// Whether the edit that came into force at block `c` (the `from_block` of a listed
-    /// version) waits: `Some(frame)` when the versions in force at `c` are not on air until
-    /// `frame` (rule 3 of the module docs: the stretch on air does not play alike, and plays
-    /// on to its end or to the next hard item) **and** they schedule something else than the
-    /// versions before them did between the start of the stretch on air and `frame`. So an
-    /// operator's change in that span is not heard where the log shows it; `frame` is where
-    /// the new versions take over.
+    /// Whether an edit is waiting at block `c` (the `from_block` of a listed version):
+    /// `Some(frame)` when the versions in force at `c` are not on air until `frame` (rule 3
+    /// of the module docs: the stretch on air does not play alike, and plays on to its end or
+    /// to the next hard item) **and** they schedule something else, between the start of the
+    /// stretch on air and `frame`, than the versions **the stretch on air was built from**.
+    /// So an operator's change in that span is not heard where the log shows it; `frame` is
+    /// where the versions in force take over.
+    ///
+    /// The comparison is with what is on air, not with the versions just before `c`: an edit
+    /// that waits is still waiting when a later version comes into force that adds nothing
+    /// of its own before `frame` (tomorrow's log handed in, a second edit further down), and
+    /// the answer at that later `c` says so.
     ///
     /// None when the versions take over at `c` (nothing on air, or they play alike), when
-    /// what they change lies after the takeover anyway, and when `c` is not a version's
-    /// `from_block` in force. A pure function of the files and `c`, like every answer here.
+    /// they schedule the same as what is on air up to the takeover, and when `c` is not a
+    /// version's `from_block` in force. A pure function of the files and `c`, like every
+    /// answer here.
     pub fn edit_waits_until(&mut self, c: u64) -> Result<Option<u64>, RenderError> {
         let start = c.saturating_mul(FRAMES_PER_BLOCK);
         if c == 0 || self.index.is_none() || !self.in_force_at(c).iter().any(|(p, _)| p.from_block == c) {
@@ -420,23 +426,25 @@ impl Planner {
         }
         self.rule(start)?;
         let base = (c - c % BLOCKS_PER_DAY).saturating_sub(LOOK_BACK_DAYS * BLOCKS_PER_DAY);
-        let Some((at, from)) = self.takeovers.get(&(base, c)).and_then(|t| {
+        let Some((at, from, on_air)) = self.takeovers.get(&(base, c)).and_then(|t| {
             let s = t.on_air.as_ref()?;
-            (t.at > start).then_some((t.at, s.tl.from_frame))
+            (t.at > start).then(|| (t.at, s.tl.from_frame, s.logs.clone()))
         }) else {
             return Ok(None);
         };
-        let mut scheduled = |block: u64| -> Vec<(Date, aired_log::Item)> {
-            let mut items: Vec<(Date, aired_log::Item)> = self
-                .in_force_at(block)
-                .iter()
-                .flat_map(|(p, log)| log.items.iter().map(|i| (p.date, i.clone())))
+        let scheduled = |logs: &mut dyn Iterator<Item = &Arc<Log>>| -> Vec<(Date, aired_log::Item)> {
+            let mut items: Vec<(Date, aired_log::Item)> = logs
+                .flat_map(|log| log.items.iter().map(|i| (log.date, i.clone())))
                 .filter(|(_, i)| (from..at).contains(&time_frame(i.time)))
                 .collect();
             items.sort_by(|a, b| (a.0, a.1.time, &a.1.id).cmp(&(b.0, b.1.time, &b.1.id)));
             items
         };
-        let (was, now) = (scheduled(c - 1), scheduled(c));
+        let now = self.in_force_at(c);
+        // A date whose log is on air but no longer read (it left the four-date window at a
+        // midnight) was not edited: it is left out of the comparison.
+        let read: HashSet<Date> = now.iter().map(|(_, log)| log.date).collect();
+        let (was, now) = (scheduled(&mut on_air.iter().filter(|l| read.contains(&l.date))), scheduled(&mut now.iter().map(|(_, log)| log)));
         Ok((was != now).then_some(at))
     }
 

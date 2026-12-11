@@ -1141,16 +1141,54 @@ fn an_edit_that_waits_is_said_and_one_that_does_not_is_not() {
         None
     });
     assert_eq!(said, None);
-    // The next day's log, handed in while this one is on air: it changes nothing before its
-    // own first item, so nothing waits.
+    // The next day's log, handed in while this one is on air and nothing else waits: it
+    // changes nothing before its own first item, so nothing waits.
     let (said, ..) = station(&|items, _, _, t3| {
         let date = items[0].time.date().next_day().unwrap();
         Some(Log { station: "wtst".into(), date, items: vec![hard("h", t3 + 2_500)] })
     });
     assert_eq!(said, None);
 
-    // The alarm: held from the hand-in until the takeover, then cleared; cleared at once by
-    // a newer version that does not wait.
+    // An edit that waits is still waiting when something else is handed in after it that
+    // adds nothing of its own: the next day's log, or a second edit further down. The answer
+    // at the later hand-in still says so (it is what the alarm goes by).
+    for later in ["the next day's log", "a second edit, after the takeover", "the edit taken back"] {
+        let (s, midnight) = midnight_station(&["x1", "x2", "x3", "h", "y1", "y2"]);
+        let day = at_block(midnight - 1).date();
+        let (t1, t2, t3) = (midnight - 9_000, midnight - 7_000, midnight - 5_000);
+        let v1 = vec![hard("x1", t1), item("x2", t2, Kind::Song), item("x3", t3, Kind::Song), hard("y1", midnight - 2_000)];
+        publish_log(&s, day, v1.clone());
+        let mut v2 = v1.clone();
+        v2[1].audio = Some("music/h.wav".into());
+        v2[2] = item("h", t3, Kind::Song);
+        let (c2, c3) = (t2 + 500, t2 + 1_000);
+        let state = s.dir.join("state");
+        publish(&state, &Log { station: "wtst".into(), date: day, items: v2.clone() }, c2).unwrap();
+        let third = match later {
+            "the next day's log" => Log { station: "wtst".into(), date: day.next_day().unwrap(), items: vec![hard("h", midnight + 3_000)] },
+            "the edit taken back" => Log { station: "wtst".into(), date: day, items: v1.clone() },
+            _ => {
+                let mut v3 = v2.clone();
+                v3[3] = hard("y2", midnight - 2_000);
+                Log { station: "wtst".into(), date: day, items: v3 }
+            }
+        };
+        publish(&state, &third, c3).unwrap();
+        let mut p = aired_render::Planner::open(&s.dir, aired_render::Settings::default()).unwrap();
+        let first = edit_waits(&mut p, c2).map(|w| w.0);
+        assert!(first.is_some(), "{later}: the first edit does not wait");
+        let then = edit_waits(&mut p, c3).map(|w| w.0);
+        if later == "the edit taken back" {
+            // What is in force is what is on air again: nothing waits any more.
+            assert_eq!(then, None, "{later}");
+        } else {
+            assert_eq!(then, first, "{later}: the first edit still waits, and the later hand-in must say so");
+        }
+    }
+
+    // The alarm: held from the hand-in until the takeover, then cleared. A later hand-in is
+    // judged against what is on air (above), so it clears the alarm early only when nothing
+    // in force waits any more.
     let dir = tempfile::tempdir().unwrap();
     let mut alarms = Alarms::open(dir.path(), Some("wtst"));
     let mut waiting = None;
@@ -1158,6 +1196,8 @@ fn an_edit_that_waits_is_said_and_one_that_does_not_is_not() {
     assert!(!alarms.is_active("log-edit-waits"));
     edit_waits_alarm(&mut waiting, Some(Some((500, "waits".into()))), 100, &mut alarms);
     assert!(alarms.is_active("log-edit-waits"));
+    // A later hand-in while the first still waits: its answer is the same wait.
+    edit_waits_alarm(&mut waiting, Some(Some((500, "waits".into()))), 200, &mut alarms);
     edit_waits_alarm(&mut waiting, None, 499, &mut alarms);
     assert!(alarms.is_active("log-edit-waits"));
     edit_waits_alarm(&mut waiting, None, 500, &mut alarms);
@@ -1165,7 +1205,7 @@ fn an_edit_that_waits_is_said_and_one_that_does_not_is_not() {
     edit_waits_alarm(&mut waiting, Some(Some((900, "waits".into()))), 600, &mut alarms);
     assert!(alarms.is_active("log-edit-waits"));
     edit_waits_alarm(&mut waiting, Some(None), 610, &mut alarms);
-    assert!(!alarms.is_active("log-edit-waits"), "not cleared by a newer version that is on air at once");
+    assert!(!alarms.is_active("log-edit-waits"), "not cleared when what is in force is on air again");
 }
 
 /// A version handed in while an item is on air whose hard item cannot be planned for as if
