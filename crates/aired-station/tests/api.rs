@@ -85,6 +85,10 @@ fn serve(read_timeout: Duration) -> Api {
 }
 
 fn serve_with(options: ServeOptions) -> Api {
+    serve_routes(options, Vec::new())
+}
+
+fn serve_routes(options: ServeOptions, extra: Vec<Box<dyn api::RouteSet>>) -> Api {
     let tmp = tempfile::tempdir().unwrap();
     for s in ["wtst", "boom"] {
         std::fs::create_dir_all(tmp.path().join(s).join("state")).unwrap();
@@ -94,7 +98,7 @@ fn serve_with(options: ServeOptions) -> Api {
     let addr = listener.local_addr().unwrap();
     // Never set: the server lives until the test process ends.
     let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-    api::serve(listener, TOKEN.to_owned(), fake.clone(), options, stop).unwrap();
+    api::serve_with_routes(listener, TOKEN.to_owned(), fake.clone(), extra, options, stop).unwrap();
     Api { addr, fake, _tmp: tmp }
 }
 
@@ -642,4 +646,72 @@ fn a_token_file_others_can_read_is_replaced() {
     assert_ne!(t1, t2, "a token file readable by everyone was trusted");
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(api::load_or_create_token(tmp.path()).unwrap(), t2);
+}
+
+/// A route set of its own: `GET /api/v1/x` answers who asked and what it saw; any other method
+/// there is refused with a code; every other path is not its.
+struct Extra;
+
+impl api::RouteSet for Extra {
+    fn handle(&self, req: &api::ApiRequest<'_>, who: api::Principal) -> Option<api::Reply> {
+        match req.segments[..] {
+            ["", "api", "v1", "x"] if req.method == "GET" => Some(api::Reply::ok(serde_json::json!({
+                "who": format!("{who:?}"),
+                "loopback": req.peer_is_loopback,
+                "stations": req.backend.station_ids(),
+                "body": req.body.len(),
+            }))),
+            ["", "api", "v1", "x"] => Some(api::Reply::refused(409, "not_now", "x takes GET only for now")),
+            _ => None,
+        }
+    }
+}
+
+fn serve_extra() -> Api {
+    serve_routes(ServeOptions::default(), vec![Box::new(Extra)])
+}
+
+#[test]
+fn extra_route_set_is_asked_after_auth() {
+    let api = serve_extra();
+    // No token: refused before the route set is asked, as every route but the page.
+    let a = get(&api, "/api/v1/x", None);
+    assert_eq!(a.status, 401, "{a:?}");
+    assert_eq!(a.header("WWW-Authenticate").as_deref(), Some("Bearer"));
+    assert_plain(&a);
+    // Another name for this PC: refused before the token is even looked at.
+    let a = send(&api, format!("GET /api/v1/x HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes());
+    assert_eq!(a.status, 421, "{a:?}");
+    // With the token: the route set's own answer.
+    let a = get(&api, "/api/v1/x", Some(TOKEN));
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_plain(&a);
+    let v = a.json();
+    assert_eq!(v["who"], "Operator");
+    assert_eq!(v["loopback"], true);
+    assert_eq!(v["stations"], serde_json::json!(["wtst", "boom"]));
+    // A refusal carries its code beside the plain words.
+    let a = post(&api, "/api/v1/x", "{}");
+    assert_eq!(a.status, 409, "{a:?}");
+    assert_plain(&a);
+    assert_eq!(a.json(), serde_json::json!({"error": "x takes GET only for now", "code": "not_now"}));
+    // The station routes are still answered as before.
+    still_answers(&api);
+    assert!(api.fake.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn extra_route_set_none_falls_through_to_404() {
+    let api = serve_extra();
+    for path in ["/api/v1/y", "/api/v1/x/more", "/api/v1/stations/wtst/nothing"] {
+        let a = get(&api, path, Some(TOKEN));
+        assert_eq!(a.status, 404, "{path}: {a:?}");
+        assert_plain(&a);
+        assert_eq!(a.json(), serde_json::json!({"error": "no such route"}), "{path}");
+    }
+    // The page is still the page.
+    let page = get(&api, "/", None);
+    assert_eq!(page.status, 200);
+    assert!(page.header("Content-Type").unwrap().starts_with("text/html"));
+    still_answers(&api);
 }

@@ -223,7 +223,7 @@ fn start_api(
         commands: Mutex::new(tx),
     };
     let backend: Arc<dyn Backend> = Arc::new(backend);
-    match api::start(settings, backend, stop) {
+    match api::start(settings, backend, Vec::new(), stop) {
         Ok(addr) => {
             emit(json!({"event": "api_started", "address": addr.ip().to_string(), "port": addr.port()}));
             Some(rx)

@@ -1,0 +1,631 @@
+//! The control API: plain HTTP/1.1 on this PC (127.0.0.1 port 8787 unless the settings say
+//! otherwise), JSON in and out, for screens (and later an LLM) to watch and control stations.
+//! The reference, with every route, is `docs/engine/station.md`.
+//!
+//! **Its own small server.** The API reads requests itself, on `std::net`, so that every limit
+//! holds before anything else happens: the request line and headers at most 16 KB (431), a body
+//! only with a `Content-Length` of at most 64 KB (refused with 413 without being read, whatever
+//! length it claims; chunked bodies 411), the whole request read within the read timeout (5 s,
+//! then 408), at most [`MAX_IN_SERVICE`] connections served at once (the next answered 503 at
+//! once), one request per connection (always `Connection: close`). Nothing is percent-decoded:
+//! station ids, item ids and dates must match their own character rules exactly, so an encoded
+//! `/` or `..` is simply not a valid id. A panic while answering is answered 500; the accept
+//! loop is started again if it ever ends.
+//!
+//! **Threads.** One accept thread, and one thread per connection in service. They never touch
+//! a station's processes: a command goes to the supervisor's main loop over a channel and is
+//! waited for at most [`COMMAND_WAIT`]; a status is the latest its producer published
+//! ([`crate::status`]). Only the routes that read files (`log`, `aired`, `alarms?history=1`,
+//! `audit`) read them, on the connection's thread, bounded in memory (the end of a history
+//! file read backwards in chunks; a day of what aired over 50 MB is refused, 413).
+//!
+//! **Live status.** `GET /api/v1/stations/{id}/events` is upgraded to a WebSocket
+//! ([`crate::ws`]): read, checked and answered (101) here like any request, then handed to the
+//! station's sender thread, leaving the service slots above; at most
+//! [`crate::ws::MAX_PER_STATION`] per station and [`crate::ws::MAX_TOTAL`] in all (the next is
+//! answered 503 before the upgrade). Browsers cannot put a header on a WebSocket, so that route,
+//! and no other, also takes the token as the `token` query parameter (compared in the same
+//! constant time; the query is never logged or audited). It also needs an `Origin`, when one is
+//! sent, of `http://` and the request's own `Host`, so a page of another site cannot open it.
+//!
+//! **The page.** `GET /` is the status page (`web/index.html`, built in): served without the
+//! token, it holds no station data and no token; it asks the user for the token and calls the
+//! API with it. Its answer forbids every outside resource (`Content-Security-Policy`).
+//!
+//! **The token.** Every route but `/` needs `Authorization: Bearer <token>`; the token is 32
+//! random bytes in hex in `<runtime-dir>/api-token`, made at the first start (mode 0600 on
+//! Unix; on Windows the file takes the runtime folder's permissions, which are the user's own
+//! when the runtime folder is under their profile) and read at each start. It is compared in
+//! constant time and never logged, echoed or written to the audit.
+//!
+//! **Route sets.** After the `Host` check and the token, the station routes ([`routes`]) answer
+//! first; what they do not answer goes to each [`RouteSet`] given to [`start`], in order, and
+//! what none of them answers is 404. A route set sees the request ([`ApiRequest`]) and who sent
+//! it ([`Principal`]), and answers with a [`Reply`].
+//!
+//! The parts: [`http`] (reading a request, writing an answer), [`auth`] (the token, `Host` and
+//! `Origin`), [`routes`] (the station routes), [`history`] (history files, the planned log).
+
+mod auth;
+mod history;
+mod http;
+mod routes;
+
+pub use auth::{Principal, TOKEN_FILE, load_or_create_token};
+pub use history::planned_log;
+pub use http::Reply;
+pub use routes::STATUS_MAX_AGE_MS;
+
+use crate::alarms::{Alarm, Alarms, Bell};
+use crate::commands::{self, CommandError, CommandMsg, Done, Request};
+use crate::settings::{Settings, StationSettings};
+use crate::status::{Status, StatusShared};
+use crate::ws::Hub;
+use auth::{authorized, host_allowed, host_is_ip, who};
+use http::{Body, HttpRequest, Refused, head_end, parse_head, read_request, write_reply};
+use serde_json::Value;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use time::Date;
+
+/// The port the API listens on, written at each start (in the runtime folder).
+pub const PORT_FILE: &str = "api-port";
+/// The largest request body taken.
+pub const BODY_MAX: u64 = 64 * 1024;
+/// The largest request line and headers taken.
+pub const HEAD_MAX: usize = 16 * 1024;
+/// Connections served at once; the next are answered 503.
+pub const MAX_IN_SERVICE: usize = 16;
+/// Of those, at most this many that have not shown the token yet, so that the others are
+/// always there for a client that sends its request with the token at once.
+pub const MAX_UNAUTHENTICATED: usize = 8;
+/// A connection over that quota waits this long for its whole head: with the token it is
+/// served, without it is answered 503.
+pub const GRACE: Duration = Duration::from_millis(150);
+/// At most this many wait at once: one more and the one that has waited longest is answered
+/// 503 at once, so a burst of connections that send nothing cannot keep a later client with
+/// the token from its wait.
+pub const GRACE_MAX: usize = 64;
+/// How long a command is waited for.
+pub const COMMAND_WAIT: Duration = Duration::from_secs(2);
+/// Lines answered by `alarms?history=1` and `audit`.
+pub const TAIL_LINES: usize = 500;
+/// The most read from the end of the files for those lines.
+const TAIL_BUDGET: u64 = 8 * 1024 * 1024;
+/// A day of what aired larger than this is refused (413).
+pub const AIRED_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// The status page: one self-contained file, built in.
+pub const PAGE: &str = include_str!("../../web/index.html");
+/// What the page's answer allows: its own inline script and styles, calls to this server, and
+/// nothing from anywhere else.
+pub const PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Limits that tests shorten.
+#[derive(Debug, Clone, Copy)]
+pub struct ServeOptions {
+    /// The request line and headers must arrive within this (of the connection's accept).
+    pub head_timeout: Duration,
+    /// The whole request (line, headers, body) must arrive within this.
+    pub read_timeout: Duration,
+    /// Each write of the answer must go through within this.
+    pub write_timeout: Duration,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        ServeOptions { head_timeout: Duration::from_secs(2), read_timeout: Duration::from_secs(5), write_timeout: Duration::from_secs(5) }
+    }
+}
+
+/// What the API asks of the supervisor. [`SupervisorBackend`] is the real one.
+pub trait Backend: Send + Sync + 'static {
+    /// The stations, in settings order.
+    fn station_ids(&self) -> Vec<String>;
+    /// `<station dir>/state` of a station (None: no such station).
+    fn state_dir(&self, station: &str) -> Option<PathBuf>;
+    /// The latest status (None before the first).
+    fn status(&self, station: &str) -> Option<Arc<Status>>;
+    /// The active alarms.
+    fn alarms(&self, station: &str) -> Option<Vec<Alarm>>;
+    /// Carries out a command (already checked by the API), waiting at most [`COMMAND_WAIT`].
+    fn command(&self, station: &str, req: Request) -> Result<Done, CommandError>;
+    /// The log of `date` in force now, with each item's planned start; or (HTTP status, why).
+    fn log(&self, station: &str, date: Date) -> Result<Value, (u16, String)>;
+    /// The bell rung when the station's alarms change (None: the live status is sent only on
+    /// its own schedule).
+    fn bell(&self, _station: &str) -> Option<Arc<Bell>> {
+        None
+    }
+}
+
+/// One station as the API sees it.
+pub struct StationApi {
+    pub settings: StationSettings,
+    pub status: Arc<StatusShared>,
+    pub alarms: Arc<Mutex<Alarms>>,
+}
+
+/// The supervisor behind the API: statuses and alarms shared with the stations' threads,
+/// commands sent to the main loop.
+pub struct SupervisorBackend {
+    pub stations: Vec<StationApi>,
+    pub commands: Mutex<Sender<CommandMsg>>,
+}
+
+impl SupervisorBackend {
+    fn find(&self, id: &str) -> Option<(usize, &StationApi)> {
+        self.stations.iter().enumerate().find(|(_, s)| s.settings.id == id)
+    }
+}
+
+impl Backend for SupervisorBackend {
+    fn station_ids(&self) -> Vec<String> {
+        self.stations.iter().map(|s| s.settings.id.clone()).collect()
+    }
+
+    fn state_dir(&self, station: &str) -> Option<PathBuf> {
+        self.find(station).map(|(_, s)| s.settings.dir.join("state"))
+    }
+
+    fn status(&self, station: &str) -> Option<Arc<Status>> {
+        self.find(station).and_then(|(_, s)| s.status.latest())
+    }
+
+    fn alarms(&self, station: &str) -> Option<Vec<Alarm>> {
+        self.find(station).map(|(_, s)| s.alarms.lock().unwrap_or_else(|e| e.into_inner()).active())
+    }
+
+    fn command(&self, station: &str, req: Request) -> Result<Done, CommandError> {
+        let Some((i, _)) = self.find(station) else { return Err(CommandError::BadRequest("no such station".into())) };
+        let tx = self.commands.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        commands::send_and_wait(&tx, i, req, COMMAND_WAIT)
+    }
+
+    fn log(&self, station: &str, date: Date) -> Result<Value, (u16, String)> {
+        let (_, s) = self.find(station).ok_or((404, "no such station".to_owned()))?;
+        planned_log(&s.settings, date)
+    }
+
+    fn bell(&self, station: &str) -> Option<Arc<Bell>> {
+        self.find(station).map(|(_, s)| s.alarms.lock().unwrap_or_else(|e| e.into_inner()).bell())
+    }
+}
+
+// --- route sets -------------------------------------------------------------------------------------
+
+/// More routes, beside the station routes: asked, in the order given to [`start`], for every
+/// request the station routes do not answer.
+pub trait RouteSet: Send + Sync + 'static {
+    /// None: not mine. Called after the Host check and after `who` is known.
+    fn handle(&self, req: &ApiRequest<'_>, who: Principal) -> Option<Reply>;
+}
+
+/// A request as a [`RouteSet`] sees it (its query is not passed on).
+pub struct ApiRequest<'a> {
+    /// `GET`, `POST`, …
+    pub method: &'a str,
+    /// The path split at `/` (not decoded), so the first is empty: `/api/v1/x` is
+    /// `["", "api", "v1", "x"]`.
+    pub segments: Vec<&'a str>,
+    /// The body (at most [`BODY_MAX`] bytes).
+    pub body: &'a [u8],
+    /// The request came from this PC.
+    pub peer_is_loopback: bool,
+    pub backend: &'a dyn Backend,
+}
+
+// --- starting ---------------------------------------------------------------------------------------
+
+/// Starts the API as the settings say: refuses an address other computers can reach unless
+/// `api.allow_lan` is set, takes (or makes) the token, binds, writes the port to
+/// `<runtime-dir>/api-port` and serves until `stop`, with the station routes and then each of
+/// `extra` (see [`RouteSet`]). The error says why it did not start (the supervisor runs on
+/// without it).
+pub fn start(
+    settings: &Settings,
+    backend: Arc<dyn Backend>,
+    extra: Vec<Box<dyn RouteSet>>,
+    stop: &'static AtomicBool,
+) -> Result<SocketAddr, String> {
+    let ip: IpAddr = settings.api.listen.parse().map_err(|_| format!("{:?} is not an IP address", settings.api.listen))?;
+    if !ip.is_loopback() && !settings.api.allow_lan {
+        return Err(format!(
+            "{ip} can be reached from other computers; the control API listens only on this PC (such as 127.0.0.1) unless the settings say \"api\": {{\"allow_lan\": true}}"
+        ));
+    }
+    let token = load_or_create_token(&settings.runtime_dir).map_err(|e| format!("its token file cannot be made: {e}"))?;
+    let listener = TcpListener::bind((ip, settings.api.port)).map_err(|e| format!("cannot listen on {ip} port {}: {e}", settings.api.port))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let port_file = settings.runtime_dir.join(PORT_FILE);
+    let tmp = settings.runtime_dir.join(format!("{PORT_FILE}.tmp"));
+    if fs::write(&tmp, format!("{}\n", addr.port())).and_then(|()| fs::rename(&tmp, &port_file)).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    serve_with_routes(listener, token, backend, extra, ServeOptions::default(), stop).map_err(|e| e.to_string())?;
+    Ok(addr)
+}
+
+struct Shared {
+    token: String,
+    backend: Arc<dyn Backend>,
+    options: ServeOptions,
+    /// Connections in service (at most [`MAX_IN_SERVICE`]).
+    in_service: AtomicUsize,
+    /// Of those, the ones that have not shown the token yet (at most [`MAX_UNAUTHENTICATED`]).
+    unauthenticated: AtomicUsize,
+    /// The `Host` names taken (lower case, without a port), and the port.
+    hosts: Vec<String>,
+    port: u16,
+    /// Listening on every address of the PC (0.0.0.0 or ::, only with `allow_lan`): a `Host`
+    /// that is an IP address is taken too, whichever of the PC's addresses it is.
+    any_ip: bool,
+    /// Connections to answer 503 and close, off the accept thread.
+    rejects: SyncSender<TcpStream>,
+    /// Over-quota connections waiting a moment for their head ([`GRACE`]).
+    grace: SyncSender<Waiting>,
+    /// The live status connections.
+    hub: Hub,
+    /// The route sets asked after the station routes, in order.
+    extra: Vec<Box<dyn RouteSet>>,
+}
+
+/// A connection over the unauthenticated quota, waiting for its head: what has arrived, when
+/// it was accepted.
+struct Waiting {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    accepted: Instant,
+}
+
+/// Serves the API on `listener` until `stop` (see the module docs), with the station routes
+/// only. Returns the accept thread.
+pub fn serve(
+    listener: TcpListener,
+    token: String,
+    backend: Arc<dyn Backend>,
+    options: ServeOptions,
+    stop: &'static AtomicBool,
+) -> io::Result<JoinHandle<()>> {
+    serve_with_routes(listener, token, backend, Vec::new(), options, stop)
+}
+
+/// As [`serve`], with each of `extra` asked, in order, for what the station routes do not
+/// answer (see [`RouteSet`]).
+pub fn serve_with_routes(
+    listener: TcpListener,
+    token: String,
+    backend: Arc<dyn Backend>,
+    extra: Vec<Box<dyn RouteSet>>,
+    options: ServeOptions,
+    stop: &'static AtomicBool,
+) -> io::Result<JoinHandle<()>> {
+    listener.set_nonblocking(false)?;
+    let addr = listener.local_addr()?;
+    let mut hosts = vec!["127.0.0.1".to_owned(), "localhost".to_owned(), "[::1]".to_owned()];
+    let listen = match addr.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    if !hosts.contains(&listen) {
+        hosts.push(listen);
+    }
+    let (rejects, rejected) = sync_channel::<TcpStream>(64);
+    let (grace, waiting) = sync_channel::<Waiting>(4 * GRACE_MAX);
+    std::thread::Builder::new().name("api-busy".into()).spawn(move || {
+        // Ends when the accept thread (the only sender) ends.
+        for mut stream in rejected {
+            let _ = write_reply(&mut stream, busy());
+            finish(stream, Duration::from_millis(50));
+        }
+    })?;
+    // A blocking accept is woken for the stop by a connection of our own.
+    let wake = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::from(([127, 0, 0, 1], addr.port())),
+        IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port())),
+        _ => addr,
+    };
+    std::thread::Builder::new().name("api-stop".into()).spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
+    })?;
+    let hub = Hub::new(backend.clone(), stop);
+    let shared = Arc::new(Shared {
+        token,
+        backend,
+        options,
+        in_service: AtomicUsize::new(0),
+        unauthenticated: AtomicUsize::new(0),
+        hosts,
+        port: addr.port(),
+        any_ip: addr.ip().is_unspecified(),
+        rejects,
+        grace,
+        hub,
+        extra,
+    });
+    let in_grace = shared.clone();
+    std::thread::Builder::new().name("api-grace".into()).spawn(move || grace_loop(&waiting, &in_grace))?;
+    std::thread::Builder::new().name("api-accept".into()).spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            if catch_unwind(AssertUnwindSafe(|| accept_loop(&listener, &shared, stop))).is_ok() {
+                return;
+            }
+            let _ = writeln!(io::stderr(), "aired-station: the control API's accept loop failed; it starts again in a second");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    })
+}
+
+fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
+    loop {
+        let accepted = listener.accept();
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match accepted {
+            Ok((stream, _)) => dispatch(stream, shared),
+            // Out of file handles, say: tried again shortly.
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn busy() -> Reply {
+    Reply::error(503, "the control API is busy; try again in a moment")
+}
+
+/// Answers 503 and closes, on the busy thread (or here, without waiting, when it is behind).
+fn reject(stream: TcpStream, shared: &Shared) {
+    if let Err(TrySendError::Full(mut stream)) = shared.rejects.try_send(stream) {
+        let _ = stream.set_nonblocking(true);
+        let _ = write_reply(&mut stream, busy());
+    }
+}
+
+/// A connection's place in service: freed when dropped.
+struct Slot {
+    shared: Arc<Shared>,
+    /// Counted among the connections that have not shown the token.
+    unauthenticated: bool,
+}
+
+impl Slot {
+    /// The token was shown: no longer counted as unauthenticated.
+    fn authenticated(&mut self) {
+        if std::mem::take(&mut self.unauthenticated) {
+            self.shared.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.authenticated();
+        self.shared.in_service.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What has arrived on `stream` already, without waiting (at most the head limit and a byte).
+fn arrived(stream: &mut TcpStream, buf: &mut Vec<u8>) {
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut chunk = [0u8; 4096];
+    while buf.len() <= HEAD_MAX {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let _ = stream.set_nonblocking(false);
+}
+
+/// Whether `buf` holds a whole request head carrying the token.
+fn shows_token(buf: &[u8], token: &str) -> bool {
+    head_end(buf).and_then(|end| parse_head(&buf[..end]).ok()).is_some_and(|req| authorized(&req, token))
+}
+
+/// Takes a connection into service, or answers it 503: at most [`MAX_IN_SERVICE`] at once, of
+/// which at most [`MAX_UNAUTHENTICATED`] that have not shown the token yet. Whatever the client
+/// has sent already is looked at first, so a client that sends its request with the token at
+/// once is never turned away for connections that send nothing.
+fn dispatch(mut stream: TcpStream, shared: &Arc<Shared>) {
+    let accepted = Instant::now();
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(shared.options.write_timeout));
+    if shared.in_service.fetch_add(1, Ordering::SeqCst) >= MAX_IN_SERVICE {
+        shared.in_service.fetch_sub(1, Ordering::SeqCst);
+        reject(stream, shared);
+        return;
+    }
+    let mut slot = Slot { shared: shared.clone(), unauthenticated: false };
+    let mut buf = Vec::with_capacity(2048);
+    arrived(&mut stream, &mut buf);
+    if !shows_token(&buf, &shared.token) {
+        if shared.unauthenticated.fetch_add(1, Ordering::SeqCst) >= MAX_UNAUTHENTICATED {
+            shared.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+            // Not in service while it waits: its head may be on its way.
+            drop(slot);
+            wait_for_head(Waiting { stream, buf, accepted }, shared);
+            return;
+        }
+        slot.unauthenticated = true;
+    }
+    serve_on_thread(stream, buf, accepted, slot);
+}
+
+/// Over the quota: waits for its head on the grace thread (503 when its queue is full).
+fn wait_for_head(w: Waiting, shared: &Arc<Shared>) {
+    if let Err(TrySendError::Full(w) | TrySendError::Disconnected(w)) = shared.grace.try_send(w) {
+        reject(w.stream, shared);
+    }
+}
+
+/// The grace thread: each waiting connection is looked at every few milliseconds (without
+/// blocking) until its head is complete or its [`GRACE`] is over. A complete head with the
+/// token is served (a place in service, counted as having shown the token); anything else is
+/// answered 503. None of them holds a place in service while it waits.
+fn grace_loop(waiting: &Receiver<Waiting>, shared: &Arc<Shared>) {
+    let mut pending: Vec<(Waiting, Instant)> = Vec::new();
+    loop {
+        let next = if pending.is_empty() {
+            match waiting.recv() {
+                Ok(w) => Some(w),
+                Err(_) => return,
+            }
+        } else {
+            waiting.recv_timeout(Duration::from_millis(3)).ok()
+        };
+        for w in next.into_iter().chain(std::iter::from_fn(|| waiting.try_recv().ok())) {
+            let _ = w.stream.set_nonblocking(true);
+            if pending.len() >= GRACE_MAX {
+                let (old, _) = pending.remove(0);
+                let _ = old.stream.set_nonblocking(false);
+                reject(old.stream, shared);
+            }
+            pending.push((w, Instant::now() + GRACE));
+        }
+        let now = Instant::now();
+        let mut i = 0;
+        while i < pending.len() {
+            let (w, until) = &mut pending[i];
+            let mut chunk = [0u8; 4096];
+            let mut closed = false;
+            while w.buf.len() <= HEAD_MAX {
+                match w.stream.read(&mut chunk) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(n) => w.buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            let complete = head_end(&w.buf).is_some() || w.buf.len() > HEAD_MAX;
+            if !(complete || closed || now >= *until) {
+                i += 1;
+                continue;
+            }
+            // In arrival order still, so the oldest is first.
+            let (w, _) = pending.remove(i);
+            let _ = w.stream.set_nonblocking(false);
+            if closed {
+                continue;
+            }
+            if shows_token(&w.buf, &shared.token) && shared.in_service.fetch_add(1, Ordering::SeqCst) < MAX_IN_SERVICE {
+                let slot = Slot { shared: shared.clone(), unauthenticated: false };
+                serve_on_thread(w.stream, w.buf, w.accepted, slot);
+            } else {
+                if shows_token(&w.buf, &shared.token) {
+                    shared.in_service.fetch_sub(1, Ordering::SeqCst);
+                }
+                reject(w.stream, shared);
+            }
+        }
+    }
+}
+
+/// Serves a connection taken into service (`slot`) on a thread of its own.
+fn serve_on_thread(stream: TcpStream, buf: Vec<u8>, accepted: Instant, mut slot: Slot) {
+    let shared = slot.shared.clone();
+    // A thread that cannot be made drops the connection (and, with the slot, its count).
+    let _ = std::thread::Builder::new().name("api-conn".into()).spawn(move || {
+        let answered = catch_unwind(AssertUnwindSafe(|| serve_connection(stream, buf, accepted, &shared, &mut slot)));
+        // The answer is out: the slot is free while what the client still sends is drained.
+        drop(slot);
+        if let Ok(Some(stream)) = answered {
+            finish(stream, Duration::from_millis(200));
+        }
+    });
+}
+
+/// Reads and answers one request; the stream back to be finished (None: the client left).
+fn serve_connection(mut stream: TcpStream, buf: Vec<u8>, accepted: Instant, shared: &Shared, slot: &mut Slot) -> Option<TcpStream> {
+    let head_by = accepted + shared.options.head_timeout.min(shared.options.read_timeout);
+    let body_by = accepted + shared.options.read_timeout;
+    let peer_is_loopback = stream.peer_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback());
+    let reply = match read_request(&mut stream, buf, head_by, body_by, |req| {
+        if authorized(req, &shared.token) {
+            slot.authenticated();
+        }
+    }) {
+        Ok(req) => catch_unwind(AssertUnwindSafe(|| route(&req, shared, peer_is_loopback)))
+            .unwrap_or_else(|_| Reply::error(500, "the supervisor failed while answering this request; it is still running")),
+        Err(Refused::Status(code, why)) => Reply::error(code, why),
+        Err(Refused::Gone) => return None,
+    };
+    let reply = match reply {
+        Reply(Body::Upgrade { station, accept }) => match shared.hub.reserve(&station) {
+            Ok(ticket) => {
+                let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+                if stream.write_all(head.as_bytes()).and_then(|()| stream.flush()).is_ok() {
+                    shared.hub.join(ticket, stream);
+                }
+                // Out of the service slots (the caller frees this one).
+                return None;
+            }
+            Err(full) => Reply::error(503, full.why()),
+        },
+        other => other,
+    };
+    let _ = write_reply(&mut stream, reply);
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+    Some(stream)
+}
+
+/// Ends a connection: no more writes, and what the client still sends is read and dropped for
+/// a moment (so a refused body does not reset the connection before the answer is read).
+fn finish(mut stream: TcpStream, linger: Duration) {
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+    let end = Instant::now() + linger;
+    let mut buf = [0u8; 16 * 1024];
+    let mut left = 256 * 1024usize;
+    while left > 0 {
+        let rest = end.saturating_duration_since(Instant::now());
+        if rest.is_zero() || stream.set_read_timeout(Some(rest)).is_err() {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => left = left.saturating_sub(n),
+        }
+    }
+}
+
+// --- routing ----------------------------------------------------------------------------------------
+
+/// The `Host` check, the page, the token; then the station routes, then each route set.
+fn route(req: &HttpRequest, shared: &Shared, peer_is_loopback: bool) -> Reply {
+    let by_ip = shared.any_ip && req.header("Host").is_some_and(|h| host_is_ip(h, shared.port));
+    if !by_ip && !host_allowed(req, &shared.hosts, shared.port) {
+        return Reply::error(421, "this API answers only to 127.0.0.1, localhost, [::1] or its own address (the Host header)");
+    }
+    if req.path == "/" {
+        return if req.method == "GET" { Reply::html(PAGE) } else { routes::method_not_allowed("GET") };
+    }
+    let Some(who) = who(req, &shared.token) else {
+        return Reply::error(401, "this needs the API token: Authorization: Bearer <the token in the runtime folder's api-token file>");
+    };
+    let segments: Vec<&str> = req.path.split('/').collect();
+    if let Some(reply) = routes::station_routes(req, &segments, shared) {
+        return reply;
+    }
+    let api_req = ApiRequest { method: &req.method, segments, body: &req.body, peer_is_loopback, backend: &*shared.backend };
+    shared.extra.iter().find_map(|set| set.handle(&api_req, who)).unwrap_or_else(|| Reply::error(404, "no such route"))
+}
