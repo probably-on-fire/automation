@@ -13,6 +13,7 @@
 //! - [`status`]: the status snapshot and each station's status producer.
 //! - [`api`]: the control API (HTTP on this PC), its token and its routes.
 //! - [`watch`]: each station's watchers (alarms, the silence watch, the log folder).
+//! - [`ws`]: live status over WebSocket.
 //! - [`tail`]: following an events file.
 //! - [`os`]: pids, signals, detached children and the single-instance lock, per system.
 //!
@@ -31,6 +32,7 @@ pub mod station;
 pub mod status;
 pub mod tail;
 pub mod watch;
+pub mod ws;
 
 pub use settings::{ApiSettings, OutputSettings, Settings, SettingsError, StationSettings};
 pub use station::{Station, StationEvent};

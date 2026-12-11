@@ -17,7 +17,7 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 - audiopus_sys 0.2.2: libopus 1.3.1 (static feature): BSD-3-Clause (opus/COPYING; Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin and others), subject to the royalty-free patent licences of Xiph.Org, Microsoft and Broadcom that COPYING names (IETF IPR disclosures 1524, 1914, 1526).
 - libsqlite3-sys 0.30.1: SQLite (bundled feature): public domain.
 
-## All third-party packages (224)
+## All third-party packages (239)
 
 | Package | Version | Licence |
 |---|---|---|
@@ -42,6 +42,7 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | bindgen | 0.73.2 | BSD-3-Clause |
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
+| block-buffer | 0.12.2 | MIT OR Apache-2.0 |
 | block2 | 0.6.2 | MIT |
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
@@ -50,6 +51,7 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | cexpr | 0.6.0 | Apache-2.0/MIT |
 | cfg-expr | 0.20.11 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
+| chacha20 | 0.10.2 | MIT OR Apache-2.0 |
 | clang-sys | 1.9.1 | Apache-2.0 |
 | clap | 4.6.10 | MIT OR Apache-2.0 |
 | clap_builder | 4.6.10 | MIT OR Apache-2.0 |
@@ -58,12 +60,17 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | cmake | 0.1.58 | MIT OR Apache-2.0 |
 | colorchoice | 1.0.6 | MIT OR Apache-2.0 |
 | combine | 4.6.9 | MIT |
+| const-oid | 0.10.3 | Apache-2.0 OR MIT |
 | cookie-factory | 0.3.3 | MIT |
 | coreaudio-rs | 0.14.2 | MIT/Apache-2.0 |
 | cpal | 0.18.2 | Apache-2.0 |
+| cpufeatures | 0.3.2 | MIT OR Apache-2.0 |
+| crypto-common | 0.2.2 | MIT OR Apache-2.0 |
 | dasp_frame | 0.11.0 | MIT OR Apache-2.0 |
 | dasp_sample | 0.11.0 | MIT OR Apache-2.0 |
+| data-encoding | 2.11.1 | MIT |
 | deranged | 0.5.9 | MIT OR Apache-2.0 |
+| digest | 0.11.3 | MIT OR Apache-2.0 |
 | dispatch2 | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
 | ebur128 | 0.1.11 | MIT |
 | either | 1.19.0 | MIT OR Apache-2.0 |
@@ -85,6 +92,9 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 |
 | hashlink | 0.9.1 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
+| http | 1.6.0 | MIT OR Apache-2.0 |
+| httparse | 1.10.1 | MIT OR Apache-2.0 |
+| hybrid-array | 0.4.16 | MIT OR Apache-2.0 |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
 | itertools | 0.13.0 | MIT OR Apache-2.0 |
@@ -142,6 +152,8 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later **(flagged)** |
+| rand | 0.10.5 | MIT OR Apache-2.0 |
+| rand_core | 0.10.1 | MIT OR Apache-2.0 |
 | regex | 1.13.2 | MIT OR Apache-2.0 |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
@@ -159,6 +171,7 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
+| sha1 | 0.11.0 | MIT OR Apache-2.0 |
 | shlex | 1.3.0 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | simd_cesu8 | 1.2.0 | Apache-2.0 OR MIT |
@@ -198,6 +211,8 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | toml_edit | 0.25.21+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 |
+| tungstenite | 0.30.0 | MIT OR Apache-2.0 |
+| typenum | 1.20.1 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT |

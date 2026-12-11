@@ -1,0 +1,764 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Aired status</title>
+<style>
+:root {
+  --bg: #f4f5f7; --panel: #ffffff; --text: #111418; --muted: #4a525c; --line: #c9ced6;
+  --accent: #0b57d0; --on-accent: #ffffff; --focus: #0b57d0; --bar: #dde1e7;
+  --ok: #1b7f3b; --bad: #b3261e; --bad-bg: #b3261e; --bad-text: #ffffff;
+  --amber-bg: #ffe08a; --amber-text: #3a2a00;
+  --meter-green: #2e9e4f; --meter-amber: #e0a100; --meter-red: #d93025;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101317; --panel: #1a1f26; --text: #f1f3f5; --muted: #b4bcc6; --line: #39424d;
+    --accent: #8ab4f8; --on-accent: #0b1a33; --focus: #8ab4f8; --bar: #2b323b;
+    --ok: #6dd58c; --bad: #ff8a80; --bad-bg: #b3261e; --bad-text: #ffffff;
+    --amber-bg: #ffd54f; --amber-text: #2a1f00;
+    --meter-green: #43b864; --meter-amber: #f2b705; --meter-red: #ff5a4f;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { background: var(--bg); color: var(--text); font: 17px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+button { font: inherit; cursor: pointer; }
+button:disabled { cursor: progress; opacity: .6; }
+button:focus-visible, input:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+[hidden] { display: none !important; }
+.band { padding: 10px 16px; font-weight: 600; }
+.band.alarms { background: var(--bad-bg); color: var(--bad-text); font-size: 19px; }
+.band.alarms ul { margin: 4px 0 0; padding-left: 22px; font-weight: 500; }
+.band.conn { background: var(--amber-bg); color: var(--amber-text); font-size: 19px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 20px; margin: 0; }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; }
+.tab { border: 1px solid var(--line); background: var(--bg); color: var(--text); padding: 6px 14px; border-radius: 6px; }
+.tab[aria-selected="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
+.linkish { background: none; border: none; color: var(--accent); text-decoration: underline; padding: 4px; margin-left: auto; }
+main { padding: 16px; max-width: 1200px; margin: 0 auto; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+.panel h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; }
+.login { max-width: 560px; margin: 40px auto; }
+.login input { width: 100%; padding: 10px; font: inherit; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); margin: 8px 0; }
+.primary { background: var(--accent); color: var(--on-accent); border: none; border-radius: 6px; padding: 10px 18px; font-weight: 700; }
+.error { color: var(--bad); font-weight: 600; }
+.stopped { background: var(--bad-bg); color: var(--bad-text); font-size: 22px; font-weight: 700; padding: 12px 16px; border-radius: 8px; margin-bottom: 14px; }
+.onair-label { display: inline-flex; background: var(--bad-bg); color: var(--bad-text); font-weight: 800; letter-spacing: .1em; padding: 2px 10px; border-radius: 4px; font-size: 15px; }
+.onair-title { font-size: 34px; font-weight: 700; line-height: 1.2; margin: 8px 0 2px; overflow-wrap: anywhere; }
+.onair-artist { font-size: 24px; color: var(--muted); overflow-wrap: anywhere; min-height: 1.2em; }
+.progress { height: 14px; background: var(--bar); border-radius: 7px; overflow: hidden; margin: 12px 0 4px; }
+.progress > div { height: 100%; width: 0; background: var(--accent); }
+.times { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; color: var(--muted); }
+.stale .live { opacity: .35; filter: grayscale(1); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; margin-bottom: 14px; }
+.grid > .panel { margin-bottom: 0; }
+.rows { list-style: none; margin: 0 0 10px; padding: 0; }
+.rows li { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 6px 0; border-top: 1px solid var(--line); }
+.rows li:first-child { border-top: none; }
+.rows .t { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 5.5em; }
+.rows .what { flex: 1 1 8em; overflow-wrap: anywhere; }
+.big { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.out { margin-bottom: 12px; }
+.out-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.out-name { font-weight: 700; }
+.meter { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+.meter .ch { width: 1.2em; color: var(--muted); }
+.meter .track { flex: 1; height: 16px; background: var(--bar); border-radius: 3px; overflow: hidden; }
+.meter .fill { height: 100%; width: 0; background: var(--meter-green); }
+.meter .db { width: 4.8em; text-align: right; font-variant-numeric: tabular-nums; }
+.scale { display: flex; justify-content: space-between; margin-left: calc(1.2em + 8px); margin-right: calc(4.8em + 8px); font-size: 12px; color: var(--muted); }
+.state-ok { color: var(--ok); font-weight: 600; }
+.state-bad { color: var(--bad); font-weight: 700; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 14px; }
+td.t { font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.title { overflow-wrap: anywhere; }
+tr.missed td { color: var(--bad); font-weight: 700; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.action { display: flex; flex-direction: column; gap: 4px; min-width: 200px; flex: 1; }
+.action button { padding: 12px 14px; font-weight: 700; border-radius: 6px; border: 2px solid var(--line); background: var(--bg); color: var(--text); }
+.action button.danger { border-color: var(--bad); color: var(--bad); }
+.result { min-height: 1.4em; font-size: 15px; overflow-wrap: anywhere; }
+.result.ok { color: var(--ok); }
+.result.err { color: var(--bad); font-weight: 600; }
+dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); max-width: 520px; width: calc(100% - 32px); padding: 18px; }
+dialog::backdrop { background: rgba(0, 0, 0, .55); }
+dialog h3 { margin: 0 0 8px; font-size: 22px; }
+dialog label { display: flex; flex-direction: column; font-weight: 600; margin-top: 10px; }
+dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); }
+.dialog-buttons { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+.dialog-buttons button { padding: 10px 16px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+.dialog-buttons button.confirm { background: var(--bad-bg); color: var(--bad-text); border-color: var(--bad-bg); font-weight: 700; }
+.muted { color: var(--muted); }
+@media (max-width: 600px) {
+  body { font-size: 16px; }
+  main { padding: 10px; }
+  .onair-title { font-size: 26px; }
+  .onair-artist { font-size: 19px; }
+  .action { min-width: 140px; }
+  th, td { padding: 6px 4px; }
+  td.t { font-size: 14px; }
+}
+</style>
+</head>
+<body>
+<div id="alarm-band" class="band alarms" aria-label="Alarms" hidden></div>
+<div id="conn-band" class="band conn" role="status" hidden>Not connected to Aired. What is shown below is not live; trying again.</div>
+<header>
+  <h1>Aired</h1>
+  <div id="tabs" class="tabs" role="tablist" aria-label="Stations"></div>
+  <button id="forget" class="linkish" type="button" hidden>Forget token</button>
+</header>
+<main>
+  <section id="login" class="panel login" hidden>
+    <h2>Open the status page</h2>
+    <p>Enter the Aired token: it is in the file <strong>api-token</strong> in Aired's runtime folder on this PC (the station guide gives the full path).</p>
+    <label for="token-input">Token</label>
+    <input id="token-input" type="password" autocomplete="off" spellcheck="false" maxlength="200">
+    <button id="token-go" class="primary" type="button">Open</button>
+    <p id="login-error" class="error" role="alert"></p>
+    <p class="muted">The token is kept only until this browser is closed.</p>
+  </section>
+  <div id="stations"></div>
+</main>
+
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <h3 id="confirm-title"></h3>
+  <p id="confirm-text"></p>
+  <div id="confirm-fields">
+    <label>Your name <input id="confirm-who" type="text" maxlength="200" autocomplete="name"></label>
+    <label>Reason (required) <input id="confirm-reason" type="text" maxlength="200" required></label>
+  </div>
+  <p id="confirm-error" class="error" role="alert"></p>
+  <div class="dialog-buttons">
+    <button id="confirm-cancel" type="button">Cancel</button>
+    <button id="confirm-ok" class="confirm" type="button"></button>
+  </div>
+</dialog>
+
+<script>
+(function () {
+  'use strict';
+
+  var TOKEN_KEY = 'aired-token';
+  var WHO_KEY = 'who';
+  var STALE_MS = 3000;
+  var AIRED_EVERY_MS = 15000;
+  var SOURCES = { a: 'Engine A', b: 'Engine B', fallback: 'Fallback audio', silence: 'Silence' };
+  var ENDINGS = { complete: 'Played in full', cut: 'Cut short', skipped: 'Skipped', dropped: 'Dropped', not_aired: 'Did not air' };
+
+  var token = null;
+  var stations = [];
+  var views = {};
+  var started = false;
+
+  /* sessionStorage can be missing or refused (private windows): the page works without it. */
+  function load(key) { try { return window.sessionStorage.getItem(key); } catch (e) { return null; } }
+  function save(key, value) { try { window.sessionStorage.setItem(key, value); } catch (e) { /* kept in memory only */ } }
+  function forget(key) { try { window.sessionStorage.removeItem(key); } catch (e) { /* nothing kept */ } }
+
+  function $(id) { return document.getElementById(id); }
+
+  /* Every piece of text goes in with textContent: titles come from files and logs. */
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) { e.className = cls; }
+    if (text !== undefined && text !== null) { e.textContent = String(text); }
+    return e;
+  }
+  function clear(e) { while (e.firstChild) { e.removeChild(e.firstChild); } }
+
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function duration(ms) {
+    if (!isFinite(ms) || ms < 0) { ms = 0; }
+    var s = Math.floor(ms / 1000);
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    s = s % 60;
+    return h > 0 ? h + ':' + pad(m) + ':' + pad(s) : m + ':' + pad(s);
+  }
+  /* The clock time as the log writes it (its own offset): 2026-12-11T14:03:07+01:00 shows 14:03:07. */
+  function logTime(text) {
+    if (typeof text !== 'string' || text.length < 19) { return ''; }
+    return text.substring(11, 19);
+  }
+  function ago(text) {
+    var t = Date.parse(text);
+    if (!isFinite(t)) { return ''; }
+    var s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 60) { return s + ' s ago'; }
+    if (s < 3600) { return Math.floor(s / 60) + ' min ago'; }
+    return Math.floor(s / 3600) + ' h ' + Math.floor((s % 3600) / 60) + ' min ago';
+  }
+  function localDate() {
+    var d = new Date();
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+  function requestId() {
+    var bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    var out = '';
+    for (var i = 0; i < bytes.length; i++) { out += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16); }
+    return out;
+  }
+
+  function api(method, path, body) {
+    var init = { method: method, headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' };
+    if (body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    return fetch(path, init).then(function (r) {
+      return r.text().then(function (text) {
+        var data = null;
+        try { data = JSON.parse(text); } catch (e) { data = null; }
+        if (!r.ok) {
+          var err = new Error(data && typeof data.error === 'string' ? data.error : 'Aired answered ' + r.status);
+          err.status = r.status;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+
+  /* --- opening ---------------------------------------------------------------------------- */
+
+  function showLogin(message) {
+    $('login').hidden = false;
+    $('forget').hidden = true;
+    $('login-error').textContent = message || '';
+    $('token-input').value = '';
+    $('token-input').focus();
+  }
+
+  function tryToken(candidate) {
+    token = candidate;
+    return api('GET', '/api/v1/stations').then(function (data) {
+      save(TOKEN_KEY, candidate);
+      $('login').hidden = true;
+      $('forget').hidden = false;
+      start(data && Array.isArray(data.stations) ? data.stations : []);
+    }, function (err) {
+      token = null;
+      forget(TOKEN_KEY);
+      showLogin(err.status === 401 ? 'That token is not right. Copy it again from the api-token file.' : 'Aired could not be reached: ' + err.message);
+    });
+  }
+
+  $('token-go').addEventListener('click', function () {
+    var t = $('token-input').value.trim();
+    if (t) { tryToken(t); }
+  });
+  $('token-input').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { $('token-go').click(); }
+  });
+  $('forget').addEventListener('click', function () {
+    forget(TOKEN_KEY);
+    token = null;
+    window.location.reload();
+  });
+
+  /* --- the stations ----------------------------------------------------------------------- */
+
+  function start(ids) {
+    if (started) { return; }
+    started = true;
+    stations = ids.filter(function (id) { return typeof id === 'string'; });
+    if (stations.length === 0) {
+      $('stations').appendChild(el('p', 'panel', 'Aired has no stations in its settings.'));
+      return;
+    }
+    stations.forEach(function (id) {
+      var v = buildStation(id);
+      views[id] = v;
+      $('stations').appendChild(v.root);
+      if (stations.length > 1) {
+        var b = el('button', 'tab', id);
+        b.type = 'button';
+        b.setAttribute('role', 'tab');
+        b.addEventListener('click', function () { select(id); });
+        v.tab = b;
+        $('tabs').appendChild(b);
+      }
+      connect(v);
+      loadAired(v);
+    });
+    select(stations[0]);
+    window.setInterval(tick, 250);
+    window.setInterval(function () { stations.forEach(function (id) { loadAired(views[id]); }); }, AIRED_EVERY_MS);
+  }
+
+  function select(id) {
+    stations.forEach(function (s) {
+      var v = views[s];
+      v.root.hidden = s !== id;
+      if (v.tab) { v.tab.setAttribute('aria-selected', s === id ? 'true' : 'false'); }
+    });
+  }
+
+  function panel(title) {
+    var p = el('section', 'panel');
+    p.appendChild(el('h2', null, title));
+    return p;
+  }
+
+  var ACTIONS = [
+    { label: 'Skip', command: 'skip', danger: false, title: 'Skip what is on air?', text: 'The item on air is cut short and the log goes on with the next item.', ok: 'Yes, skip' },
+    { label: 'Stop', command: 'stop', danger: true, title: 'Stop this station?', text: 'The station goes silent until someone presses "Back to log".', ok: 'Yes, stop', twice: true },
+    { label: 'Back to log', command: 'resume', danger: false, title: 'Go back to the log?', text: 'The station plays again from where the log is now.', ok: 'Yes, back to log' },
+    { label: "Reload today's log", command: 'reload_log', danger: false, title: "Reload today's log?", text: "Today's log file is read again and used from now on.", ok: 'Yes, reload' }
+  ];
+
+  function buildStation(id) {
+    var v = { id: id, ws: null, backoff: 1000, status: null, receivedAt: 0 };
+    var root = el('div', 'station');
+    root.setAttribute('aria-label', 'Station ' + id);
+
+    v.stoppedBand = el('div', 'stopped', 'Stopped: this station is silent until "Back to log" is pressed.');
+    v.stoppedBand.setAttribute('role', 'alert');
+    v.stoppedBand.hidden = true;
+    root.appendChild(v.stoppedBand);
+
+    var onair = panel(id);
+    var live = el('div', 'live');
+    live.appendChild(el('span', 'onair-label', 'ON AIR'));
+    v.title = el('div', 'onair-title', 'Waiting for Aired');
+    v.artist = el('div', 'onair-artist', '');
+    v.bar = el('div', 'progress');
+    v.bar.setAttribute('role', 'progressbar');
+    v.bar.setAttribute('aria-label', 'How much of the item on air has played');
+    v.bar.setAttribute('aria-valuemin', '0');
+    v.bar.setAttribute('aria-valuemax', '100');
+    v.barFill = el('div');
+    v.bar.appendChild(v.barFill);
+    var times = el('div', 'times');
+    v.elapsed = el('span');
+    v.remaining = el('span');
+    times.appendChild(v.elapsed);
+    times.appendChild(v.remaining);
+    live.appendChild(v.title);
+    live.appendChild(v.artist);
+    live.appendChild(v.bar);
+    live.appendChild(times);
+    onair.appendChild(live);
+    root.appendChild(onair);
+
+    var grid = el('div', 'grid');
+    var next = panel('Next');
+    v.next = el('ul', 'rows live');
+    next.appendChild(v.next);
+    next.appendChild(el('h2', null, 'Next timed item'));
+    v.timed = el('div', 'live');
+    next.appendChild(v.timed);
+    grid.appendChild(next);
+
+    var outs = panel('Outputs');
+    v.outputs = el('div', 'live');
+    outs.appendChild(v.outputs);
+    grid.appendChild(outs);
+
+    var engines = panel('Engines');
+    v.engines = el('ul', 'rows live');
+    engines.appendChild(v.engines);
+    grid.appendChild(engines);
+    root.appendChild(grid);
+
+    var control = panel('Control');
+    var row = el('div', 'actions');
+    ACTIONS.forEach(function (a) {
+      var box = el('div', 'action');
+      var b = el('button', a.danger ? 'danger' : null, a.label);
+      b.type = 'button';
+      var result = el('div', 'result');
+      result.setAttribute('role', 'status');
+      result.setAttribute('aria-live', 'polite');
+      b.addEventListener('click', function () { ask(v, a, b, result); });
+      box.appendChild(b);
+      box.appendChild(result);
+      row.appendChild(box);
+    });
+    control.appendChild(row);
+    root.appendChild(control);
+
+    var aired = panel('What aired (last 20)');
+    v.aired = el('div');
+    aired.appendChild(v.aired);
+    root.appendChild(aired);
+
+    v.root = root;
+    return v;
+  }
+
+  /* --- the live status ---------------------------------------------------------------------- */
+
+  function connect(v) {
+    var url = new URL('/api/v1/stations/' + encodeURIComponent(v.id) + '/events', window.location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.search = '?token=' + encodeURIComponent(token);
+    var ws;
+    try { ws = new WebSocket(url.href); } catch (e) { retry(v); return; }
+    v.ws = ws;
+    ws.onmessage = function (ev) {
+      var data;
+      try { data = JSON.parse(ev.data); } catch (e) { return; }
+      v.backoff = 1000;
+      v.receivedAt = Date.now();
+      v.status = data;
+      render(v);
+    };
+    ws.onclose = function () {
+      if (v.ws === ws) { v.ws = null; retry(v); }
+    };
+    ws.onerror = function () { /* onclose follows */ };
+  }
+
+  /* Tried again after 1 s, then 2, 4, 8 and 10 s at most. */
+  function retry(v) {
+    var wait = v.backoff;
+    v.backoff = Math.min(v.backoff * 2, 10000);
+    window.setTimeout(function () { if (token) { connect(v); } }, wait);
+  }
+
+  /* Live: connected, and the status shown is at most 3 s old (its age when sent plus since). */
+  function isLive(v) {
+    var s = v.status;
+    if (!s || !v.ws || typeof s.age_ms !== 'number') { return false; }
+    return Date.now() - v.receivedAt + s.age_ms <= STALE_MS;
+  }
+
+  function levelText(db) {
+    if (typeof db !== 'number') { return 'unknown'; }
+    return db <= -119 ? 'silent' : db.toFixed(1) + ' dB';
+  }
+
+  function meter(name, db) {
+    var row = el('div', 'meter');
+    row.appendChild(el('span', 'ch', name.charAt(0)));
+    var track = el('div', 'track');
+    track.setAttribute('role', 'meter');
+    track.setAttribute('aria-label', name + ' level');
+    track.setAttribute('aria-valuemin', '-60');
+    track.setAttribute('aria-valuemax', '0');
+    var value = typeof db === 'number' ? Math.max(-60, Math.min(0, db)) : -60;
+    track.setAttribute('aria-valuenow', String(Math.round(value)));
+    track.setAttribute('aria-valuetext', name + ' ' + levelText(db));
+    var fill = el('div', 'fill');
+    fill.style.width = ((value + 60) / 60 * 100).toFixed(1) + '%';
+    fill.style.background = value > -6 ? 'var(--meter-red)' : (value > -18 ? 'var(--meter-amber)' : 'var(--meter-green)');
+    track.appendChild(fill);
+    row.appendChild(track);
+    row.appendChild(el('span', 'db', levelText(db)));
+    return row;
+  }
+
+  function scale() {
+    var s = el('div', 'scale');
+    s.setAttribute('aria-hidden', 'true');
+    ['-60', '-48', '-36', '-24', '-12', '0 dB'].forEach(function (t) { s.appendChild(el('span', null, t)); });
+    return s;
+  }
+
+  function itemTitle(item) {
+    if (!item) { return ''; }
+    if (item.kind === 'fill') { return 'Fill'; }
+    return item.title || item.item_id || 'Untitled';
+  }
+
+  function render(v) {
+    var s = v.status || {};
+    v.stoppedBand.hidden = !s.stopped;
+    var now = s.now;
+    if (!s.time) {
+      v.title.textContent = 'Aired is starting; no status yet';
+      v.artist.textContent = '';
+    } else if (now) {
+      v.title.textContent = itemTitle(now);
+      v.artist.textContent = now.kind === 'fill' ? '' : (now.artist || '');
+    } else {
+      v.title.textContent = s.stopped ? 'Nothing: stopped' : 'Nothing is on air';
+      v.artist.textContent = '';
+    }
+
+    clear(v.next);
+    (Array.isArray(s.next) ? s.next : []).slice(0, 3).forEach(function (item) {
+      var li = el('li');
+      li.appendChild(el('span', 't', logTime(item.started)));
+      var what = el('span', 'what', itemTitle(item));
+      if (item.artist && item.kind !== 'fill') { what.appendChild(el('span', 'muted', ' – ' + item.artist)); }
+      li.appendChild(what);
+      v.next.appendChild(li);
+    });
+    if (!v.next.firstChild) { v.next.appendChild(el('li', 'muted', 'Nothing planned yet')); }
+
+    clear(v.outputs);
+    (Array.isArray(s.outputs) ? s.outputs : []).forEach(function (o) {
+      var box = el('div', 'out');
+      var head = el('div', 'out-head');
+      head.appendChild(el('span', 'out-name', o.name));
+      var src = o.running ? (SOURCES[o.source] || 'Not known yet') : 'Not running';
+      var good = o.running && (o.source === 'a' || o.source === 'b');
+      head.appendChild(el('span', good ? 'state-ok' : 'state-bad', 'Playing: ' + src));
+      box.appendChild(head);
+      box.appendChild(meter('Left', o.peak_l));
+      box.appendChild(meter('Right', o.peak_r));
+      box.appendChild(scale());
+      v.outputs.appendChild(box);
+    });
+    if (!v.outputs.firstChild) { v.outputs.appendChild(el('p', 'muted', 'No outputs reported yet')); }
+
+    clear(v.engines);
+    (Array.isArray(s.engines) ? s.engines : []).forEach(function (e) {
+      var li = el('li');
+      li.appendChild(el('span', 'what', 'Engine ' + String(e.role).toUpperCase()));
+      var restarts = e.restarts > 0 ? ' (restarted ' + e.restarts + (e.restarts === 1 ? ' time)' : ' times)') : '';
+      li.appendChild(el('span', e.running ? 'state-ok' : 'state-bad', (e.running ? 'Running' : 'Not running') + restarts));
+      v.engines.appendChild(li);
+    });
+    var fb = el('li');
+    fb.appendChild(el('span', 'what', 'Fallback audio'));
+    fb.appendChild(el('span', s.fallback_ready ? 'state-ok' : 'state-bad', s.fallback_ready ? 'Ready' : 'Not ready'));
+    v.engines.appendChild(fb);
+
+    tick();
+  }
+
+  /* Every quarter second: the progress, the countdown, and whether what is shown is live. */
+  function tick() {
+    var anyDown = false;
+    stations.forEach(function (id) {
+      var v = views[id];
+      var live = isLive(v);
+      if (!live) { anyDown = true; }
+      v.root.classList.toggle('stale', !live);
+      var s = v.status || {};
+      var since = live ? Date.now() - v.receivedAt : 0;
+      var now = s.now;
+      if (now && s.time) {
+        var total = Math.max(0, Date.parse(now.ends) - Date.parse(now.started));
+        var done = Math.min(Math.max(0, (now.progress_ms || 0) + (s.stopped ? 0 : since)), total);
+        var pct = total > 0 ? done / total * 100 : 0;
+        v.barFill.style.width = pct.toFixed(1) + '%';
+        v.bar.setAttribute('aria-valuenow', String(Math.round(pct)));
+        v.elapsed.textContent = duration(done) + ' played';
+        v.remaining.textContent = duration(total - done) + ' left';
+      } else {
+        v.barFill.style.width = '0';
+        v.bar.setAttribute('aria-valuenow', '0');
+        v.elapsed.textContent = '';
+        v.remaining.textContent = '';
+      }
+      clear(v.timed);
+      if (s.next_hard) {
+        v.timed.appendChild(el('div', 'big', 'in ' + duration((s.next_hard.in_ms || 0) - since)));
+        v.timed.appendChild(el('div', 'muted', 'at ' + logTime(s.next_hard.time)));
+      } else {
+        v.timed.appendChild(el('div', 'muted', 'No timed item ahead in the logs'));
+      }
+    });
+    $('conn-band').hidden = !(token && stations.length > 0 && anyDown);
+    renderAlarms();
+  }
+
+  /* The band is rebuilt only when the alarms change (its heading is what a screen reader
+     announces); the "raised ... ago" texts are brought up to date in place. */
+  var alarmsShown = null;
+  function renderAlarms() {
+    var band = $('alarm-band');
+    var rows = [];
+    var old = false;
+    stations.forEach(function (id) {
+      var s = views[id].status;
+      var list = s && Array.isArray(s.alarms) ? s.alarms : [];
+      if (list.length > 0 && !isLive(views[id])) { old = true; }
+      list.forEach(function (a) { rows.push({ text: (stations.length > 1 ? id + ': ' : '') + a.text, raised: a.raised, count: a.count }); });
+    });
+    var key = JSON.stringify([old, rows]);
+    if (key !== alarmsShown) {
+      alarmsShown = key;
+      clear(band);
+      if (rows.length > 0) {
+        var head = el('div', null, (rows.length === 1 ? '1 alarm' : rows.length + ' alarms') + (old ? ' (last known; not live)' : ''));
+        head.setAttribute('role', 'alert');
+        band.appendChild(head);
+        var ul = el('ul');
+        rows.forEach(function (r) {
+          var li = el('li', null, r.text);
+          li.appendChild(el('span', 'ago'));
+          ul.appendChild(li);
+        });
+        band.appendChild(ul);
+      }
+      band.hidden = rows.length === 0;
+    }
+    var agos = band.querySelectorAll('.ago');
+    rows.forEach(function (r, i) {
+      if (agos[i]) { agos[i].textContent = ' (raised ' + ago(r.raised) + (r.count > 1 ? ', ' + r.count + ' times' : '') + ')'; }
+    });
+  }
+
+  /* --- what aired --------------------------------------------------------------------------- */
+
+  function stationDate(v) {
+    var s = v.status;
+    if (s && s.now && typeof s.now.log_date === 'string') { return s.now.log_date; }
+    return localDate();
+  }
+
+  function loadAired(v) {
+    api('GET', '/api/v1/stations/' + encodeURIComponent(v.id) + '/aired?date=' + stationDate(v)).then(function (data) {
+      renderAired(v, data && Array.isArray(data.rows) ? data.rows : []);
+    }, function (err) {
+      if (err.status === 404) { renderAired(v, []); } else { renderAired(v, null, err.status ? err.message : 'Aired could not be reached.'); }
+    });
+  }
+
+  function renderAired(v, rows, problem) {
+    clear(v.aired);
+    if (!rows) {
+      v.aired.appendChild(el('p', 'error', 'What aired cannot be shown: ' + problem));
+      return;
+    }
+    if (rows.length === 0) {
+      v.aired.appendChild(el('p', 'muted', 'Nothing has aired yet today.'));
+      return;
+    }
+    var table = el('table');
+    var thead = el('thead');
+    var head = el('tr');
+    ['Time', 'Title', 'How it ended'].forEach(function (t) {
+      var th = el('th', null, t);
+      th.scope = 'col';
+      head.appendChild(th);
+    });
+    thead.appendChild(head);
+    table.appendChild(thead);
+    var body = el('tbody');
+    rows.slice(-20).reverse().forEach(function (r) {
+      var missed = r.aired === false;
+      var tr = el('tr', missed ? 'missed' : null);
+      tr.appendChild(el('td', 't', logTime(r.start)));
+      var title = r.played_as === 'fill' ? 'Fill' : (r.title || r.item_id || 'Untitled');
+      if (r.artist && r.played_as !== 'fill') { title += ' – ' + r.artist; }
+      tr.appendChild(el('td', 'title', title));
+      var ended = ENDINGS[r.ended] || String(r.ended || '');
+      tr.appendChild(el('td', null, missed ? 'NOT AIRED: ' + ended : ended));
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    v.aired.appendChild(table);
+  }
+
+  /* --- commands ------------------------------------------------------------------------------ */
+
+  var asking = null;
+
+  function openDialog(title, text, okLabel, withFields) {
+    $('confirm-title').textContent = title;
+    $('confirm-text').textContent = text;
+    $('confirm-ok').textContent = okLabel;
+    $('confirm-error').textContent = '';
+    $('confirm-fields').hidden = !withFields;
+    var d = $('confirm');
+    if (typeof d.showModal === 'function') { if (!d.open) { d.showModal(); } } else { d.setAttribute('open', ''); }
+    if (withFields) {
+      $('confirm-who').value = load(WHO_KEY) || '';
+      $('confirm-reason').value = '';
+      $($('confirm-who').value ? 'confirm-reason' : 'confirm-who').focus();
+    } else {
+      $('confirm-cancel').focus();
+    }
+  }
+
+  function closeDialog() {
+    var d = $('confirm');
+    if (typeof d.close === 'function') { if (d.open) { d.close(); } } else { d.removeAttribute('open'); }
+  }
+
+  function ask(v, action, button, result) {
+    asking = { v: v, action: action, button: button, result: result, step: 1 };
+    openDialog(action.title + (stations.length > 1 ? ' (' + v.id + ')' : ''), action.text, action.ok, true);
+  }
+
+  function hasControl(t) {
+    for (var i = 0; i < t.length; i++) {
+      var c = t.charCodeAt(i);
+      if (c < 32 || c === 127) { return true; }
+    }
+    return false;
+  }
+
+  $('confirm-cancel').addEventListener('click', function () { asking = null; closeDialog(); });
+  $('confirm').addEventListener('close', function () { asking = null; });
+  $('confirm-reason').addEventListener('keydown', function (e) { if (e.key === 'Enter') { $('confirm-ok').click(); } });
+
+  $('confirm-ok').addEventListener('click', function () {
+    var st = asking;
+    if (!st) { closeDialog(); return; }
+    if (st.step === 1) {
+      var who = $('confirm-who').value.trim();
+      var reason = $('confirm-reason').value.trim();
+      if (reason.length < 1 || reason.length > 200 || hasControl(reason)) {
+        $('confirm-error').textContent = 'Write a reason of 1 to 200 characters.';
+        $('confirm-reason').focus();
+        return;
+      }
+      if (who.length > 200 || hasControl(who)) {
+        $('confirm-error').textContent = 'Your name can be at most 200 characters.';
+        $('confirm-who').focus();
+        return;
+      }
+      if (who) { save(WHO_KEY, who); }
+      st.who = who;
+      st.reason = reason;
+      if (st.action.twice) {
+        st.step = 2;
+        openDialog('Are you sure?', 'This station will go silent now, and stay silent until someone presses "Back to log".', 'Yes, stop it now', false);
+        return;
+      }
+    }
+    asking = null;
+    closeDialog();
+    var body = { command: st.action.command, reason: st.reason, source: 'page', request_id: requestId() };
+    if (st.who) { body.who = st.who; }
+    if (st.action.command === 'reload_log') { body.date = stationDate(st.v); }
+    sendCommand(st.v, body, st.button, st.result);
+  });
+
+  /* A command keeps its request id when it is sent again, so a retry is never carried out twice. */
+  function sendCommand(v, body, button, result) {
+    button.disabled = true;
+    result.className = 'result';
+    clear(result);
+    result.textContent = 'Sending…';
+    api('POST', '/api/v1/stations/' + encodeURIComponent(v.id) + '/commands', body).then(function (data) {
+      button.disabled = false;
+      result.className = 'result ok';
+      result.textContent = 'Done: ' + (data && data.detail ? data.detail : 'carried out') + (data && data.duplicate ? ' (it had been done already)' : '');
+    }, function (err) {
+      button.disabled = false;
+      result.className = 'result err';
+      result.textContent = err.status ? err.message : 'Aired did not answer, so it may not have been done.';
+      if (!err.status || err.status === 503) {
+        var again = el('button', 'linkish', 'Try again');
+        again.type = 'button';
+        again.addEventListener('click', function () { sendCommand(v, body, button, result); });
+        result.appendChild(document.createTextNode(' '));
+        result.appendChild(again);
+      }
+    });
+  }
+
+  /* --- start ---------------------------------------------------------------------------------- */
+
+  var kept = load(TOKEN_KEY);
+  if (kept) { tryToken(kept); } else { showLogin(''); }
+})();
+</script>
+</body>
+</html>

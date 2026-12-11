@@ -19,6 +19,19 @@
 //! `audit`) read them, on the connection's thread, bounded in memory (the end of a history
 //! file read backwards in chunks; a day of what aired over 50 MB is refused, 413).
 //!
+//! **Live status.** `GET /api/v1/stations/{id}/events` is upgraded to a WebSocket
+//! ([`crate::ws`]): read, checked and answered (101) here like any request, then handed to the
+//! station's sender thread, leaving the service slots above; at most
+//! [`crate::ws::MAX_PER_STATION`] per station and [`crate::ws::MAX_TOTAL`] in all (the next is
+//! answered 503 before the upgrade). Browsers cannot put a header on a WebSocket, so that route,
+//! and no other, also takes the token as the `token` query parameter (compared in the same
+//! constant time; the query is never logged or audited). It also needs an `Origin`, when one is
+//! sent, of `http://` and the request's own `Host`, so a page of another site cannot open it.
+//!
+//! **The page.** `GET /` is the status page (`web/index.html`, built in): served without the
+//! token, it holds no station data and no token; it asks the user for the token and calls the
+//! API with it. Its answer forbids every outside resource (`Content-Security-Policy`).
+//!
 //! **The token.** Every route but `/` needs `Authorization: Bearer <token>`; the token is 32
 //! random bytes in hex in `<runtime-dir>/api-token`, made at the first start (mode 0600 on
 //! Unix; on Windows the file takes the runtime folder's permissions, which are the user's own
@@ -31,7 +44,9 @@ use crate::commands::{
     valid_item_id,
 };
 use crate::settings::{Settings, StationSettings};
+use crate::alarms::Bell;
 use crate::status::{Status, StatusShared, alarm_json};
+use crate::ws::Hub;
 use aired_render::{FRAMES_PER_BLOCK, FRAMES_PER_DAY, Outcome, Planner, Settings as RenderSettings};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -77,8 +92,11 @@ pub const TAIL_LINES: usize = 500;
 const TAIL_BUDGET: u64 = 8 * 1024 * 1024;
 /// A day of what aired larger than this is refused (413).
 pub const AIRED_MAX_BYTES: u64 = 50 * 1024 * 1024;
-/// The page, until the status page arrives.
-const PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Aired</title><p>The status page arrives with the next step of Aired; the control API is under /api/v1/.</p>\n";
+/// The status page: one self-contained file, built in.
+pub const PAGE: &str = include_str!("../web/index.html");
+/// What the page's answer allows: its own inline script and styles, calls to this server, and
+/// nothing from anywhere else.
+pub const PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// Limits that tests shorten.
 #[derive(Debug, Clone, Copy)]
@@ -111,6 +129,11 @@ pub trait Backend: Send + Sync + 'static {
     fn command(&self, station: &str, req: Request) -> Result<Done, CommandError>;
     /// The log of `date` in force now, with each item's planned start; or (HTTP status, why).
     fn log(&self, station: &str, date: Date) -> Result<Value, (u16, String)>;
+    /// The bell rung when the station's alarms change (None: the live status is sent only on
+    /// its own schedule).
+    fn bell(&self, _station: &str) -> Option<Arc<Bell>> {
+        None
+    }
 }
 
 /// One station as the API sees it.
@@ -159,6 +182,10 @@ impl Backend for SupervisorBackend {
     fn log(&self, station: &str, date: Date) -> Result<Value, (u16, String)> {
         let (_, s) = self.find(station).ok_or((404, "no such station".to_owned()))?;
         planned_log(&s.settings, date)
+    }
+
+    fn bell(&self, station: &str) -> Option<Arc<Bell>> {
+        self.find(station).map(|(_, s)| s.alarms.lock().unwrap_or_else(|e| e.into_inner()).bell())
     }
 }
 
@@ -234,6 +261,8 @@ struct Shared {
     rejects: SyncSender<TcpStream>,
     /// Over-quota connections waiting a moment for their head ([`GRACE`]).
     grace: SyncSender<Waiting>,
+    /// The live status connections.
+    hub: Hub,
 }
 
 /// A connection over the unauthenticated quota, waiting for its head: what has arrived, when
@@ -283,6 +312,7 @@ pub fn serve(
         }
         let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
     })?;
+    let hub = Hub::new(backend.clone(), stop);
     let shared = Arc::new(Shared {
         token,
         backend,
@@ -293,6 +323,7 @@ pub fn serve(
         port: addr.port(),
         rejects,
         grace,
+        hub,
     });
     let in_grace = shared.clone();
     std::thread::Builder::new().name("api-grace".into()).spawn(move || grace_loop(&waiting, &in_grace))?;
@@ -508,6 +539,20 @@ fn serve_connection(mut stream: TcpStream, buf: Vec<u8>, accepted: Instant, shar
         Err(Refused::Status(code, why)) => Reply::error(code, why),
         Err(Refused::Gone) => return None,
     };
+    let reply = match reply {
+        Reply::Upgrade { station, accept } => match shared.hub.reserve(&station) {
+            Ok(ticket) => {
+                let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+                if stream.write_all(head.as_bytes()).and_then(|()| stream.flush()).is_ok() {
+                    shared.hub.join(ticket, stream);
+                }
+                // Out of the service slots (the caller frees this one).
+                return None;
+            }
+            Err(full) => Reply::error(503, full.why()),
+        },
+        other => other,
+    };
     let _ = write_reply(&mut stream, reply);
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
@@ -675,6 +720,8 @@ enum Reply {
     Page,
     /// That day's record of what aired, streamed.
     Aired { date: Date, path: PathBuf, len: u64 },
+    /// A live status connection, to be upgraded (`accept`: the `Sec-WebSocket-Accept`).
+    Upgrade { station: String, accept: String },
 }
 
 impl Reply {
@@ -691,9 +738,11 @@ impl Reply {
 
 fn reason_phrase(status: u16) -> &'static str {
     match status {
+        101 => "Switching Protocols",
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -702,6 +751,7 @@ fn reason_phrase(status: u16) -> &'static str {
         411 => "Length Required",
         413 => "Content Too Large",
         422 => "Unprocessable Content",
+        426 => "Upgrade Required",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -732,11 +782,14 @@ fn write_reply(stream: &mut TcpStream, reply: Reply) -> io::Result<()> {
             stream.write_all(&out)
         }
         Reply::Page => {
-            let mut out = head(200, "text/html; charset=utf-8", Some(PAGE.len()), &[]).into_bytes();
+            let extra = [("Content-Security-Policy", PAGE_CSP), ("Referrer-Policy", "no-referrer")];
+            let mut out = head(200, "text/html; charset=utf-8", Some(PAGE.len()), &extra).into_bytes();
             out.extend_from_slice(PAGE.as_bytes());
             stream.write_all(&out)
         }
         Reply::Aired { date, path, len } => stream_aired(stream, date, &path, len),
+        // Answered by the caller; never written as such.
+        Reply::Upgrade { .. } => Ok(()),
     }
 }
 
@@ -769,15 +822,45 @@ fn stream_aired(stream: &mut TcpStream, date: Date, path: &Path, len: u64) -> io
     out.flush()
 }
 
-/// Whether the request carries the token: `Authorization: Bearer <token>`, the token compared
-/// in constant time.
+/// Whether the request carries the token: `Authorization: Bearer <token>`, or, on the live
+/// status route only, the `token` query parameter; compared in constant time.
 fn authorized(req: &HttpRequest, token: &str) -> bool {
     // `Bearer`, in any case, then one or more spaces (RFC 7235).
-    let Some((scheme, given)) = req.header("Authorization").and_then(|v| v.split_once(' ')) else { return false };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
+    let bearer = req
+        .header("Authorization")
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, given)| given.trim_start_matches(' '));
+    if bearer.is_some_and(|given| same_token(given, token)) {
+        return true;
     }
-    let given = given.trim_start_matches(' ');
+    events_station(req).is_some() && query_token(req).is_some_and(|given| same_token(given, token))
+}
+
+/// The `token` query parameter (None when missing or given twice).
+fn query_token(req: &HttpRequest) -> Option<&str> {
+    let mut found = None;
+    for pair in req.query.as_deref().unwrap_or("").split('&') {
+        if let Some(("token", v)) = pair.split_once('=') {
+            if found.replace(v).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
+/// The station of a live status route (`/api/v1/stations/{id}/events`).
+fn events_station(req: &HttpRequest) -> Option<&str> {
+    let mut parts = req.path.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(""), Some("api"), Some("v1"), Some("stations"), Some(id), Some("events"), None) => Some(id),
+        _ => None,
+    }
+}
+
+/// `given` is `token`, compared in constant time (of the token's length).
+fn same_token(given: &str, token: &str) -> bool {
     let (a, b) = (given.as_bytes(), token.as_bytes());
     let mut diff = u8::from(a.len() != b.len());
     for (i, t) in b.iter().enumerate() {
@@ -807,7 +890,7 @@ fn date_param(req: &HttpRequest) -> Result<Date, Reply> {
         .ok_or_else(|| Reply::error(400, "date must be a date such as 2026-12-31 (date=YYYY-MM-DD)"))
 }
 
-const STATION_ROUTES: [&str; 6] = ["status", "log", "aired", "alarms", "audit", "commands"];
+const STATION_ROUTES: [&str; 7] = ["status", "log", "aired", "alarms", "audit", "commands", "events"];
 
 /// Whether the request's `Host` (if it gives one) is this PC by a name the API answers to:
 /// 127.0.0.1, localhost, [::1] or the address it listens on, with no port or its own. A web
@@ -866,6 +949,7 @@ fn route(req: &HttpRequest, shared: &Shared) -> Reply {
                     Err(r) => r,
                 },
                 "alarms" => alarms_reply(req, backend, id, &state),
+                "events" => events_reply(req, shared, id),
                 "audit" => match query(req, &[]) {
                     Some(_) => Reply::ok(json!({"audit": tail_lines(&commands::audit_path(&state), TAIL_LINES)})),
                     None => Reply::error(400, "audit takes no query parameters"),
@@ -875,6 +959,43 @@ fn route(req: &HttpRequest, shared: &Shared) -> Reply {
         }
         _ => Reply::error(404, "no such route"),
     }
+}
+
+/// A live status request: checked (the token was already), then to be upgraded. Its `Origin`,
+/// when sent, must be `http://` and the request's own `Host` (a page of another site cannot
+/// open it); it must ask for WebSocket version 13 with a key.
+fn events_reply(req: &HttpRequest, shared: &Shared, id: &str) -> Reply {
+    if query(req, &["token"]).is_none() {
+        return Reply::error(400, "the only query parameter here is token=<the API token>");
+    }
+    if let Some(origin) = req.header("Origin") {
+        let origin = origin.to_ascii_lowercase();
+        let host = origin.strip_prefix("http://").unwrap_or("");
+        let same = match req.header("Host") {
+            Some(h) => h.eq_ignore_ascii_case(host),
+            None => true,
+        };
+        let probe = HttpRequest { method: String::new(), path: String::new(), query: None, headers: vec![("Host".into(), host.to_owned())], body: Vec::new() };
+        if host.is_empty() || !same || !host_allowed(&probe, &shared.hosts, shared.port) {
+            return Reply::error(403, "the live status opens only from the status page of this PC (the Origin header)");
+        }
+    }
+    let has = |name: &str, word: &str| {
+        req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).flat_map(|(_, v)| v.split(',')).any(|w| w.trim().eq_ignore_ascii_case(word))
+    };
+    if !has("Upgrade", "websocket") || !has("Connection", "upgrade") || req.header("Sec-WebSocket-Version") != Some("13") {
+        return Reply::Json {
+            status: 426,
+            body: json!({"error": "this route is the live status: open it as a WebSocket (version 13)"}),
+            extra: vec![("Upgrade", "websocket"), ("Sec-WebSocket-Version", "13")],
+        };
+    }
+    let key = req.header("Sec-WebSocket-Key").unwrap_or("");
+    let key_ok = key.len() == 24 && key.ends_with("==") && key[..22].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    if !key_ok {
+        return Reply::error(400, "the Sec-WebSocket-Key is missing or not 16 bytes in base64");
+    }
+    Reply::Upgrade { station: id.to_owned(), accept: tungstenite::handshake::derive_accept_key(key.as_bytes()) }
 }
 
 /// A status older than this is not served as current.
@@ -937,6 +1058,9 @@ struct CommandBody {
     who: Option<String>,
     #[serde(default)]
     request_id: Option<String>,
+    /// `page` from the status page; `api` (the default) otherwise.
+    #[serde(default)]
+    source: Option<String>,
 }
 
 /// Why a body is not a command: its name for the audit (if it got that far) and why.
@@ -958,7 +1082,7 @@ fn parse_command(body: &[u8]) -> Result<Request, (Request, NotACommand)> {
     let mut req = Request {
         command: Command::Skip,
         who: b.who.clone().unwrap_or_else(|| "unnamed".to_owned()),
-        source: "api".to_owned(),
+        source: b.source.clone().unwrap_or_else(|| "api".to_owned()),
         reason: b.reason.clone().unwrap_or_default(),
         request_id: b.request_id.clone(),
     };
@@ -997,7 +1121,7 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
             command,
             args: if command.is_some() { r.command.args() } else { json!({}) },
             who: &r.who,
-            source: "api",
+            source: if r.source == "page" { "page" } else { "api" },
             reason: &r.reason,
             request_id: r.request_id.as_deref(),
             result: AuditResult::Refused(why.clone()),

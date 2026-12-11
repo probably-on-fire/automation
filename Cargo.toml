@@ -40,6 +40,9 @@ ebur128 = "0.1.11"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 # Owner-approved (2026-12-10, Task 11): the control API token's random bytes.
 getrandom = "0.4.3"
+# Owner-approved (2026-12-10, Task 12): WebSocket framing for the live status. No TLS; `handshake`
+# only for `derive_accept_key` (the request itself is read by our own server, crates/aired-station/src/api.rs).
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 # Every dependency above is used by at least one crate (2026-12-04). The lint stays allowed so a
 # dependency declared here ahead of the crate that needs it does not fail the build.

@@ -21,6 +21,7 @@ getrandom.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 time.workspace = true
+tungstenite.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

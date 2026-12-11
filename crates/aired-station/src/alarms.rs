@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -44,6 +45,38 @@ pub const HISTORY_MAX_BYTES: u64 = 10 * 1024 * 1024;
 pub const COUNTS_FILE: &str = "alarms-active.json";
 /// The reason written for alarms cleared by a supervisor start.
 pub const RESTART_REASON: &str = "supervisor restarted";
+
+/// Rung at each raise and each clear of a station's alarms (and by whoever else wants that
+/// station's live status sent at once): the WebSocket sender ([`crate::ws`]) waits on it, so
+/// an alarm reaches the status page without waiting for the next quarter second. Ringing takes
+/// a lock held only for an increment, never across any I/O.
+#[derive(Default)]
+pub struct Bell {
+    rung: Mutex<u64>,
+    wake: Condvar,
+}
+
+impl Bell {
+    /// Rings: every waiter wakes.
+    pub fn ring(&self) {
+        let mut n = self.rung.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.wrapping_add(1);
+        self.wake.notify_all();
+    }
+
+    /// How many times it has rung so far (to pass to [`Bell::wait`]).
+    pub fn rung(&self) -> u64 {
+        *self.rung.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until it rings after `seen` (a [`Bell::rung`] value) or `timeout` passes; the
+    /// count now.
+    pub fn wait(&self, seen: u64, timeout: Duration) -> u64 {
+        let guard = self.rung.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self.wake.wait_timeout_while(guard, timeout, |n| *n == seen).unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
 
 /// How much an alarm matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,6 +134,7 @@ pub struct Alarms {
     pending: Vec<Value>,
     counts_changed: bool,
     delay: Option<Duration>,
+    bell: Arc<Bell>,
 }
 
 /// History lines and counts handed over by [`Alarms::take_writes`], to be written.
@@ -184,6 +218,7 @@ impl Alarms {
             pending: Vec::new(),
             counts_changed: false,
             delay: None,
+            bell: Arc::new(Bell::default()),
         };
         let now = OffsetDateTime::now_utc();
         let counts = a.read_counts();
@@ -277,9 +312,17 @@ impl Alarms {
         json!({"time": time_text(at), "event": event, "key": key, "station": self.station})
     }
 
-    /// One history line, to be written.
+    /// The bell rung at each raise and clear.
+    pub fn bell(&self) -> Arc<Bell> {
+        self.bell.clone()
+    }
+
+    /// One history line, to be written. Every raise and every clear comes through here (and
+    /// nothing else does), after the change is made in the set, so this is where the bell is
+    /// rung; a waiter reads the set under its lock, so it sees the change.
     fn write(&mut self, line: Value) {
         self.pending.push(line);
+        self.bell.ring();
     }
 
     /// Raises `key`. Already active: counted, its text updated (and its severity raised if
@@ -313,7 +356,6 @@ impl Alarms {
         let mut line = self.line(now, "raised", key);
         line["severity"] = json!(severity.name());
         line["text"] = json!(text);
-        self.write(line);
         let alarm = Alarm {
             key: key.to_owned(),
             station: self.station.clone(),
@@ -324,6 +366,7 @@ impl Alarms {
             count: 1,
         };
         self.active.insert(key.to_owned(), Active { alarm, clears_at });
+        self.write(line);
         self.write_counts();
     }
 

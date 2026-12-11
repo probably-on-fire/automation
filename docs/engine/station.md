@@ -471,11 +471,11 @@ The supervisor answers HTTP on `api.listen`, `api.port` (127.0.0.1 port 8787 unl
 settings say otherwise), JSON in and out. It says `{"event":"api_started","address":"127.0.0.1","port":8787}`
 when it listens, or `{"event":"api_refused","error":"…"}` when it does not (another program
 holds the port, an address other computers can reach without `allow_lan`): the stations play
-on either way. `GET /` is a placeholder page for now (the status page arrives with the next
-step).
+on either way. `GET /` is the status page (below).
 
-**The token.** Every other route needs the header `Authorization: Bearer <token>` (the word
-`Bearer` in any case, then one or more spaces). The token
+**The token.** Every route but `/` needs the header `Authorization: Bearer <token>` (the word
+`Bearer` in any case, then one or more spaces); the live status route also takes it as the
+`token` query parameter (below), and no other route does. The token
 is in `<runtime dir>/api-token`: 64 hex characters (32 random bytes), made at the first start
 and kept. On Mac and Linux the file is readable by its user only (mode 0600). On Windows it
 has the runtime folder's permissions: put the runtime folder where only the station's user
@@ -500,17 +500,20 @@ the API through a name of its own (DNS rebinding) cannot use it. A request with 
 | `GET /api/v1/stations/<id>/alarms` | `{"alarms": [...]}`: the active alarms. With `?history=1`, `{"history": [...]}`: the last 500 lines of `alarms.jsonl` (and `alarms.jsonl.1` before it). |
 | `GET /api/v1/stations/<id>/audit` | `{"audit": [...]}`: the last 500 commands received (`audit.jsonl` and `.1`). |
 | `POST /api/v1/stations/<id>/commands` | Carries out one command (below). |
+| `GET /api/v1/stations/<id>/events` | The live status, as a WebSocket (below). |
 
 Errors are `{"error": "<plain words>"}` with the status: 400 for a request that is not well
 formed (bad JSON, an unknown field, a bad date or item id, a missing reason), 401 without the
-token, 404 for an unknown route, station, item or log, 405 for the wrong method (with
+token, 403 for a live status request from another site's page (its `Origin`), 426 for a plain
+request to the live status route, 404 for an unknown route, station, item or log, 405 for the wrong method (with
 `Allow`), 408 when the request line and headers do not arrive within 2 seconds of connecting
 or the whole request within 5, 409 when the command does not
 fit the state (nothing is playing, already stopped, not stopped), 411 for a body without a
 `Content-Length`, 413 for a body over 64 KB, 422 for a log file that cannot be played, 431
 for headers over 16 KB, 421 for another `Host`, 500 when something failed inside, 503 when
 the server is busy (below) or a command was not taken within 2 seconds (it is then not
-carried out). The error text is at most 300 characters. Every answer has
+carried out) or a station already has 8 live status connections (32 over every station).
+The error text is at most 300 characters. Every answer has
 `Cache-Control: no-store` and `Connection: close`. Station ids, item ids
 (`^[A-Za-z0-9_+-]{1,96}$`) and dates (exactly `YYYY-MM-DD`) are taken only as written: nothing
 in a path or query is decoded.
@@ -526,7 +529,8 @@ in a path or query is decoded.
 ```
 
 `reason` is required and `who` is optional (`"unnamed"` when left out); each 1 to 200
-characters with no control characters (no line breaks). The answer is
+characters with no control characters (no line breaks). `source` is optional: `"page"` (the
+status page sends it) or `"api"` (when left out); it is written to the audit. The answer is
 `{"from_block": …, "heard_at": "<RFC 3339>", "detail": "<what was done>", "duplicate": false}`.
 
 **Sending again safely.** A 503 for a command means it was not carried out and never will be
@@ -602,6 +606,86 @@ gets 503 at once. A panic while answering is answered 500 and the
 server goes on. (`tiny_http`, approved for this, was tried and set aside:
 a request claiming a huge `Content-Length` made it allocate that much and abort the process,
 and it has no read timeouts or limits on header size or threads.)
+
+### Live status (WebSocket)
+
+`GET /api/v1/stations/<id>/events` is upgraded to a WebSocket (version 13). The server then
+sends the station's status as JSON text messages: the same object as `GET .../status`, with
+the active alarms as they are at that moment and `age_ms` (how old the status was when sent),
+four times a second, and at once when an alarm is raised or cleared (and when the client
+joins). Before Aired has made the first status the message is
+`{"station": "<id>", "time": null, "age_ms": null, "alarms": [...]}`. A status whose `age_ms`
+is over 3000 is not current (its maker is stuck), and the status page shows it as not live.
+
+- **The token in the query.** A browser cannot put a header on a WebSocket, so this route,
+  and only this route, takes the token as `?token=<token>` (the header works too). It is
+  compared as the header is, and the query is never logged, audited or echoed. The `Host`
+  rule applies as everywhere, and an `Origin` header, when sent (browsers always send one),
+  must be `http://` followed by the request's own `Host`: a page of another site, or the page
+  reached under another of this PC's names, is refused 403.
+- **Limits.** At most 8 live status connections per station and 32 in all; the next is
+  answered 503 before the upgrade. Once upgraded, a connection no longer counts against the
+  16 requests in service. One thread per station sends to all of that station's connections
+  without waiting on any of them.
+- **What a client may send.** Nothing is needed: a ping is answered with a pong, a close is
+  answered and the connection ended, anything else is ignored. A message or frame over 4 KB
+  ends the connection, and at most 32 messages are read from a connection each quarter
+  second.
+- **A client that does not read is dropped.** The server pings each connection every second;
+  a ping left unanswered for 5 seconds (browsers answer pings by themselves), or data that
+  cannot be sent for 5 seconds, ends the connection. The page then connects again by itself.
+
+The WebSocket framing is the `tungstenite` library with every limit set explicitly (incoming
+messages and frames at most 4 KB, a 4 KB read buffer, at most 1 MB waiting to be sent to one
+connection); the request itself is read and answered by the API's own server.
+
+### The status page
+
+Open `http://127.0.0.1:8787/` (the address and port the API listens on: see `api-port` in the
+runtime folder if the settings changed it) in a browser on the station PC. The page asks once
+for the token: copy it from the file `api-token` in Aired's runtime folder (`<runtime dir>`
+in *Folders* above). The browser keeps it only for this browser session (`sessionStorage`):
+it is gone when the browser is closed, and **Forget token** (top right) removes it at once.
+The page itself holds no station data and no token, which is why it opens without one; it
+fetches everything with the token. It is one file built into the supervisor, loads nothing
+from anywhere else (its answer forbids it: `Content-Security-Policy: default-src 'none'; …`),
+and puts every title, name and alarm text on screen as plain text, never as HTML.
+
+With more than one station, a button per station at the top shows that station. Each shows:
+
+- **Alarms** (red band at the very top, every station's): what is wrong now, with how long ago
+  each was raised. "(last known; not live)" when the page has lost its live status.
+- **Not connected to Aired** (amber band): the page has no live status (no connection, or the
+  newest status is over 3 seconds old). Everything below is greyed out: it is the last thing
+  known, not what is on air. The page connects again by itself (after 1 s, then up to every
+  10 s).
+- **Stopped** (red): the station was stopped and is silent until **Back to log** is pressed.
+- **ON AIR**: the title and artist of what is on air, a bar of how much of it has played,
+  and the time played and left.
+- **Next**: the next three items with the time each starts, as the log writes times (the
+  station's own time zone), and **Next timed item**: the countdown to the next item that
+  must start on time, and its time.
+- **Outputs**: each sound output by name, what it plays ("Engine A", "Engine B", "Fallback
+  audio" when the station's own programme is missing, "Silence", or "Not running"), and two
+  level meters (left, right; -60 to 0 dB; green, amber above -18 dB, red above -6 dB), each
+  with its level in figures.
+- **Engines**: whether engine A and engine B are running (and how often each was restarted),
+  and whether the fallback audio is ready.
+- **Control**: **Skip** (cut what is on air, go on with the next item), **Stop** (silence until
+  **Back to log**), **Back to log** (play again from where the log is now), **Reload today's
+  log** (read today's log file again and use it from now). Each asks for a reason (required,
+  1 to 200 characters) and your name (remembered for the browser session), then "are you
+  sure"; **Stop** asks a second time. Each command is sent with a new random `request_id`, so
+  a double click or a **Try again** after a lost answer is never carried out twice. The result,
+  or why it was refused, shows under the button. Commands from the page are audited with
+  `source` `page`.
+- **What aired (last 20)**: today's record, newest first: time, title, how it ended (played in
+  full, cut short, skipped, dropped, did not air); an item that did not air is in red and
+  marked **NOT AIRED**. Read again every 15 seconds.
+
+The page is written for current Chrome, Edge, Firefox and Safari, at 1024×768 and at phone width,
+in a light or a dark colour scheme as the computer is set; every control is a real button
+(usable from the keyboard) and the meters have text alternatives.
 
 ## For the installer
 
