@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aired mock: pretend station</title>
+<style>
+  body { font: 20px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f4f4f0; color: #1a1a1a; }
+  main { max-width: 46em; margin: 0 auto; padding: 1.2em; }
+  h1 { font-size: 1.6em; margin: 0.2em 0 0.4em; }
+  p { margin: 0.4em 0 0.8em; }
+  .now { background: #fff; border: 2px solid #1a1a1a; border-radius: 10px; padding: 0.8em 1em; margin: 1em 0; }
+  .now b { display: block; font-size: 1.15em; }
+  .buttons { display: grid; grid-template-columns: repeat(auto-fit, minmax(14em, 1fr)); gap: 0.8em; margin: 1em 0; }
+  button { font: inherit; font-weight: 700; padding: 1em; min-height: 4.2em; border-radius: 10px; border: 3px solid #1a1a1a; background: #fff; cursor: pointer; }
+  button:hover { background: #ffe9a8; }
+  button.normal { background: #d7f2d7; }
+  button.small { font-weight: 400; min-height: 0; padding: 0.6em; font-size: 0.85em; }
+  .links a { display: inline-block; margin: 0.3em 1em 0.3em 0; font-size: 1.05em; }
+  code { background: #e8e8e2; padding: 0.1em 0.3em; border-radius: 4px; word-break: break-all; font-size: 0.8em; }
+  .note { color: #444; font-size: 0.9em; }
+  .err { color: #a00000; font-weight: 700; }
+</style>
+</head>
+<body>
+<main>
+<h1>Pretend station</h1>
+<p>This is the Aired mock: a pretend station for trying the Aired app. It plays no sound and
+controls no real station. Its songs move on by themselves, and the buttons in the app really
+change it.</p>
+
+<div class="links">
+  <a href="/app/#key={{KEY}}" target="_blank" rel="noopener">Open the app</a>
+  <a href="/" target="_blank" rel="noopener">Open Aired's own status page</a>
+</div>
+<p class="note">The key the app and the status page need: <code>{{KEY}}</code></p>
+
+<div class="now" aria-live="polite">
+  <b id="headline">Everything is normal.</b>
+  <span id="detail"></span>
+</div>
+
+<h2>Make something go wrong</h2>
+<p class="note">Each one changes WXYZ-FM the way the real thing would, then puts itself right
+again. Press <b>Back to normal</b> to end it at once.</p>
+<div class="buttons">
+  <button data-name="silent">Make it go silent</button>
+  <button data-name="engines-stopped">Stop the engines</button>
+  <button data-name="connection-dropped">Drop the connection</button>
+  <button data-name="slow">Slow connection</button>
+  <button data-name="back-to-normal" class="normal">Back to normal</button>
+</div>
+<p class="note">The same troubles with the alarm sentences Aired writes today (one sentence, not three):</p>
+<div class="buttons">
+  <button data-name="silent.as-built" class="small">Go silent (today's alarm words)</button>
+  <button data-name="engines-stopped.as-built" class="small">Stop the engines (today's alarm words)</button>
+</div>
+<p id="error" class="err" role="alert"></p>
+</main>
+<script>
+"use strict";
+const names = {
+  "silent": "The programme has gone silent",
+  "engines-stopped": "The engines have stopped",
+  "connection-dropped": "The connection is dropped",
+  "slow": "The connection is slow",
+  "silent.as-built": "The programme has gone silent (today's alarm words)",
+  "engines-stopped.as-built": "The engines have stopped (today's alarm words)"
+};
+function show(s) {
+  const head = document.getElementById("headline");
+  const detail = document.getElementById("detail");
+  if (!s.scenario) {
+    head.textContent = "Everything is normal.";
+    detail.textContent = "";
+    return;
+  }
+  head.textContent = (names[s.scenario] || s.scenario) + (s.finished ? ": over, back to normal by itself." : ".");
+  let text = s.step ? "What is happening: " + s.step : "";
+  if (s.refusing_connections) {
+    text += " The app cannot reach the station for " + s.refusing_for_seconds + " more seconds (this page still works).";
+  }
+  detail.textContent = text;
+}
+async function refresh() {
+  try {
+    const r = await fetch("/mock/state", { cache: "no-store" });
+    if (r.ok) { show(await r.json()); }
+  } catch (e) { /* tried again in a second */ }
+}
+for (const b of document.querySelectorAll("button[data-name]")) {
+  b.addEventListener("click", async () => {
+    const err = document.getElementById("error");
+    err.textContent = "";
+    try {
+      const r = await fetch("/mock/scenario/" + b.dataset.name, { method: "POST", body: "" });
+      const body = await r.json();
+      if (r.ok) { show(body); } else { err.textContent = body.error || "That did not work."; }
+    } catch (e) {
+      err.textContent = "The mock did not answer. Is it still running?";
+    }
+  });
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

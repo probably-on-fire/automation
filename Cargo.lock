@@ -119,6 +119,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aired-mock"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "getrandom",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tungstenite",
+]
+
+[[package]]
 name = "aired-output"
 version = "0.1.0"
 dependencies = [

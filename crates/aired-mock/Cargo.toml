@@ -1,0 +1,26 @@
+[package]
+name = "aired-mock"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# A pretend station that answers the control API like a real one, for building and showing the
+# app with no station, no sound card and no audio (docs/api/control-api-v2.md, section 20).
+# It depends on no other Aired crate: the example files it answers from are built in, so the
+# program runs alone (a single .exe from a zip on Windows). Only crates the workspace already
+# uses, for the same jobs as aired-station: tungstenite for WebSocket framing only (our own
+# server reads and answers the request), getrandom for the key.
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+getrandom.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+time.workspace = true
+tungstenite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
