@@ -37,7 +37,7 @@ header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; pad
 header h1 { font-size: 20px; margin: 0; }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; }
 .tab { border: 1px solid var(--line); background: var(--bg); color: var(--text); padding: 6px 14px; border-radius: 6px; }
-.tab[aria-selected="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
+.tab[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
 .linkish { background: none; border: none; color: var(--accent); text-decoration: underline; padding: 4px; margin-left: auto; }
 main { padding: 16px; max-width: 1200px; margin: 0 auto; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
@@ -107,11 +107,11 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
 </style>
 </head>
 <body>
-<div id="alarm-band" class="band alarms" aria-label="Alarms" hidden></div>
-<div id="conn-band" class="band conn" role="status" hidden>Not connected to Aired. What is shown below is not live; trying again.</div>
+<div id="alarm-band" class="band alarms" role="alert" aria-label="Alarms" hidden></div>
+<div id="conn-band" class="band conn" role="status" hidden></div>
 <header>
   <h1>Aired</h1>
-  <div id="tabs" class="tabs" role="tablist" aria-label="Stations"></div>
+  <div id="tabs" class="tabs" role="group" aria-label="Stations"></div>
   <button id="forget" class="linkish" type="button" hidden>Forget token</button>
 </header>
 <main>
@@ -130,6 +130,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
 <dialog id="confirm" aria-labelledby="confirm-title">
   <h3 id="confirm-title"></h3>
   <p id="confirm-text"></p>
+  <p id="confirm-offline" class="error" hidden></p>
   <div id="confirm-fields">
     <label>Your name <input id="confirm-who" type="text" maxlength="200" autocomplete="name"></label>
     <label>Reason (required) <input id="confirm-reason" type="text" maxlength="200" required></label>
@@ -156,6 +157,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
   var stations = [];
   var views = {};
   var started = false;
+  var current = null;
 
   /* sessionStorage can be missing or refused (private windows): the page works without it. */
   function load(key) { try { return window.sessionStorage.getItem(key); } catch (e) { return null; } }
@@ -191,7 +193,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     var t = Date.parse(text);
     if (!isFinite(t)) { return ''; }
     var s = Math.max(0, Math.round((Date.now() - t) / 1000));
-    if (s < 60) { return s + ' s ago'; }
+    if (s < 60) { return 'under a minute ago'; }
     if (s < 3600) { return Math.floor(s / 60) + ' min ago'; }
     return Math.floor(s / 3600) + ' h ' + Math.floor((s % 3600) / 60) + ' min ago';
   }
@@ -281,7 +283,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       if (stations.length > 1) {
         var b = el('button', 'tab', id);
         b.type = 'button';
-        b.setAttribute('role', 'tab');
+        b.setAttribute('aria-pressed', 'false');
         b.addEventListener('click', function () { select(id); });
         v.tab = b;
         $('tabs').appendChild(b);
@@ -290,15 +292,17 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       loadAired(v);
     });
     select(stations[0]);
+    tick();
     window.setInterval(tick, 250);
     window.setInterval(function () { stations.forEach(function (id) { loadAired(views[id]); }); }, AIRED_EVERY_MS);
   }
 
   function select(id) {
+    current = id;
     stations.forEach(function (s) {
       var v = views[s];
       v.root.hidden = s !== id;
-      if (v.tab) { v.tab.setAttribute('aria-selected', s === id ? 'true' : 'false'); }
+      if (v.tab) { v.tab.setAttribute('aria-pressed', s === id ? 'true' : 'false'); }
     });
   }
 
@@ -308,15 +312,34 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     return p;
   }
 
+  /* needsLive: acts on what the display shows, so it is off while the display is not live.
+     done: the page's own sentence for a command carried out. */
   var ACTIONS = [
-    { label: 'Skip', command: 'skip', danger: false, title: 'Skip what is on air?', text: 'The item on air is cut short and the log goes on with the next item.', ok: 'Yes, skip' },
-    { label: 'Stop', command: 'stop', danger: true, title: 'Stop this station?', text: 'The station goes silent until someone presses "Back to log".', ok: 'Yes, stop', twice: true },
-    { label: 'Back to log', command: 'resume', danger: false, title: 'Go back to the log?', text: 'The station plays again from where the log is now.', ok: 'Yes, back to log' },
-    { label: "Reload today's log", command: 'reload_log', danger: false, title: "Reload today's log?", text: "Today's log file is read again and used from now on.", ok: 'Yes, reload' }
+    { label: 'Skip', command: 'skip', danger: false, needsLive: true, title: 'Skip what is on air?', text: 'The item on air is cut short and the log goes on with the next item.', ok: 'Yes, skip',
+      done: function () { return 'Skipped. You will hear the next item in under a second.'; } },
+    { label: 'Stop', command: 'stop', danger: true, twice: true, title: 'Stop this station?', text: 'The station goes silent until someone presses "Back to log".', ok: 'Yes, stop',
+      offline: 'The display is not live. Aired will still be asked to stop the station.',
+      done: function () { return 'Stopped. The station is silent until you press Back to log.'; } },
+    { label: 'Back to log', command: 'resume', danger: false, title: 'Go back to the log?', text: 'The station plays again from where the log is now.', ok: 'Yes, back to log',
+      offline: 'The display is not live. Aired will still be asked to go back to the log.',
+      done: function () { return 'Back on the log.'; } },
+    { label: "Reload today's log", command: 'reload_log', danger: false, needsLive: true, title: "Reload today's log?", text: "Today's log file is read again and used from now on.", ok: 'Yes, reload',
+      done: function (data) { return data.unchanged ? 'That log is already the one in use.' : 'Log reloaded: it takes over at the next timed item.'; } }
   ];
 
+  /* Skip and Reload are off while the display is not live (a button being sent stays off). */
+  function controls(v, live) {
+    v.controls.forEach(function (c) {
+      var off = c.sending || (c.action.needsLive && !live);
+      if (c.button.disabled !== off) { c.button.disabled = off; }
+    });
+    var note = live || !v.status ? '' : (starting(v) ? 'Aired is starting' : 'Not connected') + ': Skip and Reload are off until the live display is back.';
+    if (v.offNote.textContent !== note) { v.offNote.textContent = note; }
+    v.offNote.hidden = note === '';
+  }
+
   function buildStation(id) {
-    var v = { id: id, ws: null, backoff: 1000, status: null, receivedAt: 0 };
+    var v = { id: id, ws: null, backoff: 1000, status: null, receivedAt: 0, controls: [] };
     var root = el('div', 'station');
     root.setAttribute('aria-label', 'Station ' + id);
 
@@ -378,12 +401,17 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       var result = el('div', 'result');
       result.setAttribute('role', 'status');
       result.setAttribute('aria-live', 'polite');
-      b.addEventListener('click', function () { ask(v, a, b, result); });
+      var ctl = { action: a, button: b, result: result, sending: false };
+      b.addEventListener('click', function () { ask(v, ctl); });
       box.appendChild(b);
       box.appendChild(result);
       row.appendChild(box);
+      v.controls.push(ctl);
     });
     control.appendChild(row);
+    v.offNote = el('p', 'error', 'Not connected: Skip and Reload are off until the live display is back.');
+    v.offNote.hidden = true;
+    control.appendChild(v.offNote);
     root.appendChild(control);
 
     var aired = panel('What aired (last 20)');
@@ -423,6 +451,12 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     var wait = v.backoff;
     v.backoff = Math.min(v.backoff * 2, 10000);
     window.setTimeout(function () { if (token) { connect(v); } }, wait);
+  }
+
+  /* Connected, but the supervisor has made no status yet (it has just started). */
+  function starting(v) {
+    var s = v.status;
+    return !!(v.ws && s && s.time === null && Date.now() - v.receivedAt <= STALE_MS);
   }
 
   /* Live: connected, and the status shown is at most 3 s old (its age when sent plus since). */
@@ -490,7 +524,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       var li = el('li');
       li.appendChild(el('span', 't', logTime(item.started)));
       var what = el('span', 'what', itemTitle(item));
-      if (item.artist && item.kind !== 'fill') { what.appendChild(el('span', 'muted', ' – ' + item.artist)); }
+      if (item.artist && item.kind !== 'fill') { what.appendChild(el('span', 'muted', ' \u2013 ' + item.artist)); }
       li.appendChild(what);
       v.next.appendChild(li);
     });
@@ -529,13 +563,21 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
   }
 
   /* Every quarter second: the progress, the countdown, and whether what is shown is live. */
+  /* The band speaks for the station shown; the other stations' buttons say when they are not live. */
   function tick() {
-    var anyDown = false;
+    var message = '';
     stations.forEach(function (id) {
       var v = views[id];
       var live = isLive(v);
-      if (!live) { anyDown = true; }
+      if (!live && id === current) {
+        message = starting(v) ? 'Aired is starting. The status will appear in a moment.' : 'Not connected to Aired. What is shown below is not live; trying again.';
+      }
+      if (v.tab) {
+        var label = live ? id : id + (starting(v) ? ' (starting)' : ' (not live)');
+        if (v.tab.textContent !== label) { v.tab.textContent = label; }
+      }
       v.root.classList.toggle('stale', !live);
+      controls(v, live);
       var s = v.status || {};
       var since = live ? Date.now() - v.receivedAt : 0;
       var now = s.now;
@@ -561,12 +603,14 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
         v.timed.appendChild(el('div', 'muted', 'No timed item ahead in the logs'));
       }
     });
-    $('conn-band').hidden = !(token && stations.length > 0 && anyDown);
+    var band = $('conn-band');
+    if (band.textContent !== message) { band.textContent = message; }
+    band.hidden = message === '';
     renderAlarms();
   }
 
-  /* The band is rebuilt only when the alarms change (its heading is what a screen reader
-     announces); the "raised ... ago" texts are brought up to date in place. */
+  /* The band (role alert) is rebuilt only when the alarms change, so a screen reader announces
+     a new alarm once; the "raised ... ago" texts change at most once a minute, in place. */
   var alarmsShown = null;
   function renderAlarms() {
     var band = $('alarm-band');
@@ -584,7 +628,6 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       clear(band);
       if (rows.length > 0) {
         var head = el('div', null, (rows.length === 1 ? '1 alarm' : rows.length + ' alarms') + (old ? ' (last known; not live)' : ''));
-        head.setAttribute('role', 'alert');
         band.appendChild(head);
         var ul = el('ul');
         rows.forEach(function (r) {
@@ -598,7 +641,8 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     }
     var agos = band.querySelectorAll('.ago');
     rows.forEach(function (r, i) {
-      if (agos[i]) { agos[i].textContent = ' (raised ' + ago(r.raised) + (r.count > 1 ? ', ' + r.count + ' times' : '') + ')'; }
+      var text = ' (raised ' + ago(r.raised) + (r.count > 1 ? ', ' + r.count + ' times' : '') + ')';
+      if (agos[i] && agos[i].textContent !== text) { agos[i].textContent = text; }
     });
   }
 
@@ -611,7 +655,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
   }
 
   function loadAired(v) {
-    api('GET', '/api/v1/stations/' + encodeURIComponent(v.id) + '/aired?date=' + stationDate(v)).then(function (data) {
+    api('GET', '/api/v1/stations/' + encodeURIComponent(v.id) + '/aired?date=' + encodeURIComponent(stationDate(v))).then(function (data) {
       renderAired(v, data && Array.isArray(data.rows) ? data.rows : []);
     }, function (err) {
       if (err.status === 404) { renderAired(v, []); } else { renderAired(v, null, err.status ? err.message : 'Aired could not be reached.'); }
@@ -644,7 +688,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       var tr = el('tr', missed ? 'missed' : null);
       tr.appendChild(el('td', 't', logTime(r.start)));
       var title = r.played_as === 'fill' ? 'Fill' : (r.title || r.item_id || 'Untitled');
-      if (r.artist && r.played_as !== 'fill') { title += ' – ' + r.artist; }
+      if (r.artist && r.played_as !== 'fill') { title += ' \u2013 ' + r.artist; }
       tr.appendChild(el('td', 'title', title));
       var ended = ENDINGS[r.ended] || String(r.ended || '');
       tr.appendChild(el('td', null, missed ? 'NOT AIRED: ' + ended : ended));
@@ -658,9 +702,11 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
 
   var asking = null;
 
-  function openDialog(title, text, okLabel, withFields) {
+  function openDialog(title, text, okLabel, withFields, warning) {
     $('confirm-title').textContent = title;
     $('confirm-text').textContent = text;
+    $('confirm-offline').textContent = warning || '';
+    $('confirm-offline').hidden = !warning;
     $('confirm-ok').textContent = okLabel;
     $('confirm-error').textContent = '';
     $('confirm-fields').hidden = !withFields;
@@ -680,9 +726,14 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     if (typeof d.close === 'function') { if (d.open) { d.close(); } } else { d.removeAttribute('open'); }
   }
 
-  function ask(v, action, button, result) {
-    asking = { v: v, action: action, button: button, result: result, step: 1 };
-    openDialog(action.title + (stations.length > 1 ? ' (' + v.id + ')' : ''), action.text, action.ok, true);
+  function offlineLine(st) {
+    return isLive(st.v) ? '' : (st.ctl.action.offline || '');
+  }
+
+  function ask(v, ctl) {
+    if (ctl.button.disabled) { return; }
+    asking = { v: v, ctl: ctl, step: 1 };
+    openDialog(ctl.action.title + (stations.length > 1 ? ' (' + v.id + ')' : ''), ctl.action.text, ctl.action.ok, true, offlineLine(asking));
   }
 
   function hasControl(t) {
@@ -716,38 +767,47 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       if (who) { save(WHO_KEY, who); }
       st.who = who;
       st.reason = reason;
-      if (st.action.twice) {
+      if (st.ctl.action.twice) {
         st.step = 2;
-        openDialog('Are you sure?', 'This station will go silent now, and stay silent until someone presses "Back to log".', 'Yes, stop it now', false);
+        openDialog('Are you sure?', 'This station will go silent now, and stay silent until someone presses "Back to log".', 'Yes, stop it now', false, offlineLine(st));
         return;
       }
     }
     asking = null;
     closeDialog();
-    var body = { command: st.action.command, reason: st.reason, source: 'page', request_id: requestId() };
+    if (st.ctl.action.needsLive && !isLive(st.v)) {
+      st.ctl.result.className = 'result err';
+      st.ctl.result.textContent = 'Not sent: the display is not live.';
+      return;
+    }
+    /* reload_log names no date: Aired reloads the log of the station's own current date. */
+    var body = { command: st.ctl.action.command, reason: st.reason, source: 'page', request_id: requestId() };
     if (st.who) { body.who = st.who; }
-    if (st.action.command === 'reload_log') { body.date = stationDate(st.v); }
-    sendCommand(st.v, body, st.button, st.result);
+    sendCommand(st.v, body, st.ctl);
   });
 
   /* A command keeps its request id when it is sent again, so a retry is never carried out twice. */
-  function sendCommand(v, body, button, result) {
-    button.disabled = true;
+  function sendCommand(v, body, ctl) {
+    var result = ctl.result;
+    ctl.sending = true;
+    ctl.button.disabled = true;
     result.className = 'result';
     clear(result);
-    result.textContent = 'Sending…';
+    result.textContent = 'Sending\u2026';
     api('POST', '/api/v1/stations/' + encodeURIComponent(v.id) + '/commands', body).then(function (data) {
-      button.disabled = false;
+      ctl.sending = false;
+      controls(v, isLive(v));
       result.className = 'result ok';
-      result.textContent = 'Done: ' + (data && data.detail ? data.detail : 'carried out') + (data && data.duplicate ? ' (it had been done already)' : '');
+      result.textContent = 'Aired answered: ' + ctl.action.done(data || {}) + (data && data.duplicate ? ' (This had been done already.)' : '');
     }, function (err) {
-      button.disabled = false;
+      ctl.sending = false;
+      controls(v, isLive(v));
       result.className = 'result err';
-      result.textContent = err.status ? err.message : 'Aired did not answer, so it may not have been done.';
+      result.textContent = err.status ? 'Aired answered: ' + err.message : 'Aired did not answer, so it may not have been done.';
       if (!err.status || err.status === 503) {
         var again = el('button', 'linkish', 'Try again');
         again.type = 'button';
-        again.addEventListener('click', function () { sendCommand(v, body, button, result); });
+        again.addEventListener('click', function () { sendCommand(v, body, ctl); });
         result.appendChild(document.createTextNode(' '));
         result.appendChild(again);
       }

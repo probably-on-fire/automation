@@ -62,7 +62,7 @@ impl Backend for Fake {
         if long {
             return Err(CommandError::Io("x".repeat(5000)));
         }
-        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate: false })
+        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate: false, unchanged: false })
     }
 
     fn log(&self, _station: &str, _date: time::Date) -> Result<Value, (u16, String)> {
@@ -276,6 +276,21 @@ fn huge_body_413() {
     let _ = s.write_all(format!("GET / HTTP/1.1\r\nX-Long: {}\r\n", "y".repeat(64 * 1024)).as_bytes());
     assert_eq!(read_answer(&mut s).status, 431);
     still_answers(&api);
+}
+
+/// A reload with no date is passed on as "the station's current date" (decided when it is
+/// carried out); the answer carries `unchanged`.
+#[test]
+fn reload_without_a_date_is_the_current_log() {
+    let api = serve(Duration::from_secs(5));
+    let a = post(&api, "/api/v1/stations/wtst/commands", r#"{"command": "reload_log", "reason": "fixed"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(a.json()["unchanged"], false);
+    let a = post(&api, "/api/v1/stations/wtst/commands", r#"{"command": "reload_log", "reason": "fixed", "date": "2026-12-11"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    let seen = api.fake.commands.lock().unwrap();
+    assert_eq!(seen[0].1.command, aired_station::commands::Command::ReloadLog { date: None });
+    assert_eq!(seen[1].1.command, aired_station::commands::Command::ReloadLog { date: aired_station::commands::parse_date("2026-12-11") });
 }
 
 #[test]

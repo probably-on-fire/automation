@@ -91,8 +91,9 @@ pub enum Command {
     Resume,
     /// Skip everything before this item of the stretch on air.
     PlayNow { item_id: String, log_date: Date },
-    /// Publish `logs/<date>.json` now.
-    ReloadLog { date: Date },
+    /// Publish `logs/<date>.json` now; None: the log of the station's current date
+    /// ([`current_log_date`]).
+    ReloadLog { date: Option<Date> },
 }
 
 impl Command {
@@ -111,7 +112,7 @@ impl Command {
     pub fn args(&self) -> Value {
         match self {
             Command::PlayNow { item_id, log_date } => json!({"item_id": cap(item_id, ITEM_ID_MAX), "log_date": date_text(*log_date)}),
-            Command::ReloadLog { date } => json!({"date": date_text(*date)}),
+            Command::ReloadLog { date } => json!({"date": date.map(date_text)}),
             _ => json!({}),
         }
     }
@@ -144,6 +145,8 @@ pub struct Done {
     pub detail: String,
     /// The answer to a request id seen before: the first result, not carried out again.
     pub duplicate: bool,
+    /// A reload of a log identical to the one in use: nothing changed.
+    pub unchanged: bool,
 }
 
 /// Why a command was not carried out. The text ([`fmt::Display`]) is plain English.
@@ -406,6 +409,7 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
     }
     let at = |p: u64| p.saturating_add(lookahead).saturating_add(COMMAND_MARGIN_BLOCKS).max(floor);
     let mut from = at(playhead);
+    let mut unchanged = false;
     // (the first block the record changes, what was done)
     let (from_block, changes_from, detail) = match &req.command {
         Command::Skip => {
@@ -450,7 +454,15 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
             (from, from.saturating_sub(HOLD_FADE_BLOCKS), detail.to_owned())
         }
         Command::ReloadLog { date } => {
-            let file = settings.dir.join(logs::LOGS_DIR).join(format!("{}.json", date_text(*date)));
+            let date = match date {
+                Some(d) => *d,
+                None => current_log_date(&state, OffsetDateTime::now_utc()).ok_or_else(|| {
+                    CommandError::BadRequest(
+                        "no log has been published for this station yet, so its date today is not known: give the date".to_owned(),
+                    )
+                })?,
+            };
+            let file = settings.dir.join(logs::LOGS_DIR).join(format!("{}.json", date_text(date)));
             if !file.is_file() {
                 return Err(CommandError::NoSuchLog);
             }
@@ -458,16 +470,17 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
             let (published, new) =
                 logs::publish_file(&state, &settings.id, &file, from).map_err(CommandError::InvalidLog)?;
             if new {
-                let detail = format!("the {} log was loaded as version {}", date_text(*date), published.version);
+                let detail = format!("the {} log was loaded as version {}", date_text(date), published.version);
                 (published.from_block, published.from_block, detail)
             } else {
                 // Nothing written, so nothing can be late: no engine restart. from_block is
                 // the block that version has been in use from.
                 let detail = format!(
                     "that log is already the one in use (the {} log, version {}); nothing changed",
-                    date_text(*date),
+                    date_text(date),
                     published.version
                 );
+                unchanged = true;
                 (published.from_block, u64::MAX, detail)
             }
         }
@@ -483,7 +496,29 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
         station.restart_engines();
         detail.push_str("; the supervisor was held up, so both engines are being restarted one after the other to make sure both play it");
     }
-    Ok(Done { from_block, heard_at: block_time(from_block), detail, duplicate: false })
+    Ok(Done { from_block, heard_at: block_time(from_block), detail, duplicate: false, unchanged })
+}
+
+/// The date of the station's log now, for a reload that names none: of the logs in force at
+/// `now`, the date of the one whose item is scheduled nearest to `now`; with none in force, the
+/// date at `now` in the UTC offset of the newest published log's first item (the station's
+/// last-known offset). None when no log has ever been published.
+pub fn current_log_date(state_dir: &Path, now: OffsetDateTime) -> Option<Date> {
+    let list = aired_log::read_published(state_dir).ok()?;
+    let ns = now.unix_timestamp_nanos();
+    let block = u64::try_from(ns.div_euclid(10_000_000)).unwrap_or(0);
+    let nearest = aired_log::in_force(&list, block)
+        .iter()
+        .filter_map(|p| aired_log::load_version(state_dir, p).ok())
+        .flat_map(|log| log.items.into_iter().map(move |i| (i.time.unix_timestamp_nanos().abs_diff(ns), log.date)))
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, date)| date);
+    if nearest.is_some() {
+        return nearest;
+    }
+    let newest = list.iter().max_by_key(|p| (p.date, p.version))?;
+    let offset = aired_log::load_version(state_dir, newest).ok()?.items.first().map(|i| i.time.offset())?;
+    Some(now.to_offset(offset).date())
 }
 
 /// Plans a command at `from` with `plan`, then reads the playhead again: when planning took

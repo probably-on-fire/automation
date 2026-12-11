@@ -897,7 +897,11 @@ const STATION_ROUTES: [&str; 7] = ["status", "log", "aired", "alarms", "audit", 
 /// page from elsewhere that reaches the API through a name of its own (DNS rebinding) sends
 /// its own name, and is refused.
 fn host_allowed(req: &HttpRequest, hosts: &[String], port: u16) -> bool {
-    let Some(host) = req.header("Host") else { return true };
+    req.header("Host").is_none_or(|host| host_name_allowed(host, hosts, port))
+}
+
+/// Whether `host` (a `Host` header's value: a name, with no port or `port`) is one of `hosts`.
+fn host_name_allowed(host: &str, hosts: &[String], port: u16) -> bool {
     let host = host.to_ascii_lowercase();
     let name = match host.rsplit_once(':') {
         Some((name, p)) if !name.is_empty() && (name.starts_with('[') == name.ends_with(']')) && !p.contains(']') => {
@@ -975,8 +979,7 @@ fn events_reply(req: &HttpRequest, shared: &Shared, id: &str) -> Reply {
             Some(h) => h.eq_ignore_ascii_case(host),
             None => true,
         };
-        let probe = HttpRequest { method: String::new(), path: String::new(), query: None, headers: vec![("Host".into(), host.to_owned())], body: Vec::new() };
-        if host.is_empty() || !same || !host_allowed(&probe, &shared.hosts, shared.port) {
+        if host.is_empty() || !same || !host_name_allowed(host, &shared.hosts, shared.port) {
             return Reply::error(403, "the live status opens only from the status page of this PC (the Origin header)");
         }
     }
@@ -1102,9 +1105,11 @@ fn parse_command(body: &[u8]) -> Result<Request, (Request, NotACommand)> {
             };
             Command::PlayNow { item_id: id, log_date }
         }
-        "reload_log" => match date(&b.date) {
-            Some(date) => Command::ReloadLog { date },
-            None => return fail(&req, Some("reload_log"), "date must be a date such as 2026-12-31".to_owned()),
+        // No date: the station's current log date, decided when it is carried out.
+        "reload_log" => match (&b.date, date(&b.date)) {
+            (None, _) => Command::ReloadLog { date: None },
+            (Some(_), Some(date)) => Command::ReloadLog { date: Some(date) },
+            (Some(_), None) => return fail(&req, Some("reload_log"), "date must be a date such as 2026-12-31".to_owned()),
         },
         _ => return fail(&req, None, "command must be one of skip, stop, resume, play_now, reload_log".to_owned()),
     };
@@ -1142,6 +1147,7 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
             "heard_at": done.heard_at.format(&Rfc3339).unwrap_or_default(),
             "detail": done.detail,
             "duplicate": done.duplicate,
+            "unchanged": done.unchanged,
         })),
         Err(e) => {
             let status = match e {

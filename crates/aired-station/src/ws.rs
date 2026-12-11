@@ -14,9 +14,10 @@
 //! nothing that matters: a ping is answered with a pong, a close honoured, anything else
 //! ignored; a message (or frame) over [`IN_MESSAGE_MAX`] drops the client, and at most
 //! [`READS_PER_PASS`] messages are read from one client per pass. A client that does not
-//! read is dropped: the server pings every [`PING_EVERY`], and a ping not answered within
-//! [`NOT_READING_LIMIT`] (browsers answer pings by themselves), or writes that cannot go
-//! through for that long, end the connection.
+//! read is dropped: the server pings every [`PING_EVERY`], and when its oldest unanswered ping
+//! is older than [`NOT_READING_LIMIT`] (browsers answer pings by themselves; a pong to any
+//! outstanding ping answers it and every older one, so a slow link is not dropped), or writes
+//! cannot go through for that long, the connection ends.
 //!
 //! tungstenite does the framing only; the request is read and answered by our own server.
 //! Its limits are all set here ([`config`]): incoming messages and frames at most 4 KB, a read
@@ -28,7 +29,7 @@ use crate::alarms::Bell;
 use crate::api::Backend;
 use crate::status::alarm_json;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -150,7 +151,8 @@ impl Hub {
     /// Hands a connection whose upgrade was answered (101) to its station's sender, which sends
     /// it the status at once. The sender is started with the station's first client.
     pub fn join(&self, ticket: Ticket, stream: TcpStream) {
-        if stream.set_nonblocking(true).is_err() {
+        // Stopping: the connection (and its place) is let go.
+        if self.stop.load(Ordering::SeqCst) || stream.set_nonblocking(true).is_err() {
             return;
         }
         let _ = stream.set_read_timeout(None);
@@ -160,7 +162,7 @@ impl Hub {
             _ticket: ticket,
             blocked_since: None,
             last_ping: None,
-            unanswered: None,
+            outstanding: VecDeque::new(),
             pings: 0,
         };
         let feed = {
@@ -193,8 +195,9 @@ struct Client {
     /// Since when its writes have not gone through.
     blocked_since: Option<Instant>,
     last_ping: Option<Instant>,
-    /// Since when a ping of ours waits for its pong.
-    unanswered: Option<Instant>,
+    /// Our pings not answered yet (number, when sent), oldest first; a pong to any of them
+    /// answers it and every older one (the client has read up to there).
+    outstanding: VecDeque<(u64, Instant)>,
     /// Pings sent (each ping's payload is its number).
     pings: u64,
 }
@@ -265,8 +268,9 @@ fn serve(c: &mut Client, message: Option<&Message>, now: Instant) -> Kept {
     for _ in 0..READS_PER_PASS {
         match c.ws.read() {
             Ok(Message::Pong(p)) => {
-                if p.as_ref() == c.pings.to_be_bytes() {
-                    c.unanswered = None;
+                let answered = <[u8; 8]>::try_from(p.as_ref()).ok().map(u64::from_be_bytes);
+                if let Some(n) = answered.filter(|n| c.outstanding.iter().any(|(m, _)| m == n)) {
+                    c.outstanding.retain(|(m, _)| *m > n);
                 }
             }
             // Its answer is queued and written below.
@@ -281,14 +285,14 @@ fn serve(c: &mut Client, message: Option<&Message>, now: Instant) -> Kept {
         }
     }
     let late = |since: Option<Instant>| since.is_some_and(|t| now.saturating_duration_since(t) > NOT_READING_LIMIT);
-    if late(c.unanswered) || late(c.blocked_since) {
+    if late(c.outstanding.front().map(|(_, t)| *t)) || late(c.blocked_since) {
         return Kept::No;
     }
     if c.blocked_since.is_none() {
         if c.last_ping.is_none_or(|t| now.saturating_duration_since(t) >= PING_EVERY) {
             c.pings += 1;
             c.last_ping = Some(now);
-            c.unanswered.get_or_insert(now);
+            c.outstanding.push_back((c.pings, now));
             match c.ws.write(Message::Ping(Bytes::copy_from_slice(&c.pings.to_be_bytes()))) {
                 Ok(()) => {}
                 Err(e) if would_block(&e) => {}

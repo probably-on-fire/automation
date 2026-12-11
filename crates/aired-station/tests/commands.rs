@@ -257,11 +257,11 @@ fn reload_refuses_invalid_log() {
     let file = st.dir.join("logs").join("2026-06-01.json");
     let playhead = frame(T0) / FRAMES_PER_BLOCK;
     let run = |c: Command| commands::run(&mut Fake::new(&st, &[Some(playhead)]), &req(c));
-    assert_eq!(run(Command::ReloadLog { date }), Err(CommandError::NoSuchLog));
+    assert_eq!(run(Command::ReloadLog { date: Some(date) }), Err(CommandError::NoSuchLog));
     fs::write(&file, "{ not a log").unwrap();
-    assert!(matches!(run(Command::ReloadLog { date }), Err(CommandError::InvalidLog(_))));
+    assert!(matches!(run(Command::ReloadLog { date: Some(date) }), Err(CommandError::InvalidLog(_))));
     fs::write(&file, aired_log::to_json(&log("other"))).unwrap();
-    match run(Command::ReloadLog { date }) {
+    match run(Command::ReloadLog { date: Some(date) }) {
         Err(CommandError::InvalidLog(why)) => assert!(why.contains("other"), "{why}"),
         r => panic!("{r:?}"),
     }
@@ -270,11 +270,51 @@ fn reload_refuses_invalid_log() {
     let mut changed = log("wtst");
     changed.items[1].title = Some("Changed".into());
     fs::write(&file, aired_log::to_json(&changed)).unwrap();
-    let done = run(Command::ReloadLog { date }).unwrap();
+    let done = run(Command::ReloadLog { date: Some(date) }).unwrap();
     assert_eq!(done.from_block, playhead + LOOKAHEAD + 200);
     assert!(done.detail.contains("version 2"), "{}", done.detail);
-    let again = run(Command::ReloadLog { date }).unwrap();
+    assert!(!done.unchanged);
+    let again = run(Command::ReloadLog { date: Some(date) }).unwrap();
     assert!(again.detail.contains("already the one in use"), "{}", again.detail);
+    assert!(again.unchanged);
+}
+
+/// A reload that names no date takes the station's current log date: of the logs in force, the
+/// one whose item is scheduled nearest now; with none in force, the date in the newest log's
+/// offset; none at all before any log is published.
+#[test]
+fn reload_without_a_date_takes_the_stations_current_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let state = st.dir.join("state");
+    assert_eq!(commands::current_log_date(&state, T0), Some(T0.date()));
+    // The next day's log (in a -05:00 offset, its first item at 00:30 local).
+    let mut next = log("wtst");
+    let local = datetime!(2026-06-02 00:30:00 -5);
+    next.date = local.date();
+    for (n, i) in next.items.iter_mut().enumerate() {
+        i.time = local;
+        i.timing = if n == 0 { Timing::Hard } else { Timing::None };
+    }
+    publish(&state, &next, 0).unwrap();
+    // Nearer the first day's items, then nearer the second's.
+    assert_eq!(commands::current_log_date(&state, T0 + time::Duration::hours(3)), Some(T0.date()));
+    assert_eq!(commands::current_log_date(&state, local - time::Duration::hours(2)), Some(local.date()));
+    // Nothing in force before block 1: the newest log's offset (-05:00) gives the date.
+    let fresh = tempfile::tempdir().unwrap();
+    publish(fresh.path(), &next, u64::MAX).unwrap();
+    assert_eq!(commands::current_log_date(fresh.path(), datetime!(2026-06-03 03:00:00 UTC)), Some(time::macros::date!(2026-06-02)));
+    assert_eq!(commands::current_log_date(tempfile::tempdir().unwrap().path(), T0), None);
+    // Carried out with no date: the file of the current date is loaded (the wall clock, long
+    // after both, is nearest the second day's items).
+    let mut changed = next.clone();
+    changed.items[1].title = Some("Changed".into());
+    fs::write(st.dir.join("logs").join("2026-06-02.json"), aired_log::to_json(&changed)).unwrap();
+    let playhead = frame(T0) / FRAMES_PER_BLOCK;
+    let done = commands::run(&mut Fake::new(&st, &[Some(playhead)]), &req(Command::ReloadLog { date: None })).unwrap();
+    assert!(done.detail.contains("2026-06-02") && !done.unchanged, "{}", done.detail);
+    let lines = audit(&st);
+    assert_eq!(lines.last().unwrap()["args"]["date"], Value::Null);
 }
 
 /// Every command received is one audit line, done or refused; `who` and `reason` are stored
@@ -432,7 +472,7 @@ fn an_unchanged_reload_is_a_clean_no_op() {
     fs::write(st.dir.join("logs").join("2026-06-01.json"), aired_log::to_json(&log("wtst"))).unwrap();
     let playhead = frame(T0) / FRAMES_PER_BLOCK + 100_000;
     let mut fake = Fake::new(&st, &[Some(playhead), Some(playhead + 50)]);
-    let done = commands::run(&mut fake, &req(Command::ReloadLog { date })).unwrap();
+    let done = commands::run(&mut fake, &req(Command::ReloadLog { date: Some(date) })).unwrap();
     assert!(done.detail.contains("already the one in use") && done.detail.contains("version 1"), "{}", done.detail);
     assert_eq!(fake.restarts, 0, "a no-op reload restarted the engines");
     assert_eq!(aired_log::read_published(&st.dir.join("state")).unwrap().len(), 1);
@@ -451,7 +491,7 @@ fn reload_works_with_nothing_playing() {
     fs::write(st.dir.join("logs").join("2026-06-01.json"), aired_log::to_json(&changed)).unwrap();
     let wall = || aired_ring::wall_ns() / 10_000_000;
     let before = wall();
-    let done = commands::run(&mut Fake::new(&st, &[None]), &req(Command::ReloadLog { date: T0.date() })).unwrap();
+    let done = commands::run(&mut Fake::new(&st, &[None]), &req(Command::ReloadLog { date: Some(T0.date()) })).unwrap();
     let after = wall();
     assert!((before + LOOKAHEAD + 200..=after + LOOKAHEAD + 200).contains(&done.from_block), "{} not near {before}", done.from_block);
     assert_eq!(commands::run(&mut Fake::new(&st, &[None]), &req(Command::Skip)), Err(CommandError::NothingPlaying));

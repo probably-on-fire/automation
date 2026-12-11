@@ -21,7 +21,7 @@ use tungstenite::{Message, WebSocket};
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const STATIONS: [&str; 5] = ["wtst", "wtwo", "wthr", "wfor", "wfiv"];
 
-/// Five stations; `wtst` has a real alarm set.
+/// Five stations; `wtst` has a real alarm set; `wfiv` has no status yet.
 struct Fake {
     dir: PathBuf,
     alarms: Mutex<Alarms>,
@@ -38,6 +38,10 @@ impl Backend for Fake {
     }
 
     fn status(&self, station: &str) -> Option<Arc<Status>> {
+        // `wfiv` has just started: no status yet.
+        if station == "wfiv" {
+            return None;
+        }
         let now = OffsetDateTime::now_utc();
         Some(Arc::new(Status {
             station: station.into(),
@@ -95,7 +99,7 @@ impl Backend for Fake {
         let mut seen = self.commands.lock().unwrap();
         let duplicate = req.request_id.is_some() && seen.iter().any(|(_, r)| r.request_id == req.request_id);
         seen.push((station.to_owned(), req));
-        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate })
+        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate, unchanged: false })
     }
 
     fn log(&self, _station: &str, _date: time::Date) -> Result<Value, (u16, String)> {
@@ -354,6 +358,67 @@ fn slow_client_is_dropped() {
     assert_eq!(next_status(&mut reader)["station"], "wtst");
 }
 
+/// A slow link is not a client that does not read: one that answers every ping 2.5 s late
+/// (so its pong always answers an older ping than the newest) is kept.
+#[test]
+fn slow_link_is_kept() {
+    let api = serve();
+    let (status, _, stream) = upgrade(&api, &events_path("wtst"), "");
+    assert_eq!(status, 101);
+    let mut reader = stream.try_clone().unwrap();
+    let mut writer = stream;
+    let pings: Arc<Mutex<Vec<(Vec<u8>, Instant)>>> = Arc::default();
+    let texts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, count) = (pings.clone(), texts.clone());
+    // Reads every frame the server sends (they are not masked): notes pings and status texts.
+    std::thread::spawn(move || {
+        let mut head = [0u8; 2];
+        while reader.read_exact(&mut head).is_ok() {
+            let mut len = u64::from(head[1] & 0x7f);
+            if len == 126 {
+                let mut b = [0u8; 2];
+                reader.read_exact(&mut b).unwrap();
+                len = u64::from(u16::from_be_bytes(b));
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                reader.read_exact(&mut b).unwrap();
+                len = u64::from_be_bytes(b);
+            }
+            let mut payload = vec![0u8; len as usize];
+            if reader.read_exact(&mut payload).is_err() {
+                return;
+            }
+            match head[0] & 0x0f {
+                0x9 => seen.lock().unwrap().push((payload, Instant::now())),
+                0x1 => {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(10) {
+        let due: Vec<Vec<u8>> = {
+            let mut p = pings.lock().unwrap();
+            let (late, keep): (Vec<_>, Vec<_>) = p.drain(..).partition(|(_, at)| at.elapsed() >= Duration::from_millis(2500));
+            *p = keep;
+            late.into_iter().map(|(payload, _)| payload).collect()
+        };
+        for payload in due {
+            // A masked pong (mask 0: the payload as it is).
+            let mut frame = vec![0x8a, 0x80 | payload.len() as u8, 0, 0, 0, 0];
+            frame.extend_from_slice(&payload);
+            writer.write_all(&frame).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let before = texts.load(std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1000));
+    let after = texts.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(after > before, "a client answering pings 2.5 s late was dropped ({before} status messages, none after 10 s)");
+}
+
 /// At most 8 live status clients per station (the 9th is answered 503 before the upgrade) and
 /// 32 in all; they hold none of the 16 places of the HTTP service; a place comes back when a
 /// client leaves.
@@ -466,6 +531,10 @@ fn page_api_calls_work() {
     assert_eq!(page_request(&api, "POST", "/api/v1/stations/wtst/commands", Some(body)).status, 400);
     let mut ws = connect(&api, "wtst");
     assert_eq!(next_status(&mut ws)["outputs"][0]["peak_l"], -12.0);
+    // A station with no status yet says so.
+    let mut ws = connect(&api, "wfiv");
+    let first = next_status(&mut ws);
+    assert_eq!((first["station"].as_str(), first["time"].is_null(), first["age_ms"].is_null()), (Some("wfiv"), true, true), "{first}");
 }
 
 /// The page: one file that loads nothing from anywhere (no `http://`, `https://` or `//` at
@@ -486,6 +555,10 @@ fn page_is_self_contained() {
     assert_eq!(a.header("Cache-Control").as_deref(), Some("no-store"));
     let page = &a.body;
     assert_eq!(page, api::PAGE);
+    // Like every route, the page answers only this PC's names.
+    let a = send(&api, b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    assert_eq!(a.status, 421, "{a:?}");
+    assert!(!a.body.contains("<html"));
     for bad in ["http://", "https://", "//", "<link", "@import", "url(", " src=", "<iframe", "<object", "<embed", "localStorage"] {
         assert!(!page.contains(bad), "the page contains {bad:?}");
     }

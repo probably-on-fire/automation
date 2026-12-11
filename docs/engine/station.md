@@ -526,12 +526,17 @@ in a path or query is decoded.
 {"command": "resume", "reason": "all clear"}
 {"command": "play_now", "item_id": "i004", "log_date": "2026-12-11", "reason": "requested"}
 {"command": "reload_log", "date": "2026-12-11", "reason": "fixed the log"}
+{"command": "reload_log", "reason": "fixed today's log"}
 ```
 
 `reason` is required and `who` is optional (`"unnamed"` when left out); each 1 to 200
 characters with no control characters (no line breaks). `source` is optional: `"page"` (the
-status page sends it) or `"api"` (when left out); it is written to the audit. The answer is
-`{"from_block": …, "heard_at": "<RFC 3339>", "detail": "<what was done>", "duplicate": false}`.
+status page sends it) or `"api"` (when left out); it is written to the audit. `source` is a
+label the client gives about itself, not proof of where a command came from: anyone with the
+token can send `"page"`. The answer is
+`{"from_block": …, "heard_at": "<RFC 3339>", "detail": "<what was done>", "duplicate": false,
+"unchanged": false}`; `unchanged` is true only for a `reload_log` of a file identical to the
+version already in use (nothing was changed).
 
 **Sending again safely.** A 503 for a command means it was not carried out and never will be
 (the supervisor's main loop did not take it within 2 seconds; one atomic step decides between
@@ -580,8 +585,14 @@ record was written can differ, and the engines' own `late-state` alarm reports t
 - **reload_log** publishes `logs/<date>.json` now, from `from_block` (the same checks as a log
   dropped in the folder; a log that cannot be played is refused with 422 and why). A file
   identical to the version in use changes nothing: the answer says "that log is already the
-  one in use" with its version, and `from_block` is the block that version has been in use
-  from.
+  one in use" with its version, `"unchanged": true`, and `from_block` is the block that
+  version has been in use from. **Without a `date`** the station's current log date is
+  reloaded, decided by Aired (not by the clock of whoever sends it): of the log versions in
+  force, the date of the item scheduled nearest to now; if no version is in force, today's
+  date at the time-zone offset of the newest published log. A station that has never had a
+  log published has no current date, and a `reload_log` without a date is refused (400:
+  give the date). The audit then shows the date as null in the arguments and the date used in
+  `detail`.
 
 **The audit.** Every command received, carried out or refused, is one line in
 `<station dir>/state/audit.jsonl`: time, station, who, source (`api`, or `page` for the status
@@ -633,7 +644,9 @@ is over 3000 is not current (its maker is stuck), and the status page shows it a
   second.
 - **A client that does not read is dropped.** The server pings each connection every second;
   a ping left unanswered for 5 seconds (browsers answer pings by themselves), or data that
-  cannot be sent for 5 seconds, ends the connection. The page then connects again by itself.
+  cannot be sent for 5 seconds, ends the connection. A pong answering any ping still
+  outstanding counts (and answers the pings before it too), so a slow link whose pongs come
+  back 2 or 3 seconds late is kept. The page then connects again by itself.
 
 The WebSocket framing is the `tungstenite` library with every limit set explicitly (incoming
 messages and frames at most 4 KB, a 4 KB read buffer, at most 1 MB waiting to be sent to one
@@ -655,10 +668,12 @@ With more than one station, a button per station at the top shows that station. 
 
 - **Alarms** (red band at the very top, every station's): what is wrong now, with how long ago
   each was raised. "(last known; not live)" when the page has lost its live status.
-- **Not connected to Aired** (amber band): the page has no live status (no connection, or the
-  newest status is over 3 seconds old). Everything below is greyed out: it is the last thing
-  known, not what is on air. The page connects again by itself (after 1 s, then up to every
-  10 s).
+- **Not connected to Aired** (amber band): the page has no live status for the station shown
+  (no connection, or the newest status is over 3 seconds old). Everything below is greyed out:
+  it is the last thing known, not what is on air. The page connects again by itself (after
+  1 s, then up to every 10 s). A station button says "(not live)" after the name meanwhile.
+- **Aired is starting** (amber band): connected, but the supervisor has not made its first
+  status yet; the station button says "(starting)".
 - **Stopped** (red): the station was stopped and is silent until **Back to log** is pressed.
 - **ON AIR**: the title and artist of what is on air, a bar of how much of it has played,
   and the time played and left.
@@ -676,16 +691,34 @@ With more than one station, a button per station at the top shows that station. 
   log** (read today's log file again and use it from now). Each asks for a reason (required,
   1 to 200 characters) and your name (remembered for the browser session), then "are you
   sure"; **Stop** asks a second time. Each command is sent with a new random `request_id`, so
-  a double click or a **Try again** after a lost answer is never carried out twice. The result,
-  or why it was refused, shows under the button. Commands from the page are audited with
-  `source` `page`.
+  a double click or a **Try again** after a lost answer is never carried out twice. A button
+  is off while its command is being sent. **Reload today's log** sends no date: Aired reloads
+  the station's own current log (see *reload_log* above).
+
+  **While the display is not live** (not connected, or Aired is starting), **Skip** and
+  **Reload today's log** are off, since they act on what the page cannot show, and the page
+  says so under the buttons: "Not connected: Skip and Reload are off until the live display
+  is back." They come back by themselves when the live status does. **Stop** and **Back to
+  log** stay usable (an emergency stop must never wait for the display); their questions then
+  add "The display is not live. Aired will still be asked to stop the station." (or "to go
+  back to the log").
+
+  The result shows under the button and says whether Aired answered: "Aired answered:
+  Skipped. You will hear the next item in under a second.", "Aired answered: Stopped. The
+  station is silent until you press Back to log.", "Aired answered: Back on the log.",
+  "Aired answered: Log reloaded: it takes over at the next timed item." (or "That log is
+  already the one in use."), or "Aired answered: " and the reason it was refused. When no
+  answer came: "Aired did not answer, so it may not have been done.", with **Try again**.
+  Commands from the page are audited with `source` `page`.
 - **What aired (last 20)**: today's record, newest first: time, title, how it ended (played in
   full, cut short, skipped, dropped, did not air); an item that did not air is in red and
   marked **NOT AIRED**. Read again every 15 seconds.
 
 The page is written for current Chrome, Edge, Firefox and Safari, at 1024×768 and at phone width,
 in a light or a dark colour scheme as the computer is set; every control is a real button
-(usable from the keyboard) and the meters have text alternatives.
+(usable from the keyboard; the station buttons say which is shown with `aria-pressed`), the
+alarm band is announced by screen readers when it changes (`role="alert"`), and the meters
+have text alternatives.
 
 ## For the installer
 
