@@ -38,6 +38,8 @@ use time::{Date, OffsetDateTime, UtcOffset};
 pub const STATUS_EVERY: Duration = Duration::from_millis(250);
 /// An output (or the fallback player) counts as running while its heartbeat is this fresh.
 const FRESH_MS: u64 = 2_000;
+/// An output counts as playing while its playhead moved this recently.
+const PLAYING_WITHIN: Duration = Duration::from_secs(3);
 /// How many items `next` holds.
 const NEXT_ITEMS: usize = 3;
 /// Levels below this are written as this.
@@ -67,6 +69,9 @@ pub struct OutputStatus {
     pub device: String,
     /// Running, and its heartbeat fresh.
     pub running: bool,
+    /// Running, and its playhead moved in the last 3 s: it has a sound device open and audio
+    /// goes to it. (An output can run without playing: no device, or the device lost.)
+    pub playing: bool,
     /// What it took the last block from: `a`, `b`, `fallback`, `silence` (None before any).
     pub source: Option<&'static str>,
     /// The last block's peaks, dBFS (None when not known).
@@ -153,6 +158,7 @@ impl Status {
                 "name": o.name,
                 "device": o.device,
                 "running": o.running,
+                "playing": o.playing,
                 "source": o.source,
                 "peak_l": o.peak_l,
                 "peak_r": o.peak_r,
@@ -223,6 +229,8 @@ pub struct StatusSource {
     state_dir: PathBuf,
     ctls: Vec<Option<PathBuf>>,
     views: Vec<Option<ControlView>>,
+    /// Per output: its playhead at the last status, and when it was last seen to change.
+    moved: Vec<(Option<u64>, Option<Instant>)>,
     fallback_path: Option<PathBuf>,
     fallback: Option<RingView>,
     planner: Option<Planner>,
@@ -247,6 +255,7 @@ impl StatusSource {
         StatusSource {
             state_dir: station.dir.join("state"),
             views: ctls.iter().map(|_| None).collect(),
+            moved: ctls.iter().map(|_| (None, None)).collect(),
             ctls,
             fallback_path: ring_path(runtime_dir, &station.id, Role::Fallback).ok(),
             fallback: None,
@@ -281,6 +290,12 @@ impl StatusSource {
             }
         }
     }
+}
+
+/// The heartbeat (wall ms) in engine `role`'s status record in `state_dir`, if the record can
+/// be read: for tools that look at a station from outside (the proof run).
+pub fn engine_heartbeat_ms(state_dir: &Path, role: &str) -> Option<u64> {
+    aired_engine::read_status(state_dir, role).map(|s| s.heartbeat_ms)
 }
 
 /// Peak (absolute sample) as dBFS, floored at -120; None when not known (NaN).
@@ -382,10 +397,11 @@ pub fn snapshot(src: &mut StatusSource) -> Status {
     let wall = wall_ms();
     let procs = lock(&src.shared.procs).clone();
     let proc_of = |k: &Kind| procs.iter().find(|p| &p.kind == k);
-    let fresh = |hb: u64| hb != 0 && wall.saturating_sub(hb) <= FRESH_MS;
+    let fresh = |hb: u64| hb != 0 && wall.abs_diff(hb) <= FRESH_MS;
     let mut playhead: Option<u64> = None;
     let mut outputs = Vec::new();
-    for (o, v) in src.station.outputs.iter().zip(&src.views) {
+    let now = Instant::now();
+    for ((o, v), moved) in src.station.outputs.iter().zip(&src.views).zip(&mut src.moved) {
         let p = proc_of(&Kind::Output(o.name.clone()));
         let view = v.as_ref().filter(|v| p.and_then(|p| p.pid) == Some(v.pid()));
         let running = p.is_some_and(|p| p.running) && view.is_some_and(|v| fresh(v.heartbeat_ms()));
@@ -394,12 +410,21 @@ pub fn snapshot(src: &mut StatusSource) -> Status {
                 playhead = Some(playhead.map_or(ph, |b| b.max(ph)));
             }
         }
+        let at = view.and_then(ControlView::playhead_block);
+        if let (Some(before), Some(at)) = (moved.0, at) {
+            if at != before {
+                moved.1 = Some(now);
+            }
+        }
+        moved.0 = at;
+        let playing = running && moved.1.is_some_and(|t| now.saturating_duration_since(t) <= PLAYING_WITHIN);
         let (pl, pr, source) = view.map_or((f32::NAN, f32::NAN, 0), ControlView::levels);
         let (offset_ns, ppm) = view.map_or((0, 0.0), ControlView::clock);
         outputs.push(OutputStatus {
             name: o.name.clone(),
             device: o.device.clone(),
             running,
+            playing,
             source: source_name(source),
             peak_l: dbfs(pl),
             peak_r: dbfs(pr),

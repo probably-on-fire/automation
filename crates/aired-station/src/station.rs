@@ -109,6 +109,11 @@ pub enum StationEvent {
     /// A command found the station's clock had moved back (more than 2 s before the previous
     /// command's from_block) and took effect from now ([`crate::commands`]).
     ClockMovedBack,
+    /// A log for `date` (YYYY-MM-DD) was loaded by a reload command; `fixed` is whether its
+    /// first item has a fixed time (the `log-first-item-not-hard:<date>` alarm).
+    LogStart { date: String, fixed: bool },
+    /// Part of the supervisor's main loop (named) panicked and carried on.
+    SupervisorError(String),
 }
 
 impl StationEvent {
@@ -123,7 +128,11 @@ impl StationEvent {
             | StationEvent::Unknown { kind: k, .. }
             | StationEvent::RecordFailed { kind: k, .. }
             | StationEvent::Died { kind: k, .. } => Some(k),
-            StationEvent::WatchGap { .. } | StationEvent::LateCommandGaveUp | StationEvent::ClockMovedBack => None,
+            StationEvent::WatchGap { .. }
+            | StationEvent::LateCommandGaveUp
+            | StationEvent::ClockMovedBack
+            | StationEvent::LogStart { .. }
+            | StationEvent::SupervisorError(_) => None,
         }
     }
 }
@@ -185,6 +194,8 @@ pub struct Station {
     restart: RestartMachine,
     /// The latest `from_block` of a command (see [`crate::commands`]).
     last_from_block: u64,
+    /// The planner commands plan with, kept open between them.
+    command_planner: Option<aired_render::Planner>,
 }
 
 impl Station {
@@ -211,6 +222,7 @@ impl Station {
             unknown_repeat: global.test_unknown_repeat_ms.map_or(UNKNOWN_REPEAT, Duration::from_millis),
             restart: RestartMachine::default(),
             last_from_block: 0,
+            command_planner: None,
         };
         let _ = std::fs::create_dir_all(st.runtime_dir.join(&st.settings.id));
         let now = Instant::now();
@@ -321,7 +333,7 @@ impl Station {
                 v.checked_at = Some(now);
             }
             let Some(c) = v.ctl.as_ref().filter(|c| c.pid() == pid) else { continue };
-            if c.heartbeat_ms() == 0 || wall.saturating_sub(c.heartbeat_ms()) > PLAYING_HEARTBEAT_MS {
+            if c.heartbeat_ms() == 0 || wall.abs_diff(c.heartbeat_ms()) > PLAYING_HEARTBEAT_MS {
                 continue;
             }
             if let Some(p) = c.playhead_block() {
@@ -352,6 +364,22 @@ impl Station {
     /// by the next tick.
     pub fn note_clock_moved_back(&mut self) {
         self.queued.push(StationEvent::ClockMovedBack);
+    }
+
+    /// Where the planner commands plan with is kept between them ([`crate::commands`]).
+    pub fn command_planner(&mut self) -> &mut Option<aired_render::Planner> {
+        &mut self.command_planner
+    }
+
+    /// A reload command loaded the log for `date`: reported ([`StationEvent::LogStart`]) by
+    /// the next tick.
+    pub fn note_log_start(&mut self, date: time::Date, fixed: bool) {
+        self.queued.push(StationEvent::LogStart { date: crate::commands::date_text(date), fixed });
+    }
+
+    /// Part of the main loop failed and carried on: reported by the next tick.
+    pub fn note_supervisor_error(&mut self, what: &str) {
+        self.queued.push(StationEvent::SupervisorError(what.to_owned()));
     }
 
     /// Whether a deliberate engine restart is under way.
@@ -399,7 +427,7 @@ impl Station {
     fn engine_rendering(&mut self, i: usize) -> bool {
         let (Some(pid), Some(role)) = (self.procs[i].pid(), self.procs[i].kind().engine_role()) else { return false };
         let Some(s) = aired_engine::read_status(&self.state_dir, role) else { return false };
-        let fresh = s.pid == pid && wall_ms().saturating_sub(s.heartbeat_ms) <= RENDERING_HEARTBEAT_MS;
+        let fresh = s.pid == pid && wall_ms().abs_diff(s.heartbeat_ms) <= RENDERING_HEARTBEAT_MS;
         fresh && self.playhead().is_none_or(|p| s.next_unrendered > p)
     }
 
@@ -666,8 +694,6 @@ impl Station {
         UnknownCheck { alive_named: true, names_this, fresh }
     }
 
-
-
     /// The pid process `i`'s kind published about itself, if any.
     fn published_pid(&mut self, i: usize) -> Option<u32> {
         match self.procs[i].kind().clone() {
@@ -686,6 +712,8 @@ impl Station {
     /// What process `pid` (process `i`) has published about itself.
     fn probe(&mut self, i: usize, pid: u32, now: Instant) -> Probe {
         let kind = self.procs[i].kind().clone();
+        // An output's second sign of life: its playhead (see `procs::Probe::activity`).
+        let mut activity = None;
         let (owner, heartbeat) = match &kind {
             Kind::Library => (aired_proc::read_pid_file(&self.pid_file("library")).map(|r| r.pid), None),
             Kind::EngineA | Kind::EngineB => match kind.engine_role().and_then(|r| aired_engine::read_status(&self.state_dir, r)) {
@@ -703,7 +731,10 @@ impl Station {
                     v.checked_at = Some(now);
                 }
                 match &v.ctl {
-                    Some(c) => (Some(c.pid()), Some(c.heartbeat_ms())),
+                    Some(c) => {
+                        activity = c.playhead_block();
+                        (Some(c.pid()), Some(c.heartbeat_ms()))
+                    }
                     None => (None, None),
                 }
             }
@@ -728,7 +759,7 @@ impl Station {
         if owner != Some(pid) {
             return Probe::default();
         }
-        Probe { names_it: true, heartbeat_ms: heartbeat.filter(|&h| h != 0) }
+        Probe { names_it: true, heartbeat_ms: heartbeat.filter(|&h| h != 0), activity }
     }
 
     fn pid_file(&self, kind: &str) -> PathBuf {

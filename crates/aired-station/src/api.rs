@@ -192,12 +192,17 @@ impl Backend for SupervisorBackend {
 // --- starting ---------------------------------------------------------------------------------------
 
 /// Reads the token in `<runtime_dir>/api-token`, or makes one (32 random bytes in hex, the file
-/// readable by its user only) when the file is missing or does not hold one.
+/// readable by its user only) when the file is missing or does not hold one. On Unix a token
+/// file that belongs to another user, or that others can read or write, is not trusted (it
+/// may have been planted, or copied carelessly): it is replaced by a new one.
 pub fn load_or_create_token(runtime_dir: &Path) -> io::Result<String> {
     let path = runtime_dir.join(TOKEN_FILE);
     match fs::read_to_string(&path) {
-        Ok(text) if valid_token(text.trim()) => return Ok(text.trim().to_owned()),
-        Ok(_) => {}
+        Ok(text) if valid_token(text.trim()) && private_to_us(&path) => return Ok(text.trim().to_owned()),
+        Ok(_) => {
+            // Removed, not written over: the new one is a new file with its own owner and mode.
+            let _ = fs::remove_file(&path);
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -217,6 +222,21 @@ pub fn load_or_create_token(runtime_dir: &Path) -> io::Result<String> {
     drop(f);
     fs::rename(&tmp, &path)?;
     Ok(token)
+}
+
+/// Whether the file at `path` belongs to this user and nobody else can read or write it.
+#[cfg(unix)]
+fn private_to_us(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    fs::metadata(path).is_ok_and(|m| m.uid() == me && m.mode() & 0o077 == 0)
+}
+
+/// Windows: the file's permissions are the installer's business (see docs/engine/station.md).
+#[cfg(not(unix))]
+fn private_to_us(_path: &Path) -> bool {
+    true
 }
 
 fn valid_token(t: &str) -> bool {
@@ -257,6 +277,9 @@ struct Shared {
     /// The `Host` names taken (lower case, without a port), and the port.
     hosts: Vec<String>,
     port: u16,
+    /// Listening on every address of the PC (0.0.0.0 or ::, only with `allow_lan`): a `Host`
+    /// that is an IP address is taken too, whichever of the PC's addresses it is.
+    any_ip: bool,
     /// Connections to answer 503 and close, off the accept thread.
     rejects: SyncSender<TcpStream>,
     /// Over-quota connections waiting a moment for their head ([`GRACE`]).
@@ -321,6 +344,7 @@ pub fn serve(
         unauthenticated: AtomicUsize::new(0),
         hosts,
         port: addr.port(),
+        any_ip: addr.ip().is_unspecified(),
         rejects,
         grace,
         hub,
@@ -915,8 +939,19 @@ fn host_name_allowed(host: &str, hosts: &[String], port: u16) -> bool {
     hosts.iter().any(|h| h == name)
 }
 
+/// Whether `host` (a `Host` header's value) is an IP address, with no port or `port`. An IP
+/// address is never a name a web page from elsewhere can point at this PC (DNS rebinding
+/// needs a name).
+fn host_is_ip(host: &str, port: u16) -> bool {
+    let own_port = format!(":{port}");
+    let name = host.strip_suffix(own_port.as_str()).unwrap_or(host);
+    let name = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name);
+    name.parse::<IpAddr>().is_ok()
+}
+
 fn route(req: &HttpRequest, shared: &Shared) -> Reply {
-    if !host_allowed(req, &shared.hosts, shared.port) {
+    let by_ip = shared.any_ip && req.header("Host").is_some_and(|h| host_is_ip(h, shared.port));
+    if !by_ip && !host_allowed(req, &shared.hosts, shared.port) {
         return Reply::error(421, "this API answers only to 127.0.0.1, localhost, [::1] or its own address (the Host header)");
     }
     if req.path == "/" {
@@ -1057,6 +1092,7 @@ fn alarms_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Path
 #[serde(deny_unknown_fields)]
 struct CommandBody {
     command: String,
+    /// `play_now`: the item to play. `skip`: optional, with `log_date`: the item meant.
     #[serde(default)]
     item_id: Option<String>,
     #[serde(default)]
@@ -1100,7 +1136,20 @@ fn parse_command(body: &[u8]) -> Result<Request, (Request, NotACommand)> {
     let fail = |req: &Request, name: Option<&'static str>, why: String| Err((req.clone(), NotACommand { command: name, why }));
     let date = |v: &Option<String>| v.as_deref().and_then(parse_date);
     req.command = match b.command.as_str() {
-        "skip" => Command::Skip,
+        // With an item: skipped only if that item is the one on air when the skip lands.
+        "skip" => match (&b.item_id, &b.log_date) {
+            (None, None) => Command::Skip,
+            (Some(id), Some(_)) => {
+                if !valid_item_id(id) {
+                    return fail(&req, Some("skip"), "item_id must be 1 to 96 letters, digits, '_', '-' or '+'".to_owned());
+                }
+                let Some(log_date) = date(&b.log_date) else {
+                    return fail(&req, Some("skip"), "log_date must be a date such as 2026-12-31".to_owned());
+                };
+                Command::SkipItem { item_id: id.clone(), log_date }
+            }
+            _ => return fail(&req, Some("skip"), "a skip that names its item needs both item_id and log_date".to_owned()),
+        },
         "stop" => Command::Stop,
         "resume" => Command::Resume,
         "play_now" => {
@@ -1156,10 +1205,11 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
             "detail": done.detail,
             "duplicate": done.duplicate,
             "unchanged": done.unchanged,
+            "date": done.date.map(date_text),
         })),
         Err(e) => {
             let status = match e {
-                CommandError::NothingPlaying | CommandError::AlreadyStopped | CommandError::NotStopped => 409,
+                CommandError::NothingPlaying | CommandError::AlreadyStopped | CommandError::NotStopped | CommandError::NotOnAir(_) => 409,
                 CommandError::UnknownItem(_) | CommandError::NoSuchLog => 404,
                 CommandError::InvalidLog(_) => 422,
                 CommandError::BadRequest(_) => 400,
@@ -1230,10 +1280,27 @@ pub fn planned_log(station: &StationSettings, date: Date) -> Result<Value, (u16,
     let state = station.dir.join("state");
     let list = aired_log::read_published(&state).map_err(|e| (500, format!("the list of published logs cannot be read: {e}")))?;
     let now_block = aired_ring::wall_ns() / 10_000_000;
-    let Some(version) = aired_log::in_force(&list, now_block).into_iter().find(|p| p.date == date) else {
+    // The newest version in force that can be read: the one the engines play (they pass over
+    // a version whose file is lost or damaged, and so does this).
+    let mut versions: Vec<aired_log::Published> = list.iter().filter(|p| p.date == date && p.from_block <= now_block).cloned().collect();
+    if versions.is_empty() {
         return Err((404, format!("no log for {} is in force now", date_text(date))));
+    }
+    versions.sort_by_key(|p| std::cmp::Reverse(p.version));
+    versions.dedup_by_key(|p| p.version);
+    let mut unreadable = String::new();
+    let loaded = versions.iter().find_map(|p| match aired_log::load_version(&state, p) {
+        Ok(log) => Some((p.clone(), log)),
+        Err(e) => {
+            if unreadable.is_empty() {
+                unreadable = e.to_string();
+            }
+            None
+        }
+    });
+    let Some((version, log)) = loaded else {
+        return Err((500, format!("the log cannot be read: {unreadable}")));
     };
-    let log = aired_log::load_version(&state, &version).map_err(|e| (500, format!("the log cannot be read: {e}")))?;
     let render = RenderSettings { target_lufs: station.target_lufs, ..RenderSettings::default() };
     let mut planner = Planner::open(&station.dir, render).map_err(|e| (500, format!("the log cannot be planned: {e}")))?;
     let frame_of = |t: OffsetDateTime| u64::try_from(t.unix_timestamp_nanos() * 48 / 1_000_000).unwrap_or(0);
@@ -1326,5 +1393,22 @@ fn drop_reason(r: &aired_render::DropReason) -> &'static str {
         DropReason::HardOverrun => "hard_overrun",
         DropReason::Missing => "missing",
         DropReason::Skipped => "skipped",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When the API listens on every address of the PC, a `Host` that is an IP address (with
+    /// no port or the API's) is taken; a name never is.
+    #[test]
+    fn an_ip_address_is_never_a_rebinding_name() {
+        for ok in ["192.168.1.5", "192.168.1.5:8787", "10.0.0.1:8787", "[fe80::1]", "[fe80::1]:8787", "::1"] {
+            assert!(host_is_ip(ok, 8787), "{ok}");
+        }
+        for bad in ["evil.example", "evil.example:8787", "192.168.1.5.evil.example", "192.168.1.5:80", "", "localhost", "[evil]:8787", "1.2.3"] {
+            assert!(!host_is_ip(bad, 8787), "{bad}");
+        }
     }
 }

@@ -9,23 +9,32 @@
 //!   look-ahead + [`COMMAND_MARGIN_BLOCKS`] (a reload: + [`crate::logs::PUBLISH_MARGIN_BLOCKS`],
 //!   as for a log dropped in the folder). A stop or resume changes blocks from `from_block`
 //!   minus its 50 ms fade (5 blocks), still 5 blocks past anything rendered. It never goes
-//!   back before the `from_block` of the station's previous command while that is within 2 s
-//!   ([`CLOCK_STEP_BLOCKS`]); further than that, the clock moved back, and the command takes
-//!   effect from now (its detail says so, the station raises `clock-moved-back`). The playhead is read
-//!   again after planning (planned again if it moved on), so planning time never eats into
-//!   the margin. With no output playing, every command but a reload is refused
+//!   back before the `from_block` of the station's previous skip, stop, resume or play-now
+//!   while that is within 2 s ([`CLOCK_STEP_BLOCKS`]); further than that, the clock moved
+//!   back, and the command takes effect from now (its detail says so, the station raises
+//!   `clock-moved-back`). A reload does not hold later commands back: a published version, a
+//!   skip and a stop are separate lists, each a pure function of the block, so a Stop sent
+//!   right after a reload is heard as quickly as any other. The playhead is read again after
+//!   planning (planned again if it moved on, up to three times), so planning time does not eat
+//!   into the margin (a fourth plan's time would; the "too late" check below is the backstop).
+//!   With no output playing, every command but a reload is refused
 //!   ([`CommandError::NothingPlaying`]); a reload then counts from the wall clock's block, as
 //!   the log folder does.
-//! - **Too late.** After the record is appended and synced the playhead is read again. If the
-//!   first block the record changes is less than that playhead + the look-ahead + 2 (the
-//!   supervisor was held up between the two), an engine may already have rendered a block it
+//! - **Too late.** Right after the record is appended (the engines can read it from that
+//!   moment; the sync to disk that follows only makes it durable, and its time is not
+//!   counted) the playhead is read again. If the first block the record changes is less than
+//!   that playhead + the look-ahead + 2 (the supervisor was held up before the append), an
+//!   engine may already have rendered a block it
 //!   changes: both engines are restarted, one at a time and only while the other renders,
 //!   each kill marked deliberate ([`OnAir::restart_engines`], [`crate::restart`]). The
 //!   command still answers at once.
 //! - **What a skip skips.** The main item on air at `from_block`'s first frame: of the placed
 //!   items still sounding there, the one that started last ([`item_on_air`]). Before an item's
 //!   segue point that is the item itself; from its segue point on the next item has started,
-//!   and the skip is for that one (the old item is already ending under it).
+//!   and the skip is for that one (the old item is already ending under it). A skip may name
+//!   the item it means ([`Command::SkipItem`]: the one the operator saw when pressing the
+//!   button); when another item is on air by `from_block`, nothing is skipped
+//!   ([`CommandError::NotOnAir`]).
 //! - **Play now** of an item of the stretch on air that has not started by `from_block`: one
 //!   skip, all at the same `from_block`, for every placed item of that stretch that would
 //!   sound between `from_block` and the chosen item's start (the one on air included). The
@@ -37,7 +46,9 @@
 //! **From the API.** A command reaches the main loop as a [`CommandMsg`]; the main loop takes
 //! it ([`handle`]) or the API gives it up after 2 s ([`send_and_wait`]), one atomic swap
 //! deciding which, so "no answer" always means "not carried out". A request id seen in the
-//! last 10 minutes is answered with its first result ([`RecentIds`]).
+//! last 10 minutes is answered with its first result ([`RecentIds`]); a supervisor that starts
+//! reads the ids of the commands done in the last 10 minutes back from the audit
+//! ([`RecentIds::from_audit`]), so a retry after a restart is not carried out twice either.
 
 use crate::alarms::rotate_before_append;
 use crate::settings::StationSettings;
@@ -85,6 +96,8 @@ pub const ITEM_ID_MAX: usize = 96;
 pub enum Command {
     /// Skip the item on air.
     Skip,
+    /// Skip this item, if it is the item on air when the skip takes effect (else nothing).
+    SkipItem { item_id: String, log_date: Date },
     /// Silence, with the log moving on underneath.
     Stop,
     /// Back to the log, wherever it is by then.
@@ -100,7 +113,7 @@ impl Command {
     /// `skip`, `stop`, `resume`, `play_now` or `reload_log`, as the API spells it.
     pub fn name(&self) -> &'static str {
         match self {
-            Command::Skip => "skip",
+            Command::Skip | Command::SkipItem { .. } => "skip",
             Command::Stop => "stop",
             Command::Resume => "resume",
             Command::PlayNow { .. } => "play_now",
@@ -111,7 +124,9 @@ impl Command {
     /// Its arguments, for the audit.
     pub fn args(&self) -> Value {
         match self {
-            Command::PlayNow { item_id, log_date } => json!({"item_id": cap(item_id, ITEM_ID_MAX), "log_date": date_text(*log_date)}),
+            Command::PlayNow { item_id, log_date } | Command::SkipItem { item_id, log_date } => {
+                json!({"item_id": cap(item_id, ITEM_ID_MAX), "log_date": date_text(*log_date)})
+            }
             Command::ReloadLog { date } => json!({"date": date.map(date_text)}),
             _ => json!({}),
         }
@@ -147,6 +162,8 @@ pub struct Done {
     pub duplicate: bool,
     /// A reload of a log identical to the one in use: nothing changed.
     pub unchanged: bool,
+    /// A reload: the date of the log it loaded (the server chooses it when none is given).
+    pub date: Option<Date>,
 }
 
 /// Why a command was not carried out. The text ([`fmt::Display`]) is plain English.
@@ -157,6 +174,9 @@ pub enum CommandError {
     /// The item named (or the item on air, for a skip) is not one the command can act on; says
     /// why.
     UnknownItem(String),
+    /// A skip named an item that is not the one on air when it would take effect; says what
+    /// is. Nothing was skipped.
+    NotOnAir(String),
     AlreadyStopped,
     NotStopped,
     /// `logs/<date>.json` is not there.
@@ -176,7 +196,9 @@ impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CommandError::NothingPlaying => write!(f, "nothing is playing: no sound output of this station is running"),
-            CommandError::UnknownItem(why) | CommandError::Io(why) | CommandError::BadRequest(why) => write!(f, "{why}"),
+            CommandError::UnknownItem(why) | CommandError::NotOnAir(why) | CommandError::Io(why) | CommandError::BadRequest(why) => {
+                write!(f, "{why}")
+            }
             CommandError::AlreadyStopped => write!(f, "the station is already stopped"),
             CommandError::NotStopped => write!(f, "the station is not stopped"),
             CommandError::NoSuchLog => write!(f, "there is no such log file in the log folder"),
@@ -204,6 +226,15 @@ pub trait OnAir {
     /// The station's clock moved back (a command's floor was dropped): for the
     /// `clock-moved-back` alarm.
     fn clock_moved_back(&mut self);
+    /// A reload loaded the log for `date`; `fixed` is whether its first item has a fixed time
+    /// (for the `log-first-item-not-hard:<date>` alarm).
+    fn log_start(&mut self, _date: Date, _fixed: bool) {}
+    /// Where the station keeps a planner open between commands, so that a command does not
+    /// pay for opening one (the library index, the lists, the chain of the last days): None
+    /// when it keeps none (a planner is then opened for each command).
+    fn planner_slot(&mut self) -> Option<&mut Option<Planner>> {
+        None
+    }
 }
 
 impl OnAir for Station {
@@ -226,13 +257,23 @@ impl OnAir for Station {
     fn clock_moved_back(&mut self) {
         Station::note_clock_moved_back(self);
     }
+
+    fn log_start(&mut self, date: Date, fixed: bool) {
+        Station::note_log_start(self, date, fixed);
+    }
+
+    fn planner_slot(&mut self) -> Option<&mut Option<Planner>> {
+        Some(Station::command_planner(self))
+    }
 }
 
 /// Carries out `req` for `station` (see the module docs) and writes its audit line, done or
 /// refused. Answers at once: an engine restart it starts goes on in the station's tick.
 pub fn run<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, CommandError> {
     let result = carry_out(station, req);
-    if let Ok(done) = &result {
+    // A reload does not hold later commands back (see the module docs): its from_block is
+    // 2 s further out than a command's, and a Stop sent right after it must not wait for it.
+    if let (Ok(done), false) = (&result, matches!(req.command, Command::ReloadLog { .. })) {
         let floor = station.last_from_block();
         *floor = (*floor).max(done.from_block);
     }
@@ -271,14 +312,53 @@ pub const REQUEST_IDS_MAX: usize = 4096;
 pub const REQUEST_ID_MAX: usize = 64;
 
 /// The request ids a station has carried out (done or refused) in the last 10 minutes, with
-/// their results. Kept in memory by the supervisor's main loop (a restarted supervisor starts
-/// afresh).
+/// their results. Kept in memory by the supervisor's main loop; a supervisor that starts
+/// reads those done back from the audit ([`RecentIds::from_audit`]).
 #[derive(Debug, Default)]
 pub struct RecentIds {
     ids: VecDeque<(String, Instant, Result<Done, CommandError>)>,
 }
 
+/// Audit lines read back when a supervisor starts.
+const AUDIT_SEED_BYTES: u64 = 256 * 1024;
+
 impl RecentIds {
+    /// The ids of the commands the audit in `state_dir` shows done in the 10 minutes before
+    /// `now_wall`, each with its result, as if this supervisor had carried them out: the same
+    /// id sent again (a page's "Try again" after the supervisor was restarted) is answered,
+    /// not carried out a second time. Reads the end of the audit only. Refused commands are
+    /// not read back: refusing again is harmless.
+    pub fn from_audit(state_dir: &Path, now_wall: OffsetDateTime, now: Instant) -> RecentIds {
+        let mut ids = RecentIds::default();
+        let Ok(mut f) = std::fs::File::open(audit_path(state_dir)) else { return ids };
+        let len = f.metadata().map_or(0, |m| m.len());
+        let mut bytes = Vec::new();
+        if f.seek(SeekFrom::Start(len.saturating_sub(AUDIT_SEED_BYTES))).is_err() || f.read_to_end(&mut bytes).is_err() {
+            return ids;
+        }
+        for v in bytes.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
+            let (Some(id), Some("done"), Some(from_block)) = (v["request_id"].as_str(), v["result"].as_str(), v["from_block"].as_u64()) else {
+                continue;
+            };
+            let Some(at) = v["time"].as_str().and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok()) else { continue };
+            let age = now_wall - at;
+            if age.is_negative() || age >= REQUEST_ID_KEPT {
+                continue;
+            }
+            let Some(seen) = now.checked_sub(age.unsigned_abs()) else { continue };
+            let done = Done {
+                from_block,
+                heard_at: block_time(from_block),
+                detail: v["detail"].as_str().unwrap_or("done").to_owned(),
+                duplicate: false,
+                unchanged: false,
+                date: v["args"]["date"].as_str().and_then(parse_date),
+            };
+            ids.insert(id, seen, Ok(done));
+        }
+        ids
+    }
+
     /// The first result for `id`, if it was seen in the last 10 minutes.
     pub fn get(&mut self, id: &str, now: Instant) -> Option<Result<Done, CommandError>> {
         self.ids.retain(|(_, at, _)| now.saturating_duration_since(*at) < REQUEST_ID_KEPT);
@@ -316,6 +396,11 @@ pub fn send_and_wait(tx: &Sender<CommandMsg>, station: usize, req: Request, wait
     let state = Arc::new(AtomicU8::new(PENDING));
     let (reply, rx) = channel();
     tx.send(CommandMsg { station, request: req, state: state.clone(), reply }).map_err(|_| CommandError::NoAnswer)?;
+    // Its answer was dropped without being sent. Never taken: not carried out (the supervisor
+    // is stopping). Taken: the supervisor failed part-way, and nobody knows how far it got.
+    let dropped = |state: &AtomicU8| {
+        if state.load(Ordering::SeqCst) == CLAIMED { Err(failed_part_way()) } else { Err(CommandError::NoAnswer) }
+    };
     match rx.recv_timeout(wait) {
         Ok(r) => r,
         Err(RecvTimeoutError::Timeout) => {
@@ -323,10 +408,19 @@ pub fn send_and_wait(tx: &Sender<CommandMsg>, station: usize, req: Request, wait
                 return Err(CommandError::NoAnswer);
             }
             // Taken: it is being carried out now.
-            rx.recv().unwrap_or(Err(CommandError::NoAnswer))
+            rx.recv().unwrap_or_else(|_| dropped(&state))
         }
-        Err(RecvTimeoutError::Disconnected) => Err(CommandError::NoAnswer),
+        Err(RecvTimeoutError::Disconnected) => dropped(&state),
     }
+}
+
+/// The answer for a command the supervisor took and then failed on (a panic while carrying it
+/// out): unlike [`CommandError::NoAnswer`], it may have been done.
+pub fn failed_part_way() -> CommandError {
+    CommandError::Io(
+        "the supervisor failed while carrying this out; it may or may not have been done: check the status before sending it again"
+            .to_owned(),
+    )
 }
 
 /// The main loop's side: takes `msg` and carries it out for `station` (or, given up by the API
@@ -365,7 +459,7 @@ pub fn check_request(req: &Request) -> Result<(), CommandError> {
     if !matches!(req.source.as_str(), "page" | "api") {
         return Err(CommandError::BadRequest(format!("source must be page or api, not {:?}", cap(&req.source, 20))));
     }
-    if let Command::PlayNow { item_id, .. } = &req.command {
+    if let Command::PlayNow { item_id, .. } | Command::SkipItem { item_id, .. } = &req.command {
         if !valid_item_id(item_id) {
             return Err(CommandError::BadRequest(
                 "item_id must be 1 to 96 letters, digits, '_', '-' or '+'".to_owned(),
@@ -400,32 +494,53 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
     };
     let mut floor = *station.last_from_block();
     // A floor more than 2 s ahead of now means the clock moved back: it is dropped (else
-    // every command would wait out the step), and the station is told.
+    // every command would wait out the step), and the station is told once the command is
+    // done (a command refused changes nothing).
     let clock_moved = floor > computed.saturating_add(CLOCK_STEP_BLOCKS);
     if clock_moved {
         floor = 0;
-        *station.last_from_block() = 0;
-        station.clock_moved_back();
     }
     let at = |p: u64| p.saturating_add(lookahead).saturating_add(COMMAND_MARGIN_BLOCKS).max(floor);
     let mut from = at(playhead);
     let mut unchanged = false;
+    let mut loaded_date = None;
+    // The playhead right after the record was appended (before its sync): what the "too
+    // late" check is made against.
+    let mut after_append: Option<u64> = None;
     // (the first block the record changes, what was done)
     let (from_block, changes_from, detail) = match &req.command {
-        Command::Skip => {
-            let mut planner = planner(&settings)?;
+        Command::Skip | Command::SkipItem { .. } => {
+            let expect = match &req.command {
+                Command::SkipItem { item_id, log_date } => Some((item_id.as_str(), *log_date)),
+                _ => None,
+            };
+            let mut planner = warm_planner(station, &settings)?;
             let (item, stretch) = planned(station, &mut from, at, |from| {
                 let stretch = stretch_at(&mut planner, from)?;
-                let item = stretch.as_ref().and_then(|s| item_on_air(s, from * FRAMES_PER_BLOCK)).cloned().ok_or_else(|| {
+                let item = stretch.as_ref().and_then(|s| item_on_air(s, from * FRAMES_PER_BLOCK)).cloned();
+                if let Some((id, date)) = expect {
+                    if !item.as_ref().is_some_and(|p| p.item_id == id && p.log_date == date) {
+                        let wanted = stretch.as_ref().map_or_else(|| format!("item {id}"), |s| describe_id(id, date, s));
+                        let now = match &item {
+                            Some(p) => format!("it is now {}", describe(p, stretch.as_ref())),
+                            None => "nothing is on air now".to_owned(),
+                        };
+                        return Err(CommandError::NotOnAir(format!("{wanted} is no longer the item on air ({now}), so nothing was skipped")));
+                    }
+                }
+                let item = item.ok_or_else(|| {
                     CommandError::UnknownItem("nothing is on air to skip at that moment (no log item is playing)".to_owned())
                 })?;
                 Ok((item, stretch))
             })?;
-            append(&state, &[skip(&item, from)])?;
+            keep_planner(station, planner);
+            append_skips(&state, &[skip(&item, from)])?;
+            after_append = station.playhead();
+            sync(&state.join(aired_render::SKIPS_FILE))?;
             (from, from, format!("skipped {}", describe(&item, stretch.as_ref())))
         }
         Command::PlayNow { item_id, log_date } => {
-            let mut planner = planner(&settings)?;
+            let mut planner = warm_planner(station, &settings)?;
             let (skips, stretch) = planned(station, &mut from, at, |from| {
                 let stretch = stretch_at(&mut planner, from)?.ok_or_else(|| {
                     CommandError::UnknownItem("nothing is on air, so there is nothing to play an item instead of".to_owned())
@@ -433,7 +548,10 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
                 let skips: Vec<Skip> = play_now_skips(&stretch, item_id, *log_date, from)?.iter().map(|p| skip(p, from)).collect();
                 Ok((skips, stretch))
             })?;
-            append(&state, &skips)?;
+            keep_planner(station, planner);
+            append_skips(&state, &skips)?;
+            after_append = station.playhead();
+            sync(&state.join(aired_render::SKIPS_FILE))?;
             let what = describe_id(item_id, *log_date, &stretch);
             (from, from, format!("{what} plays now ({} item(s) skipped)", skips.len()))
         }
@@ -449,6 +567,7 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
             let kind = if stop { Hold::Stop } else { Hold::Resume };
             append_hold(&state, &HoldRecord { kind, from_block: from })
                 .map_err(|e| CommandError::Io(format!("the stop list cannot be written: {e}")))?;
+            after_append = station.playhead();
             sync(&state.join(aired_render::COMMANDS_FILE))?;
             let detail = if stop { "stopped (silence; the log moves on underneath)" } else { "back to the log" };
             (from, from.saturating_sub(HOLD_FADE_BLOCKS), detail.to_owned())
@@ -466,9 +585,15 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
             if !file.is_file() {
                 return Err(CommandError::NoSuchLog);
             }
-            let from = logs::from_block(playhead, lookahead).max(floor);
-            let (published, new) =
-                logs::publish_file(&state, &settings.id, &file, from).map_err(CommandError::InvalidLog)?;
+            // The block is fixed once the file has been read and checked, from the playhead
+            // then: reading a large file never eats into the margin.
+            let loaded = logs::publish_file(&state, &settings.id, &file, || {
+                logs::from_block(station.playhead().map_or(playhead, |p| p.max(playhead)), lookahead).max(floor)
+            })
+            .map_err(CommandError::InvalidLog)?;
+            let (published, new) = (loaded.published, loaded.new);
+            station.log_start(date, loaded.fixed_start);
+            loaded_date = Some(date);
             if new {
                 let detail = format!("the {} log was loaded as version {}", date_text(date), published.version);
                 (published.from_block, published.from_block, detail)
@@ -487,30 +612,61 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
     };
     let mut detail = detail;
     if clock_moved {
+        *station.last_from_block() = 0;
+        station.clock_moved_back();
         detail.push_str(
             "; the station's clock moved back, so this takes effect from now (a command sent just before the clock moved may take effect later than this one)",
         );
     }
-    let now = station.playhead().unwrap_or(playhead);
+    // A reload's list line is synced in the same call that appends it: its check is made now.
+    let now = after_append.or_else(|| station.playhead()).unwrap_or(playhead);
     if changes_from < now.saturating_add(lookahead).saturating_add(LATE_MARGIN_BLOCKS) {
         station.restart_engines();
         detail.push_str("; the supervisor was held up, so both engines are being restarted one after the other to make sure both play it");
     }
-    Ok(Done { from_block, heard_at: block_time(from_block), detail, duplicate: false, unchanged })
+    Ok(Done { from_block, heard_at: block_time(from_block), detail, duplicate: false, unchanged, date: loaded_date })
+}
+
+/// The station's planner for a command: the one it keeps open, brought up to date, or a new
+/// one. Handed back with [`keep_planner`] when the command's planning went well; after an
+/// error it is dropped, and the next command opens one afresh.
+fn warm_planner<S: OnAir + ?Sized>(station: &mut S, settings: &StationSettings) -> Result<Planner, CommandError> {
+    match station.planner_slot().and_then(Option::take) {
+        Some(mut p) => {
+            p.refresh();
+            // Its events and new records are the engines' business, not a command's.
+            let _ = p.take_events();
+            let _ = p.take_new_records();
+            Ok(p)
+        }
+        None => planner(settings),
+    }
+}
+
+fn keep_planner<S: OnAir + ?Sized>(station: &mut S, planner: Planner) {
+    if let Some(slot) = station.planner_slot() {
+        *slot = Some(planner);
+    }
 }
 
 /// The date of the station's log now, for a reload (or a record of what aired) that names
-/// none: of the logs in force at `now`, the date of the one whose item started last at or
+/// none: of the logs in force at `now` for the dates around it (yesterday, today and tomorrow
+/// by UTC: the dates a log on air can have), the date of the one whose item started last at or
 /// before `now` (the item on air, or the last one that started), so that just before local
 /// midnight it is still the day on air even when the next day's first item is nearer; when
 /// none has started yet, the date of the one whose item is scheduled nearest to `now`. With
-/// none in force, the date at `now` in the UTC offset of the newest published log's first
-/// item (the station's last-known offset). None when no log has ever been published.
+/// none of those dates in force, the date at `now` in the UTC offset of the newest published
+/// log's first item (the station's last-known offset). None when no log has ever been
+/// published. Reads at most three log versions, however many the station has published.
 pub fn current_log_date(state_dir: &Path, now: OffsetDateTime) -> Option<Date> {
     let list = aired_log::read_published(state_dir).ok()?;
     let ns = now.unix_timestamp_nanos();
     let block = u64::try_from(ns.div_euclid(10_000_000)).unwrap_or(0);
-    let items: Vec<(i128, Date)> = aired_log::in_force(&list, block)
+    // Only the dates a log on air now can have (an item lies within its log's date − 1 and
+    // + 2 days; the planner reads the same three): never every log the station ever published.
+    let today = now.date();
+    let near: Vec<aired_log::Published> = list.iter().filter(|p| (p.date - today).whole_days().abs() <= 1).cloned().collect();
+    let items: Vec<(i128, Date)> = aired_log::in_force(&near, block)
         .iter()
         .filter_map(|p| aired_log::load_version(state_dir, p).ok())
         .flat_map(|log| log.items.into_iter().map(move |i| (i.time.unix_timestamp_nanos(), log.date)))
@@ -626,12 +782,12 @@ fn skip(p: &Placed, from_block: u64) -> Skip {
     Skip { log_date: p.log_date, item_id: p.item_id.clone(), from_block }
 }
 
-/// Appends `skips` and syncs the skip list.
-fn append(state: &Path, skips: &[Skip]) -> Result<(), CommandError> {
+/// Appends `skips` to the skip list (the caller syncs it).
+fn append_skips(state: &Path, skips: &[Skip]) -> Result<(), CommandError> {
     for s in skips {
         append_skip(state, s).map_err(|e| CommandError::Io(format!("the skip list cannot be written: {e}")))?;
     }
-    sync(&state.join(aired_render::SKIPS_FILE))
+    Ok(())
 }
 
 /// Flushes `path` to the disk (opened for writing: Windows needs write access to flush).

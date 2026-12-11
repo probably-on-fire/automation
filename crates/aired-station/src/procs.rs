@@ -13,6 +13,11 @@
 //!   moved for [`HANG_AFTER`] is killed at once and restarted like any death. Its grace after a
 //!   (re)start ([`Kind::grace`]) must pass first, and a heartbeat that cannot be read (a file
 //!   not there yet, or one still naming an earlier process) is never a hang before that.
+//!   An output whose playhead still moves (its audio thread plays, only its housekeeping
+//!   thread, which writes the heartbeat, is held up: by a disk that stalls under its events
+//!   file, say) is not killed for 5 s of that: killing it is a certain break on air, and its
+//!   replacement would be held up by the same disk. It is killed when the heartbeat has not
+//!   moved for [`HANG_AFTER_PLAYING`] (60 s).
 //! - **Start-up.** A process is `Starting` until its first heartbeat (the library: until its
 //!   pid file names it), then `Running`.
 //! - **Adoption.** A process is adopted only through its [`ChildRecord`] (pid plus the OS start
@@ -37,6 +42,9 @@ pub const FIRST_RESTART: Duration = Duration::from_millis(100);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// A heartbeat that has not moved for this long is a hang.
 pub const HANG_AFTER: Duration = Duration::from_secs(5);
+/// ...unless the process shows another sign of life ([`Probe::activity`]: an output's playhead
+/// moving); then only a heartbeat still for this long is.
+pub const HANG_AFTER_PLAYING: Duration = Duration::from_secs(60);
 /// Deaths are counted over this window, for the back-off and the crash loop.
 pub const DEATH_WINDOW: Duration = Duration::from_secs(60);
 /// The death in [`DEATH_WINDOW`] that makes a crash loop. (my call: the third, when the
@@ -203,6 +211,10 @@ pub struct Probe {
     pub names_it: bool,
     /// Its heartbeat (wall ms), when the record is its own and has one.
     pub heartbeat_ms: Option<u64>,
+    /// A second sign of life written by another thread of the process than the heartbeat (an
+    /// output's playhead, moved by its audio callback). While it keeps changing, a still
+    /// heartbeat is a hang only after [`HANG_AFTER_PLAYING`].
+    pub activity: Option<u64>,
 }
 
 /// One supervised process.
@@ -227,6 +239,9 @@ pub struct Proc {
     hang_checks_from: Option<Instant>,
     /// The last heartbeat value seen and when it was first seen.
     heartbeat: Option<(u64, Instant)>,
+    /// The last activity value seen and when it was last seen to change (None: only one
+    /// value seen so far).
+    activity: Option<(u64, Option<Instant>)>,
     /// Nothing before this is judged: the supervisor was not watching (see [`Proc::rebase`]).
     watched_from: Option<Instant>,
     deaths: VecDeque<Instant>,
@@ -261,6 +276,7 @@ impl Proc {
             started_wall: None,
             hang_checks_from: None,
             heartbeat: None,
+            activity: None,
             watched_from: None,
             deaths: VecDeque::new(),
             restart_at: None,
@@ -420,6 +436,9 @@ impl Proc {
         if let Some((v, _)) = self.heartbeat {
             self.heartbeat = Some((v, now));
         }
+        if let Some((v, Some(_))) = self.activity {
+            self.activity = Some((v, Some(now)));
+        }
         if let Some(from) = self.hang_checks_from {
             self.hang_checks_from = Some(from + gap);
         }
@@ -442,6 +461,7 @@ impl Proc {
         self.started_wall = Some(SystemTime::now());
         self.hang_checks_from = hang_checks_from;
         self.heartbeat = None;
+        self.activity = None;
         self.restart_at = None;
         self.last_error = None;
     }
@@ -482,7 +502,17 @@ impl Proc {
         // Still since the current heartbeat value was first seen; never seen: since the start.
         let still_since = self.heartbeat.map(|(_, at)| at).or(self.started).unwrap_or(from);
         let still_since = self.watched_from.map_or(still_since, |w| still_since.max(w));
-        (now.saturating_duration_since(still_since) >= HANG_AFTER).then_some(Change::Hung)
+        if let Some(a) = p.activity {
+            self.activity = match self.activity {
+                Some((v, at)) if v == a => Some((v, at)),
+                Some(_) => Some((a, Some(now))),
+                None => Some((a, None)),
+            };
+        }
+        let still = now.saturating_duration_since(still_since);
+        let active = self.activity.is_some_and(|(_, at)| at.is_some_and(|t| now.saturating_duration_since(t) < HANG_AFTER));
+        let limit = if active { HANG_AFTER_PLAYING } else { HANG_AFTER };
+        (still >= limit).then_some(Change::Hung)
     }
 
     /// The supervisor's own child, if the running process is one.
@@ -502,6 +532,7 @@ impl Proc {
         self.pid = None;
         self.os_start = None;
         self.heartbeat = None;
+        self.activity = None;
         self.forget_old_deaths(now);
         self.deaths.push_back(now);
         let n = u32::try_from(self.deaths.len()).unwrap_or(u32::MAX);
@@ -521,6 +552,7 @@ impl Proc {
         self.pid = None;
         self.os_start = None;
         self.heartbeat = None;
+        self.activity = None;
         self.restart_at = Some(now + FIRST_RESTART);
         self.state = ProcState::BackingOff;
     }
@@ -650,11 +682,17 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 /// Starts `program` with `args`, detached (see [`crate::os::detach`]): stdin closed, stdout
 /// and stderr appended to `log` (never a pipe the supervisor must drain), no parent-death
 /// signal, no job object. It outlives the supervisor.
+///
+/// The log is diagnostics only: when it cannot be opened (its folder gone or not writable) the
+/// process is started all the same, with its output thrown away.
 pub fn spawn(program: &Path, args: &[String], log: &Path) -> std::io::Result<Child> {
-    let out = crate::os::append(log)?;
-    let err = out.try_clone()?;
+    let files = crate::os::append(log).and_then(|out| out.try_clone().map(|err| (out, err)));
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).stdout(out).stderr(err);
+    cmd.args(args).stdin(Stdio::null());
+    match files {
+        Ok((out, err)) => cmd.stdout(out).stderr(err),
+        Err(_) => cmd.stdout(Stdio::null()).stderr(Stdio::null()),
+    };
     crate::os::detach(&mut cmd);
     cmd.spawn()
 }
@@ -664,7 +702,56 @@ mod tests {
     use super::*;
 
     fn hb(ms: u64) -> Probe {
-        Probe { names_it: true, heartbeat_ms: Some(ms) }
+        Probe { names_it: true, heartbeat_ms: Some(ms), activity: None }
+    }
+
+    /// A heartbeat and a playhead.
+    fn hb_at(ms: u64, playhead: u64) -> Probe {
+        Probe { names_it: true, heartbeat_ms: Some(ms), activity: Some(playhead) }
+    }
+
+    #[test]
+    fn a_playing_output_with_a_still_heartbeat_is_a_hang_only_after_a_minute() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut p = adopted(Kind::Output("main".into()), t0);
+        assert_eq!(p.look(t0, |_| true, || hb_at(1, 100)), None);
+        // The heartbeat stops; the playhead goes on (the audio thread plays).
+        for k in 1..60u64 {
+            assert_eq!(p.look(t0 + s(k), |_| true, || hb_at(1, 100 + k * 100)), None, "killed after {k} s though it plays");
+        }
+        assert_eq!(p.look(t0 + s(60), |_| true, || hb_at(1, 6_100)), Some(Change::Hung));
+    }
+
+    #[test]
+    fn a_still_heartbeat_and_a_still_playhead_is_a_hang_after_5_s() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut p = adopted(Kind::Output("main".into()), t0);
+        assert_eq!(p.look(t0, |_| true, || hb_at(1, 100)), None);
+        assert_eq!(p.look(t0 + s(4), |_| true, || hb_at(1, 100)), None);
+        assert_eq!(p.look(t0 + s(5), |_| true, || hb_at(1, 100)), Some(Change::Hung));
+        // The playhead stopped a while after the heartbeat: 5 s from when it stopped.
+        let mut p = adopted(Kind::Output("main".into()), t0);
+        assert_eq!(p.look(t0, |_| true, || hb_at(1, 100)), None);
+        assert_eq!(p.look(t0 + s(3), |_| true, || hb_at(1, 400)), None);
+        assert_eq!(p.look(t0 + s(7), |_| true, || hb_at(1, 400)), None);
+        assert_eq!(p.look(t0 + s(8), |_| true, || hb_at(1, 400)), Some(Change::Hung));
+    }
+
+    #[test]
+    fn a_freeze_while_only_the_playhead_moves_is_not_judged() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut p = adopted(Kind::Output("main".into()), t0);
+        assert_eq!(p.look(t0, |_| true, || hb_at(1, 100)), None);
+        assert_eq!(p.look(t0 + s(2), |_| true, || hb_at(1, 300)), None);
+        // The machine stood still for 30 s.
+        p.rebase(t0 + s(32), s(30));
+        assert_eq!(p.look(t0 + s(32), |_| true, || hb_at(1, 300)), None);
+        assert_eq!(p.look(t0 + s(36), |_| true, || hb_at(1, 300)), None);
+        // Neither moved for 5 s of watching since.
+        assert_eq!(p.look(t0 + s(37), |_| true, || hb_at(1, 300)), Some(Change::Hung));
     }
 
     /// A Proc that "runs" this test process's pid, as if adopted (no child to wait for).

@@ -82,6 +82,10 @@ const MS_PER_BLOCK: u64 = 10;
 const KEEP_RUNS_BLOCKS: u64 = 12 * 3_600 * 100;
 /// How much of the end of a day file is read back on start to find rows already written.
 const TAIL_BYTES: u64 = 1 << 20;
+/// The clock this far (30 s) behind the cursor has been set back (see [`Recorder::catch_up`]).
+const CLOCK_BACK_BLOCKS: u64 = 3_000;
+/// Above this many remembered rows, those too old to be worked out again are forgotten.
+const WRITTEN_MAX: usize = 50_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
@@ -655,9 +659,13 @@ pub struct Recorder {
     holds: Vec<HoldRecord>,
     /// The commands file's length when the holds were read (None: not there).
     holds_len: Option<u64>,
-    /// Rows found in the day files on start (a crash after an append, before the cursor was
-    /// saved): not written again.
+    /// Rows known to be in the day files and possibly past the saved cursor: those found on
+    /// start (a crash after an append, before the cursor was saved) and every row appended
+    /// since (a failure after an append, before the cursor was saved, makes the next call
+    /// work the same window out again). Not written again.
     written: HashSet<RowKey>,
+    /// The cursor a "clock moved back" gap line was written for (once per episode).
+    clock_back_for: Option<u64>,
     /// The gap line of a cursor that was too old: (from_block, to_block).
     gap: Option<(u64, u64)>,
     /// That gap line, until [`Recorder::take_gap`] hands it out.
@@ -718,6 +726,7 @@ impl Recorder {
             holds: Vec::new(),
             holds_len: None,
             written,
+            clock_back_for: None,
             gap,
             new_gap: gap,
             missing: Vec::new(),
@@ -764,6 +773,30 @@ impl Recorder {
             self.new_gap = Some(g);
             self.events.forget_before(g.1.saturating_sub(KEEP_RUNS_BLOCKS));
         }
+        // The clock is well behind the cursor: it was ahead (a wrong clock at boot, one set by
+        // hand) and has been set back. The rows for the time between were written while it was
+        // ahead, mostly as not aired; what plays now, over that time again, is not recorded
+        // until the clock passes the cursor. The record says so, once, and waits.
+        if now_block.saturating_add(CLOCK_BACK_BLOCKS) < self.cursor {
+            if self.clock_back_for != Some(self.cursor) {
+                let to = self.cursor;
+                let same = |v: &Value| v["gap"] == true && v["to_block"].as_u64() == Some(to) && v["clock_moved_back"] == true;
+                if !tail_lines(&self.aired_dir, std::iter::once(block_date(now_block)))?.iter().any(same) {
+                    let line = json!({
+                        "gap": true,
+                        "from_block": now_block,
+                        "to_block": to,
+                        "clock_moved_back": true,
+                        "reason": "the clock moved back: rows for this time were written before it did, and what plays now is not recorded",
+                    });
+                    append(&self.aired_dir.join(format!("{}.jsonl", date_text(block_date(now_block)))), &format!("{line}\n"))?;
+                }
+                self.clock_back_for = Some(to);
+                self.gap = Some((now_block, to));
+                self.new_gap = Some((now_block, to));
+            }
+            return Ok(self.cursor);
+        }
         self.refresh_holds()?;
         self.planner.refresh();
         // What its events report (an unreadable list, skip list or version) is asked of its
@@ -793,27 +826,41 @@ impl Recorder {
         let runs = self.events.runs_overlapping(first, to);
         let played = Played { runs: &runs, holds: &self.holds, record_from: self.events.record_from() };
         let rows = rows(&stretches, &played, self.cursor, to);
-        let mut by_file: HashMap<Date, String> = HashMap::new();
-        let mut missing = Vec::new();
+        // Per day file: its text, the rows in it, and the missing items among them.
+        type Batch = (String, Vec<RowKey>, Vec<(String, Option<String>)>);
+        let mut by_file: HashMap<Date, Batch> = HashMap::new();
         for r in rows {
             let key = (date_text(r.log_date), r.item_id.clone(), r.start_block);
             if self.written.contains(&key) {
                 continue;
             }
+            let (text, keys, missing) = by_file.entry(r.log_date).or_default();
             if r.faults.iter().any(|f| f == "dropped: missing") {
                 missing.push((r.item_id.clone(), r.title.clone()));
             }
-            let text = by_file.entry(r.log_date).or_default();
             text.push_str(&r.to_json());
             text.push('\n');
+            keys.push(key);
         }
         let mut dates: Vec<Date> = by_file.keys().copied().collect();
         dates.sort();
         for d in dates {
-            append(&self.aired_dir.join(format!("{}.jsonl", date_text(d))), &by_file[&d])?;
+            let Some((text, keys, missing)) = by_file.remove(&d) else { continue };
+            // A row is written once. Once its bytes are in the file it is never appended
+            // again, even when what follows fails (the sync, another day's file, saving the
+            // cursor) and the next call works the same window out again.
+            let (in_file, result) = append_tracked(&self.aired_dir.join(format!("{}.jsonl", date_text(d))), &text);
+            if in_file {
+                self.written.extend(keys);
+                self.missing.extend(missing);
+            }
+            result?;
         }
         save_cursor(&self.aired_dir, to, None)?;
-        self.missing.extend(missing);
+        if self.written.len() > WRITTEN_MAX {
+            // Rows that started within three days of the cursor can still be worked out again.
+            self.written.retain(|k| k.2.saturating_add(3 * 8_640_000) >= to);
+        }
         self.cursor = to;
         self.events.forget_before(to.saturating_sub(KEEP_RUNS_BLOCKS));
         Ok(to)
@@ -910,20 +957,35 @@ fn add_logs(logs: &mut Vec<Arc<Log>>, more: &[Arc<Log>]) {
 /// Appends `text` to `path` with one write and syncs it. A torn last line (a crash during a
 /// write) is ended first so the new line stays whole.
 fn append(path: &Path, text: &str) -> io::Result<()> {
-    let mut f = File::options().create(true).append(true).read(true).open(path)?;
-    let len = f.metadata()?.len();
-    let mut buf = Vec::with_capacity(text.len() + 1);
-    if len > 0 {
-        let mut last = [0u8; 1];
-        f.seek(SeekFrom::Start(len - 1))?;
-        f.read_exact(&mut last)?;
-        if last[0] != b'\n' {
-            buf.push(b'\n');
+    append_tracked(path, text).1
+}
+
+/// [`append`], also saying whether the text went into the file (true even when the sync after
+/// it failed: the lines are there for any reader).
+fn append_tracked(path: &Path, text: &str) -> (bool, io::Result<()>) {
+    let open = || -> io::Result<(File, Vec<u8>)> {
+        let mut f = File::options().create(true).append(true).read(true).open(path)?;
+        let len = f.metadata()?.len();
+        let mut buf = Vec::with_capacity(text.len() + 1);
+        if len > 0 {
+            let mut last = [0u8; 1];
+            f.seek(SeekFrom::Start(len - 1))?;
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                buf.push(b'\n');
+            }
         }
+        buf.extend_from_slice(text.as_bytes());
+        Ok((f, buf))
+    };
+    let (mut f, buf) = match open() {
+        Ok(x) => x,
+        Err(e) => return (false, Err(e)),
+    };
+    if let Err(e) = f.write_all(&buf) {
+        return (false, Err(e));
     }
-    buf.extend_from_slice(text.as_bytes());
-    f.write_all(&buf)?;
-    f.sync_all()
+    (true, f.sync_all())
 }
 
 /// A cursor more than 49 h behind `now_block` ([`MAX_BACKFILL_BLOCKS`] and
@@ -938,7 +1000,12 @@ fn skip_old(aired_dir: &Path, cursor: u64, now_block: u64) -> io::Result<Option<
         return Ok(None);
     }
     save_cursor(aired_dir, cursor, Some(oldest))?;
-    write_gap(aired_dir, cursor, oldest)?;
+    // Not again when a call before this one wrote the line and then failed (its sync, or
+    // saving the cursor after it).
+    let same = |v: &Value| v["gap"] == true && v["from_block"].as_u64() == Some(cursor) && v["to_block"].as_u64() == Some(oldest);
+    if !tail_lines(aired_dir, std::iter::once(block_date(oldest)))?.iter().any(same) {
+        write_gap(aired_dir, cursor, oldest)?;
+    }
     save_cursor(aired_dir, oldest, None)?;
     Ok(Some((cursor, oldest)))
 }

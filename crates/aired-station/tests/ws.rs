@@ -73,6 +73,7 @@ impl Backend for Fake {
                 .collect(),
             next_hard: Some((now + Duration::from_secs(754), 754_000)),
             outputs: vec![OutputStatus {
+                playing: true,
                 name: "main".into(),
                 device: "null".into(),
                 running: true,
@@ -107,7 +108,7 @@ impl Backend for Fake {
         if hang {
             std::thread::sleep(Duration::from_secs(14));
         }
-        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate, unchanged: false })
+        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate, unchanged: false, date: None })
     }
 
     fn log(&self, _station: &str, _date: time::Date) -> Result<Value, (u16, String)> {
@@ -537,6 +538,14 @@ fn page_api_calls_work() {
     }
     let body = r#"{"command":"stop","reason":"x","source":"elsewhere"}"#;
     assert_eq!(page_request(&api, "POST", "/api/v1/stations/wtst/commands", Some(body)).status, 400);
+    // Skip, as the page sends it: with the item that was on air when the button was pressed.
+    let body = r#"{"command":"skip","reason":"wrong song","source":"page","request_id":"r1123456789abcdef","item_id":"i001","log_date":"2026-06-01"}"#;
+    let a = page_request(&api, "POST", "/api/v1/stations/wtst/commands", Some(body));
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(matches!(api.fake.commands.lock().unwrap().last().unwrap().1.command, aired_station::commands::Command::SkipItem { .. }));
+    // The status says whether the main output is playing: the page's headline goes by it.
+    let a = page_request(&api, "GET", "/api/v1/stations/wtst/status", None);
+    assert_eq!(a.json()["outputs"][0]["playing"], true);
     let mut ws = connect(&api, "wtst");
     assert_eq!(next_status(&mut ws)["outputs"][0]["peak_l"], -12.0);
     // A station with no status yet says so.
@@ -579,7 +588,11 @@ fn page_is_self_contained() {
     for word in ["segment", "segments", "ring", "block", "blocks", "playhead", "lease"] {
         assert!(!words.contains(&word), "the page says {word:?}");
     }
-    for label in ["Skip", "Stop", "Back to log", "Reload today", "ON AIR", "Not connected to Aired", "Fallback audio", "Forget token"] {
+    for label in [
+        "Skip", "Stop", "Back to log", "Reload today", "ON AIR", "Not connected to Aired", "Fallback audio", "Forget token",
+        // The headline never calls the log's item "on air" when something else is heard.
+        "NOT PLAYING", "FALLBACK", "SILENCE", "STOPPED", "The log is at: ", "Nothing is on air to skip", "The token has changed",
+    ] {
         assert!(page.contains(label), "the page lacks {label:?}");
     }
 }

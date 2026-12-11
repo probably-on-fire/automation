@@ -9,6 +9,7 @@
 //! - [`alarms`]: the alarm set and its history; the silence rule.
 //! - [`logs`]: the log folder.
 //! - [`commands`]: on-air commands (skip, stop, resume, play now, reload a log) and the audit.
+//! - [`emit`]: the supervisor's event lines, written without ever holding it up.
 //! - [`restart`]: the deliberate restart of both engines (a pure state machine).
 //! - [`status`]: the status snapshot and each station's status producer.
 //! - [`api`]: the control API (HTTP on this PC), its token and its routes.
@@ -23,6 +24,7 @@ pub mod aired;
 pub mod alarms;
 pub mod api;
 pub mod commands;
+pub mod emit;
 pub mod logs;
 pub mod os;
 pub mod procs;

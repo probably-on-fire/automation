@@ -277,6 +277,7 @@ fn stopped_station_is_not_silence() {
 fn look(t0: Instant, ms: u64, peak: f32, engine: Option<f32>) -> Look {
     Look {
         stopped: false,
+        stop_list_fresh: true,
         engine_source: true,
         observable: Seen::Yes,
         peak_db: peak,
@@ -601,4 +602,40 @@ fn a_file_too_large_to_be_a_log_is_not_read() {
     let ev = f.poll(t + 500, t + 500, 30);
     let [LogFolderEvent::Invalid { reason, .. }] = ev.as_slice() else { panic!("{ev:?}") };
     assert!(reason.contains("too large to be a log"), "{reason}");
+}
+
+/// The stop list is read from disk by another thread. While it has not been checked for a few
+/// seconds (a slow or failing disk), a Stop may not have been seen: the silence is counted but
+/// the fallback is never forced over what may be a deliberate stop.
+#[test]
+fn no_force_begins_on_a_stale_stop_list() {
+    let t0 = Instant::now();
+    let mut g = SilenceGate::new(20, -50.0);
+    let stale = |ms| Look { stop_list_fresh: false, ..look(t0, ms, SILENT, Some(SILENT)) };
+    assert!(run(&mut g, 0, 40_000, stale).is_empty(), "forced on a stale stop list");
+    assert!(!g.forced());
+    // Fresh again and not stopped: the silence has lasted, so the force begins on that look.
+    let d = run(&mut g, 40_000, 40_100, |ms| look(t0, ms, SILENT, Some(SILENT)));
+    assert_eq!(d, [(40_000, SilenceAction::ForceFallback, LeaseWrite::Renew)]);
+
+    // The same, but the fresh list says the station is stopped: nothing, and the count is gone.
+    let mut g = SilenceGate::new(20, -50.0);
+    assert!(run(&mut g, 0, 40_000, stale).is_empty());
+    let stopped = |ms| Look { stopped: true, ..look(t0, ms, SILENT, None) };
+    assert!(run(&mut g, 40_000, 41_000, stopped).is_empty());
+    // Back to the log, silent: 20 s are counted from here, not from before.
+    let d = run(&mut g, 41_000, 62_000, |ms| look(t0, ms, SILENT, Some(SILENT)));
+    assert_eq!(d.first().map(|x| x.0), Some(61_000), "{d:?}");
+
+    // A force in place is not ended by a stale list.
+    let mut g = SilenceGate::new(20, -50.0);
+    run(&mut g, 0, 20_100, |ms| look(t0, ms, SILENT, Some(SILENT)));
+    assert!(g.forced());
+    let d = run(&mut g, 20_100, 30_000, stale);
+    assert!(g.forced() && d.iter().all(|x| x.1 == SilenceAction::None), "{d:?}");
+    // Sound during a stale spell ends the count.
+    let mut g = SilenceGate::new(20, -50.0);
+    run(&mut g, 0, 15_000, stale);
+    run(&mut g, 15_000, 15_200, |ms| Look { stop_list_fresh: false, ..look(t0, ms, -20.0, Some(-20.0)) });
+    assert!(run(&mut g, 15_200, 30_000, |ms| look(t0, ms, SILENT, Some(SILENT))).is_empty());
 }

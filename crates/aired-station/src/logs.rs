@@ -13,7 +13,7 @@
 //! clears its alarm. A file over 20 MB is not read: it is too large to be a log. Files in
 //! `logs/` are only ever read: never changed, moved or deleted.
 
-use aired_log::{Published, parse, publish_reporting};
+use aired_log::{Log, Published, check_for_air, parse, publish_reporting};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -65,10 +65,32 @@ pub fn from_block(playhead: u64, lookahead: u64) -> u64 {
     playhead.saturating_add(lookahead).saturating_add(PUBLISH_MARGIN_BLOCKS)
 }
 
+/// A log file taken in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loaded {
+    /// The version it is (new, or the one already in use).
+    pub published: Published,
+    /// Whether a new version was written and listed.
+    pub new: bool,
+    /// Whether its first item has a fixed time ([`aired_log::check_for_air`]). A log without
+    /// is loaded and played all the same, with the `log-first-item-not-hard:<date>` alarm.
+    pub fixed_start: bool,
+}
+
 /// Reads the log file at `file`, checks it is this station's log for the date its name gives,
-/// and publishes it into `state_dir` from `from_block`: (the version, whether it is new). The
-/// error says in plain words why it cannot be played. The file is only read.
-pub fn publish_file(state_dir: &Path, station: &str, file: &Path, from_block: u64) -> Result<(Published, bool), String> {
+/// and publishes it into `state_dir`. `from_block` is asked for only once the file has been
+/// read and checked, just before it is published, so that reading a large file on a slow disk
+/// never eats into the margin. The error says in plain words why it cannot be played. The
+/// file is only read.
+pub fn publish_file(state_dir: &Path, station: &str, file: &Path, from_block: impl FnOnce() -> u64) -> Result<Loaded, String> {
+    let log = read_log(station, file)?;
+    let fixed_start = check_for_air(&log).is_ok();
+    let (published, new) = publish_reporting(state_dir, &log, from_block()).map_err(|e| format!("it could not be published: {e}"))?;
+    Ok(Loaded { published, new, fixed_start })
+}
+
+/// Reads and checks the log file at `file` (see [`publish_file`]).
+pub fn read_log(station: &str, file: &Path) -> Result<Log, String> {
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let stem = name.strip_suffix(".json").unwrap_or("");
     let named = Date::parse(stem, format_description!("[year]-[month]-[day]"))
@@ -89,7 +111,7 @@ pub fn publish_file(state_dir: &Path, station: &str, file: &Path, from_block: u6
     if log.date != named {
         return Err(format!("it is the log for {}, but the file is named for {}", date_text(log.date), date_text(named)));
     }
-    publish_reporting(state_dir, &log, from_block).map_err(|e| format!("it could not be published: {e}"))
+    Ok(log)
 }
 
 /// What the folder memory knows of one file.
@@ -108,6 +130,9 @@ pub struct LogFolder {
     state_dir: PathBuf,
     station: String,
     seen: HashMap<String, Seen>,
+    /// (date, whether its first item has a fixed time) of every log taken in since
+    /// [`LogFolder::take_starts`] was last called.
+    starts: Vec<(Date, bool)>,
 }
 
 impl LogFolder {
@@ -118,15 +143,29 @@ impl LogFolder {
             state_dir: station_dir.join("state"),
             station: station.to_owned(),
             seen: HashMap::new(),
+            starts: Vec::new(),
         }
+    }
+
+    /// For every log taken in (published or found unchanged) since the last call: its date and
+    /// whether its first item has a fixed time, in the order they were taken in.
+    pub fn take_starts(&mut self) -> Vec<(Date, bool)> {
+        std::mem::take(&mut self.starts)
+    }
+
+    /// [`LogFolder::poll_with`] with the playhead read once, before the look.
+    pub fn poll(&mut self, now_block: u64, playhead: u64, lookahead: u64) -> Vec<LogFolderEvent> {
+        self.poll_with(now_block, &mut || playhead, lookahead)
     }
 
     /// One look at the folder at block `now_block`: every file seen before and no longer there
     /// is reported [`LogFolderEvent::Gone`] (once; a missing folder has no files, but a folder
     /// that cannot be read reports nothing and is looked at again next time); every `*.json` file that has stood still
     /// for [`SETTLE_BLOCKS`] and was not handled in that state is read and published from
-    /// [`from_block`]`(playhead, lookahead)`. A file over [`MAX_LOG_BYTES`] is reported invalid without being read.
-    pub fn poll(&mut self, now_block: u64, playhead: u64, lookahead: u64) -> Vec<LogFolderEvent> {
+    /// [`from_block`]`(playhead(), lookahead)`, the playhead asked for afresh for each file,
+    /// after it was read (several large files dropped at once must not use up the margin of
+    /// the later ones). A file over [`MAX_LOG_BYTES`] is reported invalid without being read.
+    pub fn poll_with(&mut self, now_block: u64, playhead: &mut dyn FnMut() -> u64, lookahead: u64) -> Vec<LogFolderEvent> {
         let mut present = Vec::new();
         let mut due = Vec::new();
         let entries = match fs::read_dir(&self.dir) {
@@ -166,13 +205,17 @@ impl LogFolder {
         gone.sort();
         self.seen.retain(|name, _| present.contains(name));
         due.sort();
-        let from = from_block(playhead, lookahead);
         let mut events: Vec<LogFolderEvent> = gone.into_iter().map(|file| LogFolderEvent::Gone { file }).collect();
-        events.extend(due.into_iter().map(|name| match publish_file(&self.state_dir, &self.station, &self.dir.join(&name), from) {
-            Ok((p, true)) => LogFolderEvent::Published(p),
-            Ok((p, false)) => LogFolderEvent::Unchanged(p),
-            Err(reason) => LogFolderEvent::Invalid { file: name, reason },
-        }));
+        for name in due {
+            let from = || from_block(playhead(), lookahead);
+            events.push(match publish_file(&self.state_dir, &self.station, &self.dir.join(&name), from) {
+                Ok(l) => {
+                    self.starts.push((l.published.date, l.fixed_start));
+                    if l.new { LogFolderEvent::Published(l.published) } else { LogFolderEvent::Unchanged(l.published) }
+                }
+                Err(reason) => LogFolderEvent::Invalid { file: name, reason },
+            });
+        }
         events
     }
 }

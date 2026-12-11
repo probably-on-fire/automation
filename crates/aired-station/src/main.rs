@@ -39,6 +39,7 @@
 use aired_station::aired::{RecorderEvent, Runner, run_recorder};
 use aired_station::api::{self, Backend, StationApi, SupervisorBackend};
 use aired_station::commands::{self, CommandMsg, RecentIds};
+use aired_station::emit::Emitter;
 use aired_station::status::{StatusShared, StatusSource, start_producer};
 use aired_station::os::{self, LockError};
 use aired_station::watch::{Watch, WatchMsg};
@@ -49,8 +50,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often every station is looked at.
@@ -74,12 +76,21 @@ fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// One event line on stdout. Not `println!`: a closed stdout must not stop the supervisor.
+/// The writer of the event lines (a thread of its own, see [`aired_station::emit`]).
+static EVENTS: OnceLock<Emitter> = OnceLock::new();
+
+/// One event line on stdout. Never waits for it: a stdout that blocks (a click in a Windows
+/// console window, a pipe nobody reads) or is closed must not hold up or stop the supervisor.
 fn emit(mut line: Value) {
     line["wall_ms"] = json!(wall_ms());
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
-    let _ = out.flush();
+    EVENTS.get_or_init(|| Emitter::start(Box::new(std::io::stdout()))).emit(line.to_string());
+}
+
+/// At exit: gives the last lines 200 ms to be written, no longer.
+fn drain_events() {
+    if let Some(e) = EVENTS.get() {
+        e.drain(Duration::from_millis(200));
+    }
 }
 
 fn say(text: &str) {
@@ -127,6 +138,15 @@ fn report(station: &Station, ev: &StationEvent) {
         StationEvent::Restarted(_) => "restarted",
         StationEvent::LateCommandGaveUp => "late_command_gave_up",
         StationEvent::ClockMovedBack => "clock_moved_back",
+        StationEvent::LogStart { date, fixed } => {
+            line["date"] = json!(date);
+            line["fixed_start"] = json!(fixed);
+            "log_loaded"
+        }
+        StationEvent::SupervisorError(what) => {
+            line["error"] = json!(what);
+            "supervisor_error"
+        }
     };
     line["event"] = json!(event);
     emit(line);
@@ -268,27 +288,61 @@ fn main() -> ExitCode {
         })
         .collect();
     let commands = start_api(&settings, &stations, &watches, &shared, stop);
-    let mut recent: Vec<RecentIds> = stations.iter().map(|_| RecentIds::default()).collect();
+    // The request ids of the commands done in the last 10 minutes, read back from each
+    // station's audit: a retry sent after this supervisor was started again is not carried out
+    // a second time.
+    let mut recent: Vec<RecentIds> = stations
+        .iter()
+        .map(|st| RecentIds::from_audit(st.state_dir(), time::OffsetDateTime::now_utc(), Instant::now()))
+        .collect();
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         for ((st, w), sh) in stations.iter_mut().zip(&watches).zip(&shared) {
-            let events = st.tick(now);
+            // A panic in one look must not end the supervisor (the processes on air would
+            // play on unwatched): it is reported and the next look goes ahead.
+            let events = match catch_unwind(AssertUnwindSafe(|| st.tick(now))) {
+                Ok(events) => events,
+                Err(_) => {
+                    st.note_supervisor_error("watching the station's processes");
+                    Vec::new()
+                }
+            };
             for ev in &events {
                 report(st, ev);
             }
             w.station_events(&events);
             sh.share_procs(st);
         }
-        if let Some(rx) = &commands {
-            // Each command answered at once (an engine restart goes on in the ticks).
-            while let Ok(msg) = rx.try_recv() {
-                let i = msg.station;
-                if let (Some(st), Some(ids)) = (stations.get_mut(i), recent.get_mut(i)) {
-                    commands::handle(st, ids, msg);
+        let Some(rx) = &commands else {
+            std::thread::sleep(TICK);
+            continue;
+        };
+        // The wait between looks ends at once when a command arrives: it is taken without
+        // waiting out the tick. Each command is answered at once (an engine restart it starts
+        // goes on in the ticks).
+        let mut next = match rx.recv_timeout(TICK) {
+            Ok(msg) => Some(msg),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(TICK);
+                None
+            }
+        };
+        while let Some(msg) = next.take().or_else(|| rx.try_recv().ok()) {
+            let i = msg.station;
+            let (Some(st), Some(ids)) = (stations.get_mut(i), recent.get_mut(i)) else { continue };
+            let id = msg.request.request_id.clone();
+            // A panic while carrying a command out must not end the supervisor. Its answer
+            // is dropped with it (the API then says it may or may not have been done), and
+            // the same request id sent again gets that answer, not a second go.
+            if catch_unwind(AssertUnwindSafe(|| commands::handle(st, ids, msg))).is_err() {
+                if let Some(id) = id {
+                    ids.insert(&id, Instant::now(), Err(commands::failed_part_way()));
                 }
+                *st.command_planner() = None;
+                st.note_supervisor_error("carrying out a command");
             }
         }
-        std::thread::sleep(TICK);
     }
     for h in producers.into_iter().flatten() {
         let _ = h.join();
@@ -297,6 +351,7 @@ fn main() -> ExitCode {
         join_recorders(recorders);
         watches.into_iter().for_each(Watch::join);
         emit(json!({"event": "supervisor_stopped", "left_running": true}));
+        drain_events();
     } else {
         // Every station at once: each takes up to about 4 s.
         std::thread::scope(|s| {
@@ -307,6 +362,7 @@ fn main() -> ExitCode {
         join_recorders(recorders);
         watches.into_iter().for_each(Watch::join);
         emit(json!({"event": "supervisor_stopped", "left_running": false}));
+        drain_events();
     }
     aired_proc::stop_finished();
     ExitCode::SUCCESS

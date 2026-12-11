@@ -148,6 +148,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
 
   var TOKEN_KEY = 'aired-token';
   var WHO_KEY = 'who';
+  var NOTE_KEY = 'note';
   var STALE_MS = 3000;
   var AIRED_EVERY_MS = 15000;
   var ANSWER_MS = 10000;
@@ -229,6 +230,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
         if (!r.ok) {
           var err = new Error(data && typeof data.error === 'string' ? data.error : 'Aired answered ' + r.status);
           err.status = r.status;
+          if (r.status === 401 && started) { tokenRefused(); }
           throw err;
         }
         return data;
@@ -262,9 +264,23 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       start(data && Array.isArray(data.stations) ? data.stations : []);
     }, function (err) {
       token = null;
-      forget(TOKEN_KEY);
+      /* Forgotten only when Aired says it is wrong: a slow first answer is no reason to make
+         the operator paste it again. */
+      if (err.status === 401) { forget(TOKEN_KEY); }
       showLogin(err.status === 401 ? 'That token is not right. Copy it again from the api-token file.' : 'Aired could not be reached: ' + err.message);
+      if (err.status !== 401) { $('token-input').value = candidate; }
     });
+  }
+
+  /* The token Aired takes can change under an open page (its file is made anew when the
+     runtime folder is cleared, as at a reboot). Aired then answers 401 to everything: the
+     page starts again at the token question, saying why. */
+  function tokenRefused() {
+    if (!token) { return; }
+    token = null;
+    forget(TOKEN_KEY);
+    save(NOTE_KEY, 'The token has changed (Aired was started afresh). Copy it again from the api-token file.');
+    window.location.reload();
   }
 
   $('token-go').addEventListener('click', function () {
@@ -329,7 +345,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
   /* needsLive: acts on what the display shows, so it is off while the display is not live.
      done: the page's own sentence for a command carried out. */
   var ACTIONS = [
-    { label: 'Skip', command: 'skip', danger: false, needsLive: true, title: 'Skip what is on air?', text: 'The item on air is cut short and the log goes on with the next item.', ok: 'Yes, skip',
+    { label: 'Skip', command: 'skip', danger: false, needsLive: true, needsItem: true, title: 'Skip what is on air?', text: 'This item is cut short and the log goes on with the next item. If another item is on air by the time you confirm, nothing is skipped.', ok: 'Yes, skip',
       offline: 'The display is not live, so Skip will not be sent until it is back.',
       done: function () { return 'Skipped. You will hear the next item in under a second.'; } },
     { label: 'Stop', command: 'stop', danger: true, twice: true, title: 'Stop this station?', text: 'The station goes silent until someone presses "Back to log".', ok: 'Yes, stop',
@@ -340,13 +356,17 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       done: function () { return 'Back on the log.'; } },
     { label: "Reload today's log", command: 'reload_log', danger: false, needsLive: true, title: "Reload today's log?", text: "Today's log file is read again and used from now on.", ok: 'Yes, reload',
       offline: 'The display is not live, so Reload will not be sent until it is back.',
-      done: function (data) { return data.unchanged ? 'That log is already the one in use.' : 'Log reloaded: it takes over at the next timed item.'; } }
+      done: function (data) {
+        var which = typeof data.date === 'string' ? 'The log for ' + data.date : 'That log';
+        return data.unchanged ? which + ' is already the one in use.' : which + ' was reloaded: it takes over at the next timed item.';
+      } }
   ];
 
-  /* Skip and Reload are off while the display is not live (a button being sent stays off). */
+  /* Skip and Reload are off while the display is not live (a button being sent stays off);
+     Skip also while no log item is on air (there is nothing to skip). */
   function controls(v, live) {
     v.controls.forEach(function (c) {
-      var off = c.sending || (c.action.needsLive && !live);
+      var off = c.sending || (c.action.needsLive && !live) || (c.action.needsItem && live && !v.onAirItem);
       if (c.button.disabled !== off) { c.button.disabled = off; }
     });
     var note = live ? '' : notLive(v).short + ': Skip and Reload are off until the live display is back.';
@@ -366,7 +386,8 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
 
     var onair = panel(id);
     var live = el('div', 'live');
-    live.appendChild(el('span', 'onair-label', 'ON AIR'));
+    v.label = el('span', 'onair-label', 'ON AIR');
+    live.appendChild(v.label);
     v.title = el('div', 'onair-title', 'Waiting for Aired');
     v.artist = el('div', 'onair-artist', '');
     v.bar = el('div', 'progress');
@@ -458,8 +479,15 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       /* The log date on air became known or changed: what aired is read again for it. */
       if (stationDate(v) !== v.airedFor) { loadAired(v); }
     };
+    var opened = false;
+    ws.onopen = function () { opened = true; };
     ws.onclose = function () {
-      if (v.ws === ws) { v.ws = null; retry(v); }
+      if (v.ws !== ws) { return; }
+      v.ws = null;
+      /* Never opened: Aired is away, or it refuses the token. An ordinary call tells which
+         (a 401 there goes back to the token question). */
+      if (!opened && token) { api('GET', '/api/v1/stations').then(function () {}, function () {}); }
+      retry(v);
     };
     ws.onerror = function () { /* onclose follows */ };
   }
@@ -535,20 +563,32 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     return item.title || item.item_id || 'Untitled';
   }
 
+  /* What the big text says: what is really going to the sound card, in this order. The log's
+     item is "on air" only while the main output (the first) plays an engine; otherwise the
+     headline says what is heard instead, and the log's item is named as where the log is. */
+  function headline(s) {
+    var now = s.now;
+    var main = Array.isArray(s.outputs) ? s.outputs[0] : null;
+    var at = now ? 'The log is at: ' + itemTitle(now) : '';
+    if (!s.time) { return { label: 'STARTING', title: 'Aired is starting; no status yet', artist: '', item: false }; }
+    if (!main || !main.running) { return { label: 'NOT PLAYING', title: 'The sound output is not running', artist: at, item: false }; }
+    if (!main.playing) { return { label: 'NOT PLAYING', title: 'The sound output is not playing (no sound device open)', artist: at, item: false }; }
+    if (s.stopped) { return { label: 'STOPPED', title: 'Silent (stopped)', artist: at, item: false }; }
+    if (main.source === 'fallback') { return { label: 'FALLBACK', title: 'Fallback audio is on air', artist: at, item: false }; }
+    if (main.source === 'silence') { return { label: 'SILENCE', title: 'Nothing is reaching the output', artist: at, item: false }; }
+    if (now) { return { label: 'ON AIR', title: itemTitle(now), artist: now.kind === 'fill' ? '' : (now.artist || ''), item: true }; }
+    return { label: 'ON AIR', title: 'Nothing is on air', artist: '', item: false };
+  }
+
   function render(v) {
     var s = v.status || {};
     v.stoppedBand.hidden = !s.stopped;
-    var now = s.now;
-    if (!s.time) {
-      v.title.textContent = 'Aired is starting; no status yet';
-      v.artist.textContent = '';
-    } else if (now) {
-      v.title.textContent = itemTitle(now);
-      v.artist.textContent = now.kind === 'fill' ? '' : (now.artist || '');
-    } else {
-      v.title.textContent = s.stopped ? 'Nothing: stopped' : 'Nothing is on air';
-      v.artist.textContent = '';
-    }
+    var head = headline(s);
+    v.onAirItem = head.item;
+    if (v.label.textContent !== head.label) { v.label.textContent = head.label; }
+    v.title.textContent = head.title;
+    v.artist.textContent = head.artist;
+    v.bar.hidden = !head.item;
 
     clear(v.next);
     (Array.isArray(s.next) ? s.next : []).slice(0, 3).forEach(function (item) {
@@ -610,7 +650,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       var s = v.status || {};
       var since = live ? Date.now() - v.receivedAt : 0;
       var now = s.now;
-      if (now && s.time) {
+      if (now && s.time && v.onAirItem) {
         var total = Math.max(0, Date.parse(now.ends) - Date.parse(now.started));
         var done = Math.min(Math.max(0, (now.progress_ms || 0) + (s.stopped ? 0 : since)), total);
         var pct = total > 0 ? done / total * 100 : 0;
@@ -776,7 +816,21 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
   function ask(v, ctl) {
     if (ctl.button.disabled) { return; }
     asking = { v: v, ctl: ctl, step: 1 };
-    openDialog(ctl.action.title + (stations.length > 1 ? ' (' + v.id + ')' : ''), ctl.action.text, ctl.action.ok, true, offlineLine(asking));
+    var title = ctl.action.title;
+    if (ctl.action.needsItem) {
+      /* The item shown when the button was pressed is the one meant: it is named in the
+         question and sent with the command, and Aired skips nothing if another is on air by then. */
+      var now = v.status && v.onAirItem ? v.status.now : null;
+      if (!now || typeof now.item_id !== 'string' || typeof now.log_date !== 'string') {
+        asking = null;
+        ctl.result.className = 'result err';
+        ctl.result.textContent = 'Nothing is on air to skip.';
+        return;
+      }
+      asking.item = { item_id: now.item_id, log_date: now.log_date };
+      title = 'Skip "' + itemTitle(now) + '"?';
+    }
+    openDialog(title + (stations.length > 1 ? ' (' + v.id + ')' : ''), ctl.action.text, ctl.action.ok, true, offlineLine(asking));
   }
 
   function hasControl(t) {
@@ -821,6 +875,10 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     /* reload_log names no date: Aired reloads the log of the station's own current date. */
     var body = { command: st.ctl.action.command, reason: st.reason, source: 'page', request_id: requestId() };
     if (st.who) { body.who = st.who; }
+    if (st.item) {
+      body.item_id = st.item.item_id;
+      body.log_date = st.item.log_date;
+    }
     sendCommand(st.v, body, st.ctl);
   });
 
@@ -871,7 +929,9 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
   /* --- start ---------------------------------------------------------------------------------- */
 
   var kept = load(TOKEN_KEY);
-  if (kept) { tryToken(kept); } else { showLogin(''); }
+  var note = load(NOTE_KEY);
+  if (note) { forget(NOTE_KEY); }
+  if (kept) { tryToken(kept); } else { showLogin(note || ''); }
 })();
 </script>
 </body>

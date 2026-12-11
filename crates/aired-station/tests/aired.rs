@@ -857,7 +857,7 @@ fn an_item_over_midnight_goes_in_its_log_dates_file() {
     assert!(!file(log_date.next_day().unwrap()).exists(), "nothing goes in the next day's file");
 }
 
-// --- over a UTC midnight, where the engines plan afresh ------------------------------------------
+// --- over a UTC midnight: the stretch on air plays to its end ------------------------------------
 
 /// A station with 20 s tones `names` and a 5 s fill file, scanned, and no log yet. The main
 /// output played engine A from a minute before `midnight` (yesterday's) to a minute after.
@@ -950,9 +950,9 @@ fn record_each_way(s: &Station, midnight: u64) -> Vec<String> {
 }
 
 /// The log of two days on has a hard item 5 s after the midnight. The engines read that log
-/// from the midnight on and plan the stretch on air again there: x3 stops at the midnight and
-/// fill goes on (aired-render's tests pin this). The record says the same: x3 for the 10 s it
-/// was on air, the fill from the midnight, nothing the second plan only imagines before it.
+/// from the midnight on, but the stretch on air plays to its end first: x3 whole, then h,
+/// joined part-way (aired-render's tests pin this). The record says the same: x3 for its
+/// whole 20 s, h from where x3 ended, and no fill (nothing is planned again at the midnight).
 #[test]
 fn a_further_dates_hard_item_after_a_midnight_is_recorded_as_the_engines_played_it() {
     let (s, midnight) = midnight_station(&["x1", "x2", "x3", "h"]);
@@ -967,18 +967,17 @@ fn a_further_dates_hard_item_after_a_midnight_is_recorded_as_the_engines_played_
     let ids: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
     assert_eq!(ids[..3], ["x1", "x2", "x3"], "{rows:#?}");
     assert_eq!(ids[ids.len() - 1], "h");
-    assert!(ids[3..ids.len() - 1].iter().all(|id| id.contains("+fill")), "{rows:#?}");
+    assert_eq!(ids.len(), 4, "no fill: {rows:#?}");
     // (x3 starts a few frames before 23:59:50, under the end of x2.)
     let x3 = &rows[2];
-    assert_eq!((x3.2, x3.3, x3.4.as_str(), x3.5), (midnight - 1_001, midnight, "cut", 10_010));
-    assert_eq!(rows[3].2, midnight, "the fill on air at the midnight counts from there");
+    assert_eq!((x3.2, x3.3, x3.4.as_str(), x3.5), (midnight - 1_001, midnight + 1_000, "complete", 20_010));
+    assert!(rows[3].2 >= midnight + 990 && rows[3].2 <= midnight + 1_000, "h counts from where x3 ended: {:?}", rows[3]);
 }
 
-/// An item of the date that stops being read at the midnight, on air over it: the engines cut
-/// it off there (aired-render's tests pin this). One row, for the part before the midnight,
-/// though the output's record says an engine was on air throughout.
+/// An item of the date that stops being read at the midnight, on air over it: the engines
+/// play it to its end (aired-render's tests pin this). One row, whole.
 #[test]
-fn an_item_of_the_date_no_longer_read_after_a_midnight_is_recorded_to_the_midnight() {
+fn an_item_of_the_date_no_longer_read_after_a_midnight_is_recorded_whole() {
     let (s, midnight) = midnight_station(&["y"]);
     let day = at_block(midnight - 1).date();
     publish_log(&s, day.previous_day().unwrap(), vec![hard("y", midnight - 1_000)]);
@@ -986,7 +985,7 @@ fn an_item_of_the_date_no_longer_read_after_a_midnight_is_recorded_to_the_midnig
     assert_record_is_what_the_engines_played(&s, s.l0, midnight + 4_000);
     let rows = sounded(&s);
     assert_eq!(rows.len(), 1, "{rows:#?}");
-    assert_eq!((rows[0].1.as_str(), rows[0].2, rows[0].3, rows[0].4.as_str(), rows[0].5), ("y", midnight - 1_000, midnight, "cut", 10_000));
+    assert_eq!((rows[0].1.as_str(), rows[0].2, rows[0].3, rows[0].4.as_str(), rows[0].5), ("y", midnight - 1_000, midnight + 1_000, "complete", 20_000));
 }
 
 /// The usual midnight: the same stretch either side of it. The item on air over it has one
@@ -1424,4 +1423,64 @@ fn the_source_tail_lets_go_only_of_runs_that_ended() {
     assert_eq!(tail.runs(), runs[2..], "B ended at 400 (the jump's `after`)");
     // Opened with a keep_from: the same.
     assert_eq!(SourceTail::open(path, 450).unwrap().runs(), runs[2..]);
+}
+
+// --- a row is written once, whatever fails after it ----------------------------------------------
+
+/// The rows are in the day file but the cursor cannot be saved (here: a folder stands where
+/// its temporary file goes; on a station PC, a virus scanner holding the file). Each call
+/// fails and works the same window out again a second later: the rows must not be appended
+/// again. Once the cursor can be saved it moves, and every item stands in the record once.
+#[test]
+fn rows_are_not_written_again_while_the_cursor_cannot_be_saved() {
+    let s = station();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    let tmp = s.dir.join("state/aired/cursor.json.tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    for now in [s.l0 + 6_000, s.l0 + 6_100, s.l0 + 6_200] {
+        assert!(rec.catch_up(now).is_err(), "the cursor was saved through a folder");
+        assert_eq!(rec.cursor(), s.l0);
+    }
+    let after_failures = all_rows(&s.dir);
+    assert!(!after_failures.is_empty(), "the test needs rows written before the failure");
+    let mut ids = ids_complete(&after_failures);
+    let n = ids.len();
+    ids.dedup();
+    assert_eq!(ids.len(), n, "rows written again: {after_failures:#?}");
+    fs::remove_dir(&tmp).unwrap();
+    drive(&mut rec, s.l0 + 6_300, s.l0 + 12_000);
+    assert!(rec.cursor() > s.l0 + 6_000);
+    assert_eq!(ids_complete(&all_rows(&s.dir)), ten(), "every item once");
+}
+
+// --- the clock set back ---------------------------------------------------------------------------
+
+/// The clock was ahead and is set back: the cursor is in the future. The rows for the time
+/// between were written while the clock was ahead; what plays now is not recorded. The record
+/// says so with one gap line (and the `record-gap` alarm through `take_gap`), once per time
+/// it happens, also across a restart, and goes on when the clock passes the cursor.
+#[test]
+fn a_clock_set_back_behind_the_cursor_leaves_one_gap_line() {
+    let s = station();
+    let ahead = s.l0 + 360_000;
+    let mut rec = open(&s.dir, &s.events, ahead);
+    assert_eq!(rec.cursor(), ahead);
+    let _ = rec.take_gap();
+    // Thirty seconds back is within what a late record is waited for: nothing yet.
+    assert_eq!(rec.catch_up(ahead - 2_900).unwrap(), ahead);
+    assert!(gap_lines(&s).is_empty());
+    // An hour back.
+    for now in [s.l0 + 100, s.l0 + 200, s.l0 + 300] {
+        assert_eq!(rec.catch_up(now).unwrap(), ahead, "the cursor never moves back");
+    }
+    assert_eq!(gap_lines(&s), [(s.l0 + 100, ahead)]);
+    assert_eq!(rec.take_gap(), Some((s.l0 + 100, ahead)));
+    assert_eq!(rec.take_gap(), None);
+    let line: Value = all_rows(&s.dir).iter().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|v| v["gap"] == true).unwrap();
+    assert!(line["reason"].as_str().unwrap().contains("clock moved back"), "{line}");
+    // The supervisor is restarted meanwhile: not written again.
+    drop(rec);
+    let mut rec = open(&s.dir, &s.events, s.l0 + 400);
+    assert_eq!(rec.catch_up(s.l0 + 500).unwrap(), ahead);
+    assert_eq!(gap_lines(&s).len(), 1, "{:?}", gap_lines(&s));
 }

@@ -94,6 +94,12 @@ struct Fake {
     clock_moved: usize,
     /// How long each look at the playhead takes.
     delay: Duration,
+    /// How often the playhead was read.
+    reads: usize,
+    /// The logs a reload loaded: (date, whether its first item has a fixed time).
+    log_starts: Vec<(time::Date, bool)>,
+    /// The planner kept between commands, when the test wants one kept.
+    planner: Option<Option<Planner>>,
 }
 
 impl Fake {
@@ -106,6 +112,9 @@ impl Fake {
             floor: 0,
             clock_moved: 0,
             delay: Duration::ZERO,
+            reads: 0,
+            log_starts: Vec::new(),
+            planner: None,
         }
     }
 
@@ -124,7 +133,16 @@ impl OnAir for Fake {
         &mut self.floor
     }
 
+    fn log_start(&mut self, date: time::Date, fixed: bool) {
+        self.log_starts.push((date, fixed));
+    }
+
+    fn planner_slot(&mut self) -> Option<&mut Option<Planner>> {
+        self.planner.as_mut()
+    }
+
     fn playhead(&mut self) -> Option<u64> {
+        self.reads += 1;
         std::thread::sleep(self.delay);
         if let Some(p) = self.playheads.pop_front() {
             self.last = p;
@@ -310,14 +328,21 @@ fn reload_without_a_date_takes_the_stations_current_date() {
     publish(fresh.path(), &next, u64::MAX).unwrap();
     assert_eq!(commands::current_log_date(fresh.path(), datetime!(2026-06-03 03:00:00 UTC)), Some(time::macros::date!(2026-06-02)));
     assert_eq!(commands::current_log_date(tempfile::tempdir().unwrap().path(), T0), None);
-    // Carried out with no date: the file of the current date is loaded (the wall clock, long
-    // after both, is nearest the second day's items).
-    let mut changed = next.clone();
-    changed.items[1].title = Some("Changed".into());
-    fs::write(st.dir.join("logs").join("2026-06-02.json"), aired_log::to_json(&changed)).unwrap();
+    // Carried out with no date. The wall clock is long after both logs, and only the logs of
+    // the days around now are looked at: none, so the date is today's in the newest log's
+    // offset (-05:00), and that day's file is loaded.
+    let now = OffsetDateTime::now_utc().to_offset(time::macros::offset!(-5));
+    let mut today = next.clone();
+    today.date = now.date();
+    for i in &mut today.items {
+        i.time = now.replace_time(time::Time::MIDNIGHT);
+    }
+    let name = commands::date_text(now.date());
+    fs::write(st.dir.join("logs").join(format!("{name}.json")), aired_log::to_json(&today)).unwrap();
     let playhead = frame(T0) / FRAMES_PER_BLOCK;
     let done = commands::run(&mut Fake::new(&st, &[Some(playhead)]), &req(Command::ReloadLog { date: None })).unwrap();
-    assert!(done.detail.contains("2026-06-02") && !done.unchanged, "{}", done.detail);
+    assert!(done.detail.contains(&name) && !done.unchanged, "{}", done.detail);
+    assert_eq!(done.date, Some(now.date()));
     let lines = audit(&st);
     assert_eq!(lines.last().unwrap()["args"]["date"], Value::Null);
 }
@@ -632,4 +657,246 @@ fn audit_lines_never_merge_and_errors_are_capped() {
     assert_eq!(lines.len(), 2, "{text}");
     let line: Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(line["error"].as_str().unwrap().chars().count(), 300);
+}
+
+/// A reload takes effect 2 s further out than a command. It must not hold the next command
+/// back to its own block: a Stop pressed a moment after "Reload" is heard as quickly as any.
+#[test]
+fn a_stop_right_after_a_reload_is_not_delayed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let p = frame(T0) / FRAMES_PER_BLOCK + 500;
+    let mut changed = log("wtst");
+    changed.items[1].title = Some("Changed".into());
+    fs::write(st.dir.join("logs").join("2026-06-01.json"), aired_log::to_json(&changed)).unwrap();
+    let mut fake = Fake::new(&st, &[Some(p)]);
+    let reload = commands::run(&mut fake, &req(Command::ReloadLog { date: Some(T0.date()) })).unwrap();
+    assert_eq!(reload.from_block, p + LOOKAHEAD + 200);
+    assert_eq!(reload.date, Some(T0.date()), "the answer names the date loaded");
+    assert_eq!(fake.log_starts, [(T0.date(), true)]);
+    // A tenth of a second later.
+    fake.playheads.push_back(Some(p + 10));
+    let stop = commands::run(&mut fake, &req(Command::Stop)).unwrap();
+    assert_eq!(stop.from_block, p + 10 + LOOKAHEAD + commands::COMMAND_MARGIN_BLOCKS, "held back by the reload");
+    assert_eq!(fake.clock_moved, 0, "a reload's block ahead is not the clock moving back");
+    assert_eq!(fake.restarts, 0);
+    // A second reload is still never before the first one's block... nor is anything raised
+    // when the playhead drops a little after it.
+    fake.playheads.push_back(Some(p - 20));
+    let resume = commands::run(&mut fake, &req(Command::Resume)).unwrap();
+    assert_eq!(resume.from_block, stop.from_block);
+    assert_eq!(fake.clock_moved, 0);
+}
+
+/// A reload of a log whose first item has no fixed time is carried out (the log plays), and
+/// the station is told, for the `log-first-item-not-hard:<date>` alarm.
+#[test]
+fn a_reload_of_a_log_without_a_fixed_start_is_done_and_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let p = frame(T0) / FRAMES_PER_BLOCK + 500;
+    let mut soft = log("wtst");
+    soft.items[0].timing = Timing::None;
+    fs::write(st.dir.join("logs").join("2026-06-01.json"), aired_log::to_json(&soft)).unwrap();
+    let mut fake = Fake::new(&st, &[Some(p)]);
+    let done = commands::run(&mut fake, &req(Command::ReloadLog { date: Some(T0.date()) })).unwrap();
+    assert!(done.detail.contains("version 2") && !done.unchanged, "{}", done.detail);
+    assert_eq!(fake.log_starts, [(T0.date(), false)]);
+}
+
+/// A skip that names the item it means (the one the operator saw when pressing the button)
+/// skips that item only: when another is on air by the time it lands, nothing is skipped.
+#[test]
+fn skip_with_an_expected_item_refuses_another() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let s = first_stretch(&st);
+    let (one, two) = (placed(&s, "i001"), placed(&s, "i002"));
+    let date = T0.date();
+    // i002 is on air at from_block; the operator meant i001.
+    let from = (two.start_frame + 24_000) / FRAMES_PER_BLOCK;
+    let mut fake = Fake::at(&st, from);
+    let e = commands::run(&mut fake, &req(Command::SkipItem { item_id: "i001".into(), log_date: date })).unwrap_err();
+    match &e {
+        CommandError::NotOnAir(why) => {
+            assert!(why.contains("Song 1") && why.contains("Song 2") && why.contains("nothing was skipped"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(skips(&st).is_empty(), "something was skipped: {:?}", skips(&st));
+    assert_eq!(audit(&st).last().unwrap()["result"], "refused");
+    assert_eq!(audit(&st).last().unwrap()["args"]["item_id"], "i001");
+    // Naming the item that is on air: skipped, as a plain skip would.
+    let from = (one.start_frame + 24_000) / FRAMES_PER_BLOCK;
+    let mut fake = Fake::at(&st, from);
+    let done = commands::run(&mut fake, &req(Command::SkipItem { item_id: "i001".into(), log_date: date })).unwrap();
+    assert!(done.detail.contains("Song 1"), "{}", done.detail);
+    assert_eq!(skips(&st), vec![("i001".to_owned(), from)]);
+    // The right id of another day's log is another item.
+    let mut fake = Fake::at(&st, from + 20);
+    let other = commands::run(&mut fake, &req(Command::SkipItem { item_id: "i001".into(), log_date: date.next_day().unwrap() }));
+    assert!(matches!(other, Err(CommandError::NotOnAir(_))), "{other:?}");
+}
+
+/// A command refused changes nothing, the floor and the `clock-moved-back` alarm included.
+#[test]
+fn a_refused_command_does_not_report_the_clock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let p = frame(T0) / FRAMES_PER_BLOCK + 500;
+    let computed = p + LOOKAHEAD + commands::COMMAND_MARGIN_BLOCKS;
+    let mut fake = Fake::at(&st, computed);
+    fake.floor = computed + 360_000;
+    assert_eq!(commands::run(&mut fake, &req(Command::Resume)), Err(CommandError::NotStopped));
+    assert_eq!(fake.clock_moved, 0);
+    assert_eq!(fake.floor, computed + 360_000);
+}
+
+/// The playhead is read three times for a skip or a stop: to plan, again after planning, and
+/// right after the record is appended, which is what "too late" is judged by. It is not read
+/// after the sync to disk: on a slow disk that sync takes tens of milliseconds, the record is
+/// readable by the engines before it, and counting it would restart both engines after
+/// every Stop.
+#[test]
+fn the_sync_to_disk_is_not_counted_as_lateness() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let s = first_stretch(&st);
+    let p = (placed(&s, "i001").start_frame + 48_000) / FRAMES_PER_BLOCK;
+    // Any read after the third would see a playhead far on (a long sync) and restart.
+    for command in [Command::Skip, Command::Stop] {
+        let mut fake = Fake::new(&st, &[Some(p), Some(p), Some(p + 1), Some(p + 500)]);
+        let done = commands::run(&mut fake, &req(command)).unwrap();
+        assert_eq!(fake.reads, 3, "{}", done.detail);
+        assert_eq!(fake.restarts, 0, "{}", done.detail);
+    }
+}
+
+/// A station that keeps a planner open between commands gets it back after each, up to date:
+/// the second command sees a log published in between.
+#[test]
+fn a_planner_kept_between_commands_stays_up_to_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let s = first_stretch(&st);
+    let from = (placed(&s, "i001").start_frame + 24_000) / FRAMES_PER_BLOCK;
+    let mut fake = Fake::at(&st, from);
+    fake.planner = Some(None);
+    commands::run(&mut fake, &req(Command::Skip)).unwrap();
+    let kept = fake.planner.as_ref().unwrap().as_ref().expect("the planner was not kept");
+    let builds = kept.stretch_builds();
+    // A new version, in force long before the next command, with other titles; the next
+    // stretch (from i006, a minute on) is built from it.
+    let mut changed = log("wtst");
+    for i in &mut changed.items {
+        i.title = Some(format!("New {}", i.id));
+    }
+    publish(&st.dir.join("state"), &changed, from + 100).unwrap();
+    let later = first_stretch(&st).to_frame / FRAMES_PER_BLOCK + 150;
+    fake.playheads.push_back(Some(later - LOOKAHEAD - commands::COMMAND_MARGIN_BLOCKS));
+    let done = commands::run(&mut fake, &req(Command::Skip)).unwrap();
+    assert!(done.detail.contains("New i006"), "the kept planner did not see the new version: {}", done.detail);
+    let kept = fake.planner.as_ref().unwrap().as_ref().unwrap();
+    assert!(kept.stretch_builds() > builds);
+    // A command that fails in planning drops it; the next opens one afresh.
+    fake.playheads.push_back(Some(later + 100_000));
+    assert!(commands::run(&mut fake, &req(Command::Skip)).is_err());
+    assert!(fake.planner.as_ref().unwrap().is_none());
+}
+
+/// The ids of commands done are read back from the audit when a supervisor starts: the same
+/// id sent again after a restart (the page's "Try again") is answered, not carried out again.
+#[test]
+fn a_request_id_survives_a_supervisor_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let s = first_stretch(&st);
+    let from = (placed(&s, "i001").start_frame + 24_000) / FRAMES_PER_BLOCK;
+    let with_id = |c: Command, id: &str| Request { request_id: Some(id.into()), ..req(c) };
+    let send = |fake: &mut Fake, ids: &mut RecentIds, r: Request| {
+        let (reply, rx) = channel();
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(commands::PENDING));
+        commands::handle(fake, ids, commands::CommandMsg { station: 0, request: r, state, reply });
+        rx.recv().unwrap()
+    };
+    let mut fake = Fake::at(&st, from);
+    let mut ids = RecentIds::default();
+    let first = send(&mut fake, &mut ids, with_id(Command::Skip, "page-1")).unwrap();
+    assert_eq!(skips(&st).len(), 1);
+    // A refused one too (not read back: refusing again is harmless).
+    assert!(send(&mut fake, &mut ids, with_id(Command::Resume, "page-2")).is_err());
+
+    // The supervisor is started again: its memory of ids is gone, the audit is not.
+    let mut ids = RecentIds::from_audit(&st.dir.join("state"), OffsetDateTime::now_utc(), Instant::now());
+    let mut fake = Fake::at(&st, from + 300);
+    let again = send(&mut fake, &mut ids, with_id(Command::Skip, "page-1")).unwrap();
+    assert!(again.duplicate, "carried out a second time");
+    assert_eq!((again.from_block, again.detail.as_str()), (first.from_block, first.detail.as_str()));
+    assert_eq!(skips(&st).len(), 1, "a second skip was written");
+    assert_eq!(audit(&st).last().unwrap()["result"], "duplicate");
+    // Another id is carried out.
+    send(&mut fake, &mut ids, with_id(Command::Skip, "page-3")).unwrap();
+    assert_eq!(skips(&st).len(), 2);
+    // Ten minutes on, the first id is forgotten, as it would have been without the restart.
+    let later = OffsetDateTime::now_utc() + time::Duration::minutes(11);
+    let mut old = RecentIds::from_audit(&st.dir.join("state"), later, Instant::now());
+    assert!(old.get("page-1", Instant::now()).is_none());
+}
+
+/// The station's current log date is found from the logs of the days around now only: a
+/// station years old does not read every log it ever published for a Reload.
+#[test]
+fn current_log_date_reads_only_the_days_around_now() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let start = time::macros::date!(2025 - 01 - 01);
+    for d in 0..400i64 {
+        let date = start + time::Duration::days(d);
+        let mut l = log("wtst");
+        l.date = date;
+        let t = date.with_hms(12, 0, 0).unwrap().assume_utc();
+        for (n, i) in l.items.iter_mut().enumerate() {
+            i.time = t;
+            i.timing = if n == 0 { Timing::Hard } else { Timing::None };
+        }
+        publish(state, &l, 0).unwrap();
+    }
+    let day = start + time::Duration::days(300);
+    let now = day.with_hms(15, 0, 0).unwrap().assume_utc();
+    assert_eq!(commands::current_log_date(state, now), Some(day));
+    // Every other day's version file gone: the answer is the same (they are not needed).
+    for d in 0..400i64 {
+        let date = start + time::Duration::days(d);
+        if (date - day).whole_days().abs() > 1 {
+            fs::remove_file(aired_log::version_path(state, date, 1)).unwrap();
+        }
+    }
+    let t0 = Instant::now();
+    assert_eq!(commands::current_log_date(state, now), Some(day));
+    assert_eq!(commands::current_log_date(state, now - time::Duration::hours(6)), Some(day.previous_day().unwrap()));
+    assert!(t0.elapsed() < Duration::from_secs(2));
+}
+
+/// `GET …/log` shows the version the engines play: when the newest version's file is lost or
+/// damaged (a power cut), the one before it, not an error.
+#[test]
+fn planned_log_uses_the_version_the_engines_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let state = st.dir.join("state");
+    let mut changed = log("wtst");
+    changed.items[1].title = Some("Changed".into());
+    let v2 = publish(&state, &changed, 0).unwrap();
+    let planned = aired_station::api::planned_log(&st, T0.date()).unwrap();
+    assert_eq!(planned["version"], 2);
+    // Version 2's file is emptied.
+    fs::write(aired_log::version_path(&state, v2.date, v2.version), b"").unwrap();
+    let planned = aired_station::api::planned_log(&st, T0.date()).unwrap();
+    assert_eq!(planned["version"], 1, "{planned}");
+    assert!(planned.to_string().contains("Song 1") && !planned.to_string().contains("Changed"));
+    // No version readable: an error that says so.
+    fs::write(aired_log::version_path(&state, v2.date, 1), b"").unwrap();
+    let (status, why) = aired_station::api::planned_log(&st, T0.date()).unwrap_err();
+    assert_eq!(status, 500);
+    assert!(why.contains("cannot be read"), "{why}");
 }

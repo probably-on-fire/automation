@@ -511,6 +511,10 @@ impl AlarmSink for AlarmOps {
 pub struct Look {
     /// The station is stopped at the main output's playhead (silent on purpose).
     pub stopped: bool,
+    /// The stop list `stopped` was judged by was checked on disk in the last few seconds.
+    /// While it is not (a slow or failing disk: a Stop may not have been seen), no force is
+    /// begun: the fallback must never come up over a deliberate stop.
+    pub stop_list_fresh: bool,
     /// The main output plays an engine.
     pub engine_source: bool,
     /// Whether the main output is seen running and playing.
@@ -582,7 +586,9 @@ impl SilenceGate {
     ///   playhead that does not move; or an unknown level): not judged; the count starts again
     ///   and a force ends at once;
     /// - [`Seen::NotYetKnown`] (just started): nothing counts, a force in place is kept;
-    /// - not forced: counted only while the output plays an engine;
+    /// - not forced: counted only while the output plays an engine; a force begins only on a
+    ///   stop list checked in the last few seconds (`stop_list_fresh`); a force in place is
+    ///   never ended by a stale list;
     /// - forced: judged by the engines' own level whatever the output plays; that level
     ///   unreadable (or NaN) for over [`UNREADABLE_RELEASE_AFTER`] ends the force, and the
     ///   count starts again.
@@ -620,7 +626,15 @@ impl SilenceGate {
                 }
             }
         } else if look.engine_source {
-            self.watch.observe(look.peak_db, engine.unwrap_or(f32::NEG_INFINITY), now)
+            if look.stop_list_fresh {
+                self.watch.observe(look.peak_db, engine.unwrap_or(f32::NEG_INFINITY), now)
+            } else {
+                // The silence is counted, but nothing is forced on a stop list that may be old.
+                // Once it is fresh again: forced at once if the silence has lasted (and the
+                // station is not stopped), or the count starts again if it is stopped.
+                self.watch.count_only(look.peak_db, now);
+                SilenceAction::None
+            }
         } else {
             self.watch.pause()
         };
@@ -711,6 +725,19 @@ impl SilenceWatch {
             self.quiet_since = None;
         }
         SilenceAction::None
+    }
+
+    /// The not-forced half of [`SilenceWatch::observe`] without the force: the silence is
+    /// counted (or the count ended by sound), nothing else.
+    pub fn count_only(&mut self, peak_db: f32, now: Instant) {
+        if self.after.is_none() || self.forced {
+            return;
+        }
+        if peak_db < self.threshold_db {
+            self.quiet_since.get_or_insert(now);
+        } else {
+            self.quiet_since = None;
+        }
     }
 
     /// The station is stopped, or does not play an engine while not forced: the count starts

@@ -82,9 +82,24 @@ const REJECTED_LIMIT: usize = 200;
 /// `on-fallback`, and an engine this long to clear it.
 const ON_FALLBACK_AFTER: Duration = Duration::from_secs(1);
 const OFF_FALLBACK_AFTER: Duration = Duration::from_secs(2);
-/// The output's clock correction is limited to 0.5 %; at the limit this long is `clock-drift`.
+/// The output's clock correction is limited to 0.5 %; at the limit this long without the
+/// offset closing is `clock-drift`.
 const DRIFT_LIMIT_PPM: f32 = 5_000.0;
 const DRIFT_AFTER: Duration = Duration::from_secs(60);
+/// At the limit, an offset that got this much smaller (100 ms) in [`DRIFT_AFTER`] is being
+/// caught up with after a step of the clock (the limit takes off 300 ms a minute, less the
+/// card's own error): not a card that cannot be held.
+const DRIFT_CLOSING_NS: u64 = 100_000_000;
+/// At the limit, an offset that grew by more than this (50 ms) from one second to the next is
+/// another step of the clock (a card would have to be 5 % out to do that): the minute starts
+/// again.
+const DRIFT_STEP_NS: u64 = 50_000_000;
+/// An output is playing while its playhead moved this recently (judged once a second).
+const PLAYING_WITHIN: Duration = Duration::from_secs(3);
+/// The silence watch begins a force only on a stop list checked on disk this recently.
+const STOP_LIST_FRESH: Duration = Duration::from_secs(3);
+/// No snapshot from the file reader for this long is `watch-stalled`.
+const READER_STALLED_AFTER: Duration = Duration::from_secs(10);
 /// A death this recent counts as the process being down (its heartbeat is not stale yet).
 const DIED_LATELY: Duration = Duration::from_secs(5);
 /// `crash-loop` clears after this long without a death.
@@ -284,6 +299,12 @@ pub(crate) struct Snapshot {
     rings: Vec<Option<RingView>>,
     /// The stop list, when it changed.
     holds: Option<Vec<HoldRecord>>,
+    /// When this pass looked at the stop list on disk and knew what it holds (looked just
+    /// before the instant; None: it could not be looked at or read, so what the live watch
+    /// has may be old).
+    holds_checked_at: Option<Instant>,
+    /// This pass handed every mapping over afresh (the live watch had asked: it started).
+    resent: bool,
     /// Per engine, its status record's heartbeat (None when it cannot be read).
     engines: Vec<Option<u64>>,
     /// New lines of the events files in time order, each with its output (None: an engine).
@@ -311,6 +332,8 @@ pub(crate) struct Reader {
     holds: Vec<HoldRecord>,
     resend: Arc<AtomicBool>,
     delay_ms: Arc<AtomicU64>,
+    /// How a control file's lease is opened (tests make it fail).
+    open_lease: fn(&Path) -> Option<ControlLease>,
 }
 
 const ROLES: [(&str, Role); 2] = [("a", Role::EngineA), ("b", Role::EngineB)];
@@ -338,6 +361,7 @@ impl Reader {
             holds: Vec::new(),
             resend,
             delay_ms,
+            open_lease: ControlLease::open,
         }
     }
 
@@ -357,6 +381,7 @@ impl Reader {
             std::thread::sleep(Duration::from_millis(delay));
         }
         let resend = self.resend.swap(false, Ordering::SeqCst);
+        let open_lease = self.open_lease;
         let controls = self
             .ctls
             .iter()
@@ -366,7 +391,14 @@ impl Reader {
                 if resend || !probe.as_ref().is_some_and(|p| p.still_at(path)) {
                     *probe = ControlView::open(path);
                     probe.as_ref()?;
-                    return ControlView::open(path).map(|v| (v, ControlLease::open(path)));
+                    let view = ControlView::open(path);
+                    let lease = open_lease(path);
+                    if view.is_none() || lease.is_none() {
+                        // Not everything opened: tried again at the next pass (1 s), not only
+                        // when the file is replaced.
+                        *probe = None;
+                    }
+                    return view.map(|v| (v, lease));
                 }
                 None
             })
@@ -380,18 +412,33 @@ impl Reader {
                 if resend || !probe.as_ref().is_some_and(|p| p.still_at(path)) {
                     *probe = RingView::open(path);
                     probe.as_ref()?;
-                    return RingView::open(path);
+                    let ring = RingView::open(path);
+                    if ring.is_none() {
+                        *probe = None;
+                    }
+                    return ring;
                 }
                 None
             })
             .collect();
-        let len = std::fs::metadata(self.state_dir.join(aired_render::COMMANDS_FILE)).ok().map(|m| m.len());
+        // The stop list: known when the file could be looked at (there or not there) and, if
+        // its length changed, read. Timed from before the look.
+        let looked = Instant::now();
+        let len = match std::fs::metadata(self.state_dir.join(aired_render::COMMANDS_FILE)) {
+            Ok(m) => Some(Some(m.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        };
+        let mut known = len.is_some();
         let mut holds = None;
-        if len != self.holds_len {
-            if let Ok(h) = read_holds(&self.state_dir) {
-                self.holds = h.clone();
-                self.holds_len = len;
-                holds = Some(h);
+        if let Some(len) = len.filter(|l| *l != self.holds_len) {
+            match read_holds(&self.state_dir) {
+                Ok(h) => {
+                    self.holds = h.clone();
+                    self.holds_len = len;
+                    holds = Some(h);
+                }
+                Err(_) => known = false,
             }
         }
         if resend && holds.is_none() {
@@ -399,7 +446,7 @@ impl Reader {
         }
         let engines = ROLES.iter().map(|(role, _)| aired_engine::read_status(&self.state_dir, role).map(|s| s.heartbeat_ms)).collect();
         let lines = self.read_events();
-        Snapshot { controls, rings, holds, engines, lines, taken: Instant::now() }
+        Snapshot { controls, rings, holds, holds_checked_at: known.then_some(looked), resent: resend, engines, lines, taken: Instant::now() }
     }
 
     /// The new lines of every events file (on the first pass the last part of each, lines of
@@ -407,8 +454,16 @@ impl Reader {
     /// steps back they carry times older than the start), in the order they happened.
     fn read_events(&mut self) -> Vec<(Option<usize>, Value)> {
         // Most lines are of other kinds: only these are parsed.
-        const WANTED: [&str; 9] = [
+        const WANTED: [&str; 17] = [
             "device_lost",
+            "open_failed",
+            "log_unreadable",
+            "no_hard_anchor",
+            "decode_failed",
+            "log_list_unreadable",
+            "skips_unreadable",
+            "commands_unreadable",
+            "render_error",
             "first_callback",
             "clock_jump",
             "no_log",
@@ -463,8 +518,19 @@ struct OutputWatch {
     name: String,
     view: Option<ControlView>,
     lease: Option<ControlLease>,
+    /// Its last words were `device_lost` (only chooses the wording of `output-down`).
     device_lost: bool,
-    drift_since: Option<Instant>,
+    /// Why it last could not open its sound device, if it said.
+    open_error: Option<String>,
+    /// Its playhead at the last look of `every_second`, and when it was last seen to move.
+    last_playhead: Option<u64>,
+    moved_at: Option<Instant>,
+    /// At the correction's limit since when, and the size of the clock offset (ns) then.
+    drift: Option<(Instant, u64)>,
+    /// The size of the clock offset at the last look at the limit.
+    drift_last: Option<u64>,
+    /// `clock-drift` is raised (it then stays until the correction leaves the limit).
+    drift_raised: bool,
 }
 
 struct EngineWatch {
@@ -493,6 +559,8 @@ struct Live<'c> {
     last_playhead: Option<u64>,
     moved_at: Option<Instant>,
     holds: Vec<HoldRecord>,
+    /// When the reader last looked at the stop list on disk and knew what it holds.
+    holds_at: Option<Instant>,
     fallback_since: Option<Instant>,
     /// `on-fallback` was raised for this time on the fallback.
     fallback_raised: bool,
@@ -518,7 +586,18 @@ impl<'c> Live<'c> {
         let outputs = station
             .outputs
             .iter()
-            .map(|o| OutputWatch { name: o.name.clone(), view: None, lease: None, device_lost: false, drift_since: None })
+            .map(|o| OutputWatch {
+                name: o.name.clone(),
+                view: None,
+                lease: None,
+                device_lost: false,
+                open_error: None,
+                last_playhead: None,
+                moved_at: None,
+                drift: None,
+                drift_last: None,
+                drift_raised: false,
+            })
             .collect();
         let engines = ROLES
             .iter()
@@ -534,6 +613,7 @@ impl<'c> Live<'c> {
             last_playhead: None,
             moved_at: None,
             holds: Vec::new(),
+            holds_at: None,
             fallback_since: None,
             fallback_raised: false,
             engine_since: None,
@@ -644,11 +724,17 @@ impl<'c> Live<'c> {
         if let Some(h) = snapshot.holds {
             self.holds = h;
         }
+        if let Some(t) = snapshot.holds_checked_at {
+            self.holds_at = Some(t);
+        }
         for (e, hb) in self.engines.iter_mut().zip(snapshot.engines) {
             e.heartbeat = hb;
         }
         self.snapshot_at = Some(snapshot.taken);
-        if !self.resumed {
+        // Resumed on the first snapshot that carries the mappings (made after this watch
+        // asked for them): one made before it, still waiting to be taken after a restart,
+        // has no leases to find a force in, and would drop a force in place.
+        if !self.resumed && snapshot.resent {
             self.resumed = true;
             self.resume();
             self.look(now);
@@ -656,7 +742,7 @@ impl<'c> Live<'c> {
         for (output, v) in snapshot.lines {
             let kind = v["kind"].as_str().unwrap_or("");
             match output {
-                Some(i) => self.output_line(i, kind),
+                Some(i) => self.output_line(i, kind, &v),
                 None => engine_line(&mut self.carry.ops, kind, &v),
             }
         }
@@ -668,7 +754,7 @@ impl<'c> Live<'c> {
         let now = wall_ms();
         for e in &self.engines {
             let Some(r) = e.ring.as_ref() else { continue };
-            if now.saturating_sub(r.writer_heartbeat_ms()) > HEARTBEAT_FRESH_MS {
+            if now.abs_diff(r.writer_heartbeat_ms()) > HEARTBEAT_FRESH_MS {
                 continue;
             }
             self.block.resize(r.geometry().block_samples(), 0.0);
@@ -693,7 +779,7 @@ impl<'c> Live<'c> {
         let first = *self.first_look.get_or_insert(now);
         let main = self.outputs.first().and_then(|o| o.view.as_ref());
         let levels = main.map(ControlView::levels);
-        let alive = main.is_some_and(|v| v.heartbeat_ms() != 0 && wall.saturating_sub(v.heartbeat_ms()) <= OBSERVE_HEARTBEAT_MS);
+        let alive = main.is_some_and(|v| v.heartbeat_ms() != 0 && wall.abs_diff(v.heartbeat_ms()) <= OBSERVE_HEARTBEAT_MS);
         let playhead = main.and_then(ControlView::playhead_block);
         if let Some(p) = playhead {
             if self.last_playhead.is_some_and(|last| p > last) {
@@ -736,6 +822,7 @@ impl<'c> Live<'c> {
         let source = levels.map(|l| l.2);
         let look = Look {
             stopped: playhead.is_some_and(|p| stopped_at(&self.holds, p)),
+            stop_list_fresh: self.holds_at.is_some_and(|t| now.saturating_duration_since(t) <= STOP_LIST_FRESH),
             engine_source: source.is_some_and(is_engine),
             observable: seen,
             peak_db,
@@ -818,38 +905,83 @@ impl<'c> Live<'c> {
     fn every_second(&mut self, now: Instant) {
         let grace_over = now.saturating_duration_since(self.started) >= START_GRACE;
         let wall = wall_ms();
-        let fresh = |hb: u64| hb != 0 && wall.saturating_sub(hb) <= HEARTBEAT_FRESH_MS;
+        // A heartbeat far in the future (the clock was set back) is as stale as an old one.
+        let fresh = |hb: u64| hb != 0 && wall.abs_diff(hb) <= HEARTBEAT_FRESH_MS;
         // (key, Some((severity, text)) to hold, None to clear); judged first, asked after.
         let mut asks: Vec<(String, Option<(Severity, String)>)> = Vec::new();
         for (i, o) in self.outputs.iter_mut().enumerate() {
             let key = format!("output-down:{}", o.name);
             let alive = o.view.as_ref().is_some_and(|v| fresh(v.heartbeat_ms()));
-            if alive && !o.device_lost {
+            // Playing is judged by the thing itself: the playhead moving. (A heartbeat alone
+            // says the process runs, not that it has a sound device open; an events line can
+            // be missed, or forgotten when this watch starts again.)
+            let playhead = o.view.as_ref().and_then(ControlView::playhead_block);
+            if let (Some(before), Some(p)) = (o.last_playhead, playhead) {
+                if p != before {
+                    o.moved_at = Some(now);
+                }
+            }
+            o.last_playhead = playhead;
+            let playing = alive && o.moved_at.is_some_and(|t| now.saturating_duration_since(t) <= PLAYING_WITHIN);
+            if playing {
                 asks.push((key, None));
             } else if grace_over {
                 let (severity, which) = if i == 0 { (Severity::Critical, "main ") } else { (Severity::Warning, "") };
-                let text = if alive {
+                let text = if !alive {
+                    format!("The {which}sound output {} is not running.", o.name)
+                } else if o.device_lost {
                     format!("The {which}sound output {} has lost its sound device and is trying to open it again.", o.name)
                 } else {
-                    format!("The {which}sound output {} is not running.", o.name)
+                    let why = o.open_error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
+                    format!("The {which}sound output {} is running but is not playing: it cannot open its sound device{why}.", o.name)
                 };
                 asks.push((key, Some((severity, text))));
             }
-            let ppm = o.view.as_ref().map_or(0.0, |v| v.clock().1);
+            let (offset_ns, ppm) = o.view.as_ref().map_or((0, 0.0), |v| v.clock());
             let key = format!("clock-drift:{}", o.name);
-            if ppm.abs() >= DRIFT_LIMIT_PPM * 0.999 {
-                let since = *o.drift_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= DRIFT_AFTER {
-                    let text = format!(
-                        "The sound card of output {} runs so far from the computer's clock that it cannot be kept in step (corrected by 0.5 %, the most allowed).",
-                        o.name
-                    );
-                    asks.push((key, Some((Severity::Warning, text))));
+            if alive && ppm.abs() >= DRIFT_LIMIT_PPM * 0.999 {
+                let offset = offset_ns.unsigned_abs();
+                let (since, was) = *o.drift.get_or_insert((now, offset));
+                let stepped = o.drift_last.is_some_and(|last| offset > last.saturating_add(DRIFT_STEP_NS));
+                o.drift_last = Some(offset);
+                if stepped && !o.drift_raised {
+                    // The clock stepped again while the last step was being caught up with.
+                    o.drift = Some((now, offset));
+                } else if now.saturating_duration_since(since) >= DRIFT_AFTER {
+                    if !o.drift_raised && offset.saturating_add(DRIFT_CLOSING_NS) <= was {
+                        // Catching up after a step of the clock: judged again over the next
+                        // minute.
+                        o.drift = Some((now, offset));
+                        asks.push((key, None));
+                    } else {
+                        // Once raised it stays until the correction leaves the limit: a card
+                        // that cannot be held jumps back to the clock every so often, which
+                        // must not clear and raise it each time.
+                        o.drift_raised = true;
+                        let text = format!(
+                            "The sound card of output {} runs so far from the computer's clock that it cannot be kept in step (corrected by 0.5 %, the most allowed, for a minute without getting closer).",
+                            o.name
+                        );
+                        asks.push((key, Some((Severity::Warning, text))));
+                    }
                 }
             } else {
-                o.drift_since = None;
+                o.drift = None;
+                o.drift_last = None;
+                o.drift_raised = false;
                 asks.push((key, None));
             }
+        }
+        // A reader that cannot read (a slow or failing disk) leaves this watch blind: say so.
+        let reader_stalled = match self.snapshot_at {
+            Some(t) => now.saturating_duration_since(t) > READER_STALLED_AFTER,
+            None => now.saturating_duration_since(self.started) > START_GRACE,
+        };
+        if reader_stalled {
+            let text = "The supervisor cannot read the station's files (a slow or failing disk): alarms may be late, and the silence watch cannot switch to the fallback audio.";
+            asks.push(("watch-stalled".to_owned(), Some((Severity::Warning, text.to_owned()))));
+        } else {
+            asks.push(("watch-stalled".to_owned(), None));
         }
         if self.snapshot_at.is_some_and(|t| now.saturating_duration_since(t) <= STATUS_FRESH) {
             for e in &mut self.engines {
@@ -877,11 +1009,22 @@ impl<'c> Live<'c> {
         }
     }
 
-    fn output_line(&mut self, i: usize, kind: &str) {
+    fn output_line(&mut self, i: usize, kind: &str, v: &Value) {
         let o = &mut self.outputs[i];
         match kind {
             "device_lost" => o.device_lost = true,
-            "first_callback" => o.device_lost = false,
+            "first_callback" => {
+                o.device_lost = false;
+                o.open_error = None;
+            }
+            "open_failed" => {
+                // Why the sound device could not be opened (its control file or a ring not
+                // opening is another matter, with the same kind of line).
+                let detail = v["detail"].as_str().unwrap_or("");
+                if !detail.is_empty() && !detail.starts_with("control block") && !detail.starts_with("ring") {
+                    o.open_error = Some(detail.chars().take(200).collect());
+                }
+            }
             "clock_jump" => {
                 let text = format!(
                     "The computer's clock was changed by more than 5 seconds; output {} jumped to the right place in the programme (heard as a cut).",
@@ -966,8 +1109,31 @@ impl<'c> Live<'c> {
                 "The computer's clock moved back. Commands sent just before it moved may take effect later than ones sent after it.",
                 Duration::from_secs(3600),
             ),
+            StationEvent::LogStart { date, fixed } => log_start_alarm(a, date, *fixed),
+            StationEvent::SupervisorError(what) => {
+                let text = format!("Part of the supervisor ({what}) failed and carried on.");
+                a.raise_for("supervisor-error", Severity::Critical, &text, HOUR);
+            }
             StationEvent::WatchGap { .. } | StationEvent::Restarted(_) => {}
         }
+    }
+}
+
+/// A log was taken in (dropped in the folder or reloaded): `log-first-item-not-hard:<date>`
+/// is held while its first item has no fixed time, and cleared by a version that has one. The
+/// log is loaded and played either way. Not raised for a date more than two days past (such
+/// a log no longer plays). A version taken in can be read, so `log-unreadable:<date>` goes.
+fn log_start_alarm(a: &mut impl AlarmSink, date: &str, fixed: bool) {
+    a.clear(&format!("log-unreadable:{date}"));
+    let key = format!("log-first-item-not-hard:{date}");
+    let old = crate::commands::parse_date(date).is_some_and(|d| (OffsetDateTime::now_utc().date() - d).whole_days() > 2);
+    if fixed || old {
+        a.clear(&key);
+    } else {
+        let text = format!(
+            "The log for {date} has no fixed start: its first item has no fixed time. It was loaded and will play, but nothing pins its day to the clock, so what is on air can shift or jump (usually once a day). Give its first item a fixed time (\"timing\": \"hard\") and load the log again."
+        );
+        a.hold(&key, Severity::Warning, &text);
     }
 }
 
@@ -997,9 +1163,43 @@ fn engine_line(a: &mut impl AlarmSink, kind: &str, v: &Value) {
         "file_mismatch" => {
             let file = path.unwrap_or("its audio file");
             let text = format!(
-                "The audio file {file} for item {item} is not the one the library knows (it was changed or replaced); something else played in its place."
+                "The library's converted copy of {file} for item {item} is missing or cannot be read; the fallback audio played in its place. The library converts the file again within the hour; saving the audio file again does it at once."
             );
             a.hold_for(&format!("file-missing:{item}"), Severity::Warning, &text, HOUR);
+        }
+        "decode_failed" => {
+            let file = path.unwrap_or("its audio file");
+            let text = format!(
+                "The library's converted copy of {file} for item {item} could not be read to its end; the fallback audio played for the rest of the item."
+            );
+            a.hold_for(&format!("file-failed:{item}"), Severity::Warning, &text, HOUR);
+        }
+        "log_unreadable" => {
+            let date = v["log_date"].as_str().unwrap_or("?");
+            let version = v["version"].as_u64().unwrap_or(0);
+            let text = format!(
+                "Version {version} of the {date} log cannot be read; the version before it (if there is one) is playing instead. Load the log again (Reload, or save its file again) to repair it."
+            );
+            a.hold_for(&format!("log-unreadable:{date}"), Severity::Critical, &text, HOUR);
+        }
+        "no_hard_anchor" => {
+            let text = "A part of the log on air has no fixed-time item to start from, so its timing is not pinned to the clock and what is on air can shift or jump. Give the first item of each day's log a fixed time.";
+            a.hold_for("log-no-fixed-time", Severity::Warning, text, HOUR);
+        }
+        "log_list_unreadable" | "skips_unreadable" | "commands_unreadable" => {
+            let (which, effect) = match kind {
+                "log_list_unreadable" => ("the list of loaded logs", "a newly loaded log may not be played"),
+                "skips_unreadable" => ("the list of skips", "a skip may not be heard"),
+                _ => ("the list of stops", "a Stop or Back to log may not be heard"),
+            };
+            let reason = v["reason"].as_str().unwrap_or("unknown error");
+            let text = format!("An engine cannot read {which} ({reason}); it plays by the one it read before, so {effect}.");
+            a.hold_for(&format!("state-unreadable:{kind}"), Severity::Critical, &text, HOUR);
+        }
+        "render_error" => {
+            let error = v["error"].as_str().unwrap_or("unknown error");
+            let text = format!("The engines could not look the audio up in the library index ({error}); the fallback audio plays for those moments.");
+            a.hold_for("render-error", Severity::Warning, &text, HOUR);
         }
         "late_state" => {
             let text = "A change (a log, a skip, a stop or a resume) arrived after the audio for that moment was ready; for a moment the two engines may have had different audio.";
@@ -1134,24 +1334,20 @@ impl Slow {
         }
     }
 
-    /// The furthest playhead of the station's outputs, if one plays.
-    fn playhead(&mut self) -> Option<u64> {
-        for (v, path) in self.views.iter_mut().zip(&self.ctls) {
-            if !v.as_ref().is_some_and(|v| v.still_at(path)) {
-                *v = ControlView::open(path);
-            }
-        }
-        self.views.iter().flatten().filter_map(ControlView::playhead_block).max()
-    }
-
     fn logs(&mut self, alarms: &Mutex<Alarms>) {
         let now_block = aired_ring::wall_ns() / 10_000_000;
-        let playhead = self.playhead().unwrap_or(now_block);
-        let events = self.folder.poll(now_block, playhead, self.station.lookahead_blocks);
-        if events.is_empty() {
+        let (views, ctls) = (&mut self.views, &self.ctls);
+        // Asked for each file just before it is published.
+        let mut playhead = || furthest_playhead(views, ctls).unwrap_or_else(|| aired_ring::wall_ns() / 10_000_000);
+        let events = self.folder.poll_with(now_block, &mut playhead, self.station.lookahead_blocks);
+        let starts = self.folder.take_starts();
+        if events.is_empty() && starts.is_empty() {
             return;
         }
         let mut a = lock(alarms);
+        for (date, fixed) in starts {
+            log_start_alarm(&mut *a, &crate::commands::date_text(date), fixed);
+        }
         for ev in events {
             let key = format!("log-invalid:{}", ev.file());
             match ev {
@@ -1227,6 +1423,24 @@ impl Slow {
     }
 }
 
+/// The furthest playhead of the outputs that are playing (a heartbeat under a second old: a
+/// dead output's control file keeps its last playhead for ever), if one is. Opens (again) a
+/// control file not mapped yet or replaced.
+fn furthest_playhead(views: &mut [Option<ControlView>], ctls: &[PathBuf]) -> Option<u64> {
+    for (v, path) in views.iter_mut().zip(ctls) {
+        if !v.as_ref().is_some_and(|v| v.still_at(path)) {
+            *v = ControlView::open(path);
+        }
+    }
+    let wall = wall_ms();
+    views
+        .iter()
+        .flatten()
+        .filter(|v| v.heartbeat_ms() != 0 && wall.abs_diff(v.heartbeat_ms()) <= OBSERVE_HEARTBEAT_MS)
+        .filter_map(ControlView::playhead_block)
+        .max()
+}
+
 /// Which of the `active` `file-rejected:` keys to clear, given the keys `listed` by the newest
 /// rejected rows. Everything listed: every other key. Some not listed (over the limit): those
 /// whose newest row, looked up, shows the file usable, removed, or waiting for room (the
@@ -1266,7 +1480,8 @@ mod tests {
 
     /// The station's file reader, as the watch starts it.
     fn reader_for(st: &StationSettings, dir: &Path) -> Reader {
-        Reader::new(st, &dir.join("run"), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)))
+        // As the watch starts it: asked to hand every mapping over.
+        Reader::new(st, &dir.join("run"), Arc::new(AtomicBool::new(true)), Arc::new(AtomicU64::new(0)))
     }
 
     fn keys(a: &Mutex<Alarms>) -> Vec<String> {
@@ -1451,12 +1666,16 @@ mod tests {
     /// Looks every 100 ms for `n` looks from `t`, the output alive, its playhead moving (or not)
     /// and its source and level as given. The instant after the last look.
     fn looks(live: &mut Live, alarms: &Mutex<Alarms>, c: &aired_ring::ControlBlock, t: Instant, n: u32, source: u8, peak: f32, moving: bool) -> Instant {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
         for k in 0..n {
             c.heartbeat();
             c.publish_levels(peak, peak, source);
-            let block = if moving { NEXT.fetch_add(10, Ordering::SeqCst) } else { NEXT.load(Ordering::SeqCst) };
+            // From this control file's own playhead (a counter shared by the tests would let
+            // one test's looks move another's "stuck" playhead).
+            let at = c.snapshot().map_or(1_000, |s| s.playhead_block);
+            let block = if moving { at + 10 } else { at };
             c.publish(block, aired_ring::wall_ns());
+            // The reader looks at the stop list every second.
+            live.holds_at = Some(t + LOOK_EVERY * k);
             live.look(t + LOOK_EVERY * k);
             live.apply_ops(alarms);
         }
@@ -1554,6 +1773,11 @@ mod tests {
 
     impl FakeOutput {
         fn start(dir: &Path) -> FakeOutput {
+            FakeOutput::start_with(dir, Arc::new(AtomicBool::new(true)))
+        }
+
+        /// Silent while `quiet`, else at -6 dBFS (its level and engine A's audio).
+        fn start_with(dir: &Path, quiet: Arc<AtomicBool>) -> FakeOutput {
             let c = main_control(dir);
             let ring = ring_path(&dir.join("run"), "wtst", Role::EngineA).unwrap();
             let g = aired_ring::Geometry::program(48_000);
@@ -1562,12 +1786,14 @@ mod tests {
             let (st, fo, la) = (stop.clone(), forced.clone(), lapsed.clone());
             let thread = std::thread::spawn(move || {
                 let silent = vec![0.0f32; g.block_samples()];
+                let loud = vec![0.5f32; g.block_samples()];
                 while !st.load(Ordering::SeqCst) {
                     let block = aired_ring::wall_ns() / 10_000_000;
-                    w.write_block(block, &silent);
+                    let level = if quiet.load(Ordering::SeqCst) { 0.0 } else { 0.5 };
+                    w.write_block(block, if level == 0.0 { &silent } else { &loud });
                     w.heartbeat();
                     c.heartbeat();
-                    c.publish_levels(0.0, 0.0, 1);
+                    c.publish_levels(level, level, 1);
                     c.publish(block, aired_ring::wall_ns());
                     if c.force_fallback(wall_ms()) {
                         fo.store(true, Ordering::SeqCst);
@@ -1725,11 +1951,15 @@ mod tests {
         let mut live = Live::new(&st, &mut carry);
         let t0 = Instant::now();
         live.started = t0 - START_GRACE;
-        // The output is not running (no control file), its clock is not drifting.
+        // The output is not running (no control file), its clock is not drifting, and the
+        // file reader has handed nothing over yet.
         live.every_second(t0);
+        assert_eq!(live.carry.ops.len(), 3, "output-down held, clock-drift and watch-stalled cleared, once each");
+        // A second later the reader counts as stalled: one more change.
+        live.every_second(t0 + Duration::from_secs(1));
         let first = live.carry.ops.len();
-        assert_eq!(first, 2, "output-down held and clock-drift cleared, once each");
-        for k in 1..10 {
+        assert_eq!(first, 4, "watch-stalled held");
+        for k in 2..10 {
             live.every_second(t0 + Duration::from_secs(k));
         }
         assert_eq!(live.carry.ops.len(), first, "queued again while nothing changed");
@@ -1771,6 +2001,7 @@ mod tests {
                 }
                 self.c.publish_levels(out, out, source);
                 self.c.publish(self.block, aired_ring::wall_ns());
+                live.holds_at = Some(t + LOOK_EVERY * k);
                 live.look(t + LOOK_EVERY * k);
                 live.apply_ops(alarms);
             }
@@ -1844,6 +2075,270 @@ mod tests {
         let t = d.looks(&mut live, &alarms, t, 10, true, false, 3, 0.5, 0.0);
         d.looks(&mut live, &alarms, t, 30, true, true, 3, 0.5, 0.0);
         assert_eq!(count(&alarms, "on-fallback"), Some(1));
+    }
+
+    fn text_of(a: &Mutex<Alarms>, key: &str) -> Option<String> {
+        lock(a).active().into_iter().find(|x| x.key == key).map(|x| x.text)
+    }
+
+    /// `n` seconds of `every_second` from `t`, the output's heartbeat fresh; its playhead
+    /// moves when `moving`. The instant after the last.
+    fn seconds(live: &mut Live, alarms: &Mutex<Alarms>, c: &aired_ring::ControlBlock, t: Instant, n: u64, moving: bool) -> Instant {
+        for k in 0..n {
+            c.heartbeat();
+            if moving {
+                let at = c.snapshot().map_or(5_000, |s| s.playhead_block);
+                c.publish(at + 100, aired_ring::wall_ns());
+            }
+            live.every_second(t + Duration::from_secs(k));
+            live.apply_ops(alarms);
+        }
+        t + Duration::from_secs(n)
+    }
+
+    /// An output that runs (a fresh heartbeat) but has never opened its sound device publishes
+    /// no playhead: `output-down` must be held, saying so, not cleared by the heartbeat.
+    #[test]
+    fn an_output_that_runs_but_does_not_play_is_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let c = main_control(dir.path());
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
+        let t0 = Instant::now();
+        live.started = t0 - START_GRACE;
+        // Why it cannot open the device, from its events file.
+        live.output_line(0, "open_failed", &serde_json::json!({"kind": "open_failed", "detail": "cpal: no device matches \"USB Audio\""}));
+        let t = seconds(&mut live, &alarms, &c, t0, 3, false);
+        let text = text_of(&alarms, "output-down:main").expect("no output-down while nothing plays");
+        assert!(text.contains("running but is not playing") && text.contains("no device matches"), "{text}");
+        // It opens the device and plays: cleared (on the second look: one sample of the
+        // playhead does not show it moving).
+        live.output_line(0, "first_callback", &serde_json::json!({"kind": "first_callback"}));
+        let t = seconds(&mut live, &alarms, &c, t, 3, true);
+        assert_eq!(text_of(&alarms, "output-down:main"), None);
+        // The device goes: the playhead stops, the heartbeat goes on.
+        live.output_line(0, "device_lost", &serde_json::json!({"kind": "device_lost"}));
+        seconds(&mut live, &alarms, &c, t, 5, false);
+        let text = text_of(&alarms, "output-down:main").expect("no output-down after the device was lost");
+        assert!(text.contains("lost its sound device"), "{text}");
+    }
+
+    /// A watch started (again) long after the device was lost has seen no `device_lost` line
+    /// (only the last minute of events is read): the stale playhead alone must hold the alarm.
+    #[test]
+    fn a_new_watch_holds_output_down_for_an_output_that_stopped_playing_long_ago() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let c = main_control(dir.path());
+        c.publish(123_456, aired_ring::wall_ns());
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
+        let t0 = Instant::now();
+        live.started = t0 - START_GRACE;
+        seconds(&mut live, &alarms, &c, t0, 4, false);
+        assert!(text_of(&alarms, "output-down:main").is_some_and(|t| t.contains("not playing")));
+    }
+
+    /// `n` seconds at the correction's limit, the clock offset going from `from_ms` by
+    /// `step_ms` a second.
+    fn at_the_limit(live: &mut Live, alarms: &Mutex<Alarms>, c: &aired_ring::ControlBlock, t: Instant, n: u64, from_ms: i64, step_ms: i64) -> Instant {
+        for k in 0..n {
+            c.heartbeat();
+            c.publish_clock((from_ms + step_ms * k as i64) * 1_000_000, -5_000.0);
+            live.every_second(t + Duration::from_secs(k));
+            live.apply_ops(alarms);
+        }
+        t + Duration::from_secs(n)
+    }
+
+    /// The output catching up with a step of the computer's clock runs at the limit for a
+    /// while (0.5 s: 100 s), its offset closing by 5 ms every second. That is not a sound card
+    /// that cannot be held: no `clock-drift`.
+    #[test]
+    fn catching_up_with_a_clock_step_is_not_clock_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let c = main_control(dir.path());
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
+        let t0 = Instant::now();
+        let t = at_the_limit(&mut live, &alarms, &c, t0, 100, 500, -5);
+        assert_eq!(text_of(&alarms, "clock-drift:main"), None);
+        // The clock steps again, by a second the other way, before the correction has left
+        // the limit: three more minutes of catching up, still not a card that cannot be held.
+        at_the_limit(&mut live, &alarms, &c, t, 190, -1_000, 5);
+        assert_eq!(text_of(&alarms, "clock-drift:main"), None);
+    }
+
+    /// At the limit for a minute with the offset not closing (or growing): the card cannot be
+    /// held. Raised; it stays while the correction is at the limit, also when the output
+    /// jumps back to the clock (offset 0) and drifts off again; cleared when it leaves it.
+    #[test]
+    fn a_card_that_cannot_be_held_is_clock_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let c = main_control(dir.path());
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
+        let t0 = Instant::now();
+        let t = at_the_limit(&mut live, &alarms, &c, t0, 60, 100, 1);
+        assert_eq!(text_of(&alarms, "clock-drift:main"), None, "before a minute");
+        let t = at_the_limit(&mut live, &alarms, &c, t, 2, 160, 1);
+        assert!(text_of(&alarms, "clock-drift:main").is_some(), "the offset grew for a minute at the limit");
+        // It jumped to the clock (5 s reached): the offset is 0 again, the correction still
+        // at the limit. Not cleared.
+        let t = at_the_limit(&mut live, &alarms, &c, t, 130, 0, 1);
+        assert_eq!(count(&alarms, "clock-drift:main"), Some(1), "cleared and raised again by a jump");
+        // The correction leaves the limit: cleared.
+        c.heartbeat();
+        c.publish_clock(1_000_000, -200.0);
+        live.every_second(t);
+        live.apply_ops(&alarms);
+        assert_eq!(text_of(&alarms, "clock-drift:main"), None);
+        // A constant offset at the limit: raised after a minute.
+        at_the_limit(&mut live, &alarms, &c, t + Duration::from_secs(1), 62, 400, 0);
+        assert!(text_of(&alarms, "clock-drift:main").is_some());
+    }
+
+    /// A control file whose lease does not open at the first try (the view did) is tried
+    /// again at the next pass, not only when the file is replaced.
+    #[test]
+    fn a_lease_that_failed_to_open_is_tried_again() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        fn failing_once(path: &Path) -> Option<ControlLease> {
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 { None } else { ControlLease::open(path) }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let _c = main_control(dir.path());
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        reader.open_lease = failing_once;
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
+        assert!(live.outputs[0].view.is_some() && live.outputs[0].lease.is_none());
+        live.take(reader.pass(), Instant::now());
+        assert!(live.outputs[0].lease.is_some(), "the lease was never opened again");
+        // And then left alone: nothing handed over while the file stays.
+        let again = reader.pass();
+        assert!(again.controls[0].is_none());
+    }
+
+    /// The reader says when it knew the stop list: not when the file cannot be read.
+    #[test]
+    fn a_stop_list_that_cannot_be_read_is_not_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let state = st.dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let mut reader = reader_for(&st, dir.path());
+        // No file: known (no stops).
+        assert!(reader.pass().holds_checked_at.is_some());
+        aired_render::append_hold(&state, &HoldRecord { kind: aired_render::Hold::Stop, from_block: 5 }).unwrap();
+        let snap = reader.pass();
+        assert!(snap.holds_checked_at.is_some());
+        assert_eq!(snap.holds.map(|h| h.len()), Some(1));
+        // A folder where the file was: it cannot be read. Not known; the list is kept.
+        let file = state.join(aired_render::COMMANDS_FILE);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let snap = reader.pass();
+        assert!(snap.holds_checked_at.is_none(), "an unreadable stop list counted as known");
+        assert!(snap.holds.is_none());
+    }
+
+    #[test]
+    fn a_log_without_a_fixed_start_is_warned_about_until_one_with_it_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Alarms::open(dir.path(), None);
+        let today = crate::commands::date_text(OffsetDateTime::now_utc().date());
+        log_start_alarm(&mut a, &today, false);
+        let active = a.active();
+        assert_eq!(active[0].key, format!("log-first-item-not-hard:{today}"));
+        assert_eq!(active[0].severity, Severity::Warning);
+        assert!(active[0].text.contains("no fixed start") && active[0].text.contains("was loaded and will play"), "{}", active[0].text);
+        log_start_alarm(&mut a, &today, true);
+        assert!(a.active().is_empty());
+        // A log of long ago is not warned about (the folder is read whole at every start).
+        log_start_alarm(&mut a, "2020-01-01", false);
+        assert!(a.active().is_empty());
+        // A version taken in can be read: `log-unreadable` for its date goes.
+        engine_line(&mut a, "log_unreadable", &serde_json::json!({"log_date": today, "version": 3, "reason": "empty"}));
+        assert!(a.active()[0].text.contains("Version 3"), "{}", a.active()[0].text);
+        assert_eq!(a.active()[0].severity, Severity::Critical);
+        log_start_alarm(&mut a, &today, true);
+        assert!(a.active().is_empty());
+    }
+
+    #[test]
+    fn engine_events_that_mean_not_playing_what_was_asked_raise_alarms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Alarms::open(dir.path(), None);
+        let line = |kind: &str| serde_json::json!({"kind": kind, "item_id": "i7", "path": "music/a.wav", "reason": "access denied", "error": "database is locked"});
+        for (kind, key, severity) in [
+            ("decode_failed", "file-failed:i7", Severity::Warning),
+            ("no_hard_anchor", "log-no-fixed-time", Severity::Warning),
+            ("log_list_unreadable", "state-unreadable:log_list_unreadable", Severity::Critical),
+            ("skips_unreadable", "state-unreadable:skips_unreadable", Severity::Critical),
+            ("commands_unreadable", "state-unreadable:commands_unreadable", Severity::Critical),
+            ("render_error", "render-error", Severity::Warning),
+            ("file_mismatch", "file-missing:i7", Severity::Warning),
+        ] {
+            engine_line(&mut a, kind, &line(kind));
+            let found = a.active().into_iter().find(|x| x.key == key).unwrap_or_else(|| panic!("{kind}: no {key}"));
+            assert_eq!(found.severity, severity, "{kind}");
+            a.clear(key);
+        }
+        engine_line(&mut a, "file_mismatch", &line("file_mismatch"));
+        let text = a.active()[0].text.clone();
+        assert!(text.contains("converted copy") && text.contains("fallback audio played"), "{text}");
+        assert!(!text.contains("changed or replaced"), "{text}");
+    }
+
+    /// A reader held up by a slow disk has not seen a Stop: when the station then goes silent
+    /// (stopped on purpose), the fallback must not be forced over it, and the watch says it
+    /// is blind.
+    #[test]
+    fn a_stop_the_reader_has_not_seen_is_never_forced_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = quick_station(dir.path());
+        let quiet = Arc::new(AtomicBool::new(false));
+        let out = FakeOutput::start_with(dir.path(), quiet.clone());
+        let (watch, stop) = start_watch(&st, dir.path());
+        let alarms = watch.alarms.clone();
+        // Playing for a while; then the disk goes slow, and a Stop is written that the
+        // reader will not see for half a minute.
+        std::thread::sleep(Duration::from_millis(2_500));
+        watch.set_read_delay(Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(3_500));
+        let state = st.dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        aired_render::append_hold(&state, &HoldRecord { kind: aired_render::Hold::Stop, from_block: 1 }).unwrap();
+        quiet.store(true, Ordering::SeqCst);
+        // silence_seconds is 1: with the stop list taken on trust it would be forced by now.
+        std::thread::sleep(Duration::from_secs(9));
+        let forced = out.forced.load(Ordering::SeqCst);
+        let silence = lock(&alarms).is_active("silence");
+        let stalled = wait(Duration::from_secs(5), || lock(&alarms).is_active("watch-stalled"));
+        stop.store(true, Ordering::SeqCst);
+        drop(out);
+        // (The reader is in its 30 s pass: not waited for.)
+        std::mem::forget(watch);
+        assert!(!forced && !silence, "the fallback was forced over a stop the reader had not seen");
+        assert!(stalled, "{:?}", keys(&alarms));
     }
 
     #[test]

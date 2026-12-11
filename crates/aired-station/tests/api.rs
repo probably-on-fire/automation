@@ -58,11 +58,15 @@ impl Backend for Fake {
 
     fn command(&self, station: &str, req: Request) -> Result<Done, CommandError> {
         let long = req.reason == "a long error";
+        let gone = req.reason == "it has gone";
         self.commands.lock().unwrap().push((station.to_owned(), req));
         if long {
             return Err(CommandError::Io("x".repeat(5000)));
         }
-        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate: false, unchanged: false })
+        if gone {
+            return Err(CommandError::NotOnAir("item i001 (One) is no longer the item on air (it is now item i002 (Two)), so nothing was skipped".into()));
+        }
+        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate: false, unchanged: false, date: None })
     }
 
     fn log(&self, _station: &str, _date: time::Date) -> Result<Value, (u16, String)> {
@@ -590,4 +594,52 @@ fn a_late_head_with_the_token_is_still_served() {
     let a = send(&api, b"GET /api/v1/stations HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert_eq!(a.status, 503, "{a:?}");
     assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+}
+
+/// A skip may name the item it means (both `item_id` and `log_date`, or neither); when that
+/// item is no longer the one on air the answer is 409 with a sentence that says what is.
+#[test]
+fn a_skip_can_name_its_item() {
+    use aired_station::commands::Command;
+    let api = serve(Duration::from_secs(5));
+    let a = post(&api, "/api/v1/stations/wtst/commands", r#"{"command": "skip", "reason": "x", "item_id": "i001", "log_date": "2026-06-01"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(a.json()["date"], Value::Null, "only a reload names a date");
+    let a = post(&api, "/api/v1/stations/wtst/commands", r#"{"command": "skip", "reason": "x"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    {
+        let seen = api.fake.commands.lock().unwrap();
+        assert_eq!(seen[0].1.command, Command::SkipItem { item_id: "i001".into(), log_date: aired_station::commands::parse_date("2026-06-01").unwrap() });
+        assert_eq!(seen[1].1.command, Command::Skip);
+    }
+    for body in [
+        r#"{"command": "skip", "reason": "x", "item_id": "i001"}"#,
+        r#"{"command": "skip", "reason": "x", "log_date": "2026-06-01"}"#,
+        r#"{"command": "skip", "reason": "x", "item_id": "a/b", "log_date": "2026-06-01"}"#,
+        r#"{"command": "skip", "reason": "x", "item_id": "i001", "log_date": "yesterday"}"#,
+    ] {
+        let a = post(&api, "/api/v1/stations/wtst/commands", body);
+        assert_eq!(a.status, 400, "{body}: {a:?}");
+    }
+    assert_eq!(api.fake.commands.lock().unwrap().len(), 2);
+    let a = post(&api, "/api/v1/stations/wtst/commands", r#"{"command": "skip", "reason": "it has gone", "item_id": "i001", "log_date": "2026-06-01"}"#);
+    assert_eq!(a.status, 409, "{a:?}");
+    assert!(a.json()["error"].as_str().unwrap().contains("nothing was skipped"), "{a:?}");
+    still_answers(&api);
+}
+
+/// A token file that others can read, or that is not this user's, is not trusted: a new token
+/// replaces it.
+#[cfg(unix)]
+#[test]
+fn a_token_file_others_can_read_is_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let t1 = api::load_or_create_token(tmp.path()).unwrap();
+    let path = tmp.path().join(api::TOKEN_FILE);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let t2 = api::load_or_create_token(tmp.path()).unwrap();
+    assert_ne!(t1, t2, "a token file readable by everyone was trusted");
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(api::load_or_create_token(tmp.path()).unwrap(), t2);
 }
