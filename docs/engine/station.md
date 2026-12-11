@@ -214,7 +214,10 @@ process that is still running and healthy, and starts only what is missing.
   5. Its heartbeat is written by the part of it that also writes its files, so a disk that
   stalls for a few seconds stops the heartbeat while the sound goes on undisturbed; killing
   it then would be a certain break on air, and its replacement would wait on the same disk.
-  The `output-down` alarm is raised meanwhile (its heartbeat is over 2 s old). The library is never killed for a hang: converting a long file can
+  The `output-down` alarm is raised meanwhile (its heartbeat is over 2 s old), and for
+  that time the silence watch does not act for this output (it judges an output only while
+  its heartbeat is fresh); the output itself still goes to engine B or the fallback when
+  engine A has nothing. The library is never killed for a hang: converting a long file can
   take a while. An engine killed for a hang counts as a crash against the file it was
   playing (twice on the same file and that file is skipped); every other stop of an engine
   by the supervisor is recorded as deliberate and never counts.
@@ -478,8 +481,8 @@ hour, each starting where the one before it ended, until the cause is gone; then
 from the end of the last gap. The output's events are read all the while, so a rotation of
 its events file during the wait loses nothing.
 
-At each UTC midnight the dates whose logs the engines read move on by a day (the day before,
-the day, the day after). What is on air does not change there: the part of the log on air
+At each UTC midnight the dates whose logs the engines read move on by a day (from the day
+before to two days after). What is on air does not change there: the part of the log on air
 plays to its end (its next fixed-time item) as it was, and only then do the newly read logs
 take over, exactly as when a log is reloaded. An item on air over a UTC midnight has one row,
 as anywhere else.
@@ -488,13 +491,17 @@ as anywhere else.
 
 - A log with no fixed-time item at all has nothing to pin it to the clock: its timing is
   counted from the first item of the oldest log the engines still read, which moves on as
-  days pass. Such a station's programme shifts or jumps when the part on air ends (about
-  once a day) and can do so at a UTC midnight. The supervisor warns
+  days pass. Once such a station is more than a week old, **what is on air jumps at every UTC
+  midnight, in every time zone** (mid-afternoon to early evening in the Americas, 1 or 2 am
+  in western Europe, mid-morning in east Asia and Australia). The supervisor warns
   (`log-first-item-not-hard:<date>`, `log-no-fixed-time`); the cure is a fixed-time first
   item in every day's log. (Until the final review of this plan, *any* station whose log
   had no fixed-time item between its local midnight and the next UTC midnight, which is
   mid-afternoon to early evening in the Americas, jumped at that moment every day. That is
-  fixed: the part of the log on air now plays on over a UTC midnight to its own end.)
+  fixed: the part of the log on air now plays on over a UTC midnight to its own end, and
+  the item that ends a day is read a day ahead so that the same holds east of UTC. A test
+  sweeps every whole-hour time zone and five shapes of log for this; zones on a half hour
+  were not swept.)
 - With two or more outputs on one station, an output that falls more than about a third of
   a second behind the others (its process was held up) has nothing to play until it is back
   in step: it now jumps back to the clock within about 3 seconds (a `clock_jump` event with

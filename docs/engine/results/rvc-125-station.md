@@ -3,10 +3,11 @@
 ## Read this first
 
 On 2026-12-11 the finished station runtime was put through its proof on rvc-125, the Linux
-server with no sound card, twice: once at 12:54 UTC, and again at 14:56 UTC after the final
-review of the whole plan had found faults and they had been fixed ("The final review and
-what it changed", below). **Every figure in this document is from the second run, on the
-fixed programs**, unless it says otherwise. The supervisor (`aired-station`, the program that starts
+server with no sound card, three times: at 12:54 UTC; at 14:56 UTC after the final review
+of the whole plan had found faults and they had been fixed; and at 16:03 UTC after a second
+review had found that one of those fixes broke something else, and that was repaired ("The
+final review and what it changed", below). **Every figure in this document is from the
+third run, on the programs as they now are**, unless it says otherwise. The supervisor (`aired-station`, the program that starts
 and watches all the others) ran two generated stations:
 
 - **Station one** played into the harness's pretend card (the "null" backend), so nothing
@@ -25,25 +26,29 @@ Then it checked everything against the output's own record of every 10 ms block 
 played (the "tap").
 
 **All 35 checks passed.** The run file is
-`bakeoff-results/rvc-125/station-run-null-default-20261211T145638Z.json`.
+`bakeoff-results/rvc-125/station-run-null-default-20261211T160310Z.json`.
 
 **One thing in the first version of this document was wrong, and matters.** It said the
 "midnight UTC" fault could only be reached with abnormal logs. It could be reached with
 ordinary ones: a station in the Americas with no fixed-time item before mid-afternoon would
-have had a jump on air every day. It is fixed. See "The final review and what it changed".
+have had a jump on air every day. The first fix for it then broke stations east of UTC
+(found by review the same day, before anything ran on a station). Both are fixed, and the
+proof of that is a test that sweeps 27 time zones, not the run described here. One kind of
+log is still not right: a log with no fixed-time item at all jumps once a day (decision 2).
+See "The final review and what it changed".
 
 | Promised | What the run showed |
 |---|---|
-| Every engine block equals a reference render made from the same published logs, skips and stops | 71 780 + 71 212 engine blocks compared on the two stations, **0 differ** |
-| No fallback except while both engines are down, during the silence test, or 100 ms after an output fault or clock jump | **Station one:** fallback only during the 3-second freeze of both engines (272 blocks, 2.72 s), plus 2 silent blocks (20 ms) at the −8 s clock jump. Killing both engines at once cost **nothing** (0 blocks). **Station two:** only its own silence test. |
-| Every command heard within the look-ahead plus 200 ms of its request (500 ms here: the promise as restated, see below) | Skip, play now, stop and resume heard **401.7–413.0 ms** after the request was sent (399.9–407.0 ms after the API answered). The margin to the 500 ms limit is 87 ms (it was 73 ms before the fixes: the supervisor now takes a command the moment it arrives). |
+| Every engine block equals a reference render made from the same published logs, skips and stops | 71 797 + 71 218 engine blocks compared on the two stations, **0 differ** |
+| No fallback except while both engines are down, during the silence test, or 100 ms after an output fault or clock jump | **Station one:** fallback only during the 3-second freeze of both engines (271 blocks, 2.71 s), plus 1 silent block (10 ms) at the −8 s clock jump. Killing both engines at once cost **nothing** (0 blocks). **Station two:** only its own silence test. |
+| Every command heard within the look-ahead plus 200 ms of its request (500 ms here: the promise as restated, see below) | Skip, play now, stop and resume heard **402.6–409.0 ms** after the request was sent (400.9–405.7 ms after the API answered). The margin to the 500 ms limit is 91 ms (it was 73 ms before the fixes: the supervisor now takes a command the moment it arrives). |
 | A command sent twice with the same request id is carried out once | Second answer `"duplicate": true`, same block; one skip recorded; audit shows `done` then `duplicate` |
 | What-aired record equals the tap; no hole from the supervisor's downtime | 62 + 59 rows checked, **0 wrong, 0 holes, no gap lines**. One row under-credited after the output was killed (allowed; finding 2) |
 | Supervisor killed twice (once with an engine down, once while forcing the fallback for silence) | Each time the new one **adopted every running process** (9, then 10) and started only the engine that was down. Counted 6 s later: exactly one process of each kind, and none unaccounted for. Nothing on air changed. The forced fallback was kept across the kill. |
 | Each expected alarm raised and cleared; no unexplained critical alarm | All 6 expected alarms seen; no unexplained critical alarm **and no unexpected warning** (the first run's false `clock-drift` warning is fixed and did not come back) |
-| The 300 ppm station stays within 20 ms of the clock after 2 minutes | Worst **0.41 ms** over 600 one-second samples |
+| The 300 ppm station stays within 20 ms of the clock after 2 minutes | Worst **0.44 ms** over 600 one-second samples |
 | Station two untouched by station one's faults | No fallback, missing or repeated block outside its own silence test |
-| A file that crashes both engines is skipped and air goes on (under the supervisor) | Skipped after two crash episodes (4 engine deaths); the air went on; 0 of 7 074 engine blocks differ |
+| A file that crashes both engines is skipped and air goes on (under the supervisor) | Skipped after two crash episodes (4 engine deaths); the air went on; 0 of 7 075 engine blocks differ |
 
 **What this does not show:**
 
@@ -58,8 +63,9 @@ have had a jump on air every day. It is fixed. See "The final review and what it
   changed it (login, the headline, the Skip question naming the item, a Reload; no script
   error).
 - **Nothing the final review fixed was exercised by this run except the false clock warning
-  and the command timing.** The run shows the fixes broke nothing; the fixes themselves are
-  proved by their own tests (926 in all, see "Tests"). In particular the midnight fix is
+  and the command timing.** The run shows the fixes broke nothing it checks; the fixes
+  themselves are proved by their own tests (935 in all, see "Tests"). The run did not catch
+  the fault the first midnight fix introduced: a review did. In particular the midnight fix is
   proved by tests, not by a run over a real midnight.
 - **One sound output per station.** The two-output fault the review found, and its fix, are
   covered by one test with a pretend card.
@@ -85,8 +91,9 @@ have had a jump on air every day. It is fixed. See "The final review and what it
 - **Workload:** a production server for another system. Every run was at low priority
   (`nice 15`) and pinned to 4 processor threads (`taskset -c 0-3`), one run at a time.
 - **Build:** optimised ("release"), Rust 1.100.1.
-- **When:** 2026-12-11 from 14:56:38 to 15:09:53 UTC: the 12-minute run, its checks, then the
-  crash run. (The first run, before the fixes: 12:54:28 to 13:07:44.)
+- **When:** 2026-12-11 from 16:03:10 to 16:16:25 UTC: the 12-minute run, its checks, then the
+  crash run. (The first run, before the fixes: 12:54:28 to 13:07:44; the second, after the
+  first round of fixes: 14:56:38 to 15:09:53.)
 
 ## The run, fault by fault
 
@@ -104,36 +111,36 @@ ends with a cut.
 | 59.6 | Freeze engine A for 3 s | Nothing on air. `engine-down:a` raised at 62.0, cleared at 63.0. |
 | 79.4 | Freeze engine B for 3 s | Nothing on air. `engine-down:b` raised at 82.0, cleared at 83.0. |
 | 99.2 | Kill both engines | **Nothing on air**: both were back within the 300 ms look-ahead. |
-| 119.0 | Freeze both engines for 3 s | 2.72 s of fallback (272 blocks). `on-fallback` (critical) raised at 120.3, cleared at 124.1. Both `engine-down` alarms raised and cleared. |
+| 119.0 | Freeze both engines for 3 s | 2.71 s of fallback (271 blocks). `on-fallback` (critical) raised at 120.4, cleared at 124.1. Both `engine-down` alarms raised and cleared. |
 | 138.8 | Kill the output | 150 ms of programme skipped: the restarted output starts at "now", so 15 blocks never played. No fallback. |
 | 158.6 | Freeze the output for 300 ms | Nothing missing (the null output catches up). |
 | 178.4 | Kill engine A, then the supervisor; new supervisor 3 s later | The new supervisor adopted the 9 running processes and started engine A. At 187.4: exactly one process of each kind per station. Nothing on air changed. |
-| 198.2 | Skip, sent twice with one request id | Next item from block …19828, heard 413.0 ms after the request. Carried out once. |
-| 209.2 | Play now (`k001i06`, scheduled 25 s later) | Started at block …20930, heard 408.2 ms after the request. |
-| 224.6 | Stop; resume 10 s later | A 50 ms fade, then 10 s of silence written by the engine (not the fallback) until the resume. Heard 401.9 and 401.7 ms after their requests. The two items the stop covered are recorded as not aired. |
-| 257.6 | Drop a changed log for the stretch after next | Published as version 2 within 20 s. Took over at the end of that stretch (block …53700, about 6 minutes later). Every block before it is the old log's, every block after it the new log's. |
+| 198.2 | Skip, sent twice with one request id | Next item from block …19000, heard 408.4 ms after the request. Carried out once. |
+| 209.2 | Play now (`k001i06`, scheduled 25 s later) | Started at block …20104, heard 409.0 ms after the request. |
+| 224.6 | Stop; resume 10 s later | A 50 ms fade, then 10 s of silence written by the engine (not the fallback) until the resume. Heard 407.2 and 402.6 ms after their requests. The two items the stop covered are recorded as not aired. |
+| 257.6 | Drop a changed log for the stretch after next | Published as version 2 within 20 s. Took over at the end of that stretch (block …52900, about 6 minutes later). Every block before it is the old log's, every block after it the new log's. |
 | 277.4 | Drop an invalid log (`2026-12-16.json`, cut off half-way); delete it 15 s later | `log-invalid:2026-12-16.json` raised 5 s after the drop, cleared on the delete. Nothing was published (2 versions before and after). |
 | 317.0 | Overwrite `music/song-4.wav` in place while it plays | What aired did not change: the item played from its old converted copy. The library converted the new file as version 2. |
 | 330.2 | Step station one's clock +0.5 s | Slewed. The station was 499 ms off the clock at most, and back within 20 ms for good 98.8 s after the step (the 0.5 % limit allows 160 s). **No alarm** (the first run raised a false `clock-drift` warning here; fixed). |
-| 561.2 | Step station one's clock −8 s (to 7.5 s behind) | The output jumped 800 blocks (8 s) back at once, as its `clock_jump` event says: 2 silent blocks (20 ms), no fallback. Back within 20 ms of the clock about 2.8 s after the step. `clock-jump` raised (it clears by itself an hour later). |
+| 561.2 | Step station one's clock −8 s (to 7.5 s behind) | The output jumped 800 blocks (8 s) back at once, as its `clock_jump` event says: 1 silent block (10 ms), no fallback. Back within 20 ms of the clock about 2.8 s after the step. `clock-jump` raised (it clears by itself an hour later). |
 
 Station two:
 
 | Time | What happened |
 |---|---|
-| 0–720 | Card 300 ppm fast, corrected: 100.000 blocks played per second, within 0.41 ms of the clock throughout after the first 2 minutes. |
-| 357.3 | Its quiet file began: a 0.3 s beep, 12 s of digital silence from 357.6, then a 0.3 s beep. `silence_seconds` was set to 5 for this run. |
-| 363.6 | 6.01 s into the silence: fallback forced, `silence` (critical) raised. |
-| 364.7 | Supervisor killed (1 s after the harness saw the forced fallback); new one started 2 s later. It adopted all 10 processes and **kept the fallback on** without a break. The alarm was cleared as "supervisor restarted" at 366.7 and raised again at 366.8 (every alarm still true is raised again after a restart). |
-| 369.6 | The beep after the silence: the engines are audible again. |
-| 371.7 | The fallback ended, 2.06 s after the sound came back (806 blocks of fallback in all); alarm cleared. |
+| 0–720 | Card 300 ppm fast, corrected: 100.000 blocks played per second, within 0.44 ms of the clock throughout after the first 2 minutes. |
+| 357.6 | Its quiet file began: a 0.3 s beep, 12 s of digital silence from 357.9, then a 0.3 s beep. `silence_seconds` was set to 5 for this run. |
+| 363.8 | 5.91 s into the silence: fallback forced, `silence` (critical) raised. |
+| 364.8 | Supervisor killed (1 s after the harness saw the forced fallback); new one started 2 s later. It adopted all 10 processes and **kept the fallback on** without a break. The alarm was cleared as "supervisor restarted" at 366.9 and raised again at 367.0 (every alarm still true is raised again after a restart). |
+| 369.9 | The beep after the silence: the engines are audible again. |
+| 372.0 | The fallback ended, 2.06 s after the sound came back (815 blocks of fallback in all); alarm cleared. |
 
 **Crash run** (station three, about 70 s, under the supervisor): both engines were started
 through a two-line script adding `--test-abort-on-item crash-item`.
 
-- The item crashed the engines twice each (4 deaths) and was skipped from block …75228.
+- The item crashed the engines twice each (4 deaths) and was skipped from block …74427.
 - `item-skipped:crash-item` was raised.
-- After the skip, 3 797 blocks played, all from an engine.
+- After the skip, 3 793 blocks played, all from an engine.
 - 4 non-engine blocks in the whole run.
 - Both engines were running at the end (seen in the list of running processes; the check no
   longer passes when that cannot be seen).
@@ -142,8 +149,12 @@ through a two-line script adding `--test-abort-on-item crash-item`.
 
 - **The first proof run, at 12:54, before the final review's fixes**, passed the same 35
   checks (`…125428Z.json`). Its figures were nearly the same; what differed: commands were
-  heard 409.3–426.6 ms after the request (now 401.7–413.0), and the +0.5 s clock step raised
+  heard 409.3–426.6 ms after the request (now 402.6–409.0), and the +0.5 s clock step raised
   a false `clock-drift` warning for 4 s (now none).
+- **The second, at 14:56, after the first round of fixes** (`…145638Z.json`): 35 of 35, with
+  nearly the same figures as the third (commands 401.7–413.0 ms). The only code change
+  between the second and the third is which dates' logs the engines read (and one line of
+  the live status's address check).
 - A 12-minute run at 12:16 under the first, looser version of the harness also passed all 35
   checks, with nearly the same figures
   (`bakeoff-results/rvc-125/station-run-null-default-20261211T121630Z.json`).
@@ -163,7 +174,7 @@ and checked `aired` against the rule. Station one: 62 rows checked (71 written).
 aired, and why:
 
 - **Station one:**
-  - the two items over the 2.72 s freeze of both engines (1.52 s and 1.26 s of fallback);
+  - the two items over the 2.72 s freeze of both engines (1.79 s and 0.98 s of fallback);
   - the two items the stop covered;
   - the skipped item;
   - four items dropped to land on a hard time (`dropped: hard_overrun`, by design of the test
@@ -172,7 +183,7 @@ aired, and why:
   - the very first item, which began before the output's record did.
 - **Station two:**
   - the quiet file;
-  - **the item after it, which lost 1.78 s to the fallback** (finding 1);
+  - **the item after it, which lost 1.77 s to the fallback** (finding 1);
   - the overrun drops;
   - the very first item, as on station one.
 
@@ -185,12 +196,12 @@ row, and there are no gap lines.
 |---|---|---|---|---|---|
 | one | 62.0 | `engine-down:a` | warning | 63.0 | A frozen 3 s |
 | one | 82.0 | `engine-down:b` | warning | 83.0 | B frozen 3 s |
-| one | 120.3 | `on-fallback` | critical | 124.1 | both frozen 3 s |
-| one | 121.0 | `engine-down:a`, `engine-down:b` | warning | 123.1 | both frozen |
+| one | 120.4 | `on-fallback` | critical | 124.1 | both frozen 3 s |
+| one | 121.1 | `engine-down:a`, `engine-down:b` | warning | 123.1 | both frozen |
 | one | 282.5 | `log-invalid:2026-12-16.json` | warning | 292.5 | invalid log, then deleted |
-| one | 563.9 | `clock-jump` | warning | (an hour later) | −8 s step |
-| two | 363.6 | `silence` | critical | 366.7 ("supervisor restarted") | quiet file |
-| two | 366.8 | `silence` | critical | 371.7 | raised again by the new supervisor |
+| one | 564.1 | `clock-jump` | warning | (an hour later) | −8 s step |
+| two | 363.8 | `silence` | critical | 366.9 ("supervisor restarted") | quiet file |
+| two | 367.0 | `silence` | critical | 372.0 | raised again by the new supervisor |
 | three | — | `item-skipped:crash-item` | warning | (an hour later) | the crash run |
 
 There was no `crash-loop` alarm (no process died three times within a minute) and no
@@ -201,22 +212,22 @@ them, and nothing did.
 
 ## Speed and disk
 
-- **Content:** generated in 0.28 s and converted by the library in 0.67 s (both stations: 8
+- **Content:** generated in 0.30 s and converted by the library in 0.71 s (both stations: 8
   songs and 2 fills each, 38.9 MB of WAV).
-- **Reference render** for each 12-minute station: 0.93 s and 0.89 s.
-- **The harness and the supervisors it started:** not measured again in the second run. In
+- **Reference render** for each 12-minute station: 1.01 s and 0.93 s.
+- **The harness and the supervisors it started:** not measured again in the later runs. In
   the first: at most 20 MB of memory (the largest single process) and 45 s of processor time
   over the 13-minute run, not counting the stations' own programs, which the supervisor
   starts detached.
 - **Longest gap between two card callbacks:**
-  - station one: 310 ms, caused by one thing: the 300 ms freeze of the output at 158.6 s. The
-    next longest is 150 ms, at the output kill at 138.8 s (the time the output was gone).
+  - station one: 304 ms, caused by one thing: the 300 ms freeze of the output at 158.6 s. The
+    next longest is 154 ms, at the output kill at 138.8 s (the time the output was gone).
   - The run file's figure of 511 ms for station one is **not a gap in the audio**: it is the
     +0.5 s step of station one's test clock at 330.2 s, which moves the times written in the
     record forward by half a second between two blocks 10 ms apart. (The first version of
     this document called it "the 300 ms output freeze plus the kill". That was wrong: those
     are two separate events 20 s apart, and neither is 511 ms.)
-  - station two: 13.4 ms.
+  - station two: 13.7 ms.
 - **Disk at the end of the 12-minute run: 86.8 MB:**
   - station one 38.6 MB (19.6 MB of it the library's converted copies);
   - station two 41.5 MB (20.1 MB converted copies);
@@ -229,9 +240,10 @@ them, and nothing did.
 ## Tests
 
 - `cargo build --workspace` then `cargo test --workspace -j 8` (low priority), after the
-  final review's fixes: **926 passed, 0 failed, 11 ignored**, no warnings. Before the fixes: 886 passed, 13 ignored;
-  the two tests that were set aside as "what should happen at a UTC midnight" now run and
-  pass, and 40 tests were added for the fixes.
+  final review's fixes and the repair after the second review: **935 passed, 0 failed, 11
+  ignored**, no warnings. Before the fixes: 886 passed, 13 ignored; the two tests that were
+  set aside as "what should happen at a UTC midnight" now run and pass, and 49 tests were
+  added, among them the sweep over 27 time zones (7 tests, about half a minute).
 - That includes the harness's 13 check tests (each with passing and failing cases) and the
   test of the generated logs.
 - The Windows cross-build check (`cargo zigbuild --workspace --all-targets --target
@@ -262,19 +274,19 @@ to the clock*; in the second run the same +0.5 s step raised nothing.
      next real item has already started.
    - The record allows at most 500 ms missing (less for short items), so that item is
      reported **not aired**, even if it is a 4-minute song that played for 3 min 58 s.
-   - Here: the item after the quiet file lost 1.78 s and is recorded not aired.
+   - Here: the item after the quiet file lost 1.77 s and is recorded not aired.
    - This is call 11 working as written, so it did not fail a check. But it costs a missed
      opening and a false "not aired" in the proof of play every time.
 2. **Killing the output hard under-credits** the item on air. (Not changed: Plan 4.)
    - `k000i12` (9.01 s): the tap shows 8.86 s from an engine, only 150 ms missed, which counts
-     as aired. The record says 5.37 s and "output down 3 640 ms", so **"not aired"**.
+     as aired. The record says 5.36 s and "output down 3 650 ms", so **"not aired"**.
    - Cause: the output's record ends at its last checkpoint (ledger, Task 7). The run allows
      up to 5 s of under-credit in this one case, never over-credit, and none was seen.
    - On a real station: after the output process is killed or crashes, a spot that aired can
      be reported as missed.
 
 No check failed in either run. The first run changed no product code; the final review that
-followed it changed a good deal (next section), and the second run was made on the result.
+followed it changed a good deal (next section), and the second and third runs were made on the result.
 
 ## The final review and what it changed (2026-12-11)
 
@@ -286,8 +298,8 @@ wrong, in plain words.
 
 ### The serious one: a daily jump on air at midnight UTC
 
-**What was wrong.** The engines read the logs of three dates: yesterday's, today's and
-tomorrow's, by UTC (world time). At each UTC midnight that set moves on by a day. The
+**What was wrong.** The engines read the logs of three dates (four now: see "The second
+fix"): yesterday's, today's and tomorrow's, by UTC (world time). At each UTC midnight that set moves on by a day. The
 engines then worked out afresh what should be on air, from the new set, even for the part
 of the log already playing. If the log that dropped out of the set held the fixed-time item
 that part was timed from, the timing was worked out again from somewhere else, and the
@@ -307,19 +319,63 @@ could reach it. **That was wrong.** It would have hit:
 - a day with no log at all: the fill that bridges it was cut off at the UTC midnight.
 
 Stations east of UTC with a fixed-time item at least every few hours, and logs made by
-`import-playlist` (whose first item is always fixed-time), were not affected.
+`import-playlist` (whose first item is always fixed-time), were not affected by *that* fault.
 
-**The fix.** One rule now covers both a newly loaded log and the dates moving on: *the part
-of the log on air never changes; anything new takes effect when it ends.* The part on air
-at a UTC midnight plays to its own end (its next fixed-time item). New tests reproduce the
-afternoon shape above and a missing day, and fail on the old code.
+**The first fix, and what it broke.** One rule was made to cover both a newly loaded log
+and the dates moving on: *the part of the log on air never changes; anything new takes
+effect when it ends.* The part on air at a UTC midnight plays to its own end. That cured the
+Americas. A second review then found that it broke the other half of the world: east of UTC
+a day's log starts in the evening of the day before by UTC, when the engines were not yet
+reading the *next* day's log, so they did not know the item that ends the day (the next
+day's first fixed-time item); the new rule then froze the day in that state. The day's log
+was no longer cut at local midnight, and the next day's first item was joined part-way.
+That would have hit every `import-playlist` log east of UTC, every day at local midnight.
+It never ran on a station: it was found by reading, the day it was written.
 
-**What is left of it.** A log whose first item has no fixed time has nothing to pin its day
-to the clock. It is still accepted and played (refusing a log puts fill on air, and that is
-your call: open decision 2), but the supervisor now raises a warning,
-`log-first-item-not-hard:<date>`, saying the day has no fixed start so its timing can
-shift. A station that runs only such logs no longer jumps at UTC midnight in the shapes
-tried, but its programme still shifts about once a day, when the part on air runs out.
+**The second fix.** For every moment, the engines now read every log that can hold an item
+scheduled for the rest of that UTC day or the whole of the next (four dates instead of
+three), so the item that ends a day is known from the day's first moment, wherever the
+station is. The first fix's rule stays for what started earlier.
+
+**How this is proven: a sweep, not a single case.** Two rules made by hand had each been
+right for one hemisphere only. So the test for this is no longer one example. For every
+whole-hour time zone from UTC−12 to UTC+14 (27 zones), on a station with 14 days of logs,
+and for each shape of log below, it checks across every UTC midnight and every local
+midnight of four days that (1) every fixed-time item starts exactly at its time, from the
+beginning of its file, with nothing running on through it; (2) nothing on air is cut or
+jumped at a midnight where no fixed-time item is due; (3) an engine started just after the
+midnight, and one that has forgotten everything it had worked out, agree with one that ran
+through it. Rendered audio blocks are compared as well for shape (a) in three zones
+(UTC−5, +1, +10).
+
+| Shape of log | UTC−12 … UTC−1 | UTC+0 | UTC+1 … UTC+14 |
+|---|---|---|---|
+| (a) one fixed-time item, the first, at local midnight; the day runs 40 s over (what `import-playlist` makes) | clean | clean | clean (was broken by the first fix) |
+| (b) a fixed-time item every hour | clean | clean | clean |
+| (c) one fixed-time item a day, at 18:00 local | clean (the shape of the original fault) | clean | clean |
+| (d) one fixed-time item a day, at 06:00 local | clean | clean | clean |
+| (e) as (a), with one day's log missing (fill bridges it) | clean | clean | clean (was broken by the first fix) |
+| (f) no fixed-time item at all | **jumps at every UTC midnight** | **jumps** | **jumps at every UTC midnight** |
+
+Run against the first fix, the sweep fails (a) and (e) in all 14 zones east of UTC and
+passes the rest. Run against the second fix, it passes (a) to (e) in all 27 zones. (It was
+not run against the code from before any fix; the original fault is shown by the
+single-case tests written for the first fix, which still pass.) Two candidate rules passed
+the whole sweep, reading four dates or five; the smaller was taken.
+
+**All of this rests on tests.** The 12-minute proof run does not cross a midnight and says
+nothing about it either way.
+
+**What is left of it: logs with no fixed-time item at all, row (f).** Such a log has
+nothing to pin its day to the clock. It is still accepted and played (refusing a log puts
+fill on air, and that is your call: open decision 2), and the supervisor raises a warning,
+`log-first-item-not-hard:<date>`. **But it is not fixed, and the sweep records exactly what
+it does: on a station more than a week old, what is on air jumps at every UTC midnight, in
+every time zone** (another item, or the same item at another place in its file). UTC
+midnight is mid-afternoon to early evening in the Americas, 1 or 2 am in western Europe,
+mid-morning in eastern Asia and Australia. Before any fix such a station jumped daily too;
+the fixes moved the moment, east of UTC, from about local midnight to UTC midnight. Both
+engines do the same, so the only sign is the warning.
 
 **A second fault found with it.** To decide what is on air, an engine that starts looked
 back through every log the station had ever published: about 1 to 3 thousandths of a second
@@ -386,7 +442,9 @@ further: at most 20 pieces of planning for a station 120 days old, where the old
 **Security and smaller points:** an API token file that other users of the PC can read is no
 longer trusted (a new one is made); a page left open asks for the token again when it has
 changed; "Reload today's log" says which date it reloaded; the `api.allow_lan` setting with
-`0.0.0.0` now works when the page is opened by the PC's IP address.
+`0.0.0.0` now works when the page is opened by the PC's IP address (the page and, since the
+second review, its live status too; covered by unit tests of the rule, not by a run on a
+network: the tests here may only listen on this PC).
 
 ### The promise about commands, restated
 
@@ -431,9 +489,9 @@ planning warm, so the time does not grow with the library or the station's age.
    - Not yet seen on a real card.
 5. **Steps of 5 s or less are slewed; bigger ones jump.**
    - Run: +0.5 s slewed (499 ms off at most), back in 98.8 s. −8 s jumped at once, with
-     20 ms of silence and the `clock-jump` alarm.
+     10 ms of silence and the `clock-jump` alarm.
    - Side effect in the first run: a false `clock-drift` warning. Fixed.
-6. **Commands are heard about 0.4 s after the press.** Run: 401.7–413.0 ms after the
+6. **Commands are heard about 0.4 s after the press.** Run: 402.6–409.0 ms after the
    request. The promise is now stated as "within the look-ahead plus 200 ms" (see "The
    promise about commands, restated").
 7. **Stop is silence with the log still moving; Play now skips everything before the item.**
@@ -445,12 +503,12 @@ planning warm, so the time does not grow with the library or the station's age.
    plan's literal takeover rule was wrong and was replaced in Task 4 (see "Logs" below).
 9. **An interrupted spot is recorded as not aired, not replayed.**
    - Run: every row matched the tap, except the item on air when the output was killed hard.
-     That one was under-credited by 3.49 s and wrongly recorded not aired (finding 2).
+     That one was under-credited by 3.50 s and wrongly recorded not aired (finding 2).
    - The rule was tightened for short items (see "What aired" below).
 10. **What aired comes from the first output.** Built. Each run station had one output, so a
     second output was not exercised.
 11. **20 s of silence switches to the fallback until 2 s of sound.**
-    - Run (with 5 s): fallback 6.01 s into the silence, off 2.06 s after the sound. Kept
+    - Run (with 5 s): fallback 5.91 s into the silence, off 2.06 s after the sound. Kept
       across a supervisor kill.
     - Cost seen: finding 1.
 12. **A hung engine is killed after 5 s and that counts against the file.** Not in the run:
@@ -527,7 +585,7 @@ planning warm, so the time does not grow with the library or the station's age.
   any item of 500 ms or less count as aired with no audio at all. Cost: a short item needs
   at least 90 % on air; a 2 s liner may miss only 200 ms.
 - The output writes a checkpoint every 5 s. After the output is killed hard, the record can
-  under-credit by up to 5 s (seen: 3.49 s, finding 2).
+  under-credit by up to 5 s (seen: 3.50 s, finding 2).
 - The record waits instead of guessing when a log version, the skips or the commands cannot
   be read. A missing version follows the previous one, as the engines do. The wait is
   bounded at 48 h while running.
@@ -632,7 +690,7 @@ planning warm, so the time does not grow with the library or the station's age.
   checked against it.
 - **Commands go through the real API** with the token from `api-token`, on the standard
   library only (no new HTTP client). **Each must be heard within the station's look-ahead
-  plus 200 ms of its request** (500 ms here; seen 402–413 ms). The run reads the look-ahead
+  plus 200 ms of its request** (500 ms here; seen 403–409 ms). The run reads the look-ahead
   from the settings file it wrote, as the supervisor does.
 - **The silence test is on station two** (its clock is not stepped; see above), with
   `silence_seconds` 5 and a file of 0.3 s beep, 12 s silence, 0.3 s beep.
@@ -653,8 +711,8 @@ planning warm, so the time does not grow with the library or the station's age.
   - **Silence release:** the fallback must end within 2.5 s of the sound returning; the design
     is 2 s and 2.06 s was seen. It was 3 s; now tightened.
   - **Silence start:** the forced fallback must begin 5–7 s into the silence; the design is 5 s
-    and 6.01 s was seen. It was 4–8 s; now tightened.
-  - **After the −8 s jump:** up to 100 ms of fallback or silence (seen 20 ms). The jump must
+    and 5.91 s was seen. It was 4–8 s; now tightened.
+  - **After the −8 s jump:** up to 100 ms of fallback or silence (seen 10 ms). The jump must
     match the step: one `clock_jump` of 800 ± 50 blocks backwards.
   - **The +0.5 s step:** must actually be felt (at least 400 ms off the clock; seen 499 ms)
     and then settle within 160 s.
@@ -689,8 +747,11 @@ planning warm, so the time does not grow with the library or the station's age.
   - that item is recorded "not aired" whatever its length (finding 1).
 - **Hard output crash:** the item on air can be reported as not aired, by up to 5 s of
   under-credit (finding 2).
-- **Logs whose first item has no fixed time** are played, with a warning alarm; their
-  programme can shift about once a day. Ordinary logs are no longer affected by UTC midnight.
+- **Logs with no fixed-time item at all** are played, with a warning alarm, and **jump on air
+  at every UTC midnight, in every time zone** (proven by the sweep test, row (f) of its
+  table above). A log with at least one fixed-time item a day does not, in any of the 27
+  whole-hour zones, for the five shapes swept; zones on a half or quarter hour, and other
+  shapes of log, were not swept.
 - **A clock set back after running ahead:** what plays in the repeated time is not recorded
   (the record says so with a gap line and an alarm).
 - **Deleting published log files** while the station runs can make the engines disagree for
@@ -760,6 +821,17 @@ the two proof findings left as they are. None of these can put wrong audio on ai
 - The station's `state` folder must be on a local disk (documented; nothing checks it).
 - Test gaps: a converted file cut short on disk, a few error paths of the converter, the
   estimator's tests on more than one random seed.
+- From the second review, small: a fault inside the supervisor prints its message where a
+  clicked Windows console window can hold it up (the event lines no longer can); a
+  supervisor killed in the instant between carrying a command out and noting it can still
+  carry a repeat out twice; a disk that fills in the middle of writing rows of what aired
+  can leave rows written twice; if the folder of converted audio is unmounted, the library
+  converts everything again instead of waiting; the `clock-drift` alarm for a card that
+  truly cannot be held probably clears and returns each time the output jumps back; a
+  cached "nothing on air until…" answer was not re-checked.
+- Logs with no fixed-time item: stop the daily jump (or refuse such logs: decision 2).
+- The sweep covers whole-hour zones and six shapes; half-hour zones (India, Newfoundland)
+  and daylight-saving changes are not in it.
 - Tidying: the output's main file (2,000 lines) and the clock file hold several jobs each;
   an old way of opening the control file is left; the "how late may a command be" rule is
   explained in three places.
@@ -791,8 +863,12 @@ the two proof findings left as they are. None of these can put wrong audio on ai
    something is wrong.
 2. **Should a log whose first item has no fixed time be refused, rather than warned about?**
    (New, from the final review.) Today it is loaded and played, with the warning alarm
-   `log-first-item-not-hard:<date>`. Such a log has no fixed start to its day, so its timing
-   can shift (about once a day). The reviewer wanted it refused, as a rule for every log
+   `log-first-item-not-hard:<date>`. **The fact to decide on:** a station whose logs have no
+   fixed-time item at all gets a jump on air once a day, at UTC midnight, wherever it is
+   (mid-afternoon to early evening in the Americas), with only that warning to show for it;
+   the tests prove this, it is not a guess. A log with one fixed-time item anywhere in the
+   day is fine; the warning is about the first item because that is the simple rule that
+   guarantees it. The reviewer wanted such logs refused, as a rule for every log
    handed in. Refusing is the stricter and safer rule for timing, but a refused log means
    the station plays fill (or the day before's leftovers) until someone fixes the log, and
    whether a hard cut at each day's first item is the sound you want at local midnight is a
@@ -863,8 +939,9 @@ the two proof findings left as they are. None of these can put wrong audio on ai
 - **How to run it:** `docs/bakeoff/README.md`, step 11 and "The proof runs".
 - **The result files** (not in git), with `artefacts/` beside them, under
   `bakeoff-results/rvc-125/`:
-  - `station-run-null-default-20261211T145638Z.json`: this run (after the final review's
+  - `station-run-null-default-20261211T160310Z.json`: this run (after both rounds of
     fixes), with its console output beside it;
+  - `…145638Z.json`: the second run, after the first round of fixes;
   - `…125428Z.json`: the first proof run, before those fixes;
   - `…121630Z.json`: the earlier 12-minute run under the looser harness;
   - `…121144Z.json`: the 3-minute debug run.

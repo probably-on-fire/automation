@@ -91,9 +91,13 @@ be replaced while the station is on air.)
   `logs/` and publishes at once, in force 2 s from now (`--replace` overwrites the file in
   `logs/`; publishing a new version is always allowed). Until the supervisor's log watcher
   arrives, something must publish a log for engines to see it.
-- **Which logs are read.** For each block the engine uses, for the dates the day before, the
-  day of, and the day after the block's UTC date, the newest version of each in force at
-  that block. That is why item times must lie within a day of their log's date.
+- **Which logs are read.** For each block the engine uses, for the dates from the day before
+  the block's UTC date to two days after it, the newest version of each in force at that
+  block. Item times must lie within a day of their log's date, so these four are exactly the
+  logs that can hold an item scheduled for the block's UTC day or the next: the hard item
+  that ends the stretch on air is known from the stretch's first block, in every time zone.
+  (Until the second review of 2026-12-11 only three dates were read, and east of UTC the
+  evening did not yet read the next local day's log.)
 - **At a UTC midnight nothing changes on air.** The dates read move on by a day there, but
   the stretch on air plays to its end as it is, exactly as when a new version is published
   (the rule below): the newly read dates take over when it ends. One rule covers both: *a
@@ -101,7 +105,10 @@ be replaced while the station is on air.)
   ends.* (Before 2026-12-11 the stretch on air was planned again at each UTC midnight from
   the dates then read. A station whose log had no hard item between its local midnight and
   the next UTC midnight, which is 14:00 to 20:00 local time in the Americas, lost its
-  anchor at that moment and jumped part-way through a file, every day.)
+  anchor at that moment and jumped part-way through a file, every day.) Proven by a sweep
+  test over every whole-hour UTC offset from −12 to +14 and five shapes of log with at
+  least one hard item a day (`crates/aired-render/tests/midnight_sweep.rs`): hard items
+  start exactly on time and nothing is cut or jumped at a UTC or local midnight.
 - **A bad version is skipped.** A version whose file is missing, unreadable, or does not
   match the fnv in its list line counts as absent: the version before it is used, and the
   engine reports it once (`log_unreadable`, with the date and version).
@@ -126,9 +133,10 @@ be replaced while the station is on air.)
 - **Make the first item of every log hard.** A log is valid without it, and is loaded and
   played, but the supervisor warns (`log-first-item-not-hard:<date>`): a stretch with no hard
   item is timed from the first item of the oldest log the engines still read, and that
-  moves on as days pass. A station whose logs have no hard item at all has its programme
-  shift or jump whenever the stretch on air ends (about once a day), and possibly at a UTC
-  midnight. `aired_log::check_for_air` is the check; whether to refuse such logs outright
+  moves on as days pass. A station whose logs have no hard item at all, once it is more than
+  a week old, **jumps on air at every UTC midnight, in every time zone** (the same sweep
+  records this as what happens; it is not fixed). One hard item anywhere in each day's log
+  is enough to avoid it. `aired_log::check_for_air` is the check; whether to refuse such logs outright
   is an open decision.
 - **`command` items do nothing yet.** They take no time in the running order and are otherwise
   ignored. What commands mean comes with the station runtime (Plan 3).

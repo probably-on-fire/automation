@@ -151,10 +151,14 @@ until Chris overrules it:
   an item or jump mid-file. That was wrong. It hit ordinary logs: any station whose log had
   no fixed-time item between its local midnight and the next UTC midnight (mid-afternoon to
   early evening in the Americas), every day, and any log with no fixed-time item at all.
-  It is fixed: the stretch on air now plays on over a UTC midnight to its own end, by the
-  same rule as a newly published log. A log whose first item has no fixed time is still
-  accepted, with a warning alarm, and can still shift when its stretch ends; whether to
-  refuse such logs is an open decision in the write-up.
+  It is fixed, in two steps: the stretch on air now plays on over a UTC midnight to its own
+  end, by the same rule as a newly published log; and, because that alone broke stations
+  east of UTC (a day's log was no longer cut by the next day's first fixed-time item), the
+  engines read one more date ahead, so the item that ends a day is always known. A sweep
+  test over 27 time zones and five shapes of log proves both hemispheres together; the
+  proof run does not cross a midnight. A log with no fixed-time item at all is still
+  accepted, with a warning alarm, and **still jumps on air at every UTC midnight in every
+  zone**; whether to refuse such logs is an open decision in the write-up.
 - **Also changed by the final review** (2026-12-11; details in `docs/engine/station.md`): an
   output that runs but cannot open its sound device now raises `output-down`; the
   supervisor's event lines can no longer block it; a row of what aired is never written
