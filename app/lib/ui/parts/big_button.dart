@@ -1,0 +1,344 @@
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import '../../core/live/screen_rules.dart';
+import '../../words/words.dart';
+import '../theme/aired_theme.dart';
+import 'shape_mark.dart';
+
+/// What a button is for; it sets the colour and, for [danger], the shape.
+enum BigButtonKind {
+  plain,
+
+  /// The main control of a screen (Start next).
+  main,
+
+  /// Makes silence or takes the station off its log (Stop).
+  danger,
+
+  /// The safe direction (Back to log, Let Aired take over).
+  safe,
+}
+
+/// The big button: one tap, at least 64 points square (56 on a phone).
+///
+/// It knows nothing about Aired or the network. The screen gives it:
+/// - [control]: whether the staleness state allows this control now
+///   (`controlState(...)` from the app core). When that says off, the button shows the
+///   "switched off" look with the word **Off** and nothing can press it.
+/// - [waiting]: the press has been sent and Aired has not answered yet. The button is off
+///   and says **Sending…**.
+/// - [onPressed]: null when pressing would do nothing (Back to log while on the log).
+///
+/// With a keyboard it is pressed by Enter or Space, once per press of the key: a key held
+/// down does not press it again and again.
+class BigButton extends StatefulWidget {
+  const BigButton({
+    super.key,
+    required this.label,
+    required this.onPressed,
+    this.detail,
+    this.control = const ControlState(enabled: true),
+    this.waiting = false,
+    this.kind = BigButtonKind.plain,
+    this.shape,
+    this.autofocus = false,
+    this.focusNode,
+  });
+
+  /// The words on the button, exactly as the word list has them.
+  final String label;
+
+  /// A second line: the item the button acts on, or a cart's length.
+  final String? detail;
+  final VoidCallback? onPressed;
+  final ControlState control;
+  final bool waiting;
+  final BigButtonKind kind;
+
+  /// A shape before the words. [BigButtonKind.danger] has a square when none is given.
+  final AiredShape? shape;
+  final bool autofocus;
+  final FocusNode? focusNode;
+
+  @override
+  State<BigButton> createState() => _BigButtonState();
+}
+
+class _BigButtonState extends State<BigButton> {
+  bool _focused = false;
+  bool _pressed = false;
+  bool _keyDown = false;
+
+  bool get _on => widget.control.enabled && !widget.waiting && widget.onPressed != null;
+
+  void _press() {
+    if (_on) widget.onPressed!();
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    final key = event.logicalKey;
+    final isPressKey = key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.space;
+    if (!isPressKey) return KeyEventResult.ignored;
+    if (event is KeyDownEvent) {
+      _keyDown = true;
+    } else if (event is KeyUpEvent && _keyDown) {
+      // One press per press of the key; a KeyRepeatEvent never gets here.
+      _keyDown = false;
+      _press();
+    }
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final look = AiredTheme.of(context);
+    final c = look.colours;
+    final tone = !_on
+        ? c.off
+        : switch (widget.kind) {
+            BigButtonKind.plain => c.plain,
+            BigButtonKind.main => c.main,
+            BigButtonKind.danger => c.danger,
+            BigButtonKind.safe => c.safe,
+          };
+    final shape = widget.shape ??
+        (widget.kind == BigButtonKind.danger ? AiredShape.square : null);
+    final String? stateWord = widget.waiting
+        ? Words.sending
+        : !widget.control.enabled
+            ? Words.controlOff
+            : null;
+    // A control that stays on while the display is not live says so (design 9.2).
+    final String? line = _on ? widget.control.line : null;
+    final words = [
+      widget.label,
+      ?widget.detail,
+      ?stateWord,
+      ?line,
+    ].join(Words.pause);
+
+    return Semantics(
+      container: true,
+      button: true,
+      enabled: _on,
+      focusable: true,
+      focused: _focused,
+      label: words,
+      onTap: _on ? _press : null,
+      excludeSemantics: true,
+      child: Focus(
+        focusNode: widget.focusNode,
+        autofocus: widget.autofocus,
+        canRequestFocus: _on,
+        onFocusChange: (f) => setState(() {
+          _focused = f;
+          if (!f) _keyDown = false;
+        }),
+        onKeyEvent: _onKey,
+        child: MouseRegion(
+          cursor: _on ? SystemMouseCursors.click : SystemMouseCursors.basic,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: _on ? (_) => setState(() => _pressed = true) : null,
+            onTapCancel: () => setState(() => _pressed = false),
+            onTapUp: (_) => setState(() => _pressed = false),
+            onTap: _on ? _press : null,
+            child: ButtonBox(
+              tone: tone,
+              focused: _focused,
+              pressed: _pressed,
+              off: !_on,
+              child: ButtonWords(
+                label: widget.label,
+                detail: widget.detail,
+                stateWord: stateWord,
+                line: line,
+                shape: shape,
+                colour: tone.fg,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The box every control is drawn in: the least size, the edge, the focus mark, and the
+/// "switched off" look (a broken edge and a cross, as well as the grey).
+class ButtonBox extends StatelessWidget {
+  const ButtonBox({
+    super.key,
+    required this.tone,
+    required this.child,
+    this.focused = false,
+    this.pressed = false,
+    this.off = false,
+    this.fill = 0,
+  });
+
+  final Tone tone;
+  final Widget child;
+  final bool focused;
+  final bool pressed;
+  final bool off;
+
+  /// How far a bar along the bottom of the box has grown from the left, 0 to 1 (the
+  /// hold-to-confirm progress). The bar is in the text colour, so it shows without colour.
+  final double fill;
+
+  @override
+  Widget build(BuildContext context) {
+    final look = AiredTheme.of(context);
+    return ConstrainedBox(
+      constraints: BoxConstraints(minWidth: look.target, minHeight: look.target),
+      child: CustomPaint(
+        painter: _BoxPainter(
+          bg: tone.bg,
+          edge: focused ? look.colours.focus : tone.edge,
+          edgeWidth: focused ? look.focusEdge : look.edge,
+          radius: look.radius,
+          broken: off && !focused,
+          fill: fill,
+          fillColour: tone.fg,
+          pressed: pressed,
+          pressColour: tone.fg,
+        ),
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: look.pad, vertical: look.gap),
+          child: child,
+        ),
+      ),
+    );
+  }
+}
+
+/// The words in a control: a shape, the label, and smaller lines under it.
+class ButtonWords extends StatelessWidget {
+  const ButtonWords({
+    super.key,
+    required this.label,
+    required this.colour,
+    this.detail,
+    this.stateWord,
+    this.line,
+    this.shape,
+  });
+
+  final String label;
+  final String? detail;
+  final String? stateWord;
+  final String? line;
+  final AiredShape? shape;
+  final Color colour;
+
+  @override
+  Widget build(BuildContext context) {
+    final look = AiredTheme.of(context);
+    final big = look.control.copyWith(color: colour);
+    final little = look.small.copyWith(color: colour);
+    return Center(
+      widthFactor: 1,
+      heightFactor: 1,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (shape != null) ...[
+                ShapeMark(shape!, colour: colour, size: 16),
+                SizedBox(width: look.gap * 0.75),
+              ],
+              Flexible(child: Text(label, style: big, textAlign: TextAlign.center)),
+            ],
+          ),
+          if (detail != null) Text(detail!, style: little, textAlign: TextAlign.center),
+          if (stateWord != null)
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ShapeMark(AiredShape.cross, colour: colour, size: 11),
+                SizedBox(width: look.gap * 0.5),
+                Flexible(child: Text(stateWord!, style: little)),
+              ],
+            ),
+          if (line != null) Text(line!, style: little, textAlign: TextAlign.center),
+        ],
+      ),
+    );
+  }
+}
+
+class _BoxPainter extends CustomPainter {
+  const _BoxPainter({
+    required this.bg,
+    required this.edge,
+    required this.edgeWidth,
+    required this.radius,
+    required this.broken,
+    required this.fill,
+    required this.fillColour,
+    required this.pressed,
+    required this.pressColour,
+  });
+
+  final Color bg;
+  final Color edge;
+  final double edgeWidth;
+  final double radius;
+  final bool broken;
+  final double fill;
+  final Color fillColour;
+  final bool pressed;
+  final Color pressColour;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final box = RRect.fromRectAndRadius(
+      (Offset.zero & size).deflate(edgeWidth / 2),
+      Radius.circular(radius),
+    );
+    canvas.drawRRect(box, Paint()..color = bg);
+    if (fill > 0) {
+      canvas.save();
+      canvas.clipRRect(box);
+      canvas.drawRect(
+        Rect.fromLTWH(0, size.height - 10, size.width * fill.clamp(0, 1), 10),
+        Paint()..color = fillColour,
+      );
+      canvas.restore();
+    }
+    if (pressed) {
+      canvas.drawRRect(box, Paint()..color = pressColour.withValues(alpha: 0.18));
+    }
+    final line = Paint()
+      ..color = edge
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = edgeWidth;
+    if (!broken) {
+      canvas.drawRRect(box, line);
+      return;
+    }
+    // A broken edge: the shape that says "off" without colour.
+    const dash = 8.0;
+    for (final metric in (Path()..addRRect(box)).computeMetrics()) {
+      for (double at = 0; at < metric.length; at += dash * 2) {
+        canvas.drawPath(metric.extractPath(at, at + dash), line);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_BoxPainter old) =>
+      old.bg != bg ||
+      old.edge != edge ||
+      old.edgeWidth != edgeWidth ||
+      old.broken != broken ||
+      old.fill != fill ||
+      old.fillColour != fillColour ||
+      old.pressed != pressed;
+}
