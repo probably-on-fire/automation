@@ -2,9 +2,18 @@
 //! renderer plays by and the supervisor reads what is (and was) on air with.
 //!
 //! Engines read logs only as published versions (`state/logs.jsonl`, see
-//! [`aired_log::publish`]). The logs for block `b` are, for each UTC date D − 1, D and D + 1
+//! [`aired_log::publish`]). The logs for block `b` are, for each UTC date from D − 1 to D + 2
 //! (D being `b`'s date), the version of that date in force at `b` ([`aired_log::in_force`]).
 //! A *stretch* (a [`Timeline`] segment) runs from one hard item to the next.
+//!
+//! **Why those four dates.** A log's items lie from the day before its date to the day after
+//! it (validation), so the logs of D − 1 to D + 2 are exactly the logs that can hold an item
+//! scheduled on UTC day D or D + 1. For any frame, then, everything scheduled for the rest
+//! of its UTC day and the whole of the next is read: the hard item that closes its stretch is
+//! known from the stretch's first frame unless it is more than a day off, whatever the
+//! station's UTC offset. (With D − 1 to D + 1 only, the evening east of UTC did not read the
+//! next local day's log, so a day's log was not cut by the next day's first hard item.) What
+//! started before the frame's UTC day is carried by the midnight rule below.
 //!
 //! **The takeover rule.** A newly published version never changes a stretch already on air.
 //! Let `c` be the latest block at or before frame `f`'s block at which the versions in force
@@ -20,12 +29,15 @@
 //! So a new version is first heard at the first block after the stretch on air ends, usually
 //! at the old log's next hard item.
 //!
-//! **At a UTC midnight** the dates read change (D − 1 stops being read, D + 1 starts). That is
+//! **At a UTC midnight** the dates read change (D − 1 stops being read, D + 3 starts). That is
 //! a change point like a new version: the first block of every UTC day counts as one, so the
 //! stretch on air at a midnight plays to its end as it is, and only then do the dates read
 //! from the midnight on give the next stretch (joined part-way when its anchor is earlier).
 //! One rule: *a stretch on air never changes; a new version, or the dates moving on, takes
-//! effect when it ends*. `tests/renderer.rs` pins this.
+//! effect when it ends*. So a stretch anchored in a log that is no longer read (west of UTC:
+//! the day's only hard item was yesterday evening) keeps its anchor. `tests/midnight_sweep.rs`
+//! checks the two rules together for every whole-hour UTC offset and several shapes of log;
+//! `tests/renderer.rs` pins single cases.
 //!
 //! **How far back.** The change points are followed back to the first block of the UTC day
 //! [`LOOK_BACK_FRAMES`] (7 days) before the day of `f`, never further: before that *base* the
@@ -35,9 +47,11 @@
 //! UTC day; a takeover worked out under one base is never used under another). With stretches
 //! that start at a hard item (any that lasts under 7 days) the answers under two bases are the
 //! same. Logs with no hard item at all have no such fixed point: their stretch is anchored on
-//! "the first item of the oldest log read", so their programme shifts whenever the stretch
-//! on air ends (about once a day) and, when two bases disagree, can still shift at a UTC
-//! midnight ([`RenderEvent::NoHardAnchor`] says so, and the supervisor raises an alarm).
+//! "the first item of the oldest log read", and the chains of two consecutive bases stay out
+//! of step for good. On a station older than the look-back, **what is on air then changes at
+//! every UTC midnight, in every time zone** (the sweep records this as the actual behaviour).
+//! [`RenderEvent::NoHardAnchor`] says so, and the supervisor raises an alarm when such a log
+//! is loaded.
 //!
 //! The answer is a pure function of the list, the version files, the index, the skip list and
 //! the frame, so a planner started before a publish and one started after agree about every
@@ -375,6 +389,12 @@ impl Planner {
     #[doc(hidden)]
     pub fn stretch_builds(&self) -> u64 {
         self.builds
+    }
+
+    /// Drops everything kept between calls (a test hook: the answers must not depend on it).
+    #[doc(hidden)]
+    pub fn drop_cache(&mut self) {
+        self.forget();
     }
 
     // --- for the renderer ----------------------------------------------------------------
@@ -777,9 +797,10 @@ pub(crate) fn day_of(block: u64) -> Date {
     OffsetDateTime::from_unix_timestamp(seconds).map_or(Date::MAX, |t| t.date())
 }
 
-/// The dates whose logs a block of `day` reads: the day before, the day, the day after.
+/// The dates whose logs a block of `day` reads: from the day before to two days after (every
+/// log that can hold an item scheduled on `day` or the day after it; see the module docs).
 fn window(day: Date) -> Vec<Date> {
-    [day.previous_day(), Some(day), day.next_day()].into_iter().flatten().collect()
+    (-1..=2).filter_map(|k| day.checked_add(time::Duration::days(k))).collect()
 }
 
 /// The earliest item frame of the logs.

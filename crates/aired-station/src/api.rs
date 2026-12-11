@@ -1008,6 +1008,17 @@ fn route(req: &HttpRequest, shared: &Shared) -> Reply {
     }
 }
 
+/// Whether a live status request's `Origin` is the status page of this API: `http://` and
+/// the request's own `Host`, which must be a name the API answers to, by the same rule as
+/// for every request (so, when the API listens on every address of the PC, also an IP
+/// address).
+fn origin_allowed(origin: &str, host_header: Option<&str>, hosts: &[String], port: u16, any_ip: bool) -> bool {
+    let origin = origin.to_ascii_lowercase();
+    let host = origin.strip_prefix("http://").unwrap_or("");
+    let same = host_header.is_none_or(|h| h.eq_ignore_ascii_case(host));
+    !host.is_empty() && same && (host_name_allowed(host, hosts, port) || (any_ip && host_is_ip(host, port)))
+}
+
 /// A live status request: checked (the token was already), then to be upgraded. Its `Origin`,
 /// when sent, must be `http://` and the request's own `Host` (a page of another site cannot
 /// open it); it must ask for WebSocket version 13 with a key.
@@ -1016,13 +1027,7 @@ fn events_reply(req: &HttpRequest, shared: &Shared, id: &str) -> Reply {
         return Reply::error(400, "the only query parameter here is token=<the API token>");
     }
     if let Some(origin) = req.header("Origin") {
-        let origin = origin.to_ascii_lowercase();
-        let host = origin.strip_prefix("http://").unwrap_or("");
-        let same = match req.header("Host") {
-            Some(h) => h.eq_ignore_ascii_case(host),
-            None => true,
-        };
-        if host.is_empty() || !same || !host_name_allowed(host, &shared.hosts, shared.port) {
+        if !origin_allowed(origin, req.header("Host"), &shared.hosts, shared.port, shared.any_ip) {
             return Reply::error(403, "the live status opens only from the status page of this PC (the Origin header)");
         }
     }
@@ -1410,5 +1415,27 @@ mod tests {
         for bad in ["evil.example", "evil.example:8787", "192.168.1.5.evil.example", "192.168.1.5:80", "", "localhost", "[evil]:8787", "1.2.3"] {
             assert!(!host_is_ip(bad, 8787), "{bad}");
         }
+    }
+
+    /// The live status (a WebSocket) takes the page's `Origin` by the same rule as the page's
+    /// own `Host`: listening on this PC only, nothing changes; listening on every address,
+    /// the page opened by the PC's IP address may open it, and another site's page still not.
+    #[test]
+    fn the_live_status_origin_follows_the_host_rule() {
+        let hosts = vec!["127.0.0.1".to_owned(), "localhost".to_owned(), "[::1]".to_owned()];
+        let lan = "192.168.1.5:8787";
+        // Listening on this PC only (the default): as before.
+        assert!(origin_allowed("http://127.0.0.1:8787", Some("127.0.0.1:8787"), &hosts, 8787, false));
+        assert!(origin_allowed("http://localhost:8787", Some("localhost:8787"), &hosts, 8787, false));
+        assert!(!origin_allowed("http://192.168.1.5:8787", Some(lan), &hosts, 8787, false));
+        assert!(!origin_allowed("http://evil.example", Some("127.0.0.1:8787"), &hosts, 8787, false));
+        assert!(!origin_allowed("https://127.0.0.1:8787", Some("127.0.0.1:8787"), &hosts, 8787, false));
+        // Listening on every address.
+        assert!(origin_allowed("http://192.168.1.5:8787", Some(lan), &hosts, 8787, true));
+        assert!(origin_allowed("http://127.0.0.1:8787", Some("127.0.0.1:8787"), &hosts, 8787, true));
+        assert!(!origin_allowed("http://evil.example:8787", Some("evil.example:8787"), &hosts, 8787, true), "a name is never taken");
+        assert!(!origin_allowed("http://evil.example", Some(lan), &hosts, 8787, true), "another site's page");
+        assert!(!origin_allowed("http://192.168.1.6:8787", Some(lan), &hosts, 8787, true), "not the request's own host");
+        assert!(!origin_allowed("http://192.168.1.5:80", Some("192.168.1.5:80"), &hosts, 8787, true), "another port");
     }
 }

@@ -30,10 +30,10 @@
 //! happens while the cursor is held: once an hour, each gap line starting where the one before
 //! it ended, for as long as the cause lasts.
 //!
-//! Over a UTC midnight the record follows the engines, which plan afresh there from the dates
-//! read from then on (see [`aired_render::Planner`]): an item they cut off at the midnight has
-//! a row that ends there, an item they went on playing has one row over both sides, and what
-//! the plan of one side only supposes about the other side is not in the record.
+//! Over a UTC midnight the record follows the engines (see [`aired_render::Planner`]): the
+//! stretch on air there plays on to its own end, so an item on air over a midnight has one
+//! row over both sides. The planner answers per UTC day, so the recorder asks again at each
+//! midnight and joins what comes back as the same timeline.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};

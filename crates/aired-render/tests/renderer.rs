@@ -1489,9 +1489,11 @@ fn segment_without_a_hard_anchor_is_reported_once() {
 // ---------------------------------------------------------------------------------------------
 // What the engines do at a UTC midnight. The dates read for a block are D − 1, D and D + 1 of
 // its own UTC date, so at each midnight the oldest date stops being read and a further one
-// starts being read. The planner treats the midnight like a newly published version: the
-// stretch on air plays to its end, and only then do the dates read from the midnight on take
-// over. These tests pin what is rendered; the record of what aired (aired-station) follows it.
+// starts being read (the dates are D − 1 to D + 2: every log that can hold an item of the
+// frame's UTC day or the next). The planner treats the midnight like a newly published
+// version: the stretch on air plays to its end, and only then do the dates read from the
+// midnight on take over. These tests pin what is rendered; the record of what aired
+// (aired-station) follows it. `tests/midnight_sweep.rs` checks every time zone.
 
 /// A log of DAY whose last stretch is on air over the midnight (X3 sounds from 23:59:50 to
 /// 00:00:10), and a log of two days on, published long before, with a hard item at 00:00:05:
@@ -1511,44 +1513,45 @@ fn midnight_with_a_further_dates_hard_item() -> (Station, Date, Date) {
     (st, day2, day3)
 }
 
-/// The stretch on air at the midnight (built from the logs of 05-31 to 06-02: X1, X2, X3 back
-/// to back) plays to its own end, exactly as when a log is published while a stretch is on
-/// air: X3 plays to its natural end, and H (00:00:05, in a log read only from the midnight
-/// on) is joined part-way there. Nothing is planned again at the midnight: X2 is not dropped
-/// after it has played, and nothing stops or starts mid-file.
+/// H is a hard item five seconds after the midnight, in the log of two days on. The engines
+/// read, for every frame, every log that can hold an item of that frame's UTC day or the next,
+/// so H is known from the stretch's first frame: the stretch is landed on H from the start
+/// (X2, droppable, is dropped and fill added), H starts exactly at its time, and nothing is
+/// planned again at the midnight. An engine started after the midnight plays the same.
 #[test]
-fn at_a_utc_midnight_the_stretch_on_air_plays_on_to_its_end() {
+fn a_hard_item_just_after_a_utc_midnight_closes_the_stretch_from_its_start() {
     let (st, day2, day3) = midnight_with_a_further_dates_hard_item();
     let midnight = block(on(day2, 0, 0, 0));
+    let h = frame(on(day2, 0, 0, 5));
+    let mut p = Planner::open(&st.dir, Settings::default()).unwrap();
+    let before = p.stretch_at_frame(midnight * FPB - 1).unwrap().unwrap();
+    let after = p.stretch_at_frame(midnight * FPB).unwrap().unwrap();
+    assert_eq!(*before, *after, "planned again at the midnight");
+    assert_eq!(before.to_frame, h, "H does not close the stretch");
+    assert!(before.dropped.iter().any(|d| d.item_id == "X2"), "{:?}", before.dropped);
+    let next = p.stretch_at_frame(h).unwrap().unwrap();
+    assert_eq!((next.from_frame, next.placed[0].item_id.as_str(), next.placed[0].start_frame), (h, "H", h));
     let mut r = st.renderer();
-    assert_eq!(r.sounding(midnight - 2_500), vec![(DAY, "X2".to_string())], "X2 was dropped");
-    for k in midnight - 500..midnight + 900 {
+    for k in midnight - 500..midnight + 500 {
         assert!(render(&mut r, k).is_some(), "block {k}");
-        assert_eq!(r.sounding(k), vec![(DAY, "X3".to_string())], "block {k}");
+        let on_air = r.sounding(k);
+        assert!(on_air.iter().all(|(d, id)| *d == DAY && id.contains("+fill")), "block {k}: {on_air:?}");
     }
-    assert_eq!(r.sounding(midnight + 1_200), vec![(day3, "H".to_string())]);
+    assert_eq!(r.sounding(h / FPB + 1), vec![(day3, "H".to_string())]);
     // A renderer started after the midnight plays the same.
-    let mut late = st.renderer();
-    let mut first = st.renderer();
-    for k in midnight - 3..midnight + 1_300 {
+    let (mut first, mut late) = (st.renderer(), st.renderer());
+    for k in midnight - 3..midnight {
+        render(&mut first, k);
+    }
+    for k in midnight..midnight + 700 {
         assert_eq!(render(&mut first, k), render(&mut late, k), "block {k}");
     }
-    let mut after = st.renderer();
-    for k in (midnight..midnight + 1_300).step_by(7) {
-        assert_eq!(render(&mut after, k), render(&mut first, k), "block {k}, started after the midnight");
-    }
-    // The planner says so too: one stretch either side.
-    let mut p = Planner::open(&st.dir, Settings::default()).unwrap();
-    let before = p.stretch_at(midnight - 1).unwrap().unwrap();
-    let after = p.stretch_at(midnight).unwrap().unwrap();
-    assert_eq!(*before, *after);
-    assert!(before.dropped.is_empty(), "{:?}", before.dropped);
 }
 
 /// The same logs, but the further date's log is published while the stretch is on air (in
-/// force from 23:59:40) instead of long before. What plays is the same as above: the stretch
-/// on air keeps to its natural end and H is joined part-way there, whenever the further
-/// date's log was published.
+/// force from 23:59:40) instead of long before. Then the takeover rule applies: the stretch
+/// on air keeps to its natural end (X2 has played and is not dropped) and H, which came too
+/// late to cut it, is joined part-way there.
 #[test]
 fn at_a_utc_midnight_a_log_published_during_the_stretch_waits_for_its_end() {
     let (st, day2, day3) = midnight_with_a_further_dates_hard_item();
@@ -1698,4 +1701,48 @@ fn at_a_utc_midnight_fill_bridging_a_missing_day_plays_on() {
     for k in midnight..h + 200 {
         assert_eq!(render(&mut late, k), render(&mut r, k), "block {k}");
     }
+}
+
+/// East of UTC (here UTC+1, compressed): the log of 06-02 starts late on 06-01 by UTC with its
+/// one hard item, and its untimed items run on past the first hard item of the log of 06-03
+/// (00:00:20 UTC on 06-02). That item is the day's cut: it must start exactly at its time,
+/// with what was sounding cut by the hard fade, whichever side of the UTC midnight the stretch
+/// was first asked for, and for an engine started after the midnight.
+#[test]
+fn east_of_utc_the_next_days_first_hard_item_cuts_the_day_before() {
+    let st = Station::new();
+    for (name, hz) in [("a", 300.0), ("b", 400.0), ("h", 800.0)] {
+        st.tone(&format!("music/{name}.wav"), 19_600, hz);
+    }
+    st.scan();
+    let (day2, day3) = (DAY.next_day().unwrap(), DAY.next_day().unwrap().next_day().unwrap());
+    let mut items = vec![hard("D0", "music/a.wav", at(23, 59, 0))];
+    items.extend((1..6).map(|k| none(&format!("D{k}"), if k % 2 == 0 { "music/a.wav" } else { "music/b.wav" }, at(23, 59, 0))));
+    st.write_log_for(day2, items);
+    st.write_log_for(day3, vec![hard("H", "music/h.wav", on(day2, 0, 0, 20))]);
+    let midnight = block(on(day2, 0, 0, 0));
+    let h = frame(on(day2, 0, 0, 20));
+    // The planner: the same stretch either side of the midnight, closed by H.
+    let mut p = Planner::open(&st.dir, Settings::default()).unwrap();
+    let before = p.stretch_at_frame(midnight * FPB - 1).unwrap().unwrap();
+    let after = p.stretch_at_frame(midnight * FPB).unwrap().unwrap();
+    assert_eq!(before.to_frame, h, "the stretch before the midnight is not closed by the next day's hard item");
+    assert_eq!(*before, *after);
+    let next = p.stretch_at_frame(h).unwrap().unwrap();
+    assert_eq!(next.from_frame, h);
+    assert_eq!((next.placed[0].item_id.as_str(), next.placed[0].start_frame), ("H", h));
+    // What was sounding is cut there with the hard fade.
+    let cut = before.placed.iter().find(|x| x.start_frame < h && x.end_frame() >= h).expect("an item sounding at H");
+    assert_eq!(cut.end_frame(), h);
+    assert_eq!(cut.fade_out.map(|(f0, len)| f0 + u64::from(len)), Some(h));
+    // Block for block: an engine that ran through the midnight and one started after it.
+    let mut early = st.renderer();
+    for k in midnight - 300..midnight {
+        assert!(render(&mut early, k).is_some(), "block {k}");
+    }
+    let mut late = st.renderer();
+    for k in midnight..midnight + 2_600 {
+        assert_eq!(render(&mut early, k), render(&mut late, k), "block {k}");
+    }
+    assert_eq!(early.sounding(h / FPB + 1), vec![(day3, "H".to_string())]);
 }

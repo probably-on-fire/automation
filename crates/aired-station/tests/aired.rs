@@ -752,15 +752,16 @@ fn a_log_version_whose_file_is_gone_is_passed_over_as_the_engines_do() {
     assert!(titles(&s).iter().all(|t| t.starts_with("Title")), "version 1's items: {:?}", titles(&s));
 }
 
-/// A station whose log ends 30 s before a UTC midnight, with the log of the date two days on
-/// already published (read from that midnight on; its one item is hours later). Returns the
+/// A station whose log ends 30 s before a UTC midnight, with the log of the date three days on
+/// already published (the dates read for a frame run to two days after its own, so that log
+/// is read from that midnight on; its one item is a day and some hours later). Returns the
 /// station, the midnight and that log's version file.
 fn station_over_midnight_with_a_later_log() -> (Station, u64, PathBuf) {
     let today = aired_station::aired::now_block() / 8_640_000 * 8_640_000;
     let midnight = today - 8_640_000;
     let s = station_at(midnight - 3_000);
-    let d2 = at_block(midnight).date().next_day().unwrap();
-    let mut far = item("x001", midnight + 2_160_000, Kind::Song);
+    let d2 = at_block(midnight).date().next_day().unwrap().next_day().unwrap();
+    let mut far = item("x001", midnight + 8_640_000 + 2_160_000, Kind::Song);
     far.audio = Some("music/one.wav".into());
     far.timing = Timing::Hard;
     let p = publish(&s.dir.join("state"), &Log { station: "wtst".into(), date: d2, items: vec![far] }, 0).unwrap();
@@ -778,7 +779,7 @@ fn a_catch_up_over_a_midnight_writes_each_item_once() {
     assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
 }
 
-/// A version of a date two days on is read from the next UTC midnight (the dates read change
+/// A version of a date three days on is read from the next UTC midnight (the dates read change
 /// there), though it was in force long before the window: unreadable, it holds the cursor
 /// from that midnight.
 #[test]
@@ -950,9 +951,10 @@ fn record_each_way(s: &Station, midnight: u64) -> Vec<String> {
 }
 
 /// The log of two days on has a hard item 5 s after the midnight. The engines read that log
-/// from the midnight on, but the stretch on air plays to its end first: x3 whole, then h,
-/// joined part-way (aired-render's tests pin this). The record says the same: x3 for its
-/// whole 20 s, h from where x3 ended, and no fill (nothing is planned again at the midnight).
+/// from the stretch's first frame (every log that can hold an item of the frame's UTC day or
+/// the next is read), so the stretch is landed on h from the start: x2 (droppable) is
+/// dropped, fill follows x3, and h starts exactly at its time (aired-render's tests pin
+/// this). The record says the same, whichever side of the midnight it was written from.
 #[test]
 fn a_further_dates_hard_item_after_a_midnight_is_recorded_as_the_engines_played_it() {
     let (s, midnight) = midnight_station(&["x1", "x2", "x3", "h"]);
@@ -965,13 +967,14 @@ fn a_further_dates_hard_item_after_a_midnight_is_recorded_as_the_engines_played_
     assert_record_is_what_the_engines_played(&s, s.l0, midnight + 4_000);
     let rows = sounded(&s);
     let ids: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
-    assert_eq!(ids[..3], ["x1", "x2", "x3"], "{rows:#?}");
+    assert_eq!(ids[..2], ["x1", "x3"], "{rows:#?}");
     assert_eq!(ids[ids.len() - 1], "h");
-    assert_eq!(ids.len(), 4, "no fill: {rows:#?}");
-    // (x3 starts a few frames before 23:59:50, under the end of x2.)
-    let x3 = &rows[2];
-    assert_eq!((x3.2, x3.3, x3.4.as_str(), x3.5), (midnight - 1_001, midnight + 1_000, "complete", 20_010));
-    assert!(rows[3].2 >= midnight + 990 && rows[3].2 <= midnight + 1_000, "h counts from where x3 ended: {:?}", rows[3]);
+    assert!(ids.len() > 3 && ids[2..ids.len() - 1].iter().all(|id| id.contains("+fill")), "{rows:#?}");
+    // x3 plays whole, before the midnight; h starts at its own time, not part-way.
+    let x3 = &rows[1];
+    assert_eq!((x3.4.as_str(), x3.3 < midnight), ("complete", true), "{x3:?}");
+    let h = &rows[ids.len() - 1];
+    assert_eq!(h.2, midnight + 500, "{h:?}");
 }
 
 /// An item of the date that stops being read at the midnight, on air over it: the engines
