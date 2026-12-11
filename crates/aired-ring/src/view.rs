@@ -172,6 +172,13 @@ impl ControlLease {
         self.u64_at(control::OFF_FORCE_FALLBACK_UNTIL_MS).store(wall_ms, Ordering::Relaxed);
     }
 
+    /// Whether the lease is in force at wall-clock millisecond `now_wall_ms`, as the output
+    /// judges it ([`crate::ControlBlock::force_fallback`]).
+    pub fn in_force(&self, now_wall_ms: u64) -> bool {
+        let until = self.u64_at(control::OFF_FORCE_FALLBACK_UNTIL_MS).load(Ordering::Relaxed);
+        now_wall_ms < until && until - now_wall_ms <= control::MAX_FORCE_LEASE_MS
+    }
+
     /// Whether `path` still names the mapped file (a `stat`; about once a second).
     pub fn still_at(&self, path: &Path) -> bool {
         still_at(self.id, path)
@@ -326,9 +333,11 @@ mod tests {
         let before = std::fs::read(&ctl).unwrap();
         let lease = ControlLease::open(&ctl).unwrap();
         let now = 1_800_000_000_000;
+        assert!(!lease.in_force(now));
         lease.set_force_fallback_until(now + 5_000);
         assert!(c.force_fallback(now));
         assert!(!c.force_fallback(now + 5_000));
+        assert!(lease.in_force(now) && !lease.in_force(now + 5_000));
         let after = std::fs::read(&ctl).unwrap();
         let changed: Vec<usize> = (0..128).filter(|&i| before[i] != after[i]).collect();
         assert!(changed.iter().all(|i| (80..88).contains(i)), "bytes {changed:?} changed");

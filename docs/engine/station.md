@@ -158,7 +158,8 @@ A change to the settings takes effect the next time the supervisor starts.
 <station dir>/library.sqlite    the library index
 <station dir>/state/            what the engines read and write: published logs, skips,
                                 crashes, deliberate kills (kills.jsonl), status records;
-                                the alarm history (alarms.jsonl); the library watcher's
+                                the alarm history (alarms.jsonl) and the active alarms'
+                                counts (alarms-active.json); the library watcher's
                                 last pass (library-status.json)
 
 <runtime dir>/aired-station.lock          held by the running supervisor; holds its pid
@@ -275,17 +276,27 @@ everything they may already have prepared (the furthest playhead of the station'
 plus the look-ahead, plus 200 blocks); a log that is exactly the newest version already
 published for its date changes nothing. As with any reload, a stretch already on air
 finishes under the log it started with. A file that is not valid raises the `log-invalid`
-alarm, once (again only if the file changes), and is not loaded. The supervisor only reads
-the files in `logs/`: it never changes, moves or deletes them. A supervisor that starts
-looks at every file there again: what is already published is left as it is.
+alarm, once (again only if the file changes), and is not loaded; a file larger than 20 MB is
+not even read ("too large to be a log"). Deleting or renaming a bad file clears its alarm
+(a renamed file is a new file, checked once it has settled). The supervisor only reads the
+files in `logs/`: it never changes, moves or deletes them.
+
+Every file in `logs/` is checked again each time the supervisor starts: one identical to the
+newest version published for its date changes nothing, but any other is published as a new
+version. So an older file still in the folder can replace a newer log of the same date that
+was published another way (from the status page, say) at the next supervisor start: remove
+a file from `logs/` once it has been superseded.
 
 ### Alarms
 
 Each station has its own alarms: something that is wrong now, said in plain words for the
 station's staff ("The station is playing its fallback audio because both engines
 stopped."). Each has a key (a stable identifier; the text may change) and a severity. An
-alarm is raised once: while it is active, the same problem again only counts it. Every
-raise and every clear is one line in `<station dir>/state/alarms.jsonl`:
+alarm is raised once: while it is active, the same problem happening again only counts it.
+The count is of times it happened, not of times it was seen: a condition that lasts (an
+output down, a full disk) counts once however long it lasts, and two engines reporting the
+same thing count once. Every raise and every clear is one line in
+`<station dir>/state/alarms.jsonl`:
 
 ```text
 {"time":"2026-12-11T10:00:00Z","event":"raised","key":"on-fallback","station":"wxyz-fm","severity":"critical","text":"..."}
@@ -294,15 +305,16 @@ raise and every clear is one line in `<station dir>/state/alarms.jsonl`:
 
 The file is moved to `alarms.jsonl.1` at 10 MB (replacing the previous `.1`). Alarms clear
 themselves: when the problem is gone, or after the time given below. A supervisor that
-starts clears every alarm its predecessor left active (`"reason":"supervisor restarted"`)
-and raises again whatever is still wrong, so no alarm is ever stuck. The status page (a
-later step) shows the active ones.
+starts clears every alarm its predecessor left active (`"reason":"supervisor restarted"`,
+with the count the alarm had: the active alarms' counts are kept in
+`state/alarms-active.json`) and raises again whatever is still wrong, so no alarm is ever
+stuck. The status page (a later step) shows the active ones.
 
 | Key | Severity | Raised when | Cleared when |
 |---|---|---|---|
 | `no-log` | critical | an engine reports there is no log for the moment it plays | an item starts |
 | `on-fallback` | critical | the main output plays the fallback (or silence) for over 1 s, not counting the fallback the silence watch forced, nor the first 15 s after the station starts | it plays an engine again for 2 s |
-| `silence` | critical | the silence watch switched the station to its fallback (below) | the engines are heard again for 2 s |
+| `silence` | critical | the silence watch switched the station to its fallback (below); if no output's control file could be opened the text says the fallback could NOT be switched in | the engines are heard again for 2 s, the station is stopped, the main output is no longer seen playing, or the engines' level cannot be read for 10 s |
 | `output-down:<name>` | critical for the main output, else warning | an output's heartbeat is older than 2 s, or it lost its sound device (not in the first 15 s) | it runs and plays again |
 | `engine-down:<a\|b>` | warning | an engine's heartbeat is older than 2 s (not in the first 15 s) | it runs again |
 | `crash-loop:<process>` | critical | a process died for the third time within a minute | a minute without a death |
@@ -310,8 +322,9 @@ later step) shows the active ones.
 | `item-skipped:<id>` | warning | the engines decided to skip an item (its file made them crash twice) | an hour later |
 | `file-rejected:<path>` | warning | the library cannot use a file in `audio/` (the reason is in the text) | the file is taken in, or removed |
 | `file-missing:<id>` | warning | an item's file is not in the library (a fill file stood in, the item was left out) or is not the one the library knows | an hour later |
-| `log-invalid:<file>` | warning | a log in `logs/` is not valid, not this station's, or not the date of its name | a valid one of that name is loaded |
-| `disk-low` | critical | the disk of the station's audio store has under 2 GB free, or the library could not convert a file for lack of room | over 3 GB free |
+| `log-invalid:<file>` | warning | a log in `logs/` is not valid, not this station's, not the date of its name, or over 20 MB | a valid one of that name is loaded, or the file is deleted or renamed |
+| `disk-low` | critical | the disk of the station's audio store has under 2 GB free, or the library could not convert a file for lack of room | over 3 GB free (however many failed reads came between) |
+| `disk-unreadable` | warning | the free space of the store's disk cannot be read (so a full disk would not be noticed) | it can be read again |
 | `clock-jump` | warning | an output jumped because the computer's clock changed by more than 5 s | an hour later |
 | `clock-drift:<name>` | warning | an output's sound card needs the largest correction allowed (0.5 %) for a minute | the correction is below it |
 | `late-state` | warning | a change (log, skip, stop or resume) arrived after the engines had prepared that moment | an hour later |
@@ -326,7 +339,8 @@ Where the alarms come from: the station's processes as the supervisor sees them;
 output's and engine's events file (`<runtime dir>/<station>/output-<name>.events.jsonl`,
 `<station dir>/state/engine-<a|b>.events.jsonl`), read as it grows (a supervisor that starts
 reads only their last minute); the outputs' control files (levels, heartbeat, clock); the
-library index (read-only) and `state/library-status.json`, which `aired-library watch`
+library index (read-only; only the files whose newest row is rejected, at most 200 at a
+time) and `state/library-status.json`, which `aired-library watch`
 rewrites after every pass (`{"held_removals":N,"disk_full":N,"last_pass_wall_ms":N}`); and the
 free space of the store's disk, every 10 s.
 
@@ -337,8 +351,15 @@ to the fallback audio and raises `silence`. While the fallback plays, it reads t
 own level from the audio they prepare (engine A's, or B's when A is not running), and once
 that has been above `silence_dbfs` for 2 s it switches back and clears the alarm. A stopped
 station is silent on purpose: a stop suspends the watch (and switches back at once). The
-switch is a lease the supervisor renews every second; if the supervisor stops or dies, it
-runs out by itself within 5 s and the station plays the engines again.
+main output is judged only while it is seen playing: its heartbeat under 1 s old and its
+playhead moving. An output that stopped or lost its sound device keeps its last level in its
+control file; that is never taken for silence, the count starts again, and a switch in
+place ends at once (the `output-down` alarm says what is wrong). While switched, if the
+engines' own level cannot be read for 10 s the watch switches back and counts again from
+there. The switch is a lease the supervisor renews every second; if the supervisor stops or
+dies, it runs out by itself within 5 s and the station plays the engines again. A
+supervisor that starts while a lease is still in force keeps it (and the `silence` alarm),
+so a restart does not put a silent programme back on air for another `silence_seconds`.
 
 ### What aired
 

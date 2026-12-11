@@ -2,7 +2,9 @@
 //! values and instants: nothing here sleeps or runs a process.
 
 use aired_log::{Item, Kind, Log, Segue, Timing, to_json};
-use aired_station::alarms::{ALARMS_FILE, Alarms, Severity, SilenceAction, SilenceWatch};
+use aired_station::alarms::{
+    ALARMS_FILE, Alarms, LeaseWrite, Look, Severity, SilenceAction, SilenceGate, SilenceWatch, UNREADABLE_RELEASE_AFTER,
+};
 use aired_station::logs::{LogFolder, LogFolderEvent};
 use serde_json::Value;
 use std::fs;
@@ -96,21 +98,67 @@ fn the_history_is_rotated_never_lost() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = Alarms::open(dir.path(), None);
     a.raise("k0", Severity::Info, "Something to note.");
-    // Room for three lines a file: six lines rotate once.
+    // Room for three lines a file: six lines rotate once. (Lines differ by a few bytes: the
+    // time's fraction of a second is written without trailing zeros.)
     let line = fs::metadata(dir.path().join(ALARMS_FILE)).unwrap().len();
-    a.set_history_limit(3 * line + 2);
+    let limit = 3 * line + line / 2;
+    a.set_history_limit(limit);
     for i in 1..6 {
         a.raise(&format!("k{i}"), Severity::Info, "Something to note.");
     }
     let rotated = dir.path().join(format!("{ALARMS_FILE}.1"));
     let old = fs::read_to_string(&rotated).unwrap().lines().count();
     assert_eq!((old, history(dir.path()).len()), (3, 3));
-    assert!(fs::metadata(dir.path().join(ALARMS_FILE)).unwrap().len() <= 3 * line + 2);
+    assert!(fs::metadata(dir.path().join(ALARMS_FILE)).unwrap().len() <= limit);
     // An alarm raised before the rotation and still active is found (and cleared) on start.
     drop(a);
     let _a = Alarms::open(dir.path(), None);
     let cleared = history(dir.path()).iter().filter(|l| l["reason"] == "supervisor restarted").count();
     assert_eq!(cleared, 6);
+}
+
+#[test]
+fn held_conditions_count_occurrences_not_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Alarms::open(dir.path(), Some("wtst"));
+    // Seen on every look while it lasts: one occurrence, its text kept up to date.
+    for gb in [1.9, 1.8, 1.7] {
+        a.hold("disk-low", Severity::Critical, &format!("{gb} GB free."));
+    }
+    let active = a.active();
+    assert_eq!((active[0].count, active[0].text.as_str()), (1, "1.7 GB free."));
+    assert_eq!(history(dir.path()).len(), 1);
+    // Raised twice for real: counted, and held after that changes nothing.
+    a.raise("disk-low", Severity::Critical, "1.6 GB free.");
+    a.hold("disk-low", Severity::Critical, "1.5 GB free.");
+    assert_eq!(a.active()[0].count, 2);
+    // Held for a while: the while starts again, never counted.
+    a.hold_for("clock-jump", Severity::Warning, "The clock jumped.", Duration::from_secs(10));
+    a.hold_for("clock-jump", Severity::Warning, "The clock jumped.", Duration::from_secs(3_600));
+    a.expire(OffsetDateTime::now_utc() + Duration::from_secs(60));
+    assert!(a.is_active("clock-jump"));
+    assert_eq!(a.active().iter().find(|x| x.key == "clock-jump").unwrap().count, 1);
+}
+
+#[test]
+fn the_restart_clear_writes_the_real_count() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut a = Alarms::open(dir.path(), Some("wtst"));
+        for _ in 0..37 {
+            a.raise("crash-loop:engine-a", Severity::Critical, "Engine A keeps stopping.");
+        }
+        a.raise("no-log", Severity::Critical, "No log.");
+    }
+    let _a = Alarms::open(dir.path(), Some("wtst"));
+    let lines = history(dir.path());
+    let count = |key: &str| {
+        lines
+            .iter()
+            .find(|l| l["key"] == key && l["reason"] == "supervisor restarted")
+            .map(|l| l["count"].as_u64().unwrap())
+    };
+    assert_eq!((count("crash-loop:engine-a"), count("no-log")), (Some(37), Some(1)));
 }
 
 // --- the silence watch ------------------------------------------------------------------------
@@ -181,6 +229,138 @@ fn stopped_station_is_not_silence() {
     assert_eq!(w.pause(), SilenceAction::Release);
     assert!(!w.forced());
     assert_eq!(w.pause(), SilenceAction::None);
+}
+
+// --- the silence gate: every decision of a look ------------------------------------------------
+
+/// A look at `ms` after `t0`, the programme playing an engine and observable.
+fn look(t0: Instant, ms: u64, peak: f32, engine: Option<f32>) -> Look {
+    Look {
+        stopped: false,
+        engine_source: true,
+        observable: true,
+        peak_db: peak,
+        engine_peak_db: engine,
+        now: t0 + Duration::from_millis(ms),
+    }
+}
+
+/// Looks every 100 ms from `from_ms` to `to_ms`, each made by `f`; the decisions that are
+/// not (None, Leave), with their instants.
+fn run(g: &mut SilenceGate, from_ms: u64, to_ms: u64, f: impl Fn(u64) -> Look) -> Vec<(u64, SilenceAction, LeaseWrite)> {
+    (from_ms..to_ms)
+        .step_by(100)
+        .filter_map(|ms| match g.decide(&f(ms)) {
+            (SilenceAction::None, LeaseWrite::Leave) => None,
+            (a, l) => Some((ms, a, l)),
+        })
+        .collect()
+}
+
+const SILENT: f32 = f32::NEG_INFINITY;
+
+/// Forces a gate with `seconds` of silence, at `seconds * 1000` ms.
+fn forced_gate(t0: Instant, seconds: u32) -> SilenceGate {
+    let mut g = SilenceGate::new(seconds, -60.0);
+    let end = u64::from(seconds) * 1_000 + 100;
+    let d = run(&mut g, 0, end, |ms| look(t0, ms, SILENT, Some(SILENT)));
+    assert_eq!(d, [(end - 100, SilenceAction::ForceFallback, LeaseWrite::Renew)]);
+    g
+}
+
+#[test]
+fn gate_renews_the_lease_every_second_while_forced_and_releases_it() {
+    let t0 = Instant::now();
+    let mut g = forced_gate(t0, 20);
+    // The output plays the fallback (not an engine) while forced: still judged, by the engines' level.
+    let fallback = |ms| Look { engine_source: false, ..look(t0, ms, -20.0, Some(SILENT)) };
+    let d = run(&mut g, 20_100, 23_000, fallback);
+    assert_eq!(
+        d,
+        [(21_000, SilenceAction::None, LeaseWrite::Renew), (22_000, SilenceAction::None, LeaseWrite::Renew)]
+    );
+    // Engines audible again: released 2 s later, the lease set to 0.
+    let d = run(&mut g, 23_000, 26_000, |ms| Look { engine_source: false, ..look(t0, ms, -20.0, Some(-20.0)) });
+    assert_eq!(d.last(), Some(&(25_000, SilenceAction::Release, LeaseWrite::Release)), "{d:?}");
+    assert!(!g.forced());
+    assert_eq!(run(&mut g, 26_000, 30_000, |ms| look(t0, ms, -20.0, Some(-20.0))), []);
+}
+
+#[test]
+fn gate_a_stop_is_never_silence_and_releases_at_once() {
+    let t0 = Instant::now();
+    let mut g = SilenceGate::new(20, -60.0);
+    let stopped = |ms| Look { stopped: true, ..look(t0, ms, SILENT, None) };
+    assert_eq!(run(&mut g, 0, 60_000, stopped), []);
+    let mut g = forced_gate(t0, 20);
+    assert_eq!(run(&mut g, 20_100, 20_200, stopped), [(20_100, SilenceAction::Release, LeaseWrite::Release)]);
+    assert!(!g.forced());
+}
+
+#[test]
+fn gate_a_source_other_than_an_engine_is_not_counted() {
+    let t0 = Instant::now();
+    let mut g = SilenceGate::new(20, -60.0);
+    // The fallback or silence on the output (not forced): the on-fallback alarm's business.
+    let other = |ms| Look { engine_source: false, ..look(t0, ms, SILENT, Some(SILENT)) };
+    assert_eq!(run(&mut g, 0, 60_000, other), []);
+    // Back on an engine: counted from there.
+    let d = run(&mut g, 60_000, 80_100, |ms| look(t0, ms, SILENT, Some(SILENT)));
+    assert_eq!(d, [(80_000, SilenceAction::ForceFallback, LeaseWrite::Renew)]);
+}
+
+#[test]
+fn gate_an_output_not_seen_playing_is_not_judged() {
+    let t0 = Instant::now();
+    let mut g = SilenceGate::new(20, -60.0);
+    let unseen = |ms| Look { observable: false, ..look(t0, ms, SILENT, None) };
+    // A dead or stuck output keeps its last levels: never counted as silence.
+    assert_eq!(run(&mut g, 0, 60_000, unseen), []);
+    // 15 s silent, one look not seen, 15 s more: the count started again.
+    assert_eq!(run(&mut g, 60_000, 75_000, |ms| look(t0, ms, SILENT, Some(SILENT))), []);
+    assert_eq!(run(&mut g, 75_000, 75_100, unseen), []);
+    assert_eq!(run(&mut g, 75_100, 90_000, |ms| look(t0, ms, SILENT, Some(SILENT))), []);
+    // Forced, then the output is not seen playing: released at once, the lease set to 0.
+    let mut g = forced_gate(t0, 20);
+    assert_eq!(run(&mut g, 20_100, 20_200, unseen), [(20_100, SilenceAction::Release, LeaseWrite::Release)]);
+    assert!(!g.forced());
+    assert_eq!(run(&mut g, 20_200, 60_000, unseen), []);
+}
+
+#[test]
+fn gate_an_unknown_level_is_not_silence() {
+    let t0 = Instant::now();
+    let mut g = SilenceGate::new(20, -60.0);
+    assert_eq!(run(&mut g, 0, 60_000, |ms| look(t0, ms, f32::NAN, Some(SILENT))), []);
+    // Forced: a NaN engine level is an unreadable one, never "audible".
+    let mut g = forced_gate(t0, 20);
+    let d = run(&mut g, 20_100, 25_000, |ms| look(t0, ms, -20.0, Some(f32::NAN)));
+    assert!(d.iter().all(|x| x.1 == SilenceAction::None), "{d:?}");
+    assert!(g.forced());
+}
+
+#[test]
+fn gate_an_unreadable_engine_level_releases_after_10_s_and_counts_again() {
+    let t0 = Instant::now();
+    let mut g = forced_gate(t0, 20);
+    let blind = |ms| look(t0, ms, SILENT, None);
+    let ms_after = 20_100 + UNREADABLE_RELEASE_AFTER.as_millis() as u64;
+    let d = run(&mut g, 20_100, ms_after + 200, blind);
+    let released: Vec<_> = d.iter().filter(|x| x.1 != SilenceAction::None).collect();
+    assert_eq!(released, [&(ms_after + 100, SilenceAction::Release, LeaseWrite::Release)], "{d:?}");
+    // Still silent: forced again after another 20 s.
+    let d = run(&mut g, ms_after + 200, ms_after + 20_400, blind);
+    assert_eq!(d, [(ms_after + 20_200, SilenceAction::ForceFallback, LeaseWrite::Renew)]);
+}
+
+#[test]
+fn gate_resumed_forced_renews_at_the_first_look() {
+    let t0 = Instant::now();
+    let mut g = SilenceGate::new(20, -60.0);
+    g.resume_forced();
+    assert!(g.forced());
+    let fallback = |ms| Look { engine_source: false, ..look(t0, ms, -20.0, Some(SILENT)) };
+    assert_eq!(run(&mut g, 0, 1_000, fallback), [(0, SilenceAction::None, LeaseWrite::Renew)]);
 }
 
 // --- the log folder ---------------------------------------------------------------------------
@@ -290,4 +470,45 @@ fn wrong_station_log_is_invalid() {
     // Reported once, not on every pass; nothing was published.
     assert!(f.poll(t + 1_000, t + 1_000, 30).is_empty());
     assert!(aired_log::read_published(&dir.join("state")).unwrap().is_empty());
+}
+
+#[test]
+fn a_deleted_or_renamed_log_is_reported_gone() {
+    let (_tmp, dir) = folder();
+    fs::write(dir.join("logs/2026-12-11.json"), to_json(&log_for("kxyz", "Other"))).unwrap();
+    fs::write(dir.join("logs/2026-12-12.json"), to_json(&log_for("wtst", "Misnamed"))).unwrap();
+    let mut f = LogFolder::new(&dir, "wtst");
+    let t = 180_000_000_000;
+    assert!(f.poll(t, t, 30).is_empty());
+    assert_eq!(f.poll(t + 500, t + 500, 30).len(), 2);
+    // Staff delete one and rename the other.
+    fs::remove_file(dir.join("logs/2026-12-11.json")).unwrap();
+    fs::rename(dir.join("logs/2026-12-12.json"), dir.join("logs/old-2026-12-12.json")).unwrap();
+    let mut ev = f.poll(t + 600, t + 600, 30);
+    ev.sort_by_key(LogFolderEvent::file);
+    assert_eq!(
+        ev,
+        [
+            LogFolderEvent::Gone { file: "2026-12-11.json".into() },
+            LogFolderEvent::Gone { file: "2026-12-12.json".into() },
+        ]
+    );
+    assert!(f.poll(t + 700, t + 700, 30).is_empty(), "reported once");
+    // The renamed file is a new file, judged once it has settled.
+    let ev = f.poll(t + 1_100, t + 1_100, 30);
+    assert!(matches!(ev.as_slice(), [LogFolderEvent::Invalid { file, .. }] if file == "old-2026-12-12.json"), "{ev:?}");
+}
+
+#[test]
+fn a_file_too_large_to_be_a_log_is_not_read() {
+    let (_tmp, dir) = folder();
+    let file = dir.join("logs/2026-12-11.json");
+    // Sparse: 21 MB long without writing it.
+    fs::File::create(&file).unwrap().set_len(21 * 1024 * 1024).unwrap();
+    let mut f = LogFolder::new(&dir, "wtst");
+    let t = 180_000_000_000;
+    assert!(f.poll(t, t, 30).is_empty());
+    let ev = f.poll(t + 500, t + 500, 30);
+    let [LogFolderEvent::Invalid { reason, .. }] = ev.as_slice() else { panic!("{ev:?}") };
+    assert!(reason.contains("too large to be a log"), "{reason}");
 }

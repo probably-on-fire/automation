@@ -35,6 +35,7 @@
 //! a row that ends there, an item they went on playing has one row over both sides, and what
 //! the plan of one side only supposes about the other side is not in the record.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -1046,11 +1047,14 @@ fn nap(d: Duration, stop: &AtomicBool) -> bool {
 /// reported and the recorder starts again from its cursor `runner.retry_after` later. Never
 /// touches a process.
 pub fn run_recorder(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEvent) + Sync)) {
+    // Whether an Error was reported and no Recovered since: kept across a panic's restart, so
+    // the recovery is reported whichever run of the loop sees it.
+    let failing = Cell::new(false);
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        match catch_unwind(AssertUnwindSafe(|| keep_record(runner, stop, report))) {
+        match catch_unwind(AssertUnwindSafe(|| keep_record(runner, stop, report, &failing))) {
             Ok(()) => return,
             Err(p) => {
                 let text = p
@@ -1067,24 +1071,21 @@ pub fn run_recorder(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(Recorde
     }
 }
 
-fn keep_record(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEvent) + Sync)) {
-    let mut failing = false;
-    let fail = |e: String, failing: &mut bool| {
-        if !*failing {
+fn keep_record(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEvent) + Sync), failing: &Cell<bool>) {
+    let fail = |e: String| {
+        if !failing.replace(true) {
             report(RecorderEvent::Error(e));
         }
-        *failing = true;
+    };
+    let works = || {
+        if failing.replace(false) {
+            report(RecorderEvent::Recovered);
+        }
     };
     let mut rec = loop {
         match Recorder::open(&runner.station_dir, runner.events_file.clone(), runner.settings.clone(), (runner.clock)()) {
-            Ok(r) => {
-                if failing {
-                    report(RecorderEvent::Recovered);
-                    failing = false;
-                }
-                break r;
-            }
-            Err(e) => fail(format!("cannot open the record: {e}"), &mut failing),
+            Ok(r) => break r,
+            Err(e) => fail(format!("cannot open the record: {e}")),
         }
         if !nap(runner.retry_after, stop) {
             return;
@@ -1109,16 +1110,13 @@ fn keep_record(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEven
             }
             match result {
                 Ok(c) => {
-                    if failing {
-                        report(RecorderEvent::Recovered);
-                    }
-                    failing = false;
+                    works();
                     if c < before.saturating_add(MAX_WINDOW_BLOCKS) || stop.load(Ordering::SeqCst) {
                         break;
                     }
                 }
                 Err(e) => {
-                    fail(format!("cannot write the record: {e}"), &mut failing);
+                    fail(format!("cannot write the record: {e}"));
                     break;
                 }
             }

@@ -3,7 +3,11 @@
 //! **Alarms** ([`Alarms`], one set per station) are local: what is wrong now, in plain words
 //! for station staff, each under a stable key (`engine-down:a`, `file-rejected:<path>`; the
 //! table is in `docs/engine/station.md`). An alarm is raised once: raising a key that is
-//! already active counts it (`count`) and writes nothing. Every raise and every clear is one
+//! already active counts it (`count`) and writes nothing to the history. `count` is of times
+//! it happened: a condition seen on every look while it lasts is [`Alarms::hold`]ed (raised
+//! if not active, else only its text kept up to date), never raised again and again. The
+//! active alarms' counts are kept in `state/alarms-active.json` (rewritten with a rename at
+//! each change) so the next supervisor's clear writes the real count. Every raise and every clear is one
 //! line in `<station-dir>/state/alarms.jsonl`, appended with a single write:
 //!
 //! ```text
@@ -17,11 +21,13 @@
 //! history still shows active (raised, never cleared), so no alarm outlives the supervisor
 //! that could clear it; the conditions still true are raised afresh as they are seen.
 //!
-//! **The silence watch** ([`SilenceWatch`]) is the rule alone, driven by levels and instants:
-//! the supervisor feeds it and acts on what it answers (see [`crate::watch`]).
+//! **The silence watch** ([`SilenceWatch`]) is the rule alone, driven by levels and instants;
+//! [`SilenceGate`] adds its gates (a stop, the source, an output not seen playing, an
+//! unknown or unreadable level) and the lease: every decision of a look, pure. The supervisor
+//! feeds it plain values and writes what it answers (see [`crate::watch`]).
 
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +39,9 @@ use time::format_description::well_known::Rfc3339;
 pub const ALARMS_FILE: &str = "alarms.jsonl";
 /// The history is moved to `.1` once it reaches this.
 pub const HISTORY_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// The active alarms' counts, in `<station-dir>/state`, kept so a supervisor start can write
+/// the real count of what it clears.
+pub const COUNTS_FILE: &str = "alarms-active.json";
 /// The reason written for alarms cleared by a supervisor start.
 pub const RESTART_REASON: &str = "supervisor restarted";
 
@@ -103,13 +112,35 @@ impl Alarms {
             limit: HISTORY_MAX_BYTES,
         };
         let now = OffsetDateTime::now_utc();
-        for (key, count) in a.left_active() {
+        let counts = a.read_counts();
+        for key in a.left_active() {
             let mut line = a.line(now, "cleared", &key);
-            line["count"] = json!(count);
+            line["count"] = json!(counts.get(&key).copied().unwrap_or(1).max(1));
             line["reason"] = json!(RESTART_REASON);
             a.write(&line);
         }
+        a.write_counts();
         a
+    }
+
+    fn counts_path(&self) -> PathBuf {
+        self.path.with_file_name(COUNTS_FILE)
+    }
+
+    /// The counts of the alarms the last supervisor had active.
+    fn read_counts(&self) -> HashMap<String, u64> {
+        fs::read(self.counts_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Writes the active alarms' counts (a temporary file renamed over the old one), so the
+    /// next supervisor's clear can write them. A failure is let go.
+    fn write_counts(&self) {
+        let counts: BTreeMap<&str, u32> = self.active.iter().map(|(k, a)| (k.as_str(), a.alarm.count)).collect();
+        let path = self.counts_path();
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json!(counts).to_string()).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
     }
 
     /// TEST ONLY: rotates the history at `bytes` instead of [`HISTORY_MAX_BYTES`].
@@ -128,10 +159,9 @@ impl Alarms {
         PathBuf::from(p)
     }
 
-    /// The keys raised and not cleared in the history (`.1`, then the current file), with the
-    /// count of the raise.
-    fn left_active(&self) -> Vec<(String, u64)> {
-        let mut open: HashMap<String, u64> = HashMap::new();
+    /// The keys raised and not cleared in the history (`.1`, then the current file).
+    fn left_active(&self) -> Vec<String> {
+        let mut open: HashSet<String> = HashSet::new();
         for path in [self.rotated(), self.path.clone()] {
             let mut bytes = Vec::new();
             if File::open(&path).and_then(|mut f| f.read_to_end(&mut bytes)).is_err() {
@@ -141,7 +171,7 @@ impl Alarms {
                 let Some(key) = v["key"].as_str() else { continue };
                 match v["event"].as_str() {
                     Some("raised") => {
-                        open.insert(key.to_owned(), 1);
+                        open.insert(key.to_owned());
                     }
                     Some("cleared") => {
                         open.remove(key);
@@ -150,7 +180,7 @@ impl Alarms {
                 }
             }
         }
-        let mut keys: Vec<(String, u64)> = open.into_iter().collect();
+        let mut keys: Vec<String> = open.into_iter().collect();
         keys.sort();
         keys
     }
@@ -177,22 +207,27 @@ impl Alarms {
     /// Raises `key`. Already active: counted, its text updated (and its severity raised if
     /// this one is higher), nothing written.
     pub fn raise(&mut self, key: &str, severity: Severity, text: &str) {
-        self.raise_until(key, severity, text, None);
+        self.raise_until(key, severity, text, None, true);
     }
 
     /// Raises `key` until `lasts` after the last raise, when it clears itself (at the next
     /// [`Alarms::expire`]).
     pub fn raise_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
-        self.raise_until(key, severity, text, Some(OffsetDateTime::now_utc() + lasts));
+        self.raise_until(key, severity, text, Some(OffsetDateTime::now_utc() + lasts), true);
     }
 
-    fn raise_until(&mut self, key: &str, severity: Severity, text: &str, clears_at: Option<OffsetDateTime>) {
+    fn raise_until(&mut self, key: &str, severity: Severity, text: &str, clears_at: Option<OffsetDateTime>, counted: bool) {
         if let Some(a) = self.active.get_mut(key) {
-            a.alarm.count = a.alarm.count.saturating_add(1);
+            if counted {
+                a.alarm.count = a.alarm.count.saturating_add(1);
+            }
             a.alarm.text = text.to_owned();
             a.alarm.severity = a.alarm.severity.max(severity);
             if clears_at.is_some() {
                 a.clears_at = clears_at;
+            }
+            if counted {
+                self.write_counts();
             }
             return;
         }
@@ -211,6 +246,18 @@ impl Alarms {
             count: 1,
         };
         self.active.insert(key.to_owned(), Active { alarm, clears_at });
+        self.write_counts();
+    }
+
+    /// Raises `key` if it is not active; if it is, only its text (and severity, if higher) is
+    /// updated: not counted. For a condition seen again and again while it lasts.
+    pub fn hold(&mut self, key: &str, severity: Severity, text: &str) {
+        self.raise_until(key, severity, text, None, false);
+    }
+
+    /// As [`Alarms::hold`], for an alarm raised for a while: the while starts again.
+    pub fn hold_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
+        self.raise_until(key, severity, text, Some(OffsetDateTime::now_utc() + lasts), false);
     }
 
     /// Clears `key` if it is active.
@@ -219,6 +266,7 @@ impl Alarms {
         let mut line = self.line(OffsetDateTime::now_utc(), "cleared", key);
         line["count"] = json!(a.alarm.count);
         self.write(&line);
+        self.write_counts();
     }
 
     /// The active keys that start with `prefix`.
@@ -247,6 +295,122 @@ impl Alarms {
 }
 
 // --- the silence watch ---------------------------------------------------------------------
+
+/// One look of the live watch, as plain values: what [`SilenceGate::decide`] judges.
+#[derive(Debug, Clone, Copy)]
+pub struct Look {
+    /// The station is stopped at the main output's playhead (silent on purpose).
+    pub stopped: bool,
+    /// The main output plays an engine.
+    pub engine_source: bool,
+    /// The main output is running and playing: its heartbeat is fresh and its playhead moves.
+    pub observable: bool,
+    /// The main output's loudest peak of the last second, dBFS (NaN: unknown).
+    pub peak_db: f32,
+    /// The engines' own loudest peak of the last second at the playhead, dBFS; None when it
+    /// cannot be read.
+    pub engine_peak_db: Option<f32>,
+    pub now: Instant,
+}
+
+/// What to write in the outputs' leases after a look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseWrite {
+    /// Nothing.
+    Leave,
+    /// Now + 5 s.
+    Renew,
+    /// 0.
+    Release,
+}
+
+/// While forced, the engines' level unreadable this long releases the force (and the count
+/// starts again).
+pub const UNREADABLE_RELEASE_AFTER: Duration = Duration::from_secs(10);
+/// The lease is renewed this often while forced.
+pub const RENEW_EVERY: Duration = Duration::from_secs(1);
+
+/// The silence watch with its gates and its lease: every decision of a look, pure.
+pub struct SilenceGate {
+    watch: SilenceWatch,
+    unreadable_since: Option<Instant>,
+    renewed: Option<Instant>,
+}
+
+impl SilenceGate {
+    pub fn new(silence_seconds: u32, silence_dbfs: f32) -> SilenceGate {
+        SilenceGate { watch: SilenceWatch::new(silence_seconds, silence_dbfs), unreadable_since: None, renewed: None }
+    }
+
+    /// Starts forced (a lease found in force when the supervisor starts); the next look renews.
+    pub fn resume_forced(&mut self) {
+        self.watch.force();
+        self.unreadable_since = None;
+        self.renewed = None;
+    }
+
+    pub fn forced(&self) -> bool {
+        self.watch.forced()
+    }
+
+    /// One look: what the silence watch does, and what to write in the leases.
+    ///
+    /// - stopped, or the main output not seen playing (stale heartbeat, a playhead that does
+    ///   not move, an unknown level): not judged; the count starts again and a force ends at
+    ///   once;
+    /// - not forced: counted only while the output plays an engine;
+    /// - forced: judged by the engines' own level whatever the output plays; that level
+    ///   unreadable (or NaN) for over [`UNREADABLE_RELEASE_AFTER`] ends the force, and the
+    ///   count starts again.
+    ///
+    /// The lease is renewed when the force starts and every [`RENEW_EVERY`] while it lasts, and
+    /// set to 0 when it ends, whichever gate ended it.
+    pub fn decide(&mut self, look: &Look) -> (SilenceAction, LeaseWrite) {
+        let now = look.now;
+        let engine = look.engine_peak_db.filter(|d| !d.is_nan());
+        let action = if look.stopped || !look.observable || look.peak_db.is_nan() {
+            self.unreadable_since = None;
+            self.watch.pause()
+        } else if self.watch.forced() {
+            match engine {
+                Some(e) => {
+                    self.unreadable_since = None;
+                    self.watch.observe(look.peak_db, e, now)
+                }
+                None => {
+                    let since = *self.unreadable_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) > UNREADABLE_RELEASE_AFTER {
+                        self.unreadable_since = None;
+                        self.watch.pause()
+                    } else {
+                        // Not audible: the release count starts again.
+                        self.watch.observe(look.peak_db, f32::NEG_INFINITY, now)
+                    }
+                }
+            }
+        } else if look.engine_source {
+            self.watch.observe(look.peak_db, engine.unwrap_or(f32::NEG_INFINITY), now)
+        } else {
+            self.watch.pause()
+        };
+        let lease = match action {
+            SilenceAction::ForceFallback => {
+                self.renewed = Some(now);
+                LeaseWrite::Renew
+            }
+            SilenceAction::Release => {
+                self.renewed = None;
+                LeaseWrite::Release
+            }
+            SilenceAction::None if self.watch.forced() && self.renewed.is_none_or(|t| now.saturating_duration_since(t) >= RENEW_EVERY) => {
+                self.renewed = Some(now);
+                LeaseWrite::Renew
+            }
+            SilenceAction::None => LeaseWrite::Leave,
+        };
+        (action, lease)
+    }
+}
 
 /// How long the engines must be audible again before a forced fallback is released.
 pub const RELEASE_AFTER: Duration = Duration::from_secs(2);
@@ -324,6 +488,13 @@ impl SilenceWatch {
         self.quiet_since = None;
         self.loud_since = None;
         if std::mem::take(&mut self.forced) { SilenceAction::Release } else { SilenceAction::None }
+    }
+
+    /// Starts forced (see [`SilenceGate::resume_forced`]).
+    fn force(&mut self) {
+        self.forced = self.after.is_some();
+        self.quiet_since = None;
+        self.loud_since = None;
     }
 
     /// Whether the watch has the fallback forced.

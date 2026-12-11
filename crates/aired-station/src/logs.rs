@@ -9,7 +9,9 @@
 //! 200 blocks (2 s); a log identical to the newest published version of its date changes
 //! nothing ([`LogFolderEvent::Unchanged`]). One that is not valid is reported once
 //! ([`LogFolderEvent::Invalid`], the `log-invalid:<file>` alarm), and again only when the file
-//! changes. Files in `logs/` are only ever read: never changed, moved or deleted.
+//! changes; a file deleted or renamed is reported gone ([`LogFolderEvent::Gone`]), which
+//! clears its alarm. A file over 20 MB is not read: it is too large to be a log. Files in
+//! `logs/` are only ever read: never changed, moved or deleted.
 
 use aired_log::{Published, parse, publish_reporting};
 use std::collections::HashMap;
@@ -23,6 +25,8 @@ use time::macros::format_description;
 pub const SETTLE_BLOCKS: u64 = 500;
 /// Blocks past the playhead plus the look-ahead from which a log dropped in takes effect.
 pub const PUBLISH_MARGIN_BLOCKS: u64 = 200;
+/// A file larger than this is not read: it is reported too large to be a log.
+pub const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
 /// The folder, in the station folder.
 pub const LOGS_DIR: &str = "logs";
 
@@ -36,6 +40,9 @@ pub enum LogFolderEvent {
     Invalid { file: String, reason: String },
     /// Valid, and identical to the newest version of its date, which is given.
     Unchanged(Published),
+    /// `file` (its name in `logs/`) was seen before and is no longer there (deleted or
+    /// renamed).
+    Gone { file: String },
 }
 
 impl LogFolderEvent {
@@ -43,7 +50,7 @@ impl LogFolderEvent {
     pub fn file(&self) -> String {
         match self {
             LogFolderEvent::Published(p) | LogFolderEvent::Unchanged(p) => format!("{}.json", date_text(p.date)),
-            LogFolderEvent::Invalid { file, .. } => file.clone(),
+            LogFolderEvent::Invalid { file, .. } | LogFolderEvent::Gone { file } => file.clone(),
         }
     }
 }
@@ -66,6 +73,14 @@ pub fn publish_file(state_dir: &Path, station: &str, file: &Path, from_block: u6
     let stem = name.strip_suffix(".json").unwrap_or("");
     let named = Date::parse(stem, format_description!("[year]-[month]-[day]"))
         .map_err(|_| format!("the file name must be the log's date, such as 2026-12-31.json, not {name}"))?;
+    let len = fs::metadata(file).map_err(|e| format!("the file cannot be read: {e}"))?.len();
+    if len > MAX_LOG_BYTES {
+        return Err(format!(
+            "the file is too large to be a log ({:.1} MB; a log is at most {} MB)",
+            len as f64 / (1024.0 * 1024.0),
+            MAX_LOG_BYTES / (1024 * 1024)
+        ));
+    }
     let text = fs::read_to_string(file).map_err(|e| format!("the file cannot be read: {e}"))?;
     let log = parse(&text).map_err(|e| format!("it is not a valid log: {e}"))?;
     if log.station != station {
@@ -106,9 +121,11 @@ impl LogFolder {
         }
     }
 
-    /// One look at the folder at block `now_block`: every `*.json` file that has stood still
+    /// One look at the folder at block `now_block`: every file seen before and no longer there
+    /// is reported [`LogFolderEvent::Gone`] (once); every `*.json` file that has stood still
     /// for [`SETTLE_BLOCKS`] and was not handled in that state is read and published from
-    /// [`from_block`]`(playhead, lookahead)`. A missing folder is an empty one.
+    /// [`from_block`]`(playhead, lookahead)`. A missing folder is an empty one (its files are
+    /// gone). A file over [`MAX_LOG_BYTES`] is reported invalid without being read.
     pub fn poll(&mut self, now_block: u64, playhead: u64, lookahead: u64) -> Vec<LogFolderEvent> {
         let mut present = Vec::new();
         let mut due = Vec::new();
@@ -132,15 +149,17 @@ impl LogFolder {
                 due.push(name);
             }
         }
+        let mut gone: Vec<String> = self.seen.keys().filter(|name| !present.contains(name)).cloned().collect();
+        gone.sort();
         self.seen.retain(|name, _| present.contains(name));
         due.sort();
         let from = from_block(playhead, lookahead);
-        due.into_iter()
-            .map(|name| match publish_file(&self.state_dir, &self.station, &self.dir.join(&name), from) {
-                Ok((p, true)) => LogFolderEvent::Published(p),
-                Ok((p, false)) => LogFolderEvent::Unchanged(p),
-                Err(reason) => LogFolderEvent::Invalid { file: name, reason },
-            })
-            .collect()
+        let mut events: Vec<LogFolderEvent> = gone.into_iter().map(|file| LogFolderEvent::Gone { file }).collect();
+        events.extend(due.into_iter().map(|name| match publish_file(&self.state_dir, &self.station, &self.dir.join(&name), from) {
+            Ok((p, true)) => LogFolderEvent::Published(p),
+            Ok((p, false)) => LogFolderEvent::Unchanged(p),
+            Err(reason) => LogFolderEvent::Invalid { file: name, reason },
+        }));
+        events
     }
 }

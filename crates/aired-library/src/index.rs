@@ -298,6 +298,21 @@ impl Index {
         Ok(stmt.query_map([], read_row)?.collect::<Result<_, _>>()?)
     }
 
+    /// The paths whose newest row is rejected (not removed): at most `limit` of those rows,
+    /// newest first, and how many there are in all. For the supervisor's `file-rejected`
+    /// alarms, so it never reads every row of the library.
+    pub fn rejected(&self, limit: usize) -> Result<(Vec<Row>, u64), IndexError> {
+        const NEWEST_REJECTED: &str = "FROM files f WHERE f.status = 'rejected' AND f.reason IS NOT ?1 \
+             AND f.version = (SELECT MAX(g.version) FROM files g WHERE g.path = f.path)";
+        let sql = format!("SELECT {COLUMNS} {NEWEST_REJECTED} ORDER BY f.effective_ns DESC, f.path LIMIT ?2");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![REMOVED, limit], read_row)?.collect::<Result<_, _>>()?;
+        let mut stmt = self.conn.prepare_cached(&format!("SELECT COUNT(*) {NEWEST_REJECTED}"))?;
+        let count: i64 = stmt.query_row(params![REMOVED], |r| r.get(0))?;
+        Ok((rows, u64::try_from(count).unwrap_or(0)))
+    }
+
     /// The newest row of every path as of `as_of_ns`, whatever its status, sorted by path.
     pub fn rows(&self, as_of_ns: u64) -> Result<Vec<Row>, IndexError> {
         self.newest(None, as_of_ns)

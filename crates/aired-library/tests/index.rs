@@ -246,3 +246,35 @@ fn two_writers_keep_effective_times_strictly_rising() {
     all.dedup();
     assert_eq!(all.len(), n, "effective times are unique table-wide");
 }
+
+#[test]
+fn rejected_lists_only_paths_whose_newest_row_is_rejected() {
+    let (_tmp, dir) = common::station();
+    let mut ix = Index::open_rw(&dir).unwrap();
+    // Rejected, then fixed: not listed.
+    ix.append(&rejected_row("songs/fixed.wav", 1, 100, "decode error: x")).unwrap();
+    ix.append(&ok_row("songs/fixed.wav", 2, 200, 96_000)).unwrap();
+    // Ok, then broken: listed with its newest reason.
+    ix.append(&ok_row("songs/broke.wav", 1, 300, 96_000)).unwrap();
+    ix.append(&rejected_row("songs/broke.wav", 2, 400, "too short")).unwrap();
+    // Removed: not a rejection.
+    ix.append(&ok_row("songs/gone.wav", 1, 500, 96_000)).unwrap();
+    ix.append(&rejected_row("songs/gone.wav", 2, 600, aired_library::REMOVED)).unwrap();
+    for i in 0..3 {
+        ix.append(&rejected_row(&format!("ads/bad{i}.wav"), 1, 700 + i, "not audio")).unwrap();
+    }
+    let (rows, count) = ix.rejected(200).unwrap();
+    assert_eq!(count, 4);
+    let mut paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["ads/bad0.wav", "ads/bad1.wav", "ads/bad2.wav", "songs/broke.wav"]);
+    assert!(rows.iter().any(|r| r.status == Status::Rejected("too short".into())));
+    // Limited (newest first), the count still counts them all.
+    let (rows, count) = ix.rejected(2).unwrap();
+    assert_eq!((rows.len(), count), (2, 4));
+    assert_eq!((rows[0].path.as_str(), rows[1].path.as_str()), ("ads/bad2.wav", "ads/bad1.wav"));
+    // Read-only too.
+    drop(ix);
+    let ro = Index::open_ro(&dir).unwrap();
+    assert_eq!(ro.rejected(200).unwrap().1, 4);
+}

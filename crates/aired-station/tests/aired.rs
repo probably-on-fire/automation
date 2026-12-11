@@ -1120,6 +1120,46 @@ fn the_runner_reports_a_missing_index_once_and_recovers() {
     assert_eq!(events[1], RecorderEvent::Recovered);
 }
 
+/// A recorder that was failing and panicked still says it works again once it does: the
+/// "was failing" survives its restart.
+#[test]
+fn the_runner_reports_recovery_across_its_own_restart() {
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    static PANIC_ONCE: AtomicBool = AtomicBool::new(false);
+    fn hook(_: u64) {
+        if PANIC_ONCE.swap(false, Ordering::SeqCst) {
+            panic!("a test panic while failing");
+        }
+    }
+    let s = station();
+    move_index(&s.dir, true);
+    NOW.store(s.l0, Ordering::SeqCst);
+    let r = runner(&s, || NOW.load(Ordering::SeqCst), Some(hook));
+    let (stop, events) = (AtomicBool::new(false), Mutex::new(Vec::new()));
+    let report = |e: RecorderEvent| events.lock().unwrap().push(e);
+    std::thread::scope(|sc| {
+        sc.spawn(|| run_recorder(&r, &stop, &report));
+        let _stop = StopOnDrop(&stop);
+        assert!(wait_for(Duration::from_secs(10), || cursor_of(&s) == s.l0), "the record did not start");
+        NOW.store(s.l0 + 6_000, Ordering::SeqCst);
+        let failing = wait_for(Duration::from_secs(10), || events.lock().unwrap().iter().any(|e| matches!(e, RecorderEvent::Error(_))));
+        assert!(failing, "{:?}", events.lock().unwrap());
+        // It panics while failing; the index comes back while it starts again.
+        PANIC_ONCE.store(true, Ordering::SeqCst);
+        assert!(wait_for(Duration::from_secs(10), || !PANIC_ONCE.load(Ordering::SeqCst)), "the hook never ran");
+        move_index(&s.dir, false);
+        NOW.store(s.l0 + 12_000, Ordering::SeqCst);
+        let done = wait_for(Duration::from_secs(20), || events.lock().unwrap().contains(&RecorderEvent::Recovered));
+        stop.store(true, Ordering::SeqCst);
+        assert!(done, "{:?}", events.lock().unwrap());
+    });
+    let events = events.into_inner().unwrap();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(matches!(&events[0], RecorderEvent::Error(e) if e.contains("index")), "{events:?}");
+    assert!(matches!(&events[1], RecorderEvent::Panicked(e) if e.contains("test panic")), "{events:?}");
+    assert_eq!(events[2], RecorderEvent::Recovered);
+}
+
 /// Ten more items from block `l1` on, in the log of `l1`'s date, and the output's record of
 /// playing them.
 fn publish_ten_more(s: &Station, l1: u64) {
