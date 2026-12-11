@@ -1,0 +1,32 @@
+{
+  "example": "commands.live-off",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "End remote: take a source off the air. The log is heard wherever it is by then.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "live_off",
+      "live_source": "phone:7f3a9c0b12de4455",
+      "reason": "End remote held on the board (Studio tablet)",
+      "who": "Pat",
+      "request_id": "e2Ns64KpYd"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004730,
+      "heard_at": "2026-12-11T20:14:07.3Z",
+      "detail": "'Sam's phone' is off the air. The station is back on its log.",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

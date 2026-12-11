@@ -1,0 +1,51 @@
+{
+  "example": "live.devices.list",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "The phones paired with this station as remotes, and one waiting to be allowed. Keys are never answered.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/live/devices",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "devices": [
+        {
+          "id": "7f3a9c0b12de4455",
+          "name": "Sam's phone",
+          "state": "paired",
+          "paired": "2026-11-30T18:02:11Z",
+          "by": "Pat",
+          "last_seen": "2026-12-11T20:14:07Z",
+          "connected": true,
+          "on_air": true
+        },
+        {
+          "id": "22c4e1905ab37f60",
+          "name": "Pat's phone",
+          "state": "paired",
+          "paired": "2026-12-01T15:40:00Z",
+          "by": "Pat",
+          "last_seen": "2026-12-11T20:14:06Z",
+          "connected": true,
+          "on_air": false
+        },
+        {
+          "id": "9d01b7e4c2a65f38",
+          "name": "Jo's phone",
+          "state": "waiting",
+          "paired": null,
+          "by": null,
+          "last_seen": "2026-12-11T20:13:50Z",
+          "connected": true,
+          "on_air": false
+        }
+      ]
+    }
+  }
+}

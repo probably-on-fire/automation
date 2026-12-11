@@ -3,7 +3,7 @@
   "kind": "http",
   "since": "app",
   "builds": "Project 4, track R1 (Station API)",
-  "about": "Every field this contract adds to the status, in one answer: assistant_on_air, waiting, summary (Plan 4); name, local_time, log_date, log_version, alarm needs_person and seen (R1); assist (R3); carts. Fields owned by Project 6 (live, streams, outputs[].live_class) are not shown here.",
+  "about": "Every field this contract adds to the status, in one answer: assistant_on_air, waiting, summary (Plan 4); name, local_time, log_date, log_version, alarm needs_person and seen (R1). Project 6's fields (live, streams, outputs[].live_class) are in status.live.",
   "request": {
     "method": "GET",
     "path": "/api/v1/stations/wxyz-fm/status",
@@ -132,19 +132,7 @@
       "name": "WXYZ-FM",
       "local_time": "2026-12-11T15:14:07.25-05:00",
       "log_date": "2026-12-11",
-      "log_version": 3,
-      "assist": {
-        "mode": "auto",
-        "auto_start_seconds": 10,
-        "waiting_for_start": null
-      },
-      "carts": [
-        {
-          "cart_id": "c03",
-          "name": "Weather bed",
-          "remaining_ms": 21400
-        }
-      ]
+      "log_version": 3
     }
   }
 }

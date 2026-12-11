@@ -61,16 +61,6 @@
           "says": "How far ahead of the air Aired prepares audio, in hundredths of a second. A button is heard this much later, plus 0.2 seconds."
         },
         {
-          "key": "assist_auto_start_seconds",
-          "value": 10,
-          "kind": "whole_number",
-          "min": 0,
-          "max": 600,
-          "needs_restart": false,
-          "label": "Live assist: start by itself after",
-          "says": "In live assist, how long Aired waits for you before it starts the next item itself. 0 means it waits for ever: the station is silent until someone presses Start next."
-        },
-        {
           "key": "allow_lan",
           "value": true,
           "kind": "yes_no",

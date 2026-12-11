@@ -263,9 +263,9 @@ Plaintext:
 | 6 | `request_air` | phone | R | u8 when: 0 now, 1 after the item on air; u8 0 |
 | 7 | `leave_air` | phone | R | u8 why: 0 the talent pressed it, 1 the app is going away, 2 the phone heard nothing from the station for 5 s |
 | 8 | `command` | phone | R | a control-API command as JSON, at most 1024 bytes (section 10) |
-| 9 | `answer` | station | R | u32 the number of the phone's message being answered (kind 6, 7 or 8); u16 a status as the control API would give (200, 400, 403, 409, 503 …); then JSON, at most 1024 bytes: the API's answer, or `{"error":"plain words"}` |
+| 9 | `answer` | station | R | u32 the number of the phone's message being answered (kind 6, 7 or 8); u16 a status as the control API would give (200, 202, 400, 403, 409, 503 …); then JSON, at most 1024 bytes: the API's answer, or `{"error":"plain words"}`. 202 to a `request_air` means "the studio is being asked" (`control-api-live.md` 4.2): its JSON carries `expires_at` and `say` |
 | 10 | `digest` | station | U | the status digest as JSON, at most 900 bytes (section 11). Once a second and at once on a change |
-| 11 | `air` | station | R | u8 air state (section 9.2); u8 why (section 9.3); u32 a countdown in ms (the count-in, or the break's time left; else 0); u8 may: bit 0 request air, bit 1 start a break; u8 length and that many bytes of plain words to show |
+| 11 | `air` | station | R | u8 air state (section 9.2); u8 why (section 9.3); u32 a countdown in ms (the count-in; the break's time left; while `stalled`, what is left of the grace; else 0); u8 may: bit 0 request air, bit 1 start a break; u8 length and that many bytes of plain words to show |
 | 12 | `bye` | either | U ×3 | u8 why: 0 the person disconnected, 1 the app is closing, 2 the station's live audio is shutting down, 3 this phone was removed, 4 a newer session from the same phone took over, 5 idle too long. Sent three times, 50 ms apart; the session ends without waiting |
 | 13 | `paired` | station | R | u8 result: 0 allowed, 1 refused, 2 the invite ran out while waiting. After 0 the session is an ordinary one |
 | 14 | `notice` | station | R | u8 0 information, 1 warning; u8 length and plain words ("Muted for 10 seconds: the station went back to its music.") |
@@ -381,6 +381,14 @@ concealment):
 | frames return within the **grace** (default 5 s, counted from the last playable frame) | fades the phone back over 300 ms; state `on_air`; same grant |
 | the grace runs out | **drop:** the grant is ended for good (`dropped`), state `off_dropped`, alarm. A grant that was dropped never comes back to life |
 
+**The grace is the station's setting `phones.grace_seconds`** (`control-api-live.md` 2.1):
+0 to 15 s, default 5 (a provisional default: `docs/api/owner-questions.md`, question 1).
+**With a grace of 0 nobody is ever put back on air by itself:** the stall at 400 ms is at
+once the drop (the state goes from `on_air` straight to `off_dropped`, never `stalled`), and
+`continues` is never honoured. Everything below reads the same with "the grace" as 0.
+While `stalled`, the `air` message's countdown is what is left of the grace, so the phone
+can say truthfully "If the connection returns in the next 4 seconds you are back on air."
+
 A drop is also declared at once when: a `bye` arrives; a `leave_air` with why 1 or 2
 arrives; a new session from the same phone becomes up **without** a valid `continues`;
 the phone is removed.
@@ -413,7 +421,7 @@ arrive. It goes by what it hears from the station:
 |---|---|
 | 400 ms | conceals the return feed |
 | 1 s | event `connection: reconnecting`; if on air, event `air: stalled` ("Connection trouble. You may not be on air.") |
-| **5 s** (the grace in `welcome`) while on air | declares the drop itself: sends `leave_air` (why 2) on every retry, sends its microphone frames as silence (flag bit 2) from that moment, clears `continues`, event `air: off_dropped` |
+| **the grace in `welcome`** (5 s by default; never less than 1 s here, also when the station's grace is 0) while on air | declares the drop itself: sends `leave_air` (why 2) on every retry, sends its microphone frames as silence (flag bit 2) from that moment, clears `continues`, event `air: off_dropped` |
 | 15 s | the session is over; event `connection: failed` or back to looking (probe, handshake) |
 
 So when the phone says "You are NOT on air", its microphone is no longer being sent, even
@@ -445,7 +453,7 @@ if the station can still hear the phone and the phone cannot hear the station.
 | Keep-alive after | 1 s of sending nothing |
 | `set_step`, `quality`, `ping`, `digest` | once a second each |
 | Stall | 400 ms without a playable frame |
-| Grace | 5 s (setting, 0–15), sent in `welcome` |
+| Grace | 5 s (setting `phones.grace_seconds`, 0–15; 0 = never back on air by itself), sent in `welcome` |
 | Session ends after | 15 s with no valid packet |
 | Pairing wait | 10 minutes |
 | Phones connected / on air per station | 4 / 2 (settings) |
@@ -473,8 +481,9 @@ minutes and for one phone.
 1. The phone sends handshake-1 with purpose 2, the secret, and its name.
 2. The station checks the secret (right station, not expired, not used), marks it used,
    records the phone as **waiting**, and answers status 1. A wrong secret is status 6.
-3. The status page shows "Sam's phone wants to be a remote for WXYZ. Allow?". A person
-   presses **Allow** (or **Refuse**). No tool, script or assistant can press it.
+3. The station's screens (the built-in page and the app) show "Sam's phone wants to be a
+   remote for WXYZ. Allow?". A person allows it (or refuses). No tool, script or assistant
+   can: `control-api-live.md` 5.1.
 4. The station sends `paired`. From then on the phone connects with purpose 1.
 
 While waiting, the session carries control packets only; audio packets are dropped.
@@ -485,7 +494,7 @@ While waiting, the session carries control packets only; audio packets are dropp
 |---|---|
 | `state`, `quality`, `ping`, `pong`, `bye` | always |
 | microphone audio | when its `state` says the microphone is open; it is in standby, heard by nobody |
-| `request_air` | passed to the supervisor as `live_on` for this phone and nothing else. Allowed only where `control-api-live.md` section 4.2 says a talent may start; otherwise it becomes a request the studio sees |
+| `request_air` | passed to the supervisor as `live_on` for this phone and nothing else. Carried out only where `control-api-live.md` section 4.2 says a talent may start (the log window, an operator's permission for this phone, or the station's "paired phones may put themselves on air" setting); otherwise it becomes a request the studio sees, answered 202, and the phone shows "waiting for the studio" |
 | `leave_air` | always, at once |
 | `command` | only `{"command":"start_break", …}`; anything else is answered 403 |
 
@@ -508,6 +517,8 @@ present; `null` where there is nothing.
   "mode": "cover",
   "may": ["start_break"],
   "window_ends_in_ms": 4195000,
+  "ends_at_next_timed": false,
+  "asked_ms_left": null,
   "break_left_ms": null,
   "log_now":  { "kind": "song", "title": "Blue Sky Morning", "artist": "The Harbour Lights", "ends_in_ms": 127000 },
   "log_next": { "kind": "spot", "title": null },
@@ -516,8 +527,21 @@ present; `null` where there is nothing.
   "stopped": false,
   "on_fallback": false,
   "quality": { "bars": 4, "loss_pct": 0.2, "round_trip_ms": 38, "step": 3, "delay_to_air_ms": 210 },
+  "contact": { "name": "Pat", "phone": "555-0142" },
   "notice": null }
 ```
+
+- `window_ends_in_ms` is when this phone's grant (or open log window) ends.
+  `ends_at_next_timed` is true when that end **is** the next timed item (the grant was made
+  with `until: "next_timed_item"`, the default for a remote started by a button): only then
+  may a screen say "News in 2:00: the station takes over then". When it is false the timed
+  item plays underneath and the remote stays on air until `window_ends_in_ms`.
+- `asked_ms_left`: while this phone's request to go on air is being shown to the studio
+  (`control-api-live.md` 4.2), the milliseconds until it lapses; else null.
+- `contact` is the station's "who to call" (`control-api-v2.md` 11.4: `GET …/contact`), or
+  null when none is set or the Aired has no such route. The name is cut to 30 characters
+  and the number to 24 to keep the digest inside its 900 bytes. A phone remote has no API
+  key, so this is the only way it learns the number.
 
 - `air` is the name from 9.2. `may` lists what this phone may do right now: `request_air`,
   `start_break`.
@@ -737,4 +761,6 @@ v4 = packet(4, 0xA1B2C3D4, 0, k_phone_to_station, bytes.fromhex("100000000000000
 | L9 | `leave_air` is carried out by `aired-live` without the supervisor | section 7 |
 | L10 | The digest is JSON, the rest binary | 900 bytes a second to the phone; easy for the app to grow |
 | L11 | Whole copy preferred over FEC when both are there (the design lists FEC first) | none audible; the copy is the original frame |
+| L13 | A grace of 0 means "never back on air by itself": no `stalled` state, no `continues`; the phone's own rule never goes under 1 s | 9.4. With 0, a half-second Wi-Fi blip ends the remote until a person acts |
+| L14 | The digest carries `ends_at_next_timed`, `asked_ms_left` and the station's `contact` (cut short) | about 90 more bytes a second; the phone's screen needs no API key |
 | L12 | No timestamp against replay of handshake-1 (WireGuard has one): phone clocks are not trusted; L6 covers it | a replay makes the station do one handshake's work, rate-limited |

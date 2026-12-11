@@ -3,7 +3,7 @@
   "kind": "http",
   "since": "plan4",
   "builds": "Plan 4, Task A3",
-  "about": "Search the station's library. Words are joined with + (nothing else is decoded); all must match title, artist or path.",
+  "about": "Search the station's library. Words are joined with +; all must match title, artist or path, whatever the case.",
   "request": {
     "method": "GET",
     "path": "/api/v1/stations/wxyz-fm/library?q=harbour+lights&limit=20",

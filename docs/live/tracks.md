@@ -10,6 +10,11 @@ Signatures were written against the code at `791ecb97`. Where a name here differ
 design, the code's real names win (noted). Lines starting **Call:** are decisions made
 here, each with its cost if wrong.
 
+**Names.** Plan 4, the app design and this design each have tracks called A, B, C…. Outside
+this page these tracks are written **LIVE-A** to **LIVE-I** (Plan 4's are P4-A…, the app's
+are APP-R1…, APP-A1…): `docs/api/README.md` has the table of every track and the contract
+sections it implements.
+
 ## Rules for every track
 
 - **These existing types are built field by field in crates no track may edit**
@@ -19,11 +24,17 @@ here, each with its cost if wrong.
 - `aired-engine`, `aired-fallback`, `aired-library`, `aired-media`, `aired-proc`,
   `aired-bakeoff` are not edited by any track. (`aired-render` is not edited either: see
   track D.)
-- Three files are shared by every track that adds a dependency and have **no owner in the
-  design**: `aired/Cargo.toml` (`[workspace.dependencies]`), `aired/Cargo.lock`, and
-  `aired/docs/engine/dependency-licences.md`. **Call:** the controller (or one named
-  track) lands each approved dependency there once, before the track that needs it starts.
-  *Cost if wrong:* merge conflicts in the lock file between tracks.
+- Three files are shared by every track that adds a dependency and have no owner in the
+  design: `aired/Cargo.toml` (`[workspace.dependencies]`), `aired/Cargo.lock`, and
+  `aired/docs/engine/dependency-licences.md`. **Ruling (controller, 2026-12-11):** a track
+  that adds an owner-approved crate edits these three files **on its own branch**, for that
+  crate and what it pulls in and nothing else; the controller resolves the three files at
+  the merge. A track never adds a crate the owner has not approved by name
+  (`docs/api/owner-questions.md` lists what is not approved yet), and never edits these
+  files for any other reason.
+- Every alarm is raised through Plan 4's `AlarmText` with the part names `happened`,
+  `doing`, `todo` (never `what` / `action`), and no sentence names a button
+  (`control-api-live.md` section 9).
 - `aired_output::Live` already exists (the output's swappable ring handles). New types
   avoid the bare name `Live`.
 - Every new process prints only through `aired_proc::say` / `EventFile`, installs the stop
@@ -407,7 +418,8 @@ workspace), `aired_output::clock::Resampler`. Nothing from other tracks.
    reference signal arrives sample-exact after the codec's known delay.
 3. The drop rule from `remote-link.md` 9.4 as a table test with the test's own clock: stall
    at 400 ± 20 ms, return inside 5 s keeps the grant flag, 5.1 s does not, a fresh
-   handshake never does.
+   handshake never does; and with `grace_ms` 0 the stall is at once the drop, with no
+   `Stalled` state and `continues` never honoured.
 
 ---
 
@@ -468,8 +480,19 @@ pub trait Backend {
 }
 ```
 
-(Each new `Backend` method has a default body answering 501 "not built yet", so Project
-4's mock server keeps compiling.)
+(Each new `Backend` method has a default body answering 501 with `"code": "not_built"`
+(`error.501.not-built`), so Project 4's mock server keeps compiling.)
+
+Also D's, from the reconciliation with `docs/api/control-api-v2.md`:
+
+- the status field is `live.sources` (no `remotes`); `GET …/log` answers the side items
+  under `side_items` and `PUT …/log` keeps them (`log-kinds.md`, "For the control API");
+- `source` words `phone` and `closure` join the accepted list; the rows of
+  `control-api-live.md` 4.9 join Plan 4's `access::level_of`; the rights of 4.9 and 5.1 are
+  checked where Project 4's track APP-R1 checks every other route's;
+- a phone's request that needs the studio is answered 202 `asked_studio` (4.2);
+- the settings `default_until` and `phones.may_start_themselves`, and the three keys
+  `…/settings` shows for them (`control-api-v2.md` 16.3).
 
 **May assume**
 
@@ -512,7 +535,8 @@ Android first), the `aired_remote` Flutter package inside it. Contract: `app-int
 
 **Exposes:** the C functions of `app-interface.md` section 2, exactly; the Dart class
 `RemoteAudio` with one method per function, `Stream<RemoteEvent> events`, and `state`
-(section 3.1). Inside the crate, the seam that lets the phone's audio be swapped:
+(section 3.1). The bare test app pairs from the `aired://pair` link or pasted text; it has
+no QR scanner (not approved). Inside the crate, the seam that lets the phone's audio be swapped:
 
 ```rust
 pub trait PhoneAudio: Send {
@@ -594,8 +618,10 @@ command per debounced edge (30 ms), none for chatter.
 
 **Owns:** the tools of design section 16 in the MCP server crate, which does not exist yet
 (it arrives with the station runtime's next plan). Nothing to build now. Fixed here: every
-tool is a thin client of the routes and commands in `control-api-live.md`; no tool can call
-`…/live/devices/<id>/allow`, delete a stream, or change `silence_seconds` or `cover_spots`.
+tool is a thin client of the routes and commands in `control-api-live.md`, held to its
+4.9 and 5.1 by the assistant's key itself; no tool can call `…/live/devices/<id>/allow`,
+send `live_may_start` or `closure`, delete a stream, or change `silence_seconds` or
+`cover_spots`.
 
 ---
 

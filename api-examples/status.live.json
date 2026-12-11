@@ -1,0 +1,148 @@
+{
+  "example": "status.live",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "The status of a station with Project 6: live.sources (the one list of live sources and phone remotes; there is no remotes field), streams, and live_class on each output. Sam's phone covers the log, so the headline is LIVE and the item in now is what the log is at underneath.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/status",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "station": "wxyz-fm",
+      "time": "2026-12-11T20:14:07.25Z",
+      "playhead_block": 179702004725,
+      "stopped": false,
+      "now": {
+        "item_id": "s0412",
+        "log_date": "2026-12-11",
+        "kind": "song",
+        "title": "Blue Sky Morning",
+        "artist": "The Harbour Lights",
+        "started": "2026-12-11T15:12:15-05:00",
+        "ends": "2026-12-11T15:16:14-05:00",
+        "progress_ms": 112250
+      },
+      "next": [
+        {
+          "item_id": "i0413",
+          "log_date": "2026-12-11",
+          "kind": "id",
+          "title": "Station ID",
+          "artist": null,
+          "started": "2026-12-11T15:16:14-05:00",
+          "ends": "2026-12-11T15:16:20-05:00",
+          "progress_ms": 0
+        },
+        {
+          "item_id": "s0414",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Take It Slow",
+          "artist": "Marta Reyes",
+          "started": "2026-12-11T15:16:20-05:00",
+          "ends": "2026-12-11T15:19:48-05:00",
+          "progress_ms": 0
+        },
+        {
+          "item_id": "p0415",
+          "log_date": "2026-12-11",
+          "kind": "spot",
+          "title": "Weather sponsor",
+          "artist": null,
+          "started": "2026-12-11T15:19:48-05:00",
+          "ends": "2026-12-11T15:20:18-05:00",
+          "progress_ms": 0
+        }
+      ],
+      "next_hard": {
+        "time": "2026-12-11T16:00:00-05:00",
+        "in_ms": 2752750
+      },
+      "outputs": [
+        {
+          "name": "main",
+          "device": "Speakers (USB Audio)",
+          "running": true,
+          "playing": true,
+          "source": "a",
+          "peak_l": -12.3,
+          "peak_r": -11.8,
+          "offset_ms": 0.4,
+          "ppm": 3.5,
+          "live_class": "cover"
+        }
+      ],
+      "engines": [
+        {
+          "role": "a",
+          "running": true,
+          "pid": 4120,
+          "restarts": 0
+        },
+        {
+          "role": "b",
+          "running": true,
+          "pid": 4121,
+          "restarts": 0
+        }
+      ],
+      "fallback_ready": true,
+      "alarms": [],
+      "disk_free_bytes": 412316860416,
+      "age_ms": 40,
+      "live": {
+        "running": true,
+        "sources": [
+          {
+            "source": "phone:7f3a9c0b12de4455",
+            "name": "Sam's phone",
+            "type": "phone",
+            "state": "on_air",
+            "mode": "cover",
+            "title": "Friday Night Football",
+            "since": "2026-12-11T19:00:03-05:00",
+            "until": "2026-12-11T21:30:00-05:00",
+            "peak_db": -12.0,
+            "path": "direct",
+            "quality": "GOOD",
+            "last_event": null
+          },
+          {
+            "source": "sat-1",
+            "name": "Satellite 1",
+            "type": "card",
+            "state": "standby",
+            "mode": null,
+            "title": null,
+            "since": null,
+            "until": null,
+            "peak_db": -18.5,
+            "path": "card",
+            "quality": null,
+            "last_event": null
+          }
+        ],
+        "window": {
+          "log_item": "L1900",
+          "source": "phone:any",
+          "until": "2026-12-11T21:30:00-05:00"
+        },
+        "requests": 0,
+        "late": false
+      },
+      "streams": [
+        {
+          "name": "website",
+          "title": "Website",
+          "connected": true
+        }
+      ]
+    }
+  }
+}

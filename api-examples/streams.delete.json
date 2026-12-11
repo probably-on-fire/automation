@@ -1,0 +1,24 @@
+{
+  "example": "streams.delete",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, tracks LIVE-D and LIVE-G (the stream)",
+  "about": "Remove a stream. Never open to the assistant's key.",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/v1/stations/wxyz-fm/streams/website",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "reason": "moved to another host",
+      "who": "Pat"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "detail": "The stream 'Website' was removed."
+    }
+  }
+}

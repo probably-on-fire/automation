@@ -1,0 +1,55 @@
+{
+  "example": "streams.put",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, tracks LIVE-D and LIVE-G (the stream)",
+  "about": "Change a stream. A password left out keeps the one stored. The stream restarts, and the answer says what listeners hear.",
+  "request": {
+    "method": "PUT",
+    "path": "/api/v1/stations/wxyz-fm/streams/website",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "title": "Website",
+      "enabled": true,
+      "codec": "mp3",
+      "bitrate_kbps": 96,
+      "channels": 2,
+      "sample_rate": 44100,
+      "titles": true,
+      "servers": [
+        {
+          "type": "icecast",
+          "url": "http://stream.example.com:8000/live",
+          "user": "source"
+        }
+      ],
+      "reason": "lower bitrate for the website",
+      "who": "Pat"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "stream": {
+        "name": "website",
+        "title": "Website",
+        "enabled": true,
+        "codec": "mp3",
+        "bitrate_kbps": 96,
+        "channels": 2,
+        "sample_rate": 44100,
+        "titles": true,
+        "servers": [
+          {
+            "type": "icecast",
+            "url": "http://stream.example.com:8000/live",
+            "user": "source"
+          }
+        ]
+      },
+      "detail": "Saved. Online listeners hear a break of a second or two."
+    }
+  }
+}

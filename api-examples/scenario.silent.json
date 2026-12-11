@@ -96,16 +96,16 @@
         "mark": "LIVE",
         "band": null,
         "headline": "ON AIR",
-        "top_line": "EVERYTHING IS FINE",
+        "top_line": "ON AIR — everything is normal",
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
-        ]
+        ],
+        "top_line_colour": "green"
       }
     },
     {
@@ -198,17 +198,17 @@
         "mark": "LIVE",
         "band": null,
         "headline": "ON AIR",
-        "top_line": "EVERYTHING IS FINE",
+        "top_line": "ON AIR — everything is normal",
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
         ],
-        "level_word": "SILENT"
+        "level_word": "SILENT",
+        "top_line_colour": "green"
       }
     },
     {
@@ -317,17 +317,18 @@
         "headline_line": "Fallback audio is on air",
         "under_headline": "The log is at: Blue Sky Morning",
         "progress_bar": false,
-        "top_line": "THIS NEEDS YOU: Check the item that was on air (\"Blue Sky Morning\"): its file may be silent.",
+        "top_line": "OFF AIR — Fallback audio is on air",
         "alarm_button": "URGENT: 1",
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
-        ]
+        ],
+        "top_line_colour": "red",
+        "under_top_line": "Check the item that was on air (\"Blue Sky Morning\"): its file may be silent."
       }
     },
     {
@@ -410,17 +411,17 @@
         "mark": "LIVE",
         "band": null,
         "headline": "ON AIR",
-        "top_line": "EVERYTHING IS FINE",
+        "top_line": "ON AIR — everything is normal",
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
         ],
-        "on_air_title": "Station ID"
+        "on_air_title": "Station ID",
+        "top_line_colour": "green"
       }
     }
   ]

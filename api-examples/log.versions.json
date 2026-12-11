@@ -3,7 +3,7 @@
   "kind": "http",
   "since": "app",
   "builds": "Project 4, track R1 (Station API)",
-  "about": "The versions of a day, newest first, with who, when and why.",
+  "about": "The versions of a day, newest first, with who, when and why. Version 5 was published by an assistant (principal), for an hour that was not on air.",
   "request": {
     "method": "GET",
     "path": "/api/v1/stations/wxyz-fm/log/versions?date=2026-12-11",
@@ -17,13 +17,24 @@
       "date": "2026-12-11",
       "versions": [
         {
+          "version": 5,
+          "in_force": false,
+          "takes_over_at": "2026-12-11T16:00:00-05:00",
+          "published_at": "2026-12-11T15:20:02-05:00",
+          "by": "Claude Desktop",
+          "source": "mcp",
+          "reason": "Swapped the 4:20 song: it is on today's do-not-play list.",
+          "principal": "assistant"
+        },
+        {
           "version": 4,
           "in_force": false,
           "takes_over_at": "2026-12-11T16:00:00-05:00",
           "published_at": "2026-12-11T15:14:30-05:00",
           "by": "Sam (Studio tablet)",
           "source": "app",
-          "reason": "Programme change"
+          "reason": "Programme change",
+          "principal": "operator"
         },
         {
           "version": 3,
@@ -32,7 +43,8 @@
           "published_at": "2026-12-11T14:28:18-05:00",
           "by": "unnamed",
           "source": "api",
-          "reason": "fixed the log"
+          "reason": "fixed the log",
+          "principal": "operator"
         },
         {
           "version": 2,
@@ -41,7 +53,8 @@
           "published_at": "2026-12-11T05:30:11-05:00",
           "by": null,
           "source": "folder",
-          "reason": null
+          "reason": null,
+          "principal": null
         },
         {
           "version": 1,
@@ -50,7 +63,8 @@
           "published_at": "2026-12-10T22:00:00-05:00",
           "by": null,
           "source": "folder",
-          "reason": null
+          "reason": null,
+          "principal": null
         }
       ]
     }

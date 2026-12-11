@@ -3,7 +3,7 @@
   "kind": "catalogue",
   "since": "built",
   "builds": "as built (aired-station today)",
-  "about": "Every alarm key stem. A key is the stem alone, or the stem, a colon and a suffix (an output name, an engine, an item id, a path, a date). 'built' keys are in docs/engine/station.md today; the others are added by the track named. Keys of Project 6 (live-…, stream-…, relay-unreachable, priority-on, closure-down) are listed in docs/live/control-api-live.md.",
+  "about": "Every alarm key stem. A key is the stem alone, or the stem, a colon and a suffix (an output name, an engine, an item id, a path, a date, a source, a stream). 'built' keys are in docs/engine/station.md today; the others are added by the track named. The sentences of Project 6's keys ('live') are in docs/live/control-api-live.md, section 9. recording-failed (a feed did not record) is not record-failed (built: a process's child record could not be written).",
   "built": [
     {
       "stem": "no-log",
@@ -198,12 +198,144 @@
       "has_suffix": false
     }
   ],
-  "app": [
+  "live": [
     {
-      "stem": "assist-auto-started",
-      "builds": "Project 4, track R3",
+      "stem": "live-down",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": false,
+      "severity": "critical if a source should be on air, else warning"
+    },
+    {
+      "stem": "live-missing",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "critical"
+    },
+    {
+      "stem": "live-dropped",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "critical inside a log window, else warning"
+    },
+    {
+      "stem": "live-silent",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "warning"
+    },
+    {
+      "stem": "live-input-lost",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "critical if it was on air or its window is open, else warning"
+    },
+    {
+      "stem": "live-long",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "warning"
+    },
+    {
+      "stem": "live-late",
+      "builds": "Project 6, track LIVE-D (station integration)",
       "has_suffix": false,
       "severity": "warning"
+    },
+    {
+      "stem": "live-poor",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "warning"
+    },
+    {
+      "stem": "live-unknown-device",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": false,
+      "severity": "warning"
+    },
+    {
+      "stem": "live-port",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": false,
+      "severity": "critical if phones are enabled"
+    },
+    {
+      "stem": "live-plan",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": false,
+      "severity": "warning"
+    },
+    {
+      "stem": "live-request",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "info"
+    },
+    {
+      "stem": "pairing-waiting",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "info"
+    },
+    {
+      "stem": "recording-failed",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "warning"
+    },
+    {
+      "stem": "stream-down",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "warning"
+    },
+    {
+      "stem": "stream-password",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "warning"
+    },
+    {
+      "stem": "stream-in-use",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "warning"
+    },
+    {
+      "stem": "stream-slow",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "warning"
+    },
+    {
+      "stem": "stream-titles",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": true,
+      "severity": "warning"
+    },
+    {
+      "stem": "stream-no-mp3",
+      "builds": "Project 6, track LIVE-D (station integration)",
+      "has_suffix": false,
+      "severity": "warning"
+    },
+    {
+      "stem": "closure-down",
+      "builds": "Project 6, track LIVE-H (closures)",
+      "has_suffix": false,
+      "severity": "warning"
+    }
+  ],
+  "reserved": [
+    {
+      "stem": "relay-unreachable",
+      "builds": "deferred with the relay (Project 6 track LIVE-E, Project 2)",
+      "has_suffix": false
+    },
+    {
+      "stem": "priority-on",
+      "builds": "not in this build (emergency pass-through)",
+      "has_suffix": true
     }
   ]
 }

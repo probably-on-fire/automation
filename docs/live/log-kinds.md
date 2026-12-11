@@ -96,6 +96,21 @@ and is ignored: a side item is always exact and is never one of the log's hard i
 - **The log underneath is the scheduler's choice**: normally music or a standby show, so
   that a failed remote sounds like the station.
 
+## For the control API (not folded in; settled with `docs/api/control-api-v2.md`)
+
+- `GET …/log` keeps answering the running order under `items`, exactly as today. Side
+  items are answered in a list of their own, **`side_items`**, each exactly as the log file
+  has it with `id` renamed `item_id` (`log.get.side-items`). The list is there (empty when
+  the log has none) on an Aired that lists the capability `live`.
+- **An editor must carry side items through.** A log file made from a `GET …/log` answer
+  (`control-api-v2.md` 13.2) is the running items followed by every entry of `side_items`,
+  unchanged unless the person edited that window. An app that does not know side items
+  still copies them. `PUT …/log` and `POST …/log/check` read the body with `parse_file`, so
+  nothing is dropped on the way in.
+- An assistant may add or change a `live` or `record` item only in a part of the log that
+  is not on air, with a reason (`control-api-v2.md` 3.4 and 13.4): a window that is open
+  now can be changed only by a person.
+
 ---
 
 ## What this means for the code (not folded in)

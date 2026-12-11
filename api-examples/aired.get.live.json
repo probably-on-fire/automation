@@ -1,0 +1,78 @@
+{
+  "example": "aired.get.live",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "What aired, with Project 6: a song covered by a live source (ended covered, aired false: it counts as not aired), the live row itself (kind live; it has no item_id, so a client built before Project 6 skips it), and a spot that aired in the break when the cover lifted.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/aired?date=2026-12-11",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "date": "2026-12-11",
+      "rows": [
+        {
+          "item_id": "s0712",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Night Ferry",
+          "artist": "The Harbour Lights",
+          "path": "music/harbour-lights/night-ferry.wav",
+          "start": "2026-12-12T00:00:03Z",
+          "end": "2026-12-12T00:04:15Z",
+          "start_block": 179703360300,
+          "end_block": 179703385500,
+          "played_as": "scheduled",
+          "ended": "covered",
+          "on_air_ms": 0,
+          "aired": false,
+          "faults": [
+            "covered by live 252000 ms"
+          ]
+        },
+        {
+          "item_id": "p0731",
+          "log_date": "2026-12-11",
+          "kind": "spot",
+          "title": "Acme Tyres",
+          "artist": null,
+          "path": "spots/acme.wav",
+          "start": "2026-12-12T00:20:00Z",
+          "end": "2026-12-12T00:20:30Z",
+          "start_block": 179703480000,
+          "end_block": 179703483000,
+          "played_as": "scheduled",
+          "ended": "complete",
+          "on_air_ms": 30000,
+          "aired": true,
+          "faults": []
+        },
+        {
+          "kind": "live",
+          "source": "phone:7f3a9c0b12de4455",
+          "title": "Friday Night Football",
+          "grant": "g000123",
+          "log_item": "L1900",
+          "log_date": "2026-12-11",
+          "mode": "cover",
+          "start": "2026-12-12T00:00:03Z",
+          "end": "2026-12-12T00:20:00Z",
+          "start_block": 179703360300,
+          "end_block": 179703480000,
+          "on_air_ms": 1194700,
+          "ended": "break",
+          "path": "direct",
+          "faults": [
+            "dropout 2300 ms"
+          ],
+          "by": "Sam (phone)"
+        }
+      ]
+    }
+  }
+}

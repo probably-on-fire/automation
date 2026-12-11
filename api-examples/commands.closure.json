@@ -1,0 +1,33 @@
+{
+  "example": "commands.closure",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, tracks LIVE-D and LIVE-H",
+  "about": "A contact closure, sent by Aired's own program aired-gpio with the person's key. The station's settings say what it does (here: start the next break).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "closure",
+      "input": "sat-break",
+      "state": "closed",
+      "reason": "closure",
+      "source": "closure",
+      "request_id": "gp-sat-break-000431"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004765,
+      "heard_at": "2026-12-11T20:14:07.65Z",
+      "detail": "Closure 'sat-break' closed: the break B1520 starts now.",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

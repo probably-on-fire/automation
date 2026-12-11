@@ -1,0 +1,35 @@
+{
+  "example": "commands.live-on.after-item",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "Go live after this song: the command names the item it expects on air, like a named skip. No until is given and no log window is open, so the station's default_until decides: here the next timed item.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "live_on",
+      "live_source": "studio",
+      "at": "after_item",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "interview",
+      "who": "Pat",
+      "request_id": "p9Wc20AbQe"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702017400,
+      "heard_at": "2026-12-11T20:16:14Z",
+      "detail": "'Studio' goes on air when \"Blue Sky Morning\" ends (3:16:14 pm), until the news at 4:00 pm.",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

@@ -1,0 +1,157 @@
+{
+  "example": "live.get",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "Everything about a station's live sources: each source with the fields of the status's live.sources and more, the open log window, the grants in force, and the phones asking to go on air.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/live",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "running": true,
+      "age_ms": 120,
+      "sources": [
+        {
+          "source": "phone:7f3a9c0b12de4455",
+          "name": "Sam's phone",
+          "type": "phone",
+          "state": "on_air",
+          "mode": "cover",
+          "title": "Friday Night Football",
+          "since": "2026-12-11T19:00:03-05:00",
+          "until": "2026-12-11T21:30:00-05:00",
+          "peak_db": -12.0,
+          "path": "direct",
+          "quality": "GOOD",
+          "last_event": null,
+          "peak_l": -12.0,
+          "peak_r": -12.0,
+          "silent_for_ms": 0,
+          "gain_db": 0.0,
+          "grant": "g000123",
+          "log_item": "L1900",
+          "log_date": "2026-12-11",
+          "since_block": 179703360300,
+          "phone": {
+            "path": "direct",
+            "bars": 4,
+            "loss_pct": 0.2,
+            "round_trip_ms": 38,
+            "delay_to_air_ms": 210,
+            "bitrate_kbps": 64,
+            "step": 3,
+            "headphones": true,
+            "muted": false,
+            "interrupted": false,
+            "battery_pct": 87,
+            "may_start": true
+          }
+        },
+        {
+          "source": "sat-1",
+          "name": "Satellite 1",
+          "type": "card",
+          "state": "standby",
+          "mode": null,
+          "title": null,
+          "since": null,
+          "until": null,
+          "peak_db": -18.5,
+          "path": "card",
+          "quality": null,
+          "last_event": null,
+          "peak_l": -18.5,
+          "peak_r": -19.1,
+          "silent_for_ms": 0,
+          "gain_db": 0.0,
+          "grant": null,
+          "log_item": null,
+          "log_date": null,
+          "since_block": null
+        },
+        {
+          "source": "phone:22c4e1905ab37f60",
+          "name": "Pat's phone",
+          "type": "phone",
+          "state": "standby",
+          "mode": null,
+          "title": null,
+          "since": null,
+          "until": null,
+          "peak_db": -20.5,
+          "path": "direct",
+          "quality": "FAIR",
+          "last_event": null,
+          "peak_l": -20.5,
+          "peak_r": -20.5,
+          "silent_for_ms": 0,
+          "gain_db": 0.0,
+          "grant": null,
+          "log_item": null,
+          "log_date": null,
+          "since_block": null,
+          "phone": {
+            "path": "direct",
+            "bars": 2,
+            "loss_pct": 4.1,
+            "round_trip_ms": 95,
+            "delay_to_air_ms": 260,
+            "bitrate_kbps": 32,
+            "step": 2,
+            "headphones": true,
+            "muted": false,
+            "interrupted": false,
+            "battery_pct": 54,
+            "may_start": false
+          }
+        }
+      ],
+      "on_air": [
+        "phone:7f3a9c0b12de4455"
+      ],
+      "window": {
+        "log_item": "L1900",
+        "log_date": "2026-12-11",
+        "source": "phone:any",
+        "title": "Friday Night Football",
+        "from": "2026-12-11T19:00:00-05:00",
+        "until": "2026-12-11T21:30:00-05:00",
+        "mode": "cover",
+        "cover_spots": false,
+        "talent_may_start": true
+      },
+      "next_window": null,
+      "grants": [
+        {
+          "grant": "g000123",
+          "source": "phone:7f3a9c0b12de4455",
+          "mode": "cover",
+          "from": "2026-12-11T19:00:03-05:00",
+          "until": "2026-12-11T21:30:00-05:00",
+          "by": "Sam (phone)"
+        }
+      ],
+      "requests": [
+        {
+          "source": "phone:22c4e1905ab37f60",
+          "name": "Pat's phone",
+          "asked": "2026-12-11T20:14:01-05:00",
+          "expires_at": "2026-12-11T20:15:01-05:00"
+        }
+      ],
+      "phones": {
+        "enabled": true,
+        "port": 49152,
+        "addresses": [
+          "192.168.1.5"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "example": "commands.live-on.phone.202-asked",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "A phone's own request to go on air (sent by aired-live with source phone) where that phone may not put itself on air: nothing goes on air; the studio is shown the request for a minute and the phone shows 'waiting for the studio'.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "live_on",
+      "live_source": "phone:22c4e1905ab37f60",
+      "reason": "talent",
+      "who": "Pat's phone",
+      "source": "phone",
+      "request_id": "rl-22c4e1905ab37f60-0000a1b2-7"
+    }
+  },
+  "response": {
+    "status": 202,
+    "body": {
+      "asked": true,
+      "expires_at": "2026-12-11T20:15:01Z",
+      "say": "Asked the studio. Waiting for someone there to put you on air.",
+      "code": "asked_studio"
+    }
+  }
+}

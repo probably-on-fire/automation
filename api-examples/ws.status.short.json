@@ -78,12 +78,6 @@
       "colour": "green",
       "text": "ON AIR — everything is normal"
     },
-    "assist": {
-      "mode": "auto",
-      "auto_start_seconds": 10,
-      "waiting_for_start": null
-    },
-    "carts": [],
     "short": true
   },
   "route_query": "?rate=1&short=1"

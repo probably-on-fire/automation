@@ -1,0 +1,19 @@
+{
+  "example": "alarm.pairing-waiting",
+  "kind": "alarm",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "A phone used an invite and waits for a person to allow it.",
+  "alarm": {
+    "key": "pairing-waiting:9d01b7e4c2a65f38",
+    "severity": "info",
+    "text": "'Jo's phone' wants to be a remote for WXYZ-FM. Aired is waiting for someone at the station. The phone cannot do anything yet. Allow this phone if you know it. If you do not, refuse it.",
+    "raised": "2026-12-12T00:42:10Z",
+    "count": 1,
+    "happened": "'Jo's phone' wants to be a remote for WXYZ-FM.",
+    "doing": "Aired is waiting for someone at the station. The phone cannot do anything yet.",
+    "todo": "Allow this phone if you know it. If you do not, refuse it.",
+    "needs_person": true,
+    "seen": null
+  }
+}

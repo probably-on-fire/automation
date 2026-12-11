@@ -1,0 +1,25 @@
+{
+  "example": "live.invites.post",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "Make an invite for one phone. The link alone is enough: opened or pasted on the phone it pairs exactly as the QR code does. The phone that uses it still waits for a person to allow it.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/live/invites",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "who": "Pat"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "link": "aired://pair?v=1&st=wxyz-fm&n=WXYZ-FM&k=hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo&a=192.168.1.5:49152&s=3q2-7wAAESIzRFVmd4iZqg&x=1797020648",
+      "qr_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 41 41\"><!-- the same text as a QR code --></svg>",
+      "expires": "2026-12-11T20:24:08Z"
+    }
+  }
+}

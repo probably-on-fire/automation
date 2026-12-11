@@ -1,0 +1,34 @@
+{
+  "example": "commands.live-on",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "Put a phone remote on air from the studio, until a time. A live command is heard about 50 ms after it is taken.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "live_on",
+      "live_source": "phone:7f3a9c0b12de4455",
+      "mode": "cover",
+      "until": "2026-12-11T21:30:00-05:00",
+      "reason": "Put on air pressed on the board (Studio tablet)",
+      "who": "Pat",
+      "request_id": "k3Tq81LmZx"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004730,
+      "heard_at": "2026-12-11T20:14:07.3Z",
+      "detail": "'Sam's phone' goes on air now, until 9:30 pm.",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

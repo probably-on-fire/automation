@@ -6,7 +6,7 @@
   "about": "A route of this contract that this Aired does not carry out yet (the first step of track R1 answers every new route this way).",
   "request": {
     "method": "GET",
-    "path": "/api/v1/stations/wxyz-fm/carts",
+    "path": "/api/v1/stations/wxyz-fm/settings",
     "headers": {
       "Authorization": "Bearer <token>"
     }

@@ -1,0 +1,54 @@
+{
+  "example": "streams.get",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, tracks LIVE-D and LIVE-G (the stream)",
+  "about": "The station's internet streams, each with its connection. A password is never answered.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/streams",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "streams": [
+        {
+          "name": "website",
+          "title": "Website",
+          "enabled": true,
+          "codec": "mp3",
+          "bitrate_kbps": 128,
+          "channels": 2,
+          "sample_rate": 44100,
+          "titles": true,
+          "servers": [
+            {
+              "type": "icecast",
+              "url": "http://stream.example.com:8000/live",
+              "user": "source"
+            }
+          ],
+          "status": {
+            "name": "website",
+            "encoding": true,
+            "servers": [
+              {
+                "url": "http://stream.example.com:8000/live",
+                "state": "connected",
+                "since": "2026-12-11T12:00:03Z",
+                "bytes": 81234567,
+                "dropped_ms": 0,
+                "listeners": null,
+                "error": null,
+                "retry_in_ms": null
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

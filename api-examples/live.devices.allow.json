@@ -1,0 +1,27 @@
+{
+  "example": "live.devices.allow",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "A person allows a phone that used an invite. Needs the admin right; never open to the assistant's key.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/live/devices/9d01b7e4c2a65f38/allow",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "who": "Pat"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": "9d01b7e4c2a65f38",
+      "name": "Jo's phone",
+      "state": "paired",
+      "paired": "2026-12-11T20:14:20Z",
+      "by": "Pat"
+    }
+  }
+}

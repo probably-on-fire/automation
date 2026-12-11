@@ -1,0 +1,32 @@
+{
+  "example": "commands.record-stop",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "Stop a recording; it becomes audio/recordings/<name>.wav.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "record_stop",
+      "name": "network-news-0900",
+      "reason": "news ended",
+      "who": "Pat",
+      "request_id": "s0Pe46TyMa"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004730,
+      "heard_at": "2026-12-11T20:14:07.3Z",
+      "detail": "Stopped recording network-news-0900 (5 minutes 2 seconds).",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

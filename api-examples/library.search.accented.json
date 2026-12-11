@@ -1,0 +1,40 @@
+{
+  "example": "library.search.accented",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A3 (as amended: contract section 15)",
+  "about": "Search words in any language. The search box held 'canción'; on the wire the letters outside A-Z a-z 0-9 are percent-encoded UTF-8. Searching 'cancion' without the accent finds the same files.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/library?q=canci%C3%B3n&limit=20",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "items": [
+        {
+          "path": "musica/marta-reyes/cancion-de-la-manana.wav",
+          "category": "musica",
+          "title": "Canción de la Mañana",
+          "artist": "Marta Reyes",
+          "seconds": 214.0,
+          "usable": true,
+          "why_not": null
+        },
+        {
+          "path": "musica/los-faros/ultima-cancion.wav",
+          "category": "musica",
+          "title": "Última Canción",
+          "artist": "Los Faros",
+          "seconds": 198.5,
+          "usable": true,
+          "why_not": null
+        }
+      ],
+      "more": false
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "example": "commands.live-off.not-on-air",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "live_off always answers 200, also when nothing was on air from that source, so the way back to the log can never fail.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "live_off",
+      "live_source": "all",
+      "reason": "wrong feed",
+      "who": "Pat",
+      "request_id": "x1Lb08JtGs"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004730,
+      "heard_at": "2026-12-11T20:14:07.3Z",
+      "detail": "No live source was on air.",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

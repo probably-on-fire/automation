@@ -96,16 +96,16 @@
         "mark": "LIVE",
         "band": null,
         "headline": "ON AIR",
-        "top_line": "EVERYTHING IS FINE",
+        "top_line": "ON AIR — everything is normal",
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
-        ]
+        ],
+        "top_line_colour": "green"
       }
     },
     {
@@ -204,8 +204,7 @@
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
@@ -298,12 +297,12 @@
           {
             "key": "on-fallback",
             "severity": "critical",
-            "text": "The station's programme stopped reaching the air. Aired is playing the fallback audio and restarting its players. This usually takes a few seconds. Nothing yet. If this is still here in two minutes, press Copy a report and send it to whoever looks after Aired.",
+            "text": "The station's programme stopped reaching the air. Aired is playing the fallback audio and restarting its players. This usually takes a few seconds. Nothing yet. If this is still here in two minutes, send a report from Aired to whoever looks after it.",
             "raised": "2026-12-11T20:14:09.2Z",
             "count": 1,
             "happened": "The station's programme stopped reaching the air.",
             "doing": "Aired is playing the fallback audio and restarting its players. This usually takes a few seconds.",
-            "todo": "Nothing yet. If this is still here in two minutes, press Copy a report and send it to whoever looks after Aired.",
+            "todo": "Nothing yet. If this is still here in two minutes, send a report from Aired to whoever looks after it.",
             "needs_person": false,
             "seen": null
           },
@@ -339,17 +338,17 @@
         "mark": "LIVE",
         "band": "URGENT: The station's programme stopped reaching the air.",
         "headline": "FALLBACK",
-        "top_line": "AIRED IS HANDLING A PROBLEM — nothing for you to do",
+        "top_line": "OFF AIR — Fallback audio is on air",
         "alarm_button": "URGENT: 1",
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
-        ]
+        ],
+        "top_line_colour": "red"
       }
     },
     {
@@ -442,16 +441,16 @@
         "mark": "LIVE",
         "band": null,
         "headline": "ON AIR",
-        "top_line": "EVERYTHING IS FINE",
+        "top_line": "ON AIR — everything is normal",
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
-        ]
+        ],
+        "top_line_colour": "green"
       }
     }
   ]

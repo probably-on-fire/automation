@@ -1,0 +1,38 @@
+{
+  "example": "streams.put.422",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, tracks LIVE-D and LIVE-G (the stream)",
+  "about": "A setting this build cannot use: a secure stream server.",
+  "request": {
+    "method": "PUT",
+    "path": "/api/v1/stations/wxyz-fm/streams/website",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "title": "Website",
+      "enabled": true,
+      "codec": "mp3",
+      "bitrate_kbps": 96,
+      "channels": 2,
+      "sample_rate": 44100,
+      "titles": true,
+      "servers": [
+        {
+          "type": "icecast",
+          "url": "https://stream.example.com/live",
+          "user": "source"
+        }
+      ],
+      "reason": "lower bitrate for the website",
+      "who": "Pat"
+    }
+  },
+  "response": {
+    "status": 422,
+    "body": {
+      "error": "Secure stream servers (https) are not built yet. Use the server's http address."
+    }
+  }
+}

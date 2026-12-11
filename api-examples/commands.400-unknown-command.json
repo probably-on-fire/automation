@@ -11,10 +11,8 @@
       "Authorization": "Bearer <token>"
     },
     "body": {
-      "command": "start_next",
-      "item_id": "i0413",
-      "log_date": "2026-12-11",
-      "reason": "Start next pressed"
+      "command": "pause",
+      "reason": "Pause pressed"
     }
   },
   "response": {

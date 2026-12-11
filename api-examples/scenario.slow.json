@@ -96,16 +96,16 @@
         "mark": "LIVE",
         "band": null,
         "headline": "ON AIR",
-        "top_line": "EVERYTHING IS FINE",
+        "top_line": "ON AIR — everything is normal",
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
-        ]
+        ],
+        "top_line_colour": "green"
       }
     },
     {
@@ -203,8 +203,7 @@
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
@@ -325,8 +324,7 @@
         ],
         "controls_off": [
           "skip",
-          "play_now",
-          "hot_buttons"
+          "play_now"
         ],
         "line": "Not connected: these are off until the live display is back."
       }
@@ -423,16 +421,16 @@
         "mark": "LIVE",
         "band": null,
         "headline": "ON AIR",
-        "top_line": "EVERYTHING IS FINE",
+        "top_line": "ON AIR — everything is normal",
         "controls_on": [
           "skip",
           "play_now",
-          "stop",
-          "hot_buttons"
+          "stop"
         ],
         "controls_off": [
           "back_to_log"
-        ]
+        ],
+        "top_line_colour": "green"
       }
     }
   ]

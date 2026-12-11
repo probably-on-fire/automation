@@ -1,0 +1,132 @@
+{
+  "example": "log.put.assistant.403-on-air",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "The assistant's key tried to publish a change to an item of the part of the log on air. Refused whole; nothing was written.",
+  "request": {
+    "method": "PUT",
+    "path": "/api/v1/stations/wxyz-fm/log?date=2026-12-11",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "base_version": 4,
+      "reason": "Swapped the 4:20 song: it is on today's do-not-play list.",
+      "who": "Claude Desktop",
+      "request_id": "mcp-77",
+      "log": {
+        "aired_log": 1,
+        "station": "wxyz-fm",
+        "date": "2026-12-11",
+        "items": [
+          {
+            "id": "i0400",
+            "kind": "id",
+            "audio": "ids/top-of-hour.wav",
+            "time": "2026-12-11T15:00:00-05:00",
+            "timing": "hard",
+            "segue": "cut",
+            "droppable": false,
+            "hour": 15,
+            "title": "Top-of-hour ID"
+          },
+          {
+            "id": "s0412",
+            "kind": "song",
+            "audio": "music/harbour-lights/blue-sky-morning.wav",
+            "time": "2026-12-11T15:12:10-05:00",
+            "timing": "none",
+            "segue": "cue",
+            "droppable": false,
+            "hour": 15,
+            "title": "Blue Sky Morning",
+            "artist": "The Harbour Lights"
+          },
+          {
+            "id": "i0413",
+            "kind": "id",
+            "audio": "ids/station-id-2.wav",
+            "time": "2026-12-11T15:16:10-05:00",
+            "timing": "none",
+            "segue": "cue",
+            "droppable": false,
+            "hour": 15,
+            "title": "Station ID"
+          },
+          {
+            "id": "s0414",
+            "kind": "song",
+            "audio": "music/marta-reyes/take-it-slow.wav",
+            "time": "2026-12-11T15:16:16-05:00",
+            "timing": "none",
+            "segue": "cue",
+            "droppable": false,
+            "hour": 15,
+            "title": "Take It Slow",
+            "artist": "Marta Reyes"
+          },
+          {
+            "id": "p0415",
+            "kind": "spot",
+            "audio": "spots/weather-sponsor.wav",
+            "time": "2026-12-11T15:19:44-05:00",
+            "timing": "none",
+            "segue": "cue",
+            "droppable": false,
+            "hour": 15,
+            "break_id": "B1520",
+            "title": "Weather sponsor"
+          },
+          {
+            "id": "n0500",
+            "kind": "spot",
+            "audio": "news/news-1600.wav",
+            "time": "2026-12-11T16:00:00-05:00",
+            "timing": "hard",
+            "segue": "cut",
+            "droppable": false,
+            "hour": 16,
+            "title": "News"
+          },
+          {
+            "id": "s0501",
+            "kind": "song",
+            "audio": "music/harbour-lights/night-ferry.wav",
+            "time": "2026-12-11T16:03:00-05:00",
+            "timing": "soft",
+            "segue": "cue",
+            "droppable": false,
+            "hour": 16,
+            "title": "Night Ferry",
+            "artist": "The Harbour Lights"
+          },
+          {
+            "id": "p0502",
+            "kind": "spot",
+            "audio": "spots/acme-tyres-30.wav",
+            "time": "2026-12-11T16:07:12-05:00",
+            "timing": "none",
+            "segue": "cue",
+            "droppable": false,
+            "hour": 16,
+            "break_id": "B1607",
+            "title": "Acme Tyres 30s"
+          }
+        ]
+      },
+      "source": "mcp"
+    }
+  },
+  "response": {
+    "status": 403,
+    "body": {
+      "error": "An assistant can change only the hours that are not on air. This change touches the hour on air (3:00 to 4:00 pm). Nothing was published.",
+      "code": "on_air_part",
+      "on_air": {
+        "from": "2026-12-11T15:00:00-05:00",
+        "to": "2026-12-11T16:00:00-05:00"
+      }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "example": "alarm.live-dropped",
+  "kind": "alarm",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "A phone remote lost its connection for longer than the grace and is off the air. The same three parts and needs_person as every alarm; no sentence names a button.",
+  "alarm": {
+    "key": "live-dropped:phone:7f3a9c0b12de4455",
+    "severity": "critical",
+    "text": "'Sam's phone' lost its connection and is off the air. The station went back to its log at 7:42:10 pm. When the talent has reconnected, put them on air again from the studio, or let them do it themselves if this station allows that.",
+    "raised": "2026-12-12T00:42:10Z",
+    "count": 1,
+    "happened": "'Sam's phone' lost its connection and is off the air.",
+    "doing": "The station went back to its log at 7:42:10 pm.",
+    "todo": "When the talent has reconnected, put them on air again from the studio, or let them do it themselves if this station allows that.",
+    "needs_person": true,
+    "seen": null
+  }
+}

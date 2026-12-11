@@ -1,0 +1,19 @@
+{
+  "example": "alarm.stream-down",
+  "kind": "alarm",
+  "since": "live",
+  "builds": "Project 6, tracks LIVE-D and LIVE-G (the stream)",
+  "about": "An internet stream is not reaching its server. Nothing for a person to do yet.",
+  "alarm": {
+    "key": "stream-down:website",
+    "severity": "warning",
+    "text": "The internet stream 'Website' is not reaching its server. Aired keeps trying. Listeners online hear nothing. The transmitter is not affected. Check this PC's internet connection.",
+    "raised": "2026-12-12T00:42:10Z",
+    "count": 1,
+    "happened": "The internet stream 'Website' is not reaching its server.",
+    "doing": "Aired keeps trying. Listeners online hear nothing. The transmitter is not affected.",
+    "todo": "Check this PC's internet connection.",
+    "needs_person": false,
+    "seen": null
+  }
+}

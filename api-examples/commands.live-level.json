@@ -1,0 +1,33 @@
+{
+  "example": "commands.live-level",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "Trim a source.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "live_level",
+      "live_source": "studio",
+      "gain_db": -4.0,
+      "reason": "too hot",
+      "who": "Pat",
+      "request_id": "g4Rm37CwXo"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004730,
+      "heard_at": "2026-12-11T20:14:07.3Z",
+      "detail": "'Studio' is now 4 dB quieter.",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

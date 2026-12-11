@@ -1,0 +1,33 @@
+{
+  "example": "commands.live-may-start",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "An operator's 'this phone may put itself on air until…'. With \"until\": null it is taken away. Never open to the assistant's key.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "live_may_start",
+      "live_source": "phone:7f3a9c0b12de4455",
+      "until": "2026-12-11T22:00:00-05:00",
+      "reason": "Sam is at the game",
+      "who": "Pat",
+      "request_id": "m6Dv92QzLk"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004730,
+      "heard_at": "2026-12-11T20:14:07.3Z",
+      "detail": "'Sam's phone' may put itself on air until 10:00 pm.",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

@@ -35,8 +35,7 @@
           "hour": 15,
           "break_id": null,
           "command": null,
-          "seconds": 10.0,
-          "after": "go_on"
+          "seconds": 10.0
         },
         {
           "item_id": "s0412",
@@ -55,8 +54,7 @@
           "hour": 15,
           "break_id": null,
           "command": null,
-          "seconds": 239.0,
-          "after": "go_on"
+          "seconds": 239.0
         },
         {
           "item_id": "i0413",
@@ -75,8 +73,7 @@
           "hour": 15,
           "break_id": null,
           "command": null,
-          "seconds": 6.0,
-          "after": "go_on"
+          "seconds": 6.0
         },
         {
           "item_id": "s0414",
@@ -95,8 +92,7 @@
           "hour": 15,
           "break_id": null,
           "command": null,
-          "seconds": 208.0,
-          "after": "go_on"
+          "seconds": 208.0
         },
         {
           "item_id": "p0415",
@@ -115,8 +111,7 @@
           "hour": 15,
           "break_id": "B1520",
           "command": null,
-          "seconds": 30.0,
-          "after": "go_on"
+          "seconds": 30.0
         },
         {
           "item_id": "w0458",
@@ -135,8 +130,7 @@
           "hour": 15,
           "break_id": null,
           "command": null,
-          "seconds": 9.0,
-          "after": "go_on"
+          "seconds": 9.0
         },
         {
           "item_id": "n0500",
@@ -155,8 +149,7 @@
           "hour": 16,
           "break_id": null,
           "command": null,
-          "seconds": 180.0,
-          "after": "go_on"
+          "seconds": 180.0
         },
         {
           "item_id": "s0501",
@@ -175,8 +168,7 @@
           "hour": 16,
           "break_id": null,
           "command": null,
-          "seconds": 252.0,
-          "after": "go_on"
+          "seconds": 252.0
         },
         {
           "item_id": "p0502",
@@ -195,8 +187,7 @@
           "hour": 16,
           "break_id": "B1607",
           "command": null,
-          "seconds": null,
-          "after": "go_on"
+          "seconds": null
         }
       ],
       "fill": [

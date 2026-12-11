@@ -1,0 +1,40 @@
+{
+  "example": "streams.test.refused",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, tracks LIVE-D and LIVE-G (the stream)",
+  "about": "The same test when the server refuses the password. Still 200: the test itself ran.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/streams/test",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "name": "website",
+      "title": "Website",
+      "enabled": true,
+      "codec": "mp3",
+      "bitrate_kbps": 128,
+      "channels": 2,
+      "sample_rate": 44100,
+      "titles": true,
+      "servers": [
+        {
+          "type": "icecast",
+          "url": "http://stream.example.com:8000/live",
+          "user": "source",
+          "password": "<the password>"
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "ok": false,
+      "text": "The server answered, but refused the password.",
+      "listen_url": null
+    }
+  }
+}

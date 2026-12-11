@@ -1,0 +1,23 @@
+{
+  "example": "live.devices.allow.409-not-waiting",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "The phone is already paired (or its invite ran out), so there is nothing to allow.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/live/devices/7f3a9c0b12de4455/allow",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "who": "Pat"
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": "'Sam's phone' is not waiting to be allowed."
+    }
+  }
+}

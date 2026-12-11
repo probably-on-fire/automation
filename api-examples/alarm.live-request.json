@@ -1,0 +1,19 @@
+{
+  "example": "alarm.live-request",
+  "kind": "alarm",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "A phone asked to go on air and may not put itself on air: the studio is asked. It goes away when someone puts the phone on air, or after a minute.",
+  "alarm": {
+    "key": "live-request:phone:22c4e1905ab37f60",
+    "severity": "info",
+    "text": "'Pat's phone' asks to go on air. Aired is waiting for someone at the station. Nothing has changed on air. Put this phone on air if you want it on. If not, you do not need to do anything: the request goes away in a minute.",
+    "raised": "2026-12-12T00:42:10Z",
+    "count": 1,
+    "happened": "'Pat's phone' asks to go on air.",
+    "doing": "Aired is waiting for someone at the station. Nothing has changed on air.",
+    "todo": "Put this phone on air if you want it on. If not, you do not need to do anything: the request goes away in a minute.",
+    "needs_person": true,
+    "seen": null
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "example": "commands.start-break",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "Start the next break early, naming the break expected so a late press cannot start a different one. An engine command: heard half a second later, like play_now.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "start_break",
+      "break_id": "B1520",
+      "reason": "Start break pressed on the board (Studio tablet)",
+      "who": "Pat",
+      "request_id": "b8Yf13HsNe"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004765,
+      "heard_at": "2026-12-11T20:14:07.65Z",
+      "detail": "The break B1520 starts now: 3 items, 1 minute 30 seconds.",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

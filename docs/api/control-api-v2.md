@@ -7,8 +7,14 @@ document a builder needs to write a client of Aired's control API, or a pretend 
 - what `aired-station` answers **today**, exactly as the code has it;
 - what **Plan 4** (AI access, setup, installers) adds, with Plan 4's own names;
 - what **Project 4** (the app) needs added, with who builds each piece;
-- what is **reserved** for Project 6 (live sources, phone remotes, the stream) and for
-  Project 2 (the cloud relay), by reference.
+- what **Project 6** (live sources, phone remotes, the stream) adds, by reference to its own
+  pages in `docs/live/`, and what is **reserved** for Project 2 (the cloud relay).
+
+**Reconciled 2026-12-11** with Project 6's contract pages (`docs/live/*.md`), which were
+written at the same time without sight of this one. The two sets now use one name and one
+shape for everything they share. `docs/api/README.md` says which document decides what, in
+what order, and which track builds which section; `docs/api/owner-questions.md` lists what
+still needs the owner.
 
 Every example is a file in `aired/api-examples/`. A name in `code type` that ends in no
 extension, such as `status.on-air`, is the file `aired/api-examples/status.on-air.json`.
@@ -16,7 +22,8 @@ extension, such as `status.on-air`, is the file `aired/api-examples/status.on-ai
 Sources: `docs/engine/station.md` and `crates/aired-station/src/{api,commands,status,alarms,ws}.rs`
 (what exists); `docs/superpowers/plans/2026-12-11-aired-plan-4-llm-install-soak.md` (Plan 4);
 `docs/superpowers/specs/2026-12-11-aired-screens-and-phone-app-design.md` (the app design);
-`docs/superpowers/specs/2026-12-11-aired-live-sources-and-phone-remotes-design.md` (Project 6).
+`docs/superpowers/specs/2026-12-11-aired-live-sources-and-phone-remotes-design.md` (Project 6);
+`docs/live/*.md` (Project 6's contract pages).
 Where they disagree, section 21 says how and what this contract does about it.
 
 ## Contents
@@ -37,8 +44,8 @@ Where they disagree, section 21 says how and what this contract does about it.
 14. What aired, and the audit
 15. The library
 16. Setup and settings
-17. Live assist and hot buttons (carts)
-18. Reserved for Project 6, and what the app needs from it
+17. Not built now: "the log waits for the talent" and hot buttons (carts)
+18. Live sources, phone remotes and streams (Project 6): what the app uses
 19. Reserved for the cloud relay (Project 2)
 20. The mock server's scenarios
 21. Where the documents disagree, and what this contract does
@@ -63,8 +70,9 @@ AI connected to Aired.
 |---|---|
 | **BUILT** | In `aired-station` today. Described exactly as the code answers. |
 | **PLAN 4** *(task)* | Added by Plan 4; the task is named. Plan 4's names and shapes are used unchanged. |
-| **NEW** *(track)* | Needed by the app and not in Plan 4. The track that builds it is named: **R1** Station API, **R2** mock server, **R3** engine live assist, **R4** library (all Project 4); **P7** the assistant team; **unowned** where no design has taken it yet. |
-| **RESERVED** *(P6 or P2)* | Belongs to Project 6 or Project 2. Named here so nobody reuses the name; defined in their documents. |
+| **NEW** *(track)* | Needed by the app and not in Plan 4. The track that builds it is named: **R1** Station API, **R2** mock server, **R4** library (all Project 4; `docs/api/README.md` writes them APP-R1 and so on); **P7** the assistant team. |
+| **LIVE** | Added by Project 6 and defined in `docs/live/control-api-live.md` (routes, commands, status fields, alarms) or `docs/live/app-interface.md` (the phone's remote core). This contract names it, says who may use it, and does not repeat its definition. |
+| **RESERVED** *(P2 or later)* | Belongs to Project 2, or to a plan not written yet. Named here so nobody reuses the name. |
 
 **Example files.** Each file in `aired/api-examples/` is one JSON object with these fields:
 
@@ -72,7 +80,7 @@ AI connected to Aired.
 |---|---|
 | `example` | The file's name without `.json`. |
 | `kind` | `http` (one request and its answer), `ws` (one live status message), `alarm` (one alarm object), `scenario` (a timed script for the mock), `catalogue` (a list). |
-| `since` | `built`, `plan4` or `app`: the label above. |
+| `since` | `built`, `plan4`, `app` or `live`: the label above. |
 | `builds` | Who builds it, in words. |
 | `about` | One sentence on what the example shows. |
 | `request` | (`http`) `method`, `path`, `headers` (only the ones that matter), `body` (the JSON sent; left out when there is none). |
@@ -118,7 +126,8 @@ their models from them. Field order inside an object means nothing.
 - Request line and headers: at most 16 KB (431), ASCII only, to arrive within 2 seconds of
   connecting; the whole request within 5 seconds (408).
 - **Nothing in a path or a query is decoded.** No `%20`, no `+` for a space (the one
-  exception is the library search's `q`, section 15). Station ids, item ids and dates must be
+  exception is the library search's `q` and `category`, section 15, which carry words in
+  any language). Station ids, item ids and dates must be
   written exactly:
   - station id: 1 to 32 of `a-z`, `0-9`, `-`;
   - item id in a path, query or command: `^[A-Za-z0-9_+-]{1,96}$` (a log item's own id is 1
@@ -137,7 +146,8 @@ their models from them. Field order inside an object means nothing.
 
 ### 2.3 Answers and errors
 
-- A good answer is 200 with a JSON object (202 for one case: section 12).
+- A good answer is 200 with a JSON object (202 when a person is being asked: section 12,
+  and a phone's request in section 18).
 - **Every error is `{"error": "<plain words>"}`** with the HTTP status, at most 300
   characters, written to be shown to a person exactly as it is.
 - **PLAN 4 (Task 0.1):** a refusal may carry a second field, `"code"`: a short fixed word a
@@ -149,6 +159,7 @@ their models from them. Field order inside an object means nothing.
 |---|---|---|
 | 400 | The request is not well formed: bad JSON, an unknown field or query parameter, a bad date or id, a missing reason. | `commands.400-missing-reason`, `error.400.bad-query` |
 | 401 | No key, or one Aired does not know. Carries `WWW-Authenticate: Bearer`. | `error.401.no-token` |
+| 202 | Nothing has been done yet: a person is being asked. **PLAN 4:** an assistant's on-air command (section 12). **LIVE:** a phone asking the studio to put it on air. | `commands.assistant.202-waiting`, `commands.live-on.phone.202-asked` |
 | 403 | The key is known but may not do this. Today only: another site's page opening the live status. **PLAN 4:** the assistant's key on something it may not do; a setup route from another computer. **NEW (R1):** a screen without the right. | `error.403.not-allowed`, `commands.assistant.403-never-stop` |
 | 404 | No such route, station, item, log or record. | `error.404.no-such-route`, `error.404.no-such-station` |
 | 405 | Wrong method; the `Allow` header names the right one. | `error.405.wrong-method` |
@@ -236,10 +247,10 @@ holds, **per station**, a set of **rights**:
 | Right | Allows |
 |---|---|
 | `look` | Read the status, the log, what aired, alarms, the audit, the library; open the live status. |
-| `air` | Skip, Play now, Stop, Back to log, live assist, hot buttons; mark an alarm seen; answer an assistant's request. |
-| `log` | Publish a log, go back to a version, reload a log; edit the hot buttons. |
-| `admin` | Settings, the contact, pair and remove screens, the assistant's on-air switch. |
-| `remote` | RESERVED (P6). A phone remote is paired by Project 6's own invite, not by this list (section 18). No route of this contract asks for it. |
+| `air` | Skip, Play now, Stop, Back to log; put a live source on air, take it off, start a break, trim it (LIVE); mark an alarm seen; answer an assistant's request. |
+| `log` | Publish a log, go back to a version, reload a log. |
+| `admin` | Settings, the contact, pair and remove screens, the assistant's on-air switch; add, allow and remove phone remotes, change streams (LIVE). |
+| `remote` | RESERVED and unused. A phone remote is paired by Project 6's own invite and holds no API token (section 18). No route asks for this right, and `rights` never holds it. |
 
 The app offers ready-made sets when pairing; Aired stores only the rights:
 
@@ -273,20 +284,29 @@ This table is Plan 4's, unchanged. Nothing else decides.
 | `stop` | yes | **never** |
 | The switch, Allow / Don't allow, every setup route | yes | never |
 
-For what this contract adds, the same rule is extended (**NEW**, section 22 call 9):
+For what this contract adds, the same rule is extended, on the main design's three levels
+(reading: always; changing what has not aired yet: allowed, with a reason; on-air actions:
+off unless switched on, and then a person confirms each; nothing that stops or silences:
+never):
 
 | | Assistant's key |
 |---|---|
-| `GET /api/v1/me`, `GET /api/v1/overview`, `GET …/contact`, `GET …/log/versions`, `POST …/log/check`, `GET …/carts`, `GET …/library/<id>/audio` | yes (reading) |
-| `start_next` | as `skip`: switch on, then a person's Allow |
-| `PUT …/log` | **not in this version** (403 `not_for_assistant`). The app design lets an assistant publish changes to hours not on air; Plan 4 gives it `reload_log` only. When the assistant team builds it, it is "yes, with a reason" and this line changes. |
-| `set_mode`, `set_after`, `play_next`, `remove_coming`, `cart_play`, `cart_stop`, `carts_stop_all` | **never** |
-| pairing, screens, settings, `PUT …/contact`, `PUT …/carts`, `POST …/alarms/seen`, `POST …/waiting/<id>` | never |
+| `GET /api/v1/me`, `GET /api/v1/overview`, `GET …/contact`, `GET …/log/versions`, `POST …/log/check`, `GET …/library/<id>/audio` | yes (reading) |
+| `PUT …/log` | **yes, with a reason, for changes to hours that are not on air** (the main design's second level). A publish from the assistant's key that changes, adds or removes any item of the part of the log on air (the rows of `on_air` in 13.2) is refused whole, 403 `on_air_part`, and nothing is written (`log.put.assistant.403-on-air`). An accepted one is a version like any other: audited with `principal` `assistant`, listed in Versions with its reason, undone by going back a version (`log.put.assistant`). The log check is the same for everyone, so an assistant can no more publish a log that cannot play than a person can; it can never stop or silence a station this way. |
+| pairing, screens, settings, `PUT …/contact`, `POST …/alarms/seen`, `POST …/waiting/<id>` | never |
+| Project 6's commands and routes (LIVE) | `docs/live/control-api-live.md` 4.9 and 5.1; summarised in section 18.1. In short: reading yes; `live_on`, `live_off`, `start_break` ask a person exactly as `skip` does; allowing a phone, `live_may_start`, `closure` and deleting a stream never. |
 
 Refusals in this second table carry the NEW code `not_for_assistant` and their own sentence
-("Only a person can do this. An assistant cannot."). Plan 4's code `never_for_assistant`
-keeps its one fixed sentence, which is about stopping a station; track R3 must not let its
-new commands fall into that sentence by default.
+("Only a person can do this. An assistant cannot."), except the log's, which says what
+would work: "An assistant can change only the hours that are not on air. This change
+touches the hour on air (3:00 to 4:00 pm). Nothing was published." Plan 4's code
+`never_for_assistant` keeps its one fixed sentence, which is about stopping a station; no
+new command may fall into that sentence by default.
+
+**For Plan 4:** `PUT …/log` is its `Level::Plan`, the level of `reload_log`. Nothing in
+Plan 4's text forbids it (its table gives the assistant "`reload_log` (changes what has not
+aired yet)" and has no row for a route that did not exist when it was written); the row to
+add is in `docs/api/README.md`, "Amendments".
 
 No screen token is ever an assistant, and the assistant's key can never be given rights.
 
@@ -346,7 +366,11 @@ Examples: `me.person-key`, `me.screen`, `me.assistant`.
   person's key, `who` and `source` are taken from the body as before; the app on the station
   PC sends `"source": "app"` (only to an Aired that lists the capability `roles`; an older
   one would refuse or mislabel it, so there the app sends no `source`).
-- RESERVED (P6): `source` `phone` for commands that arrive through a phone remote's session.
+- **LIVE.** `source` `phone` for commands that arrive through a phone remote's session
+  (`who` is the phone's name), and `closure` for ones from a contact closure. Both come
+  from Aired's own programs on the station PC, with the person's key.
+- So the whole list is `page`, `api`, `cli`, `mcp`, `app`, `phone`, `closure`. A client
+  shows a word it does not know as it is.
 
 ---
 
@@ -408,11 +432,11 @@ There is one rule in each direction.
 | `library_audio` | `id`, `intro_seconds`, `last_aired` on library items; `GET …/library/<id>/audio` | 15 |
 | `setup` | `GET /api/v1/system`, the `/api/v1/setup/…` routes | 16 |
 | `settings` | `GET/PUT …/settings` | 16 |
-| `live_assist` | `assist` in the status; `set_mode`, `set_after`, `start_next`, `play_next`, `remove_coming`; `after` on log items | 17 |
-| `carts` | `…/carts`, `cart_play`, `cart_stop`, `carts_stop_all`, `carts` in the status | 17 |
 | `assistant` | `…/assistant`, `…/assistant/messages` | 12 |
 | `app_served` | this Aired serves the app's browser build at `/app/` | 5 |
-| `live`, `streams` | RESERVED (P6): defined in `docs/live/control-api-live.md` | 18 |
+| `live` | LIVE: live sources and phone remotes: `…/live`, `…/live/invites`, `…/live/devices`, the live commands, `live` in the status and `live_class` on outputs, live rows and `covered` in what aired, `side_items` in the log | 18 |
+| `streams` | LIVE: `…/streams`, `streams` in the status | 18 |
+| `live_assist`, `carts` | RESERVED for a later plan (section 17). **No Aired lists either word in this version**, and no route, field or command depends on them. | 17 |
 
 A capability may be listed for one key and not another (`me.screen`): the app hides what is
 not listed.
@@ -454,7 +478,7 @@ person's key has every right); "Asst." is whether the assistant's key may call i
 | `PUT …/access` | `admin` | never | A1 | 12 |
 | `GET …/waiting/<id>` | `look` | yes | A2 | 12 |
 | `POST …/waiting/<id>` | `air` | never | A2 | 12 |
-| `GET …/library?q=&category=&limit=` | `look` | yes | A3 | 15 |
+| `GET …/library?q=&category=&limit=` | `look` | yes | A3 (with the amendment of section 15: letters of any language) | 15 |
 | `POST /api/v1/setup/folders`, `new-folder`, `devices`, `test-sound`, `check`, `apply`, `current`, `progress`, `test-log`, `run-mode` | the person's key, from the station PC only | never | D2 | 16 |
 
 ### New for the app
@@ -472,24 +496,38 @@ person's key has every right); "Asst." is whether the assistant's key may call i
 | `GET …/contact` | `look` | yes | R1 | 11 |
 | `PUT …/contact` | `admin` | never | R1 | 11 |
 | `POST …/log/check?date=` | `look` | yes | R1 | 13 |
-| `PUT …/log?date=` | `log` | not yet | R1 | 13 |
+| `PUT …/log?date=` | `log` | yes, with a reason, hours not on air only | R1 | 13 |
 | `GET …/log/versions?date=` | `look` | yes | R1 | 13 |
 | `GET …/log?date=&version=N` | `look` | yes | R1 | 13 |
 | `GET …/library/<id>/audio[?small=1]` | `look` | yes | R4, wired by R1 | 15 |
 | `GET …/settings` | `admin` | never | R1 | 16 |
 | `PUT …/settings` | `admin` | never | R1 | 16 |
-| `GET …/carts` | `look` | yes | R1 (the list) | 17 |
-| `PUT …/carts` | `log` | never | R1 (the list) | 17 |
 | `GET …/assistant` | `look` | yes | P7 | 12 |
 | `GET …/assistant/messages`, `POST …/assistant/messages` | `look` to read, `air` to ask | never | P7 | 12 |
+
+### Added by Project 6 (LIVE)
+
+Defined in `docs/live/control-api-live.md`, section 5; the rights and the assistant's
+limits are its 5.1 and are repeated here so that this table is complete.
+
+| Route | Right | Asst. | Section |
+|---|---|---|---|
+| `GET …/live` | `look` | yes | 18 |
+| `POST …/live/invites` | `admin` | yes, with a reason | 18 |
+| `GET …/live/devices` | `look` | yes | 18 |
+| `POST …/live/devices/<id>/allow` | `admin` | never | 18 |
+| `DELETE …/live/devices/<id>` | `admin` | yes, with a reason, when that phone is not on air | 18 |
+| `GET …/streams` | `look` | yes | 18 |
+| `PUT …/streams/<name>` | `admin` | yes, with a reason | 18 |
+| `DELETE …/streams/<name>` | `admin` | never | 18 |
+| `POST …/streams/test` | `admin` | yes | 18 |
 
 ### Reserved
 
 | Route | For | Defined in |
 |---|---|---|
-| `GET …/live`, `POST …/live/invites`, `GET …/live/devices`, `POST …/live/devices/<id>/allow`, `DELETE …/live/devices/<id>` | Project 6 | `docs/live/control-api-live.md` |
-| `GET/PUT/DELETE …/streams[/<name>]`, `POST …/streams/test` | Project 6 | `docs/live/control-api-live.md` |
 | `https://<relay>/pc/<pc id>/api/v1/…` and the fleet and push routes | Project 2 | not written yet; section 19 says what the app expects |
+| `…/carts` | a later plan | section 17 |
 
 **`GET /app/…` (NEW, R1).** Aired serves the files of the app's browser build from a folder
 beside the supervisor, without a key (the files hold no station data and no key; the app asks
@@ -513,7 +551,7 @@ object.
 
 Examples: `status.on-air`, `status.fallback`, `status.stopped`, `status.silence-switched`,
 `status.nothing-reaching-output`, `status.not-playing`, `status.no-item`; with everything
-this contract adds, `status.v2.everything`.
+this contract adds, `status.v2.everything`; with Project 6's fields, `status.live`.
 
 - 503 until the first status is ready (`status.503.not-ready`).
 - 503 "status not available" when the newest is over 3 seconds old
@@ -558,13 +596,14 @@ wins. `main` is `outputs[0]`.
 | 2 | there is no `main`, or `main.running` is false | `NOT PLAYING` | The sound output is not running |
 | 3 | `main.playing` is false | `NOT PLAYING` | The sound output is not playing (no sound device open) |
 | 4 | `stopped` | `STOPPED` | Silent (stopped) |
+| 4a | (LIVE; only where `main.live_class` exists) `main.live_class` is `"cover"` or `"priority"` | `LIVE` | "<name> is on air", for the first entry of `live.sources` whose `state` is `on_air` |
 | 5 | `main.source` is `"fallback"` | `FALLBACK` | Fallback audio is on air |
 | 6 | `main.source` is `"silence"` | `SILENCE` | Nothing is reaching the output |
 | 7 | `now` is not null | `ON AIR` | the item's title and artist, with its progress bar |
 | 8 | otherwise | `ON AIR` | Nothing is on air |
 
-For rows 2 to 6, when `now` is not null the screen adds "The log is at: <title>" and shows no
-progress bar. The mock and the app must both follow this table; `GET /api/v1/overview`
+For rows 2 to 6 (4a included), when `now` is not null the screen adds "The log is at:
+<title>" and shows no progress bar. The mock and the app must both follow this table; `GET /api/v1/overview`
 (6.6) gives the same word as `state`, worked out by Aired.
 
 **Skip, Play now and the like act on `now` only when the headline is row 7.**
@@ -575,11 +614,11 @@ progress bar. The mock and the app must both follow this table; `GET /api/v1/ove
 |---|---|---|---|
 | `assistant_on_air` | true/false | 0.2, A1 | The station's switch: an assistant may ask to change what is on air. |
 | `waiting` | list of `Waiting` | 0.2, A2 | The assistant's requests waiting for a person now (section 12). Empty when none. |
-| `summary` | `{"colour", "text"}` | E2 | One sentence about the station, the same on the status page, the command line and to an assistant: `colour` is `green`, `amber` or `red`; `text` is for example "ON AIR — everything is normal", "ON AIR — 2 things need attention", "OFF AIR — Fallback audio is on air". (Plan 4 fixes the sentence and that it is sent as `summary`; the two field names inside are this contract's: section 22, call 4.) |
+| `summary` | `{"colour", "text"}` | E2 | **The one summary sentence about the station**, the same on the status page, the command line, to an assistant **and in the app** (it is the top line of the app's Simple mode: section 11.1): `colour` is `green`, `amber` or `red`; `text` is for example "ON AIR — everything is normal", "ON AIR — 2 things need attention", "OFF AIR — Fallback audio is on air". (Plan 4 fixes the sentence and that it is sent as `summary`; the two field names inside are this contract's: section 22, call 4.) |
 | each alarm: `happened`, `doing`, `todo` | text or null | 0.2, E1 | Section 11. |
 
 A client that does not find `assistant_on_air` treats it as false; no `waiting`, as an empty
-list; no `summary`, it works the headline out itself (6.2).
+list; no `summary`, it makes the same sentence itself by the rule in 11.1.
 
 ### 6.4 Fields added for the app (NEW)
 
@@ -589,23 +628,24 @@ list; no `summary`, it works the headline out itself (6.2).
 | `local_time` | time with the station's offset | R1 | `time` again, in the station's own time zone, for the clock on every screen. | Use the offset of `now.started`, else of `next_hard.time`, else show the time as UTC and say so. Never the device's clock. |
 | `log_date`, `log_version` | date, whole number (both null when no log was ever published) | R1 | The station's current log date and the newest published version of it. When `log_version` changes, a screen showing that day reads the log again. | Read the log again every 60 s while it is on screen. |
 | each alarm: `needs_person`, `seen` | true/false; `{"by", "at"}` or null | R1 | Section 11. | Section 11. |
-| `assist` | object | R3 | Live assist (section 17): `mode` (`"auto"` or `"assist"`), `auto_start_seconds` (0: off), `waiting_for_start` (null, or `{"item_id", "log_date", "title", "artist", "since", "auto_start_at"}`; `auto_start_at` null when auto-start is off). | The station is in `auto`; hide live assist. |
-| `carts` | list | unowned (17) | The carts playing now: `cart_id`, `name`, `remaining_ms`. | No carts are playing; hide the cart wall unless the capability is listed. |
 | `short` | true | R1 | Present only on a short live status message (section 7). | |
 
-`status.v2.assist-waiting` shows a station waiting for a person in live assist.
+**Name clash, settled:** the app design called the assistant's requests `approvals` and
+used `waiting` for something else. Plan 4 already uses `waiting` for the assistant's
+requests, so that name is Plan 4's; there is no field called `approvals`. The status has
+no `assist`, `mode` or `carts` field in this version (section 17).
 
-**Name clash, settled:** the app design called the live-assist field `waiting` and the
-assistant's requests `approvals`. Plan 4 already uses `waiting` for the assistant's requests,
-so that name is Plan 4's; live assist is `assist.waiting_for_start`; there is no field called
-`approvals`.
+### 6.5 Fields added by Project 6 (LIVE)
 
-### 6.5 Fields reserved for Project 6
+Defined in `docs/live/control-api-live.md`, section 6, and shown in `status.live`:
 
-`live` (a summary of live sources and remotes), `streams` (a summary of the internet
-streams), and `live_class` on each entry of `outputs`. Defined in
-`docs/live/control-api-live.md`. A client without Project 6 support ignores them. Section 18
-lists what the app's screens need `live` to carry.
+| Field | Meaning | If missing |
+|---|---|---|
+| `live` | Null when the station has no live sources set up. Else `running`, `sources[]`, `window`, `requests`, `late`. **`live.sources` is the one list of live sources and phone remotes**: each entry has `source`, `name`, `type` (`phone`, `card`), `state` (`offline`, `connected`, `standby`, `on_air`, `in_break`, `stalled`), `mode`, `title`, `since`, `until`, `peak_db`, `path`, `quality`, `last_event`. There is no `remotes` field. | No live sources; hide everything of section 18. |
+| `streams` | A list: `name`, `title`, `connected` for each internet stream. | No streams. |
+| each output: `live_class` | `none`, `over`, `cover` or `priority`: what that output really mixed last. | `none`. |
+
+A client without Project 6 support ignores them.
 
 ### 6.6 Overview (NEW, R1)
 
@@ -616,9 +656,8 @@ order, in one request (`overview.get`):
 |---|---|
 | `time` | When Aired answered (UTC). |
 | `stations[].id`, `name` | The station. |
-| `state` | The headline of 6.2, as a fixed word: `on_air`, `fallback`, `stopped`, `silence`, `not_playing`, `starting` (no status yet), `stale` (the newest status is over 3 s old). A client shows an unknown word as it is, in capitals, and never as "on air". |
-| `mode` | `auto`, `assist`, or null when not known. |
-| `live_on_air` | True when a live source or remote is on air (false until Project 6; null when not known). |
+| `state` | The headline of 6.2, as a fixed word: `on_air`, `live` (row 4a), `fallback`, `stopped`, `silence`, `not_playing`, `starting` (no status yet), `stale` (the newest status is over 3 s old). A client shows an unknown word as it is, in capitals, and never as "on air". |
+| `live_on_air` | True when any entry of the status's `live.sources` has `state` `on_air` (a covering source or one over the log); false when none has, and on an Aired without Project 6; null when not known. |
 | `title`, `artist` | The item on air when `state` is `on_air`, else null. |
 | `since` | Since when `state` has been what it is, when Aired knows; else null. |
 | `alarms` | `{"count", "worst"}`: how many are active and the worst severity (`critical`, `warning`, `info`, or null). |
@@ -639,7 +678,7 @@ that moment and `age_ms` (how old the status was when sent).
 
 - **When.** Four times a second; and **at once** when an alarm is raised or cleared, and when
   the client joins. **PLAN 4 (A2):** also at once when an assistant's request starts or stops
-  waiting. **NEW (R3):** also at once when `assist.waiting_for_start` changes.
+  waiting.
 - **Before the first status** the message is
   `{"station": "<id>", "time": null, "age_ms": null, "alarms": […]}` (`ws.status.starting`).
 - A message whose `age_ms` is over 3000 is not current (`ws.status.stale`).
@@ -726,10 +765,10 @@ once. Each try starts with the steps of section 4 only if the last answer was a 
 
 | Control (command) | Live or Slow | Not live, Long gone, Starting |
 |---|---|---|
-| Skip this (`skip`), Play now (`play_now`), Start next (`start_next`), Wait/Go on (`set_after`), Play next, Remove, hot buttons (`cart_play`), Publish (`PUT …/log`), Reload (`reload_log`), entering live assist | on | **off**, with "Not connected: these are off until the live display is back." |
+| Skip this (`skip`), Play now (`play_now`), Publish (`PUT …/log`), Reload (`reload_log`); putting a live source on air (`live_on`), Start break (`start_break`), allowing a phone (LIVE) | on | **off**, with "Not connected: these are off until the live display is back." |
 | Allow, for an assistant's request | on | **off** |
 | **Stop** (`stop`) | on | **on**; its sentence adds "The display is not live. Aired will still be asked to stop the station." |
-| **Back to log** (`resume`), **Let Aired take over** (`set_mode` `auto`), **Stop carts** (`carts_stop_all`) | on when it would do something | **on**, with the same added line |
+| **Back to log** (`resume`); **End remote** (`live_off`, LIVE: it can only return the station to its log, and always answers 200) | on when it would do something | **on**, with the same added line |
 | No, for an assistant's request | on | on |
 | Looking at the log, what aired, alarms | on | readable, greyed, headed "as of <time>" |
 
@@ -787,7 +826,7 @@ object:
 | `unchanged` | True only for a `reload_log` (or `PUT …/log`) of a log identical to the one in use. |
 | `date` | The log date a `reload_log` loaded; null for every other command. |
 
-A client must accept extra fields here (`new_item_id` for `play_next` is one).
+A client must accept extra fields here.
 
 **When a command is heard.** At `from_block`: the furthest output's playhead, plus the
 engines' look-ahead (0.3 s unless the settings say otherwise), plus 0.1 s. The promise: heard
@@ -816,26 +855,37 @@ part-way (`commands.500-failed-part-way`).
 when it sends `skip`. A `skip` that names nothing skips whatever is on air when it lands; no
 screen sends that form.
 
-### 9.3 Commands added for the app (NEW)
+### 9.3 Commands added for the app
 
-Rules every new on-air command follows, taken from the ones that exist: it takes
-`request_id`; it names the item it means and does nothing, saying so with 409, when that item
-is no longer the one; it requires `reason`; it is audited; it answers the fields of 9.1.
+**None in this version.** The app design's new commands were all for "the log waits for
+the talent" and hot buttons, which are not built now (section 17). Rules any later on-air
+command follows, taken from the ones that exist: it takes `request_id`; it names the item
+it means and does nothing, saying so with 409, when that item is no longer the one; it
+requires `reason`; it is audited; it answers the fields of 9.1.
 
-| Command | Fields | Right | Builds | Section |
+### 9.4 Commands added by Project 6 (LIVE)
+
+Defined in `docs/live/control-api-live.md`, section 4; who may send each is its 4.9.
+
+| Command | Fields | Right | Asst. | Does |
 |---|---|---|---|---|
-| `set_mode` | `mode`: `"auto"` or `"assist"` | `air` | R3 | 17 |
-| `set_after` | `item_id`, `log_date`, `after`: `"go_on"` or `"wait"` | `air` | R3 | 17 |
-| `start_next` | `item_id`, `log_date` | `air` | R3 | 17 |
-| `play_next` | `audio` (a library path), `item_id`, `log_date` (the item on air it goes after) | `air` | R3 | 17 |
-| `remove_coming` | `item_id`, `log_date` | `air` | R3 | 17 |
-| `cart_play`, `cart_stop` | `cart_id` | `air` | unowned (17) | 17 |
-| `carts_stop_all` | | `air` | unowned (17) | 17 |
+| `live_on` | `live_source`; optional `mode`, `until`, `at` (with `item_id`, `log_date` for `"after_item"`) | `air` | asks a person | Puts a live source or a phone remote on air (`commands.live-on`, `commands.live-on.after-item`, `commands.live-on.409-silent`) |
+| `live_off` | `live_source` (an id, `phone:<device id>`, or `all`) | `air` | asks a person | Takes it off; the log is heard. Always 200 (`commands.live-off`, `commands.live-off.not-on-air`). Screens call it **End remote** |
+| `start_break` | optional `break_id` | `air` | asks a person | Starts the next break early (`commands.start-break`, `commands.start-break.409-not-next`) |
+| `live_level` | `live_source`, `gain_db` | `air` | yes with a reason off air; asks a person on air | Trims a source (`commands.live-level`) |
+| `live_may_start` | `live_source` (a phone), `until` | `air` | never | "This phone may put itself on air until…" (`commands.live-may-start`) |
+| `record_start`, `record_stop` | `live_source`, `name`, `max_seconds`; `name` | `air` | yes, with a reason | Records a feed for later play (`commands.record-start`, `commands.record-stop`) |
+| `closure` | `input`, `state` | the person's key only | never | A contact closure, from Aired's own program (`commands.closure`) |
 
-### 9.4 Commands reserved for Project 6
+**`live_source`, not `source`:** in a command body `source` is already the audit label of
+3.7, so the field that names a live source has its own name. (In the status and everywhere
+else the id is under `source`; a board sends `live.sources[].source` as `live_source`.)
 
-`live_on`, `live_off`, `live_level`, `start_break`, `record_start`, `record_stop`, `closure`.
-Defined in `docs/live/control-api-live.md`. No other project may use these names.
+A live command is heard about 50 ms after it is taken, not the half second of 9.1
+(`start_break` excepted). No other project may use these names. **There are no
+`remote_go_live`, `remote_start_break` or `remote_hand_back` commands**: the app design's
+three names were never built; a phone remote sends its requests through its own audio link
+and they arrive as `live_on`, `live_off` and `start_break` (section 18).
 
 ### 9.5 Fixed reasons
 
@@ -880,7 +930,7 @@ These rules are what make a double tap, a slow answer and two people at once har
 | What came back | Was it done? | Try again sends |
 |---|---|---|
 | 200 | Yes (or, with `duplicate`, it had been already) | nothing: show "Aired answered: …" |
-| 202 (assistant only) | Not yet: waiting for a person | nothing |
+| 202 (an assistant; or a phone asking the studio) | Not yet: waiting for a person | nothing |
 | 400, 403, 404, 409, 410, 422, 429 | No; Aired's sentence says why | only on a new press, with a **new id** |
 | 503 | No, and it never will be | a **new id** |
 | 500 | Unknown | nothing by itself: show Aired's sentence; the person looks at the status and presses again if needed (a **new id**) |
@@ -896,8 +946,9 @@ These rules are what make a double tap, a slow answer and two people at once har
 8. A **hold-to-confirm** counts only one pointer held inside the button for the whole time;
    sliding off cancels; a key held down does not count.
 
-The same ids and rules apply to `PUT …/log`, `PUT …/carts`, and to the relay, which must
-pass `request_id` through untouched and never send a command again by itself (section 19).
+The same ids and rules apply to `PUT …/log`, to Project 6's commands, and to the relay,
+which must pass `request_id` through untouched and never send a command again by itself
+(section 19).
 
 ---
 
@@ -920,15 +971,28 @@ a clear (`alarms.history`).
 | `count` | whole number | BUILT | How many times it happened while active. |
 | `happened` | text or null | PLAN 4 (0.2, E1) | What happened: one sentence naming the thing. |
 | `doing` | text or null | PLAN 4 | What Aired is doing about it right now. |
-| `todo` | text or null | PLAN 4 | What the person should do: one instruction anyone can follow, or the sentence "You do not need to do anything." All three are null for an alarm raised the old way. |
+| `todo` | text or null | PLAN 4 | What the person should do: one instruction anyone can follow, or the sentence "You do not need to do anything." (which may be followed by a second sentence beginning "If"). All three are null for an alarm raised the old way. |
 | `needs_person` | true/false | NEW (R1) | True when a person must act for this to be put right. Decided per alarm by Aired, not worked out from the words ("Nothing yet. If this is still here in two minutes…" is `false`). |
 | `seen` | `{"by", "at"}` or null | NEW (R1) | Someone marked it seen. Clears nothing. |
 
-Examples of the three parts, with the six texts Plan 4 pins word for word:
+Examples of the three parts, with the six texts Plan 4 pins (one of them amended, below):
 `alarm.on-fallback`, `alarm.output-down-main`, `alarm.no-log`, `alarm.file-missing-p0415`,
 `alarm.disk-low`, `alarm.silence`; in a list, `alarms.active.three-parts`. As written today:
 `alarm.as-built.silence`, `alarm.as-built.on-fallback`, `alarm.as-built.engine-down`,
-`alarm.as-built.no-log`.
+`alarm.as-built.no-log`. Project 6's, with the same fields: `alarm.live-dropped`,
+`alarm.live-request`, `alarm.pairing-waiting`, `alarm.stream-down`.
+
+**No alarm sentence names a button.** An alarm is read on the built-in page, in the app, on
+the command line and by an assistant, and a button that only one of them has ("press Copy
+a report") is wrong on the others. So `todo` says the action in words that are true
+everywhere: "send a report from Aired", "put this phone on air", "allow this phone", "load
+today's log again". It may name a folder, a device, a file or a setting, which are the
+same on every screen. Every screen must therefore offer the actions alarms speak of,
+under whatever name it likes: a way to send or copy a report, to load the log again, to
+put a source on air, to allow or refuse a phone. (Controller's ruling, 2026-12-11. It
+changes one of Plan 4's six pinned texts: `on-fallback`'s `todo` is now "Nothing yet. If
+this is still here in two minutes, send a report from Aired to whoever looks after it."
+The line of Plan 4 to amend is in `docs/api/README.md`, "Amendments".)
 
 **The three-sentence card.** Every screen shows an alarm as:
 
@@ -948,13 +1012,22 @@ alarm not converted yet), and for a key the app has never heard of without parts
 under WHAT YOU SHOULD DO show "Nothing you need to do unless it stays. If it does, call
 <contact>." (the contact of 11.4, or "whoever looks after your station's computer").
 
-**When `needs_person` is missing:** take it as true when `todo` is present and is not exactly
-"You do not need to do anything."; as false otherwise.
+**When `needs_person` is missing:** take it as true when `todo` is present and does not
+begin with "You do not need to do anything."; as false otherwise.
 
-**The top line of Simple mode** is made from the active alarms: none → "EVERYTHING IS FINE";
-some, and none with `needs_person` → "AIRED IS HANDLING A PROBLEM — nothing for you to do";
-any with `needs_person` → "THIS NEEDS YOU: " and the `todo` of the worst such alarm. (Plan
-4's `summary`, 6.3, is a different sentence for the same fact; section 21, item 6.)
+**One summary sentence, everywhere.** The top line of the app's Simple mode **is** the
+status's `summary.text`, in `summary.colour` (6.3): the sentence the built-in page, the
+command line and an assistant give. The app adds no sentence of its own ("EVERYTHING IS
+FINE" and the like, from the app design, are not used). Under it, when any active alarm
+has `needs_person`, Simple mode shows that alarm's `todo` (the worst such alarm first):
+that is the alarm's own sentence, not a second summary.
+
+When `summary` is missing (an Aired without Plan 4's Task E2), the app makes the same
+sentence by Plan 4's rule: the headline of 6.2 is ON AIR or LIVE and there is no active
+alarm → green, "ON AIR — everything is normal"; ON AIR or LIVE with *n* active alarms →
+amber, "ON AIR — 1 thing needs attention" / "ON AIR — *n* things need attention"; any other
+headline → red, "OFF AIR — " and the line under the headline; not live (section 8) → grey,
+"Not connected to Aired — showing the last thing known".
 
 **Alarms clear themselves.** No route dismisses an alarm. An Aired that restarts clears every
 alarm its predecessor left and raises again whatever is still wrong.
@@ -963,10 +1036,14 @@ alarm its predecessor left and raises again whatever is still wrong.
 
 `alarms.catalogue` lists every key stem: the 34 that exist today with their severities
 (the table in `docs/engine/station.md`), the four Plan 4 adds (`fallback-not-ready`,
-`device-renamed:<name>`, `supervisor-slow`, `keys-readable-by-others`), and one this contract
-adds (`assist-auto-started`, R3: Aired started an item itself because nobody pressed Start
-next). Project 6's keys are in its own document. The list grows; a client must not need to
-know a key to show its alarm.
+`device-renamed:<name>`, `supervisor-slow`, `keys-readable-by-others`), and Project 6's
+(under `live`: `live-…`, `pairing-waiting`, `recording-failed`, `stream-…`, `closure-down`;
+their sentences are in `docs/live/control-api-live.md`, section 9). This contract adds no
+key of its own. The list grows; a client must not need to know a key to show its alarm.
+
+`recording-failed:<name>` (LIVE: a feed did not record) is a different key from
+`record-failed:<process>` (BUILT: the supervisor could not write a process's child record).
+Project 6's design called both `record-failed`; the recording's key was given its own stem.
 
 ### 11.3 Seen (NEW, R1)
 
@@ -1007,8 +1084,8 @@ message) under `waiting`, as a `Waiting`:
 | Field | Meaning |
 |---|---|
 | `id` | The request's id (the `waiting_id` above). |
-| `command` | `skip`, `play_now` or `resume` (later also `start_next`). |
-| `item_id`, `log_date` | The item it means (null for `resume`). |
+| `command` | `skip`, `play_now` or `resume`; with Project 6 also `live_on`, `live_off`, `start_break`, `live_level`. A client shows `sentence` and needs no rule per command. |
+| `item_id`, `log_date` | The item it means (null for `resume` and for the live commands, whose `sentence` names the source). |
 | `sentence` | Ready to show: `Skip "Blue Sky Morning" by The Harbour Lights, which is on air now`. |
 | `reason` | The assistant's reason. |
 | `asked_by` | Who asked (the name of the assistant or of its app). |
@@ -1083,7 +1160,7 @@ Each item:
 | Field | Meaning |
 |---|---|
 | `item_id` | The item's id in the log. |
-| `kind` | `song`, `voice_track`, `spot`, `imaging`, `liner`, `id`, `sweeper`, `bed`, `command`. (RESERVED, P6: `live`, `record`.) |
+| `kind` | `song`, `voice_track`, `spot`, `imaging`, `liner`, `id`, `sweeper`, `bed`, `command`. (Never `live` or `record`: those are *side items*, not part of the running order, and are answered apart: 13.2.) |
 | `title`, `artist` | Text or null. |
 | `time` | The scheduled start the log wrote, with the station's offset. |
 | `timing` | `hard` (a timed item: must start exactly at `time`), `soft`, or `none`. |
@@ -1108,16 +1185,22 @@ dropped" (`droppable`, `soft_overrun`, `hard_overrun`), "file missing" (`missing
 |---|---|
 | each item: `audio`, `segue`, `droppable`, `hour`, `break_id`, `command` | The rest of the item exactly as the log file has it (`docs/engine/log-format.md`): the file's path under the audio folder; `cue` or `cut`; may it be dropped to stay on time; the log hour it belongs to; its break; a command item's text. Null where the log has none. |
 | each item: `seconds` | How long the item's audio plays, in seconds, or null when its file is not in the library. |
-| each item: `after` | `go_on` or `wait` (R3, section 17; `go_on` when the log does not say). |
+| `side_items` | LIVE (capability `live`; an empty list when the log has none). The log's `live` and `record` items (a window in which a live source is on air; a recording of a feed), each exactly as the log file has it with `id` renamed `item_id`: `kind`, `time`, `until`, `source`, `mode`, `cover_spots`, `talent_may_start`, `name`, `title`, `hour`. They take no time in the running order and have no planned fields. Defined in `docs/live/log-kinds.md`. `log.get.side-items`. |
 | `on_air` | Null, or the part of the log on air now: `from`, `to` (times) and `item_ids`. The editor locks these rows: "On air now. To change this hour use the board." `to` is when a change to the rows after it can first be heard. |
 | `newest_version` | The newest published version of this date. When it is greater than `version`, a newer version is published and takes over later. |
 
 **Making a log file from this answer.** A log file (the body of the routes below) is
 `{"aired_log": 1, "station": "<id>", "date": "<date>", "items": [...]}`; each item is the
 answer's item with `item_id` renamed `id`, and only the fields `id`, `kind`, `audio`, `time`,
-`timing`, `segue`, `droppable`, `hour`, `break_id`, `title`, `artist`, `command`, `after`,
+`timing`, `segue`, `droppable`, `hour`, `break_id`, `title`, `artist`, `command`,
 leaving out the ones that are null. A new item's `id` is made by the app: 1 to 64 of
 `A-Za-z0-9_-`, unique in the day.
+
+**Side items must be carried through.** After the running items the file holds every entry
+of `side_items`, with `item_id` renamed `id` and every other field **exactly as it came**,
+fields the app does not know included. An editor that does not show live windows still
+copies them: leaving them out would publish a log with the remote broadcast removed. (On
+an Aired without the capability `live` there is no `side_items` and nothing to copy.)
 
 ### 13.3 Checking a draft (NEW, R1)
 
@@ -1142,7 +1225,7 @@ more than once a second) and shows only Aired's answer; it never works timing ou
 |---|---|
 | `base_version` | The version the draft was made from (0 when the day had no log). |
 | `reason` | Why (1 to 200 characters), as for a command. |
-| `who`, `request_id` | As for a command; section 10 applies. |
+| `who`, `request_id`, `source` | As for a command; section 10 applies. |
 | `log` | The whole day, as a log file. |
 
 Aired writes the file `logs/<date>.json` and publishes it by the rules that exist. Answer
@@ -1166,6 +1249,10 @@ Refusals:
 - 422 `log_invalid` with `problems` as in the check: nothing is written
   (`log.put.422-would-not-play`).
 - 400, 403, 413 as everywhere.
+- **The assistant's key** (3.4): accepted with a reason when the change touches only hours
+  that are not on air (`log.put.assistant`); 403 `on_air_part` when it changes, adds or
+  removes any item of the part of the log on air, a side item whose window is open now
+  included (`log.put.assistant.403-on-air`). Nothing is written when it is refused.
 
 **Going back to a version** is publishing that version's log again as a new version, with
 `base_version` the newest: history is never rewritten.
@@ -1174,8 +1261,10 @@ Refusals:
 
 `GET …/log/versions?date=YYYY-MM-DD` → `{"date", "versions": [...]}`, newest first
 (`log.versions`): `version`, `in_force` (it is the one the engines play now), `takes_over_at`,
-`published_at`, `by`, `source` (`app`, `page`, `api`, `cli`, `mcp`, or `folder` for a file
-dropped in the log folder), `reason` (`by` and `reason` are null for `folder`).
+`published_at`, `by`, `principal` (`operator` or `assistant`, so a screen can say "The
+assistant changed Fri 4 pm (version 5)"), `source` (`app`, `page`, `api`, `cli`, `mcp`, or
+`folder` for a file dropped in the log folder), `reason` (`by`, `principal` and `reason`
+are null for `folder`).
 
 `GET …/log?date=YYYY-MM-DD&version=N` answers that version in the shape of 13.2; its planned
 fields are null unless it is the version in force.
@@ -1199,14 +1288,24 @@ A row (one per item, written a few seconds after the item ends, never changed):
 | `path` | The audio file. |
 | `start`, `end`, `start_block`, `end_block` | The part of the item that was scheduled to sound (UTC). |
 | `played_as` | `scheduled`, `fill`, or `stand_in` (with `for_item`: the missing item it replaced). |
-| `ended` | `complete`, `cut`, `skipped`, `dropped`, `not_aired`. Screens say PLAYED IN FULL, CUT SHORT, SKIPPED, DROPPED, DID NOT AIR. (RESERVED, P6: `covered` and the values of live rows.) An unknown word is shown as it is. |
+| `ended` | `complete`, `cut`, `skipped`, `dropped`, `not_aired`. Screens say PLAYED IN FULL, CUT SHORT, SKIPPED, DROPPED, DID NOT AIR. LIVE: also `covered` (a live source was on air over it; `aired` is false; screens say COVERED BY LIVE, and it counts as not aired). An unknown word is shown as it is. |
 | `on_air_ms` | How much of it the main output really took from an engine. |
 | `aired` | True when some of it aired and no more than 500 ms (or a tenth of it, if less) is missing. **A row with `aired` false is marked DID NOT AIR whatever `ended` says.** |
-| `faults` | Text notes: `fallback N ms`, `silence N ms`, `stopped`, `output down N ms`, `no record N ms`, `replayed N ms`, `dropped: <reason>`. |
+| `faults` | Text notes: `fallback N ms`, `silence N ms`, `stopped`, `output down N ms`, `no record N ms`, `replayed N ms`, `dropped: <reason>`. LIVE: also `covered by live N ms`, `live over N ms`. |
 
 A row may instead be a **gap**: `{"gap": true, "from_block", "to_block", "reason"}` (and
 `"clock_moved_back": true` for one kind). A screen shows a gap as a gap, in words, never
 hides it. A client skips any row that has neither `item_id` nor `gap`.
+
+**LIVE: a live row.** With Project 6 the record also has a row for each time a live source
+was on air: `"kind": "live"`, `source`, `title`, `grant`, `log_item`, `log_date`, `mode`,
+`start`, `end`, `start_block`, `end_block`, `on_air_ms`, `ended` (`complete`, `operator`,
+`talent`, `dropped`, `silent`, `window_closed`, `break`, `stopped`, `revoked`, `limit`,
+`input_lost`, `missing`), `path`, `faults`, `by` (`aired.get.live`; defined in
+`docs/live/control-api-live.md`, section 7). **A live row has no `item_id`**, so a client
+built before Project 6 skips it by the rule above and is not broken; a client that knows
+the capability `live` recognises it by `kind` and shows it ("LIVE: Sam at the stadium,
+7:00 to 7:59 pm, ended by the talent").
 
 **`GET …/audit`** (BUILT) answers `{"audit": [...]}`: the last 500 commands received, oldest
 first (`audit.get`). Each line: `time`, `station`, `who`, `source`, `command` (null when the
@@ -1223,11 +1322,27 @@ what-aired row by time and item ("Skipped by Sam, reason: wrong song").
 **`GET …/library?q=&category=&limit=`** (PLAN 4, A3) searches the station's audio
 (`library.search`):
 
-- `q`: 1 to 64 characters of `A-Z a-z 0-9 - _`, words joined with `+` (the one place a `+`
-  stands for a space; nothing else is decoded). Every word must match the title, the artist
-  or the path, whatever the case. Anything else is 400 with a sentence
-  (`library.search.400`).
-- `category`: an exact folder name. `limit`: 1 to 50, default 20.
+- `q`: the words to look for, **in any language**. Stations play Spanish-language music and
+  more, so a search must take "canción", "Beyoncé", "Мумий Тролль" or "周杰倫" as typed
+  (`library.search.accented`). On the wire (the request line is ASCII only, 2.2) `q` is
+  UTF-8 with every byte outside `A-Z a-z 0-9 - _` written as `%XX`, and words joined with
+  `+` (or `%20`). `q` and `category` are the only two places in this API where anything is
+  decoded. After decoding, `q` must be valid UTF-8 and 1 to 64 characters, each a letter or
+  a digit of any script, `-`, `_`, `'` or a space; anything else (control characters, other
+  punctuation, bytes that are not UTF-8) is 400 with a sentence (`library.search.400`).
+- **Matching.** Every word must match the title, the artist or the path. Case is ignored
+  in every script that has case. A plain Latin letter also matches the same letter with a
+  mark, by a small fixed table (á à â ä ã å → a; é è ê ë → e; í ì î ï → i; ó ò ô ö õ → o;
+  ú ù û ü → u; ñ → n; ç → c; and their capitals), so "cancion" finds "Canción" and "beyonce"
+  finds "Beyoncé". A word typed *with* its mark matches only titles that have it.
+- `category`: an exact folder name, decoded the same way ("M%C3%BAsica"). `limit`: 1 to
+  50, default 20.
+
+  This replaces Plan 4 Task A3's rule ("letters, digits, spaces written as `+`, `-`, `_`;
+  the API decodes nothing else"), which could not search a title by its own letters
+  (controller's ruling, 2026-12-11; the amendment to A3 is in `docs/api/README.md`).
+  It needs no new crate: percent-decoding and the table are a few lines, and Rust's own
+  `char::is_alphanumeric` and `to_lowercase` cover every script.
 - Answer: `{"items": [...], "more": true/false}`. Each item: `path` (under the audio folder),
   `category`, `title`, `artist`, `seconds`, `usable`, `why_not` (Aired's reason when it
   cannot use the file).
@@ -1248,8 +1363,10 @@ jump around. With `?small=1`: a small compressed copy (Ogg Opus) for phones on s
 404 `no_such_file` (`library.audio.404`). The key goes in the header as everywhere: there is
 no `token` query form here.
 
-The app turns a search box into `q` itself: it lower-cases nothing, replaces each run of
-other characters with `+`, and if nothing is left says "Type letters or numbers to search."
+The app turns a search box into `q` itself: it keeps every letter and digit of any
+language, `-`, `_` and `'` as typed, replaces each run of other characters with one space,
+then writes the result as UTF-8 with `%XX` for every byte outside `A-Z a-z 0-9 - _` and `+`
+for each space; if nothing is left it says "Type letters or numbers to search."
 
 ---
 
@@ -1300,7 +1417,9 @@ For the handful of settings the app design lets a station manager change from a 
 Plan 4's draft does not carry:
 
 `GET …/settings` → `{"settings": [...]}` (`settings.get`). Each: `key`; `value`; `kind`
-(`text`, `whole_number`, `number`, `yes_no`); `min`, `max` where they apply; `label` and
+(`text`, `whole_number`, `number`, `yes_no`, `choice` with `choices`: a list of `value`
+and `label`; a kind the client does not know is shown and cannot be changed); `min`,
+`max` where they apply; `label` and
 `says` (Aired's words for it); `needs_restart` (it takes effect when Aired next starts);
 `whole_pc` true for a setting that is the PC's, not the station's. Secrets are never listed.
 
@@ -1310,129 +1429,148 @@ are made or none: 400 `invalid` with `key` (`settings.put.400`). Audited as comm
 `set_settings`.
 
 The keys in this version: `name`, `silence_seconds`, `target_lufs`, `lookahead_blocks`,
-`assist_auto_start_seconds` (R3), `allow_lan`. A client shows whatever keys the list holds,
-by `kind`, with Aired's words. Settings that could take a station off the air (its sound
+`allow_lan`. On an Aired with the capability `live`, three more, each one of Project 6's
+settings (`docs/live/control-api-live.md` 2.1) under a flat name:
+
+| Key | Kind | Default | Project 6's setting | Says |
+|---|---|---|---|---|
+| `live_phones_grace_seconds` | `whole_number`, 0 to 15 | 5 | `phones.grace_seconds` | "If a phone remote's connection blips, Aired puts the talent back on air by itself when it returns within this many seconds. 0 means never: after any blip a person puts them back on air." |
+| `live_phones_may_start_themselves` | `yes_no` | no | `phones.may_start_themselves` | "Paired phones may put themselves on air. When this is off, someone at the station puts each phone on air, unless the log or an operator has allowed that phone." |
+| `live_default_until` | `choice`: `next_timed_item`, `max_open_hours` | `next_timed_item` | `default_until` | "When a live source is put on air by hand with no end time: it comes off at the next item that must start on time / it stays on until someone takes it off (4 hours at most)." |
+
+The first and third defaults are provisional (`docs/api/owner-questions.md`, questions 1
+and 2); each default is one value in one table of `control-api-live.md` 2.1.
+A client shows whatever keys the list holds, by `kind`, with Aired's words. Settings that could take a station off the air (its sound
 outputs, removing it) are not here: they are the setup routes, on the station PC.
 
 ---
 
-## 17. Live assist and hot buttons
+## 17. Not built now: "the log waits for the talent" and hot buttons (carts)
 
-### 17.1 Live assist (NEW, R3: the engines; wired by R1; capability `live_assist`)
+**The log waits for the talent** (an item that does not start until a person presses Start) is not built now: it belongs to a later plan written jointly by Project 4 and Project 6, and until that plan exists the capability `live_assist` is never listed and nothing in this contract depends on it.
 
-Live assist is a mode **of the station**: in it, after an item marked `wait`, Aired plays
-nothing until a person presses **Start next**. How the two engines are told (a record on disk
-that both read, as for stop and skip) is track R3's own plan; this contract fixes only what a
-client sees. Project 6 asks one thing of that plan (its section 21): whatever makes the log
-wait must lapse by itself, so that if everything that renews it dies the log starts again.
+**Hot buttons (carts)** are not built now: they belong to the same later joint plan, and until it exists the capability `carts` is never listed and nothing in this contract depends on them.
 
-| Piece | What |
-|---|---|
-| Status `assist` | `mode`, `auto_start_seconds`, `waiting_for_start` (6.4). |
-| Log item `after` | `go_on` (the next item starts by itself) or `wait`. In `auto` mode `wait` is ignored. |
-| `set_mode` | `{"command": "set_mode", "mode": "assist"}` turns it on; `"auto"` turns it off and starts anything being waited on (`commands.set-mode`). Turning it on is a hold on screen; turning it off is one tap, always allowed (8.4). |
-| `set_after` | Flips `after` for an item of the part of the log on air, without publishing a log (`commands.set-after`). 409 when the item has started. |
-| `start_next` | Starts the item Aired is waiting on, naming it (`commands.start-next`). 409 `not_waiting` when Aired is not waiting on that item: it started it itself, or another is next (`commands.start-next.409-not-waiting`). |
-| Auto-start | When the station has waited `auto_start_seconds` (the setting `assist_auto_start_seconds`, default 10; 0 = never), Aired starts the item itself and raises the alarm `assist-auto-started` ("You did not start the next item, so Aired did."). The screen counts down to `waiting_for_start.auto_start_at` by the stopwatch rule of 8.1. |
-| `play_next` | Puts a library file after the item on air (`commands.play-next`). The answer adds `new_item_id`. 409 when the item named is no longer on air. |
-| `remove_coming` | Takes an item that has not started out of the part of the log on air (`commands.remove-coming`). It is recorded as skipped. 409 when it has started. |
+(The same two sentences are in `docs/live/control-api-live.md`, section 11, and
+`docs/live/app-interface.md`, section 6.)
 
-"This hour is 0:40 LONG / SHORT / ON TIME" is read from `GET …/log` (13.1), not worked out
-by the app.
-
-### 17.2 Hot buttons / carts (NEW; the list: R1; the audio: **unowned**)
-
-| Piece | What |
-|---|---|
-| `GET …/carts` | `{"version", "carts": [{"cart_id", "name", "audio", "seconds", "page", "position", "symbol", "colour", "usable"}]}` (`carts.get`). `cart_id` is 1 to 32 of `A-Za-z0-9_-`. `symbol` and `colour` are words from a short fixed list in the app's word list; an unknown one is shown plain. |
-| `PUT …/carts` | The whole list with `base_version`, `who`, `reason` (`carts.put`); 409 `newer_version` as for a log. Right `log`. |
-| `cart_play` | Plays a cart over the programme, heard at once (`commands.cart-play`). A `request_id` seen before is not played twice. 409 when it is already playing. |
-| `cart_stop` | Stops one playing cart (`commands.cart-stop`). A second tap on a playing cart sends this, so a nervous double tap gives a blip, not two overlapping jingles. |
-| `carts_stop_all` | Stops them all (`commands.carts-stop-all`). A safe direction (8.4). |
-| Status `carts` | The carts playing now and the time each has left (6.4). |
-
-The app design gives the cart audio to "the live audio path", which Project 6 builds; Project
-6's design does not mention carts at all. Until someone owns the audio, no Aired lists the
-capability `carts`, the app hides the cart wall, and the mock plays pretend carts (section 21,
-item 12).
+What that means here: the status has no `assist` or `carts` field and the overview no
+`mode`; log items have no `after` field; there are no `set_mode`, `set_after`,
+`start_next`, `play_next`, `remove_coming`, `cart_play`, `cart_stop` or `carts_stop_all`
+commands, no `…/carts` route, no `assist_auto_start_seconds` setting and no
+`assist-auto-started` alarm; the app hides live assist and the cart wall; the mock plays
+neither. Those names are **held for the joint plan** (nobody else may use them) and are
+promised by nothing: that plan may keep or change them. A first draft of this contract
+defined them all; they were taken out at the reconciliation (controller's ruling,
+2026-12-11), and the app tracks that would have built on them (APP-R3, APP-A4) wait for
+the joint plan.
 
 ---
 
-## 18. Reserved for Project 6, and what the app needs from it
+## 18. Live sources, phone remotes and streams (Project 6): what the app uses
 
-### 18.1 Reserved
+Project 6 defines all of this in its own pages; this section says which screen uses what
+and is the matched pair of `docs/live/app-interface.md` (its sections 4, 5 and 6A). Where
+a name appears in both, it is the same name with the same shape. Nothing below is still
+open between the two projects.
 
-Defined in `docs/live/control-api-live.md` and `docs/live/app-interface.md` (being written
-by Project 6's interface track; this contract does not define them):
+| For | Read |
+|---|---|
+| Settings, files, commands, routes, status fields, what-aired rows, alarms | `docs/live/control-api-live.md` |
+| The phone's remote core (`RemoteAudio`): calls, events, what each side must do | `docs/live/app-interface.md` |
+| The phone-to-station link (for Project 6's own builders) | `docs/live/remote-link.md` |
+| The `live` and `record` log items | `docs/live/log-kinds.md` |
 
-- Routes: `GET …/live`; `POST …/live/invites`; `GET …/live/devices`;
-  `POST …/live/devices/<id>/allow`; `DELETE …/live/devices/<id>`;
-  `GET/PUT/DELETE …/streams[/<name>]`; `POST …/streams/test`.
-- Commands: `live_on`, `live_off`, `live_level`, `start_break`, `record_start`,
-  `record_stop`, `closure`.
-- Status fields: `live`, `streams`, `outputs[].live_class`.
-- Log item kinds `live` and `record`; what-aired rows with `"kind": "live"` and
-  `"ended": "covered"`; `source` `phone` in the audit.
-- Alarm keys `live-…`, `relay-unreachable`, `priority-on:…`, `closure-down`, `stream-…`,
-  and `record-failed:<name>` for a recording (note: `record-failed:<process>` already exists
-  today with another meaning; section 21, item 15).
-- Capabilities `live` and `streams`.
-- The phone's `RemoteAudio` object (Project 6 calls it the *remote core*).
+### 18.1 On the control API (the studio's screens)
 
-### 18.2 What the app needs from Project 6
+Capabilities `live` and `streams` (section 4). Routes: section 5. Commands: 9.4. Status:
+6.5. What aired: section 14. The log's side items: 13.2. Settings a manager can change
+from a screen: 16.3. Alarms: `alarms.catalogue` under `live`, each with `happened`,
+`doing`, `todo`, `needs_person` like every other alarm.
 
-The phone remote screens (app design, section 8.11) and three things on the studio screens
-rely on exactly the following. "Have" means Project 6's design (its sections 7 to 9 and 15)
-already provides it; "NEED" means the app design relies on it and Project 6's design does not
-provide it, or provides something different.
-
-**From the remote core on the phone (`RemoteAudio`).** The phone remote screens use **only**
-this object while a remote is running: no control-API token, no WebSocket of section 7.
-
-| The screen shows or does | Needs | Status |
+| The screen shows or does | Uses | Right |
 |---|---|---|
-| Pair a phone | `pair(invite_text, my_name)`; event with the result | Have. The invite is a QR code or a link. The app design chose **no QR scanner** (licence of the usual scanner package); so the app needs the **link or pasted-text** form to be enough on its own. NEED: confirm. |
-| The list of stations this phone can do a remote for | `stations()` | Have |
-| "Get ready": connect before going live, hear the station | `connect(station)`, `disconnect()`, `open_mic(options)`, `close_mic()`; event `connection` | Have |
-| State the screens follow | event `connection` (`connecting`, `direct`, `relayed`, `tcp`, `reconnecting`, `failed` + why) and event `air` (`listening`, `standby`, `counting_in`, `on_air`, `in_break` + seconds left, `stalled`, `off_dropped`, `off` + who/why) | Have. The app design's own state names (`idle`, `ready`, `lost`, `interrupted`) are dropped in favour of these. |
-| "Connection: GOOD (direct)" | `connection` (direct/relayed/tcp); event `quality` (0–4 bars, loss %, round trip, bitrate step, estimated delay) | Have. NEED: which bars mean GOOD, FAIR, POOR (the app shows a word, not bars). Call until told: 4–3 GOOD, 2 FAIR, 1–0 POOR. |
-| "Delay to the station: 0.2 s" | `quality`: estimated delay to air | Have |
-| Your microphone level, the station's level | event `levels`, ten times a second (the app needs at least five) | Have |
-| Hear the station: on/off and volume | `set_return_volume(0..1)` (0 is off) | Have |
-| Headphones warning | event `route` | Have (the app design did not have this; it adds a line "Plug in headphones to hear the station while your microphone is on.") |
-| **HOLD TO GO LIVE**, lit only when it will work | `request_air()`; event `may` (`request_air`) | Have |
-| "Go live **after this song**" / "now" (the app's default is after this song) | an option on `request_air` | **NEED.** Project 6 has only "now". Without it the app offers only "Go live now". |
-| 3-2-1 before going live | `air`: `counting_in` | Have |
-| **MUTE**, at once, with no network | `set_mic_mute(bool)` | Have. NEED noted: Project 6 returns the station to its log after 10 s of mute; the mute screen must therefore say "Muting for more than 10 seconds puts the station back on its music", and the app needs the event when that happens (`air`: `off` + why, and `notice`). |
-| **START BREAK**, showing what the break is first ("3 spots, 1:30") | `start_break(break_id or none)`; `may` (`start_break`); event `station` ("next break in") | Have the call. **NEED:** the next break's `break_id`, number of items and length in the `station` event, so the button can say what it will play and name the break it expects. |
-| "BREAK: 1:12 left — you are back on in 1:12" | `air`: `in_break` + seconds left | Have |
-| "Next timed item: News in 12:40" and its two-minute warning | event `station`: now/next titles, "window ends in" | **NEED:** the next timed item's title and seconds until it. And a ruling: the app design says "the station takes over then"; in Project 6 a covering remote is **not** ended by a timed item, only by its window's `until`, a spot break, or 4 hours (section 21, item 10). |
-| **HOLD: BACK TO THE STATION** | `leave_air()` | Have |
-| "CONNECTION LOST … You are NOT on air" | `air`: `stalled` (0.4 s without audio), then `off_dropped` (5 s) | Have, with a difference the screen must show (section 21, item 9): during `stalled` the talent is put **back on air by itself** if audio returns within the 5-second grace. |
-| After a drop: "You're reconnected. Go live again?" (never by itself) | `air`: `standby` after `off_dropped`; `may` | Have; both designs agree |
-| "Controls are not connected, but you are still on air" | — | Not needed: in Project 6 commands ride the audio session, so controls and audio cannot be lost separately. The app drops this state. |
-| A phone call takes the microphone | `notice` ("muted by system") and the mute rule | Have (the app design's `interrupted` state becomes this) |
-| The lasting "You are live on WXYZ-FM" notification with Mute; running with the screen locked | — | **Disagreement on who builds it:** the app design expected the package to provide it; Project 6 says the app must (background audio mode, foreground service). Resolution: the **app** builds it (track A7/A9), calling `set_mic_mute`. |
-| Plain-words messages | event `notice` | Have |
-| "Call the studio: 555-0142" | the station's contact | **NEED:** the contact of 11.4 in the `station` event (the phone has no control-API key to ask for it). |
-| Unpair | `forget(station)` | Have |
+| The band "REMOTE ON AIR — Sam's phone" on every board; the headline LIVE | Status `live.sources[]` (an entry with `state` `on_air`; `name`, `type`, `since`, `until`, `quality`); headline row 4a of 6.2 (`status.live`) | `look` |
+| "Connection trouble" on that band | The entry's `state` `stalled` | `look` |
+| The overview's "remote on air" | `live_on_air` (6.6), made by Aired from `live.sources` | `look` |
+| The list of live sources and phones, their levels, the open window, who is asking | `GET …/live` (`live.get`) | `look` |
+| **End remote** (hold) | Command `live_off` with the entry's `source` as `live_source`. Always 200; stays on while the display is not live (8.4) | `air` |
+| Put a waiting phone or a source on air; "after this song"; with an end time | Command `live_on` (`at`, `until`) | `air` |
+| "Sam's phone asks to go on air" | The alarm `live-request:<source>` (`alarm.live-request`), `live.requests`, and `requests` in `GET …/live`; answered by `live_on` for that phone | `air` |
+| "This phone may put itself on air until…" | Command `live_may_start` | `air` |
+| Start the break early from the studio | Command `start_break` | `air` |
+| Trim a source | Command `live_level` | `air` |
+| "Add a phone": show the link and the QR code | `POST …/live/invites` (`live.invites.post`) | `admin` |
+| The list of phones; allow one that is waiting; remove one | `GET …/live/devices`, `POST …/live/devices/<id>/allow`, `DELETE …/live/devices/<id>`; the alarm `pairing-waiting:<device>` | `look` to see, `admin` to change |
+| "Paired phones may put themselves on air"; the grace after a blip; what "no end time" means | `…/settings` keys `live_phones_may_start_themselves`, `live_phones_grace_seconds`, `live_default_until` (16.3) | `admin` |
+| When a drop took a remote off the air | The alarm `live-dropped:<source>` (`alarm.live-dropped`) and the entry's `last_event` | `look` |
+| Streams: the list, each one's connection, set up, test | `GET …/streams`, `PUT`/`DELETE …/streams/<name>`, `POST …/streams/test`; status `streams` | `look` to see, `admin` to change |
+| An assistant asking to put a source on air, take it off, or start a break | A `Waiting` (section 12) whose `command` is `live_on`, `live_off` or `start_break`; answered like any other | `air` |
+| A live window in the log editor | `side_items` (13.2); carried through unchanged by an editor that does not show them | `log` |
 
-**On the control API, for the studio's screens:**
+**Three rules the studio's screens show.** Each is Project 6's behaviour; each has a
+station setting; the first two defaults are provisional and are put to the owner.
 
-| The screen shows or does | Needs | Status |
-|---|---|---|
-| The blue band "REMOTE ON AIR — Sam (phone)" on every board | Status `live`: for each source on air, its `id`, `name`, `type` (phone, card), state, and since when | Have in outline ("`live` (summary)"); NEED the fields named. |
-| The overview's `REMOTE ON AIR` state | The same, as one true/false (`live_on_air` in 6.6) | NEED: R1 reads it from Project 6's status summary. |
-| **END REMOTE** (hold) on the board, for an operator with `air` | Command `live_off` with the source's id | Have |
-| Putting a waiting phone on air from the studio | Command `live_on`; `GET …/live` | Have |
-| "Add a phone", allow it, remove it (Settings → Screens and people) | `POST …/live/invites`, `GET …/live/devices`, `POST …/live/devices/<id>/allow`, `DELETE …/live/devices/<id>` | Have. NEED: which right each asks of a paired screen; this contract proposes `admin` for all four and `air` for `live_on`/`live_off`/`start_break`. |
-| When a drop or a timed item took a remote off air, the studio sees it | Alarm `live-dropped:<source>`; status `live` state | Have |
-| Assistant requests for `live_on`, `live_off`, `start_break` | They wait for a person exactly as section 12 (`Waiting.command` gains these values) | NEED: Project 6 adds rows for its commands to Plan 4's access table. |
+1. **A remote that blips.** When a phone's audio stops, the log is heard within half a
+   second. If the audio returns within the grace, the talent is back on air by itself;
+   after the grace it is a drop and only a person puts them back. The grace is
+   `phones.grace_seconds`, **default 5 s; 0 means never back on air by itself**.
+2. **A timed item during a remote.** A remote started from the log ends at its log item's
+   own `until`. A remote started by a button with no window ends at the next timed item
+   unless the command says otherwise (`default_until`, **default `next_timed_item`**: the
+   log stays in charge). Breaks interrupt a remote either way unless the window says
+   `cover_spots`.
+3. **Who may put a phone on air.** The log (a window with `talent_may_start`), or an
+   operator (`live_may_start` for that phone), or the station setting "paired phones may
+   put themselves on air" (`phones.may_start_themselves`, **default off**). Otherwise the
+   talent's press is a request the studio sees for a minute (the station answers the
+   phone's `live_on` with 202 and the code `asked_studio`:
+   `commands.live-on.phone.202-asked`), and the phone shows "waiting for the studio".
 
-**Numbers the screens assume** (wording changes if they differ, not layout): levels under
-0.3 s old (Have: ten a second); mute silent at the station within 0.3 s (NEED: confirm); the
-station back on its log within 2 s of a drop being noticed (Project 6: 0.5 s after the last
-word at the stall; the drop itself is declared at 5 s).
+### 18.2 On the phone (the remote screens)
+
+The phone remote screens (app design, section 8.11) use **only** the remote core,
+`RemoteAudio`, while a remote is running: no control-API token, no WebSocket of section 7.
+A phone is paired as a remote by Project 6's invite (a link or a QR code), not by the
+six-digit code of 3.5; the two pairings are separate. Every row below is provided by
+`docs/live/app-interface.md`; none is still asked for.
+
+| The screen shows or does | Uses |
+|---|---|
+| Pair a phone | `pair(invite_text, my_name)`; event `pairing`. The invite is the `aired://pair` link, opened on the phone or pasted into a box: **that is enough on its own**. The first app has no QR scanner (the usual scanner package is not approved); it can be added later without changing anything here |
+| The list of stations this phone can do a remote for | `stations()` |
+| "Get ready": connect, hear the station, open the microphone | `connect(station)`, `disconnect()`, `open_mic(options)`, `close_mic()`; event `connection` |
+| The state the screens follow | event `connection` (`idle`, `connecting`, `direct`, `reconnecting`, `failed`; later `relayed`, `tcp`), event `air` (`listening`, `standby`, `counting_in`, `on_air`, `in_break`, `stalled`, `off_dropped`, `off`, with `why`, `countdown_ms`, `by_station`) and event `request`. The app design's own state names are not used; `RemoteAudio.state` is a convenience the screens may ignore |
+| "Connection: GOOD (direct)" | event `quality`: `word` (`GOOD`, `FAIR`, `POOR`, worked out by the core: 3 or 4 bars, 2 bars, 0 or 1), `bars`, `loss_pct`, `round_trip_ms` |
+| "Delay to the station: 0.2 s" | `quality.delay_to_air_ms` |
+| Your microphone level, the station's level | event `levels`, ten times a second |
+| Hear the station: on/off and volume | `set_return_on(bool)`, `set_return_volume(0..1)` |
+| "Plug in headphones to hear the station while your microphone is on." | event `route` |
+| **HOLD TO GO LIVE**, lit only when it will work | `request_air(when)`; event `may` (`request_air`, `why_not`) |
+| "Go live **after this song**" (the app's default) or "now" | `request_air(1)` or `request_air(0)` |
+| **"Asked the studio. Waiting…"** (new state on the "Get ready" screen) | event `request`: `asked` with `ms_left`, then an `air` event when the studio says yes, or `lapsed` ("Nobody at the studio answered. Ask again, or call the studio.") |
+| 3-2-1 before going live | `air`: `counting_in` with `countdown_ms` |
+| **MUTE**, at once, with no network | `set_mic_mute(bool)`. The screen says "Muting for more than 10 seconds puts the station back on its music"; when that happens: `air`: `off`, `why` `muted`, and a `notice` |
+| **START BREAK**, showing what the break is first ("3 spots, 1:30") | `start_break(break_id)`; `may.start_break`; event `station`: `next_break` (`break_id`, `in_ms`, `items`, `length_ms`) |
+| "BREAK: 1:12 left — you are back on in 1:12" | `air`: `in_break` with `countdown_ms` |
+| "Next timed item: News in 12:40" and its two-minute warning | event `station`: `next_timed` (`title`, `in_ms`), `window_ends_in_ms`, `ends_at_next_timed`. **"The station takes over then" is shown only when `ends_at_next_timed` is true**; when it is false the screen counts down to `window_ends_in_ms` and says the news plays underneath |
+| **HOLD: BACK TO THE STATION** | `leave_air()` |
+| "CONNECTION TROUBLE. You may not be on air." | `air`: `stalled`, with `countdown_ms` the grace left. The screen adds "If the connection returns in the next *n* seconds you are back on air." (never shown when the station's grace is 0: there is then no `stalled`) |
+| "CONNECTION LOST. You are NOT on air." | `air`: `off_dropped`; when `by_station` is false, "this phone cannot hear the station" |
+| After a drop: "You're reconnected. Go live again?" (never by itself) | `air`: `standby`; `may`; the press may again be a request (`request`) |
+| A phone call takes the microphone | event `interrupted`; the mute rule above |
+| "Call the studio: 555-0142" | event `station`: `contact` (`name`, `phone`), the contact of 11.4, or null |
+| Plain-words messages | event `notice` |
+| Unpair | `forget(station)` |
+| The lasting "You are live on WXYZ-FM" notification with Mute; running with the screen locked | **Built by the app** (tracks APP-A7 and APP-A9): a foreground service of the microphone type on Android, calling `set_mic_mute`. The core only needs the process kept alive |
+
+Not shown, because it cannot happen: "Controls are not connected, but you are still on
+air". A phone's commands ride its audio link, so the two are never lost separately.
+
+**Numbers the screens assume** (wording changes if they differ, not layout): levels ten a
+second on the phone, and up to 0.5 s old on the studio's meter of a remote; mute silent at
+the station within about 0.3 s; the station back on its log 0.5 s after a phone's audio
+stops, and the drop declared when the grace runs out.
 
 ---
 
@@ -1494,8 +1632,10 @@ words on that button, or null) and `steps`, each with:
 
 The first slice needs the first five and only BUILT routes. The mock also serves `/app/`.
 Scenarios for the log editor ("someone else published": `log.put.409-newer-version`), two
-stations (`overview.get`) and a remote going live and dropping (with a fake `RemoteAudio`)
-are built from the examples named, by the tracks that need them.
+stations (`overview.get`) and a remote going live and dropping (with a fake `RemoteAudio`;
+the studio's side from `status.live`, `alarm.live-dropped` and `alarm.live-request`) are
+built from the examples named, by the tracks that need them. In every scenario
+`app_must_show.top_line` is the summary sentence of 11.1.
 
 ---
 
@@ -1504,30 +1644,37 @@ are built from the examples named, by the tracks that need them.
 "App" is the app design; "P4" is Plan 4; "P6" is Project 6's design; "code" is what
 `aired-station` does today. The rule given to this track: Plan 4 wins for what Plan 4 builds;
 Project 6 wins for what Project 6 builds; the code's real names win over any document.
+"Settled (controller)" marks a ruling made at the reconciliation of 2026-12-11; the full
+order of authority is in `docs/api/README.md`.
 
 | # | Disagreement | Resolution here |
 |---|---|---|
 | 1 | **Who is asking.** App: every screen has its own token with five rights; one "first token". P4: two keys (`operator.key`, `assistant.key`), `principal` operator or assistant, no rights. | Both. P4's two keys stand exactly. Screen tokens (R1) are a third kind of key: always a person, with rights per station. The person's key is Station manager everywhere (the app design's "first token"). Section 3. |
 | 2 | **The assistant's requests.** App: `approvals` in the status, `GET …/approvals`, `POST …/approvals/<id>` with Allow/Refuse, lapse after **60 s**. P4: `waiting` in the status, `GET/POST …/waiting/<id>` with `{"decision": "allow"/"decline"}`, **45 s**, `…/access`. | P4 wins on every name and number. No `approvals` anywhere. The app counts down to `expires_at`. Section 12. |
-| 3 | **The word `waiting`.** App uses it for live assist ("waiting for a person to start the next item"); P4 for the assistant's requests. | `waiting` is P4's. Live assist is `assist.waiting_for_start`. Section 6.4. |
-| 4 | **Alarm parts.** App: `what`, `doing`, `action`, `needs_person`. P4: `happened`, `doing`, `todo` (type `AlarmText`), nothing like `needs_person`. | P4's three names. `needs_person` is kept as a NEW field for R1, because Simple mode's top line needs it and it cannot be worked out safely from the words. Section 11. |
-| 5 | **Alarm sentences name the status page's buttons.** P4's pinned texts say "press Copy a report", "press Stop on the Aired page", "turn that on from the Aired page, under Assistant". The app has "Copy details for support" and its own menus. | Not resolvable here. The app must carry controls with **the same names** (Copy a report; Assistant), or Plan 4's Track E must word alarms without naming a page. Open question 3. |
-| 6 | **Two one-line summaries.** P4 (E2): `summary` "ON AIR — everything is normal / N things need attention / OFF AIR — …". App (Simple mode): "EVERYTHING IS FINE / AIRED IS HANDLING A PROBLEM / THIS NEEDS YOU: …". | Both are carried: `summary` as P4 sends it; the app's line from `needs_person`. One of them should go. Open question 4. |
-| 7 | **Library search.** App: `?q=&kind=&limit=&after=`, items with `id`, `kind`, `length`, `intro`, `last aired`. P4 (A3): `?q=&category=&limit=`, items `path`, `category`, `title`, `artist`, `seconds`, `usable`, `why_not`, and `more`. | P4's route and fields. `id`, `intro_seconds`, `last_aired` are NEW additions (R4). There is no `after`: with `more` true the app says "More than 50 match. Add a word." `q` takes only ASCII letters and digits: section 22, call 7. |
+| 3 | **The word `waiting`.** App uses it for live assist ("waiting for a person to start the next item"); P4 for the assistant's requests. | `waiting` is P4's. Live assist is not built now (item 13), so there is no second use. Section 6.4. |
+| 4 | **Alarm parts.** App: `what`, `doing`, `action`, `needs_person`. P4: `happened`, `doing`, `todo` (type `AlarmText`), nothing like `needs_person`. | P4's three names. `needs_person` is kept as a NEW field for R1, because Simple mode shows the `todo` of an alarm that needs a person, push messages are sent only for those, and it cannot be worked out safely from the words. Project 6's alarms carry it too. Section 11. |
+| 5 | **Alarm sentences name the status page's buttons.** P4's pinned texts say "press Copy a report"; its refusals say "press Stop on the Aired page", "turn that on from the Aired page, under Assistant". The app has other names for those controls. | **Settled (controller): an alarm sentence never names a button that only one screen has**; it says the action in words true on the built-in page and in the app. One pinned text changes (`on-fallback`); Project 6's alarms were reworded the same way. Section 11.1. The refusal sentences of Task A1 are not alarms and stay Plan 4's; rewording them the same way is recommended in `docs/api/README.md`, "Amendments". |
+| 6 | **Two one-line summaries.** P4 (E2): `summary` "ON AIR — everything is normal / N things need attention / OFF AIR — …". App (Simple mode): "EVERYTHING IS FINE / AIRED IS HANDLING A PROBLEM / THIS NEEDS YOU: …". | **Settled (controller): one sentence, Plan 4's.** The app's Simple mode shows `summary.text`; the app design's three sentences are not used. Sections 6.3 and 11.1. |
+| 7 | **Library search.** App: `?q=&kind=&limit=&after=`, items with `id`, `kind`, `length`, `intro`, `last aired`. P4 (A3): `?q=&category=&limit=`, items `path`, `category`, `title`, `artist`, `seconds`, `usable`, `why_not`, and `more`; `q` ASCII only. | P4's route and fields. `id`, `intro_seconds`, `last_aired` are NEW additions (R4). There is no `after`: with `more` true the app says "More than 50 match. Add a word." **`q` takes letters of any language** (controller: stations play Spanish-language music); that amends Task A3. Section 15. |
 | 8 | **Setup.** App: `GET /api/v1/setup`, `GET /api/v1/sound-outputs`, `POST /api/v1/sound-outputs/test`, `GET/PUT /api/v1/settings`, `POST /api/v1/stations`; usable from "a wide screen on the LAN". P4: ten `POST /api/v1/setup/…` routes and `GET /api/v1/system`, the person's key only, **from the station PC only**. | P4 wins. The app's five routes do not exist. First-run, sound outputs and adding a station are done on the station PC only. What P4's draft does not carry (engineer contact, silence time, loudness, look-ahead, allow screens on the network) goes through NEW routes `…/contact` and `…/settings`. Section 16. |
-| 9 | **A remote that blips.** App: "when the link comes back the talent is NOT put on air again by itself". P6: no audio for 0.4 s → the log fades up (`stalled`); audio back **within 5 s** → the talent is faded back on air by itself; only after 5 s is it a drop needing a deliberate press. | P6 builds it, so P6's behaviour stands; the two agree after 5 s. The "connection lost" screen must therefore say, while `stalled`: "If the connection returns in the next few seconds you are back on air." The private-remark risk the app design wanted to remove remains for those 5 seconds; the grace is a setting (0 to 15 s). Open question 1. |
-| 10 | **A timed item and a remote.** App: "a fixed-time item always wins; the remote is told, not asked". P6: a covering remote is ended by its window's `until`, a drop, `live_off` or 4 hours; spots are not covered; a timed item that is not a spot plays underneath, covered. | P6's behaviour stands. The phone's countdown "News in 2:00 — the station takes over then" is only true when the log's live window ends there. The screen counts down to the **window's end and the next break**, which Project 6 provides. Open question 2. |
-| 11 | **Remote commands and pairing.** App: control-API commands `remote_go_live`, `remote_start_break`, `remote_hand_back` naming a session; a `remote` right; pairing a phone by the same typed code as a screen; "go live after this song". P6: `live_on`, `live_off`, `start_break` naming a source; the phone sends them through its own audio session, not HTTP; pairing by QR code or link plus a person's Allow; no "after this song". | P6's names and pairing. The app's three command names do not exist; `remote` is reserved and unused. Needs listed in 18.2 (the link form of the invite; "after this song"). |
-| 12 | **Carts.** App: hot buttons play "through the live audio path" that Project 6 builds. P6: no mention of carts. | The list and the command names are fixed here; the audio has no owner. The capability stays off until it has. Open question 5. |
-| 13 | **Who designs "the log waits for the talent".** App: track R3, "needs its own plan". P6: "belongs with Project 4's live assist … the two designs should agree it once", with a sketch (a pause that lapses unless renewed). | Nobody has designed it. This contract fixes what clients see (section 17.1) and records P6's one condition. R3's plan must be reviewed by Project 6's interface owner before it is built. |
-| 14 | **`source` values.** Code: `page` or `api`, anything else 400. P4: `page`, `api`, `cli`, `mcp`, anything else becomes `api`. P6: adds `phone`. App: needs `app`. | The list is `page`, `api`, `cli`, `mcp` (P4), `app` (R1), `phone` (P6). R1 and P6 must each add their word to the accepted list, or P4's rule turns it into `api`. |
-| 15 | **`record-failed`.** Code: alarm `record-failed:<process>` (a child record could not be written). P6: `record-failed:<name>` for a failed recording of a feed. | Same stem, two meanings. For Project 6 to rename (suggested: `recording-failed:<name>`). Flagged to the controller. |
+| 9 | **A remote that blips.** App: "when the link comes back the talent is NOT put on air again by itself". P6: no audio for 0.4 s → the log fades up (`stalled`); audio back within the grace → the talent is faded back on air by itself; after it, a drop needing a deliberate press. | **Settled (controller; the default is provisional): P6's rule, with the grace a station setting**, `phones.grace_seconds`, default 5 s, where **0 means never back on air by itself** (the app design's rule). The screen says, while `stalled`, how many seconds are left. Section 18.1, rule 1; owner question 1. |
+| 10 | **A timed item and a remote.** App: "a fixed-time item always wins; the remote is told, not asked". P6: a covering remote is ended by its window's `until`, a drop, `live_off` or 4 hours; a timed item that is not a spot plays underneath, covered. | **Settled (controller; the default is provisional): both exist.** From the log: the log item's own `until`. By a button with no window: the station's `default_until`, which is `next_timed_item` unless changed, so the log stays in charge. The phone is told which (`ends_at_next_timed`). Section 18.1, rule 2; owner question 2. |
+| 11 | **Remote commands and pairing.** App: control-API commands `remote_go_live`, `remote_start_break`, `remote_hand_back` naming a session; a `remote` right; pairing a phone by the same typed code as a screen; "go live after this song"; the talent holds a button and is live. P6: `live_on`, `live_off`, `start_break` naming a source; sent through the phone's own audio session; pairing by QR code or link plus a person's Allow; an operator puts a phone on air unless the log or an operator allows that phone. | **Settled (controller): P6's.** The three `remote_*` names do not exist; `remote` is reserved and unused. "After this song" was added by P6. Who may put a phone on air is P6's rule plus the station setting "paired phones may put themselves on air" (default off), and the phone shows "waiting for the studio". Section 18. |
+| 12 | **Carts.** App: hot buttons play "through the live audio path" that Project 6 builds. P6: no mention of carts. | **Hot buttons (carts)** are not built now: they belong to the same later joint plan, and until it exists the capability `carts` is never listed and nothing in this contract depends on them. Section 17. |
+| 13 | **Who designs "the log waits for the talent".** App: track R3, "needs its own plan". P6: "belongs with Project 4's live assist … the two designs should agree it once". | **The log waits for the talent** (an item that does not start until a person presses Start) is not built now: it belongs to a later plan written jointly by Project 4 and Project 6, and until that plan exists the capability `live_assist` is never listed and nothing in this contract depends on it. Section 17. |
+| 14 | **`source` values.** Code: `page` or `api`, anything else 400. P4: `page`, `api`, `cli`, `mcp`, anything else becomes `api`. P6: adds `phone` and `closure`. App: needs `app`. | The list is `page`, `api`, `cli`, `mcp` (P4), `app` (R1), `phone`, `closure` (P6). R1 and Project 6's station track must each add their words to the accepted list, or P4's rule turns them into `api`. Section 3.7. |
+| 15 | **`record-failed`.** Code: alarm `record-failed:<process>` (a child record could not be written). P6's design: `record-failed:<name>` for a failed recording of a feed. | **Settled: the recording's key is `recording-failed:<name>`** (the code's key keeps its meaning). Section 11.2; `docs/live/control-api-live.md` section 9. |
 | 16 | **When a changed log is heard.** App: "a change takes over at the end of the stretch on air, never in the middle of it". Code and `log-format.md`: a new version that plays the same up to now takes over at once, so an edit further down the hour on air **is** heard this hour; only a change to what has played or is playing waits. | The contract follows the code: `PUT …/log` answers `takes_over_at` and `waits`, and the app shows Aired's sentence. The editor still locks the rows of `on_air` (the app design's choice), which is stricter than Aired and safe. |
-| 17 | **Status addition names.** App: `mode`, `waiting`, `carts`, `remotes`, `approvals`, `log_version`. | `assist.mode`, `assist.waiting_for_start`, `carts`, `live` (P6), `waiting` (P4), `log_date` + `log_version`. |
+| 17 | **Status addition names.** App: `mode`, `waiting`, `carts`, `remotes`, `approvals`, `log_version`. P6's first draft: both `live` and a second list `remotes`. | `live.sources` is the one place for live sources and remotes (controller: no built client reads `remotes`, so it is not sent); `waiting` (P4); `log_date` + `log_version`. No `mode`, `assist` or `carts` in this version (section 17). |
 | 18 | **`GET …/assistant`.** App: "whether an assistant is connected, and whether on-air requests are switched on". P4: the switch is `…/access`. | `…/assistant` says only whether one is connected; the switch is P4's `…/access`. |
 | 19 | **Stop asks twice / typed reasons.** The built-in page asks for a typed reason and confirms Stop twice; the app sends a fixed reason and uses a one-second hold. | No API difference: both send `reason`. Recorded so reviewers do not take the app for wrong. |
 | 20 | **Two contract pages.** P4 Task 0.4 writes `docs/engine/control-api-plan4.md`; this is `docs/api/control-api-v2.md`. | This document copies P4's routes from the plan. When P4's page exists and differs from the plan, P4's page wins for P4's routes and this one is corrected. |
 | 21 | **Who provides the lasting notification on a phone.** App: the audio package. P6: the app. | The app (18.2). |
+| 22 | **An assistant publishing a log.** App: an assistant may publish changes to hours not on air. P4: its table gives the assistant `reload_log`; `PUT …/log` did not exist when it was written. | **Settled (controller), by the main design's three levels:** publishing a change to hours not on air is "changing what has not aired yet": allowed, with a reason, audited; never anything that stops or silences. Plan 4 does not forbid it; one row is added to its table. Sections 3.4 and 13.4. |
+| 23 | **The alarm part names in Project 6's pages.** P6's first draft used the app design's `what`, `doing`, `action`. | Plan 4's `happened`, `doing`, `todo` everywhere, plus `needs_person`. |
+| 24 | **A hard `live` item, and new fields on `Log` / `Item` / `Kind` / `TapRecord`.** P6's design: treat `live` "exactly like `command`", and let the log types gain the new kind and fields. Code: a hard `command` item is a real anchor, and those types are built field by field in crates no track may edit. | **The code-grounded version stands** (`docs/live/log-kinds.md`): side items are kept out of the running order in `LogFile { log, side }`; the API answers them as `side_items` (13.2). |
+| 25 | **One identity key per station or per PC** (P6's design says both). | Per station (`docs/live/remote-link.md`, section 2). |
+| 26 | **The word `source` in a live command.** P6's first draft: `{"command": "live_on", "source": "phone:…"}`. Code: every command body already has `source`, the audit label. | **The code's meaning stands.** A command names a live source in `live_source`. Section 9.4. |
 
 ---
 
@@ -1554,19 +1701,22 @@ Each is a decision the documents left open, with what it costs if it is wrong.
    the codes `not_this_pc` and `invalid`, and the sentences of the 403s for the switch, for
    answering a request and for setup, are this contract's guesses.** Plan 4 gives those in
    words only, or not at all. *If wrong:* examples and two models change; no behaviour.
-7. **Library search stays ASCII-only** (Plan 4's rule plus "nothing is decoded"): a title in
-   Spanish, French or any non-Latin script cannot be searched by its own letters. *If wrong
-   (it is, for many stations):* R1/R4 add percent-decoding to `q` only, as a new capability.
-   Open question 6.
+7. **Library search takes letters of any language**, percent-encoded, with a small fixed
+   table so a plain letter finds its accented form (section 15). The first draft kept Plan
+   4's ASCII-only rule; the controller ruled it out. *If wrong:* a station whose titles are
+   in a script with other folding needs (Turkish dotless i, German ß) misses some matches
+   until the table grows; nothing else changes.
 8. **Audition audio takes the key in the header only**, never in the address. *If wrong:* the
    browser build must fetch a file before playing it instead of streaming it (slower start);
    the alternative puts keys in addresses, which get logged.
-9. **What the assistant's key may do with the new commands** (section 3.4): `start_next`
-   waits for a person like `skip`; every other new command, and publishing a log, is refused.
-   *If wrong:* an assistant is less useful in live assist; loosening is one row in Plan 4's
-   table, tightening later would break a promise.
+9. **What the assistant's key may do with what is new** (section 3.4): publishing a log is
+   allowed for hours not on air, with a reason, and refused whole (403 `on_air_part`) when
+   it touches the part on air; Project 6's on-air commands ask a person. *If wrong:* an
+   assistant that wants to fix one item later in the hour on air must ask a person; loosening
+   is one rule, tightening later would break a promise.
 10. **Reload is the `log` right; marking an alarm seen and answering the assistant are `air`;
-    the on-air switch and the contact are `admin`; `PUT …/carts` is `log`.** *If wrong:* a
+    the on-air switch and the contact are `admin`; Project 6's on-air commands are `air` and
+    its phones and streams `admin` to change, `look` to see.** *If wrong:* a
     board operator cannot press Reload; a station manager changes that screen's rights.
 11. **Pairing codes: six digits, 5 minutes, 5 wrong tries, 3 alive at once.** The app design
     gives the first two. *If wrong (too weak):* on a trusted LAN the exposure is 5 guesses in
@@ -1593,10 +1743,19 @@ Each is a decision the documents left open, with what it costs if it is wrong.
     cosmetic.
 20. **The overview is polled every 5 seconds**, not pushed. *If wrong:* the Stations screen
     is up to 5 s behind; it says how old each row is.
-21. **Quality bars to words: 4–3 GOOD, 2 FAIR, 1–0 POOR**, until Project 6 gives thresholds.
-    *If wrong:* a word on one screen.
+21. **Quality in words comes from the remote core** (`quality.word`; 3 or 4 bars GOOD, 2
+    FAIR, 0 or 1 POOR). *If wrong:* a word on one screen.
 22. **The app's fixed reasons and "Add a note" need no API**: a note is the app's own record.
     *If wrong:* notes are not in Aired's audit; a `note` command can be added later.
+23. **`GET …/log` answers side items apart, as `side_items`**, and an editor must copy them
+    into what it publishes (13.2). *If wrong:* an old editor publishes a day without its
+    remote broadcast; the alternative, mixing them into `items`, would break every reader
+    that expects planned times on each item.
+24. **Settings of Project 6 that a manager changes from a screen get flat keys**
+    (`live_phones_grace_seconds` and two more, 16.3) and a new setting kind `choice`. *If
+    wrong:* three labels and one widget.
+25. **Versions carry `principal`** so a screen can say "the assistant changed this". *If
+    wrong:* one field.
 
 ---
 
@@ -1612,7 +1771,7 @@ All in `aired/api-examples/`, each `<name>.json`.
 **Stations and status:** `stations.list`, `status.on-air`, `status.fallback`,
 `status.stopped`, `status.silence-switched`, `status.nothing-reaching-output`,
 `status.not-playing`, `status.no-item`, `status.503.not-ready`, `status.503.stale`,
-`status.v2.everything`, `status.v2.assist-waiting`, `overview.get`.
+`status.v2.everything`, `overview.get`.
 
 **Live status:** `ws.status.on-air`, `ws.status.starting`, `ws.status.alarm-raised`,
 `ws.status.stale`, `ws.status.short`, `ws.events.426-not-a-websocket`,
@@ -1626,10 +1785,7 @@ All in `aired/api-examples/`, each `<name>.json`.
 `commands.reload-log`, `commands.reload-log.unchanged`, `commands.reload-log.404-no-file`,
 `commands.reload-log.422-cannot-play`, `commands.400-missing-reason`,
 `commands.400-unknown-command`, `commands.400-unknown-field`,
-`commands.409-nothing-playing`, `commands.503-not-taken`, `commands.500-failed-part-way`,
-`commands.set-mode`, `commands.set-after`, `commands.start-next`,
-`commands.start-next.409-not-waiting`, `commands.play-next`, `commands.remove-coming`,
-`commands.cart-play`, `commands.cart-stop`, `commands.carts-stop-all`.
+`commands.409-nothing-playing`, `commands.503-not-taken`, `commands.500-failed-part-way`.
 
 **Alarms:** `alarms.active`, `alarms.active.three-parts`, `alarms.history`, `alarms.seen`,
 `alarms.seen.404`, `alarms.catalogue`, `alarm.on-fallback`, `alarm.output-down-main`,
@@ -1643,15 +1799,16 @@ All in `aired/api-examples/`, each `<name>.json`.
 `commands.assistant.429-too-many-waiting`, `waiting.get.waiting`, `waiting.post.allow`,
 `waiting.post.decline`, `waiting.post.second-answer`, `waiting.get.unanswered`,
 `waiting.get.withdrawn`, `waiting.get.404-gone`, `waiting.post.403-assistant`,
-`assistant.get`, `assistant.messages.post`, `assistant.messages.get`.
+`assistant.get`, `assistant.messages.post`, `assistant.messages.get`,
+`log.put.assistant`, `log.put.assistant.403-on-air`.
 
 **The log, what aired, the audit:** `log.get`, `log.get.404`, `log.get.400`, `log.get.v2`,
-`log.check.ok`, `log.check.problems`, `log.put`, `log.put.409-newer-version`,
-`log.put.422-would-not-play`, `log.versions`, `aired.get`, `aired.get.404`, `audit.get`,
-`audit.get.plan4`.
+`log.get.side-items`, `log.check.ok`, `log.check.problems`, `log.put`,
+`log.put.409-newer-version`, `log.put.422-would-not-play`, `log.versions`, `aired.get`,
+`aired.get.404`, `aired.get.live`, `audit.get`, `audit.get.plan4`.
 
-**The library:** `library.search`, `library.search.v2`, `library.search.400`,
-`library.search.503`, `library.audio`, `library.audio.404`.
+**The library:** `library.search`, `library.search.accented`, `library.search.v2`,
+`library.search.400`, `library.search.503`, `library.audio`, `library.audio.404`.
 
 **Who am I, pairing, screens:** `me.person-key`, `me.screen`, `me.assistant`,
 `pairing.create`, `pairing.create.409-lan-off`, `pairing.claim`,
@@ -1664,7 +1821,16 @@ All in `aired/api-examples/`, each `<name>.json`.
 `setup.current`, `setup.progress`, `setup.test-log`, `setup.run-mode`,
 `setup.403-not-this-pc`, `settings.get`, `settings.put`, `settings.put.400`.
 
-**Hot buttons:** `carts.get`, `carts.put`.
+**Live sources, phone remotes and streams (Project 6):** `status.live`, `live.get`,
+`live.invites.post`, `live.invites.409-phones-off`, `live.devices.list`,
+`live.devices.allow`, `live.devices.allow.409-not-waiting`, `live.devices.delete`,
+`commands.live-on`, `commands.live-on.after-item`, `commands.live-on.409-silent`,
+`commands.live-on.phone.202-asked`, `commands.live-off`, `commands.live-off.not-on-air`,
+`commands.live-level`, `commands.live-may-start`, `commands.start-break`,
+`commands.start-break.409-not-next`, `commands.record-start`, `commands.record-stop`,
+`commands.closure`, `streams.get`, `streams.put`, `streams.put.422`, `streams.delete`,
+`streams.test.ok`, `streams.test.refused`, `alarm.live-dropped`, `alarm.live-request`,
+`alarm.pairing-waiting`, `alarm.stream-down`.
 
 **Scenarios for the mock:** `scenario.normal-day`, `scenario.silent`,
 `scenario.silent.as-built`, `scenario.engines-stopped`, `scenario.engines-stopped.as-built`,

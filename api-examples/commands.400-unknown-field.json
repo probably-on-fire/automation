@@ -12,14 +12,14 @@
     },
     "body": {
       "command": "skip",
-      "after": "x",
+      "fade": "x",
       "reason": "wrong song"
     }
   },
   "response": {
     "status": 400,
     "body": {
-      "error": "the body is not a command: unknown field `after`, expected one of `command`, `item_id`, `log_date`, `date`, `reason`, `who`, `request_id`, `source` at line 1 column 28"
+      "error": "the body is not a command: unknown field `fade`, expected one of `command`, `item_id`, `log_date`, `date`, `reason`, `who`, `request_id`, `source` at line 1 column 27"
     }
   }
 }

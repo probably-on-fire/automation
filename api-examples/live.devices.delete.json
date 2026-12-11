@@ -1,0 +1,27 @@
+{
+  "example": "live.devices.delete",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "Remove a paired phone. If it is on air it is taken off first and the station goes back to its log.",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/v1/stations/wxyz-fm/live/devices/22c4e1905ab37f60",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "who": "Pat",
+      "reason": "Pat has a new phone"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": "22c4e1905ab37f60",
+      "name": "Pat's phone",
+      "state": "revoked",
+      "detail": "'Pat's phone' was removed. It was not on air."
+    }
+  }
+}

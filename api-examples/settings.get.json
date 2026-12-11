@@ -3,7 +3,7 @@
   "kind": "http",
   "since": "app",
   "builds": "Project 4, track R1 (Station API)",
-  "about": "The settings a station manager can change from a screen, each with its words and whether it takes effect when Aired next starts. Secrets are never here.",
+  "about": "The settings a station manager can change from a screen, each with its words and whether it takes effect when Aired next starts. Secrets are never here. The three live_… keys are there only on an Aired that lists the capability live (Project 6).",
   "request": {
     "method": "GET",
     "path": "/api/v1/stations/wxyz-fm/settings",
@@ -54,14 +54,40 @@
           "says": "How far ahead of the air Aired prepares audio, in hundredths of a second. A button is heard this much later, plus 0.2 seconds."
         },
         {
-          "key": "assist_auto_start_seconds",
-          "value": 10,
+          "key": "live_phones_grace_seconds",
+          "value": 5,
           "kind": "whole_number",
           "min": 0,
-          "max": 600,
-          "needs_restart": false,
-          "label": "Live assist: start by itself after",
-          "says": "In live assist, how long Aired waits for you before it starts the next item itself. 0 means it waits for ever: the station is silent until someone presses Start next."
+          "max": 15,
+          "needs_restart": true,
+          "label": "Phone remotes: back on air by itself within",
+          "says": "If a phone remote's connection blips, Aired puts the talent back on air by itself when it returns within this many seconds. 0 means never: after any blip a person puts them back on air."
+        },
+        {
+          "key": "live_phones_may_start_themselves",
+          "value": false,
+          "kind": "yes_no",
+          "needs_restart": true,
+          "label": "Paired phones may put themselves on air",
+          "says": "When this is off, someone at the station puts each phone on air, unless the log or an operator has allowed that phone."
+        },
+        {
+          "key": "live_default_until",
+          "value": "next_timed_item",
+          "kind": "choice",
+          "choices": [
+            {
+              "value": "next_timed_item",
+              "label": "It comes off at the next item that must start on time"
+            },
+            {
+              "value": "max_open_hours",
+              "label": "It stays on until someone takes it off (4 hours at most)"
+            }
+          ],
+          "needs_restart": true,
+          "label": "A live source put on air by hand with no end time",
+          "says": "What happens when someone puts a live source or a phone on air without saying when it ends."
         },
         {
           "key": "allow_lan",

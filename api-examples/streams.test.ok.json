@@ -1,0 +1,40 @@
+{
+  "example": "streams.test.ok",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, tracks LIVE-D and LIVE-G (the stream)",
+  "about": "Try a stream without saving it: Aired connects, signs in and sends five seconds of the station.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/streams/test",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "name": "website",
+      "title": "Website",
+      "enabled": true,
+      "codec": "mp3",
+      "bitrate_kbps": 128,
+      "channels": 2,
+      "sample_rate": 44100,
+      "titles": true,
+      "servers": [
+        {
+          "type": "icecast",
+          "url": "http://stream.example.com:8000/live",
+          "user": "source",
+          "password": "<the password>"
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "text": "It works. Listeners can hear you at http://stream.example.com:8000/live",
+      "listen_url": "http://stream.example.com:8000/live"
+    }
+  }
+}

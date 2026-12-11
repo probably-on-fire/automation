@@ -1,0 +1,28 @@
+{
+  "example": "commands.start-break.409-not-next",
+  "kind": "http",
+  "since": "live",
+  "builds": "Project 6, track LIVE-D (station integration)",
+  "about": "The break named is not the next one, so nothing was started.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "start_break",
+      "break_id": "B1500",
+      "reason": "talent",
+      "who": "Sam's phone",
+      "source": "phone",
+      "request_id": "rl-7f3a9c0b12de4455-0000a1b2-12"
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": "The next break is B1520, not B1500, so nothing was started."
+    }
+  }
+}
