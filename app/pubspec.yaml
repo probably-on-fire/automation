@@ -1,0 +1,28 @@
+name: aired_app
+description: "Aired: the studio screens and phone app for the Aired radio playout system."
+publish_to: 'none'
+
+# Keep lib/build_info.dart's version in step with this line (a test checks it).
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.14.3
+
+# Only owner-approved packages (2026-12-11). Every package and everything it pulls in is
+# listed with its licence in LICENCES-third-party.md, written by `dart run tool/licences.dart`.
+# Versions are pinned exactly.
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_riverpod: 3.5.0
+  flutter_secure_storage: 11.2.0
+  http: 1.7.0
+  web_socket_channel: 3.0.3
+
+dev_dependencies:
+  flutter_lints: 6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
