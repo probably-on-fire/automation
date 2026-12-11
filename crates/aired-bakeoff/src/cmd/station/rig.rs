@@ -1,0 +1,380 @@
+//! The station run's hold on the processes it starts: supervisors (and, through their event
+//! lines, every process they started or adopted), fault injection by pid, the control API, and
+//! the clean-up that leaves nothing running however the run ends.
+//!
+//! This runs on machines that do other work: a process is signalled only when it runs the
+//! expected Aired program **and** started after this run began (checked, by its start time,
+//! immediately before), the discipline of the supervisor's own process tests.
+
+use aired_bakeoff::faults;
+use aired_bakeoff::procs::bin_dir;
+use aired_station::os;
+use serde_json::Value;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+pub fn wall_ns() -> u64 {
+    aired_ring::wall_ns()
+}
+
+/// The program a supervisor kind label runs (`output-main`, `engine-a`, `fallback`,
+/// `library`).
+pub fn program_of(kind: &str) -> &'static str {
+    if kind.starts_with("output-") {
+        "aired-output"
+    } else if kind.starts_with("engine-") {
+        "aired-engine"
+    } else if kind == "fallback" {
+        "aired-fallback"
+    } else {
+        "aired-library"
+    }
+}
+
+/// Aired programs running on this computer now, other than this process: (pid, name).
+/// Linux reads `/proc`; Windows asks `tasklist`; elsewhere this cannot look and says so.
+pub fn aired_running() -> Result<Vec<(u32, String)>, String> {
+    let me = std::process::id();
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        for e in fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))?.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            if pid == me || !os::alive(pid) {
+                continue;
+            }
+            let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            let comm = comm.trim();
+            if comm.starts_with("aired-") {
+                out.push((pid, comm.to_owned()));
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+            .map_err(|e| format!("tasklist: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split("\",\"").map(|s| s.trim_matches('"'));
+                let name = f.next()?.to_owned();
+                let pid: u32 = f.next()?.parse().ok()?;
+                (pid != me && name.to_ascii_lowercase().starts_with("aired-")).then_some((pid, name))
+            })
+            .collect())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = me;
+        Err("this system's processes cannot be listed here".to_owned())
+    }
+}
+
+/// One `aired-station` this run started; its standard output (the event lines) goes to a file.
+pub struct Sup {
+    pub child: Child,
+    pub out: PathBuf,
+    pub killed_ns: Option<u64>,
+}
+
+impl Sup {
+    pub fn events(&self) -> Vec<Value> {
+        let text = fs::read_to_string(&self.out).unwrap_or_default();
+        text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+}
+
+/// A process stopped with SIGSTOP (or its threads suspended), continued when thawed or when
+/// the rig is dropped, if it is still that very process.
+struct Frozen {
+    pid: u32,
+    program: &'static str,
+    start: u64,
+}
+
+/// Everything this run started. Dropped (the run ending however it ends), it thaws what it
+/// froze, kills every supervisor, every process any of them reported (checked), and every
+/// Aired process whose command line names the run's folder (checked the same way).
+pub struct Rig {
+    pub began: SystemTime,
+    /// The run folder (processes are found by it on Linux).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub root: PathBuf,
+    pub settings: PathBuf,
+    pub rt: PathBuf,
+    /// The folder of the programs the supervisors are started from.
+    pub programs: PathBuf,
+    pub sups: Vec<Sup>,
+    frozen: Vec<Frozen>,
+    events_dir: PathBuf,
+}
+
+impl Rig {
+    pub fn new(root: &Path, settings: PathBuf, rt: PathBuf, programs: PathBuf) -> Result<Rig, String> {
+        let events_dir = root.join("supervisor-events");
+        fs::create_dir_all(&events_dir).map_err(|e| format!("{}: {e}", events_dir.display()))?;
+        Ok(Rig {
+            began: SystemTime::now() - Duration::from_secs(1),
+            root: root.to_path_buf(),
+            settings,
+            rt,
+            programs,
+            sups: Vec::new(),
+            frozen: Vec::new(),
+            events_dir,
+        })
+    }
+
+    /// Starts `aired-station --settings <settings>`, in a session of its own.
+    pub fn start_supervisor(&mut self) -> Result<usize, String> {
+        let n = self.sups.len();
+        let out = self.events_dir.join(format!("supervisor-{n}.out"));
+        let err = self.events_dir.join(format!("supervisor-{n}.err"));
+        let exe = self.programs.join(format!("aired-station{}", std::env::consts::EXE_SUFFIX));
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--settings")
+            .arg(&self.settings)
+            .stdin(Stdio::null())
+            .stdout(File::create(&out).map_err(|e| e.to_string())?)
+            .stderr(File::create(&err).map_err(|e| e.to_string())?);
+        os::detach(&mut cmd);
+        let child = cmd.spawn().map_err(|e| format!("starting {}: {e}", exe.display()))?;
+        self.sups.push(Sup { child, out, killed_ns: None });
+        Ok(n)
+    }
+
+    /// The newest supervisor.
+    pub fn current(&self) -> usize {
+        self.sups.len().saturating_sub(1)
+    }
+
+    /// Kills supervisor `n` hard (its stations play on).
+    pub fn kill_supervisor(&mut self, n: usize) -> Result<u64, String> {
+        let s = &mut self.sups[n];
+        if !matches!(s.child.try_wait(), Ok(None)) {
+            return Err(format!("supervisor {n} is not running"));
+        }
+        let at = wall_ns();
+        s.child.kill().map_err(|e| format!("killing supervisor {n}: {e}"))?;
+        let _ = s.child.wait();
+        s.killed_ns = Some(at);
+        Ok(at)
+    }
+
+    /// Asks supervisor `n` to stop everything politely and waits up to `grace` for it to exit;
+    /// whether it did.
+    pub fn stop_supervisor(&mut self, n: usize, grace: Duration) -> bool {
+        let s = &mut self.sups[n];
+        if !os::ask_child_to_stop(&mut s.child) {
+            return false;
+        }
+        let end = Instant::now() + grace;
+        while Instant::now() < end {
+            if !matches!(s.child.try_wait(), Ok(None)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Every event line of every supervisor, in supervisor order.
+    pub fn all_events(&self) -> Vec<Value> {
+        self.sups.iter().flat_map(Sup::events).collect()
+    }
+
+    /// The pid of the newest start or adoption of `station`'s `kind` that any supervisor
+    /// reported (the newest supervisor first).
+    pub fn pid(&self, station: &str, kind: &str) -> Option<u32> {
+        self.sups.iter().rev().find_map(|s| {
+            s.events()
+                .iter()
+                .filter(|e| (e["event"] == "started" || e["event"] == "adopted") && e["station"] == station && e["kind"] == kind)
+                .filter_map(|e| e["pid"].as_u64())
+                .last()
+                .map(|p| p as u32)
+        })
+    }
+
+    /// `pid`'s start time when it runs `program` and started during this run.
+    fn ours(&self, pid: u32, program: &str) -> Option<u64> {
+        let recent = os::start_wall(pid).is_some_and(|t| t + Duration::from_secs(2) >= self.began);
+        let start = os::start_time(pid)?;
+        (recent && os::is_ours(pid, program, start)).then_some(start)
+    }
+
+    /// Kills `station`'s `kind` hard; its pid.
+    pub fn kill(&mut self, station: &str, kind: &str) -> Result<u32, String> {
+        let pid = self.pid(station, kind).ok_or_else(|| format!("no pid known for {station} {kind}"))?;
+        let program = program_of(kind);
+        self.thaw(pid);
+        let start = self.ours(pid, program).ok_or_else(|| format!("{station} {kind} (pid {pid}) is not running"))?;
+        if os::kill_if_ours(pid, program, start) { Ok(pid) } else { Err(format!("{station} {kind} (pid {pid}) was not killed")) }
+    }
+
+    /// Freezes `station`'s `kind` (SIGSTOP / every thread suspended) until [`Rig::thaw`]; its pid.
+    pub fn freeze(&mut self, station: &str, kind: &str) -> Result<u32, String> {
+        let pid = self.pid(station, kind).ok_or_else(|| format!("no pid known for {station} {kind}"))?;
+        let program = program_of(kind);
+        let start = self.ours(pid, program).ok_or_else(|| format!("{station} {kind} (pid {pid}) is not running"))?;
+        faults::freeze(pid).map_err(|e| format!("freezing {station} {kind}: {e}"))?;
+        self.frozen.push(Frozen { pid, program, start });
+        Ok(pid)
+    }
+
+    /// Continues `pid` if this rig froze it and it is still that process.
+    pub fn thaw(&mut self, pid: u32) {
+        let (thaw, keep): (Vec<Frozen>, Vec<Frozen>) = self.frozen.drain(..).partition(|f| f.pid == pid);
+        self.frozen = keep;
+        for f in thaw {
+            if os::is_ours(f.pid, f.program, f.start) {
+                if let Err(e) = faults::thaw(f.pid) {
+                    eprintln!("aired-bakeoff station-run: thawing pid {}: {e}", f.pid);
+                }
+            }
+        }
+    }
+
+    /// The Aired processes whose command line names this run's folder, as (pid, program,
+    /// station, kind). Linux only (elsewhere a command line is not read): None.
+    pub fn processes(&self) -> Option<Vec<(u32, String, String, String)>> {
+        #[cfg(target_os = "linux")]
+        {
+            let root = self.root.to_string_lossy().into_owned();
+            let mut out = Vec::new();
+            for e in fs::read_dir("/proc").ok()?.flatten() {
+                let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+                if !os::alive(pid) {
+                    continue;
+                }
+                let Some(args) = os::command_line(pid) else { continue };
+                let Some(program) = ["aired-output", "aired-engine", "aired-fallback", "aired-library", "aired-station"]
+                    .into_iter()
+                    .find(|p| os::name_is(pid, p))
+                else {
+                    continue;
+                };
+                if !args.iter().any(|a| a.contains(&root)) {
+                    continue;
+                }
+                let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+                let station = after("--station").unwrap_or_default();
+                let kind = match program {
+                    "aired-output" => format!("output-{}", after("--name").unwrap_or_default()),
+                    "aired-engine" => format!("engine-{}", after("--role").unwrap_or_default()),
+                    "aired-fallback" => "fallback".to_owned(),
+                    "aired-library" => "library".to_owned(),
+                    _ => "supervisor".to_owned(),
+                };
+                out.push((pid, program.to_owned(), station, kind));
+            }
+            out.sort();
+            Some(out)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Kills everything (see the type's docs). Safe to call more than once.
+    pub fn kill_everything(&mut self) {
+        let pids: Vec<u32> = self.frozen.iter().map(|f| f.pid).collect();
+        for pid in pids {
+            self.thaw(pid);
+        }
+        for s in &mut self.sups {
+            if matches!(s.child.try_wait(), Ok(None)) {
+                let _ = s.child.kill();
+            }
+            let _ = s.child.wait();
+        }
+        for e in self.all_events() {
+            let (Some(pid), Some(kind)) = (e["pid"].as_u64(), e["kind"].as_str()) else { continue };
+            let program = program_of(kind);
+            if let Some(start) = self.ours(pid as u32, program) {
+                os::kill_if_ours(pid as u32, program, start);
+            }
+        }
+        for (pid, program, _, _) in self.processes().unwrap_or_default() {
+            if let Some(start) = self.ours(pid, &program) {
+                os::kill_if_ours(pid, &program, start);
+            }
+        }
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.kill_everything();
+    }
+}
+
+/// The control API of the running supervisor: its port (from `<runtime>/api-port`) and token.
+pub struct Api {
+    pub port: u16,
+    token: String,
+}
+
+/// One answer: status, body, and when the request was sent and the answer was in (wall ns).
+#[derive(Debug, Clone)]
+pub struct Answer {
+    pub status: u16,
+    pub body: Value,
+    pub sent_ns: u64,
+    pub answered_ns: u64,
+}
+
+impl Api {
+    /// Waits up to `timeout` for `<rt>/api-port` and reads the token.
+    pub fn of(rt: &Path, timeout: Duration) -> Result<Api, String> {
+        let port_file = rt.join("api-port");
+        let end = Instant::now() + timeout;
+        loop {
+            if let Some(port) = fs::read_to_string(&port_file).ok().and_then(|t| t.trim().parse::<u16>().ok()) {
+                let token = fs::read_to_string(rt.join("api-token")).map_err(|e| format!("api-token: {e}"))?;
+                return Ok(Api { port, token: token.trim().to_owned() });
+            }
+            if Instant::now() >= end {
+                return Err(format!("{} was not written", port_file.display()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn call(&self, method: &str, path: &str, body: &str) -> Result<Answer, String> {
+        use std::io::{Read, Write};
+        let sent_ns = wall_ns();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).map_err(|e| format!("connecting: {e}"))?;
+        s.set_read_timeout(Some(Duration::from_secs(15))).map_err(|e| e.to_string())?;
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            self.token,
+            body.len()
+        );
+        s.write_all(req.as_bytes()).map_err(|e| format!("sending: {e}"))?;
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).map_err(|e| format!("reading the answer: {e}"))?;
+        let answered_ns = wall_ns();
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text.split_once("\r\n\r\n").ok_or("no header end in the answer")?;
+        let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or("no status in the answer")?;
+        Ok(Answer { status, body: serde_json::from_str(body).unwrap_or(Value::Null), sent_ns, answered_ns })
+    }
+
+    pub fn command(&self, station: &str, body: &Value) -> Result<Answer, String> {
+        self.call("POST", &format!("/api/v1/stations/{station}/commands"), &body.to_string())
+    }
+}
+
+/// The folder of the Aired programs (`aired-station` and the programs it starts).
+pub fn programs_dir() -> PathBuf {
+    bin_dir()
+}

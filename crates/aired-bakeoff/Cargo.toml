@@ -13,6 +13,7 @@ aired-output = { path = "../aired-output" }
 aired-render = { path = "../aired-render" }
 aired-ring = { path = "../aired-ring" }
 aired-sound = { path = "../aired-sound" }
+aired-station = { path = "../aired-station" }
 aired-testsource = { path = "../aired-testsource" }
 clap = { workspace = true, features = ["derive"] }
 gethostname.workspace = true

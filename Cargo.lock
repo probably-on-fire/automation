@@ -35,6 +35,7 @@ dependencies = [
  "aired-render",
  "aired-ring",
  "aired-sound",
+ "aired-station",
  "aired-testsource",
  "clap",
  "gethostname",

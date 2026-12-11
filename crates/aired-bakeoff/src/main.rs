@@ -24,6 +24,10 @@ enum Cmd {
     /// Kill and freeze the engines, the fallback and the output on a schedule, and measure
     /// what each fault cost on air.
     Failover(cmd::failover::FailoverArgs),
+    /// The whole station runtime under the supervisor: two generated stations, a timetable of
+    /// faults and commands through the API, and every claim checked against the tap. Exits 1
+    /// on any failed check (the result file is still written).
+    StationRun(cmd::station::StationRunArgs),
     /// List every device of every compiled backend.
     Devices(cmd::devices::DevicesArgs),
     /// Time from starting the output to its first block played, over several runs. Exits 1 if
@@ -56,6 +60,7 @@ fn main() -> ExitCode {
     cmd::install_stop_handlers();
     let (name, res) = match &cli.cmd {
         Cmd::Failover(a) => ("failover", cmd::failover::failover(a)),
+        Cmd::StationRun(a) => ("station-run", cmd::station::station_run(a)),
         Cmd::Devices(a) => ("devices", cmd::devices::devices(a)),
         Cmd::OpenTime(a) => ("open-time", cmd::measure::open_time(a)),
         Cmd::Dropouts(a) => ("dropouts", cmd::measure::dropouts(a)),

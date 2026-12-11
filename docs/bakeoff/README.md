@@ -238,6 +238,24 @@ Every run writes a new file; nothing is overwritten.
     $BIN make-content --station-dir test-station --start 2026-12-04T15:00:00Z --minutes 15
     ```
 
+11. **station-run**: the whole station runtime, under its supervisor (`aired-station`). Nothing
+    else of Aired may be running (it refuses to start otherwise). It makes two small stations
+    in the run folder: station one plays on your card, station two plays into nothing (the null
+    backend, its pretend card running 300 ppm fast). For 12 minutes it kills and freezes
+    station one's programs, kills the supervisor twice and starts it again, sends skip, stop,
+    resume and play-now through the control API, drops a changed log, a broken log and an
+    overwritten song, and steps station one's clock (+0.5 s, then −8 s). Station two plays a
+    file with 12 seconds of silence in it. Then it checks every block against a reference
+    render, every command's timing, the what-aired record, the alarms and the clock, and prints
+    each check as pass or fail. About 2 minutes more for a second, short run (Unix only) in
+    which a file crashes both engines.
+    ```
+    $BIN station-run --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE" --no-crash-run
+    ```
+    You hear tones, a few short gaps or the fallback tone where faults are made on purpose, and
+    a 10 s silence (the Stop). `--minutes` (3 or more) shortens it; a short run may leave a
+    check "not judged". On rvc-125: `--backend null` (the default) and no `--no-crash-run`.
+
 If a step reports that the device never opened, it still writes its file and exits with an error.
 Keep going with the next step; the failure is part of the answer. Press Ctrl-C to stop a run early.
 The result is then saved with `"interrupted": true`.
@@ -402,6 +420,21 @@ nice -n 15 $BIN dropouts --engines real --backend null --device Null --load none
 nice -n 15 cargo test -p aired-bakeoff --test real_engines_null -j 8 -- --ignored --exact real_engines_survive_engine_kills --nocapture
 nice -n 15 cargo test -p aired-bakeoff --test real_engines_null -j 8 -- --ignored --exact item_that_crashes_both_engines_is_skipped_and_air_continues --nocapture
 ```
+
+The station runtime's proof (its plan's Task 13), the same way:
+
+```
+cargo build --release --workspace -j 8
+nice -n 15 taskset -c 0-3 target/release/aired-bakeoff station-run --minutes 12 --backend null
+```
+
+It writes `station-run-null-default-<time>.json` (every step, check and figure) and keeps the
+taps, the reference checksums, both stations' state files (what aired, alarms, audit, skips,
+commands) and the supervisors' event lines under `artefacts/<that name>/`. Each check is
+`pass`, `fail`, `known_failure` (a product defect the run found and names, which does not fail
+the run) or `not_judged` (allowed only in a run shorter than 12 minutes). Its timetable and
+rules are at the top of `crates/aired-bakeoff/src/cmd/station.rs`; the results are written up
+in `docs/engine/results/rvc-125-station.md`.
 
 `--test-crash-item` is a hidden test option: it makes both engines abort when they start
 decoding the content's crash item. Do not use it on Windows (an intended abort may raise an

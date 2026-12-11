@@ -5,6 +5,7 @@ pub mod devices;
 pub mod failover;
 pub mod interactive;
 pub mod measure;
+pub mod station;
 
 use aired_bakeoff::results;
 use aired_bakeoff::content::{self, Content};

@@ -97,6 +97,48 @@ The runtime plan's own calls (store format, clock correction by resampling in th
 process, 0.4 s command delay, reload at the next timed event, and the rest) are listed in
 `docs/superpowers/plans/2026-12-10-aired-station-runtime.md` for Chris to overrule.
 
+### Where the station runtime build changed this design (notes, 2026-12-11)
+
+Built and proved on rvc-125 with the null backend only; the proof run and every ruling are in
+`docs/engine/results/rvc-125-station.md`. Where the sections below say otherwise, this holds
+until Chris overrules it:
+
+- **Library and audio.** The library converts every file to its own store (48 kHz, stereo,
+  16-bit WAV with a cart chunk); engines play only store files and contain no codec. An old
+  store file is deleted 48 hours after a newer version replaced it.
+- **Faults both engines share.** Engines now read only files the library has already decoded
+  in full and written itself, so a file that does not decode never reaches an engine (the MP3
+  caveat under defence 1 still applies to what the library accepts). A hung engine (5 s without a heartbeat) is killed and that
+  counts against the file, as a crash does.
+- **Logs.** A log dropped in the station's `logs/` folder is loaded by itself once it has been
+  still for 5 seconds and is valid (an invalid one raises an alarm and changes nothing). The
+  stretch on air finishes under the log it started with; the new log takes over at its end.
+- **After a crash or power cut** and **What aired.** Left to the builder, now decided: an
+  interrupted spot or voice track is recorded as not aired and is not replayed. What aired is
+  taken from the station's first output's own record of what it played. An item counts as
+  aired when at most 500 ms, or a tenth of it if shorter, failed to reach the output from an
+  engine. After the output itself is killed, the record can under-credit an item by up to 5 s
+  (never over-credit).
+- **Silence.** 20 seconds of silence (below −60 dBFS) on air raises an alarm and puts the
+  fallback audio on until the engines have been audible for 2 seconds; both are settings.
+- **Control API and status page.** Commands are heard about 0.4 s after the press (the
+  look-ahead plus 0.1 s). Stop is silence with the log still moving; Back to the log rejoins
+  where the clock says. One token with full access, on 127.0.0.1 port 8787 by default; the
+  three access levels and "no LLM can stop a station" come with the MCP server. The HTTP
+  server is Aired's own small, bounded one (the planned `tiny_http` was not used: it can abort
+  the process on one hostile request).
+- **Clock.** The output process keeps the card on the computer's clock by resampling it by at
+  most 0.5 % (normally a few parts per million). A clock step of 5 s or less is slewed in, at
+  most 200 s per second of step; a bigger one makes the output jump at once, which is heard as
+  a cut, and raises the `clock-jump` alarm.
+- **Processes.** The supervisor never signals a process it cannot prove it started (program
+  name and start time both match its record), and a restarted supervisor takes over the
+  running processes instead of starting second copies. What restarts the supervisor itself
+  (the service manager) is the next plan's.
+- **Not yet true:** at a UTC midnight, a log with items far outside its own local day can make
+  the engines cut an item without a fade or jump mid-file (both engines agree). Normal logs
+  cannot reach it; see the write-up's open decisions.
+
 ## Goals
 
 - A station installs and sets up Aired without an engineer.
