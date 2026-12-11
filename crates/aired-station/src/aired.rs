@@ -24,9 +24,16 @@
 //! held: a window is never passed over unplanned.
 //!
 //! Time the supervisor was down is filled in afterwards from the output's events (its events
-//! file and the rotated `.1` before it). The first run starts from now; a cursor more than 48 h
+//! file and the rotated `.1` before it). The first run starts from now; a cursor more than 49 h
 //! old restarts 48 h back and writes a `gap` line (`{"gap": true, "from_block", "to_block",
-//! "reason": "no record kept"}`) in the day file of the date the record resumes.
+//! "reason": "no record kept"}`) in the day file of the date the record resumes. The same
+//! happens while the cursor is held: once an hour, each gap line starting where the one before
+//! it ended, for as long as the cause lasts.
+//!
+//! Over a UTC midnight the record follows the engines, which plan afresh there from the dates
+//! read from then on (see [`aired_render::Planner`]): an item they cut off at the midnight has
+//! a row that ends there, an item they went on playing has one row over both sides, and what
+//! the plan of one side only supposes about the other side is not in the record.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -39,8 +46,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aired_log::{Item, Kind, Log};
 use aired_render::{
-    COMMANDS_FILE, DropReason, FRAMES_PER_BLOCK, HoldRecord, Outcome, Placed, Planner, Settings as RenderSettings,
-    Stretch, read_holds, stopped_at,
+    COMMANDS_FILE, DropReason, FRAMES_PER_BLOCK, FRAMES_PER_DAY, HoldRecord, Outcome, Placed, Planner,
+    Settings as RenderSettings, Stretch, read_holds, stopped_at,
 };
 use aired_ring::{FileId, Source, SourceRun, events_path, source_runs};
 use serde_json::{Value, json};
@@ -58,8 +65,11 @@ pub const WRITE_DELAY_BLOCKS: u64 = 200;
 pub const RECORD_WAIT_BLOCKS: u64 = 3_000;
 /// At most this much is worked out per [`Recorder::catch_up`] call (one hour).
 pub const MAX_WINDOW_BLOCKS: u64 = 360_000;
-/// A cursor older than this (48 h) restarts here, with a gap line.
+/// A cursor left too far behind restarts this far back (48 h), with a gap line.
 pub const MAX_BACKFILL_BLOCKS: u64 = 48 * 3_600 * 100;
+/// "Too far behind" is more than [`MAX_BACKFILL_BLOCKS`] and this (1 h): each gap line covers
+/// more than an hour, so a wait that goes on and on writes one line an hour, not one per try.
+pub const GAP_STEP_BLOCKS: u64 = 3_600 * 100;
 /// The folder under `state/`.
 pub const AIRED_DIR: &str = "aired";
 pub const CURSOR_FILE: &str = "cursor.json";
@@ -205,33 +215,65 @@ pub struct Played<'a> {
     pub record_from: Option<u64>,
 }
 
+/// Whether `q`, of the stretch that takes over at frame `at`, is `p` playing on: the same
+/// item from the same file at the same place, so the same file frames follow on.
+fn plays_on(p: &Placed, q: &Placed, at: u64) -> bool {
+    q.end_frame() > at
+        && (q.log_date, &q.item_id, &q.role) == (p.log_date, &p.item_id, &p.role)
+        && (&q.path, q.version, &q.store_file) == (&p.path, p.version, &p.store_file)
+        && (q.start_frame, q.file_from) == (p.start_frame, p.file_from)
+}
+
 /// Pure: the rows of the items of `stretches` whose range ends in `[from_block, to_block)`,
 /// and of the dropped items of the stretches that end there, given what the main output
-/// played. Each stretch holds frames from its `from_frame`: an item of a stretch joined
-/// part-way counts only from there.
+/// played.
+///
+/// Each stretch is on air over `[from_frame, to_frame)` only, and its items count only there:
+/// an item of a stretch joined part-way counts from `from_frame`, and an item still sounding
+/// at a `to_frame` that is before the timeline's end (the engines planned afresh there, see
+/// [`Planner::stretch_holding`]) ends there, cut. One exception keeps such an item in one
+/// row: when the next stretch in the slice starts at that frame and holds the same item at
+/// the same place ([`plays_on`]), the item's range runs on into it. So the stretches must be
+/// in air order, and a stretch that starts where the engines planned afresh must come with
+/// the one before it.
 pub fn rows(stretches: &[Stretch], played: &Played<'_>, from_block: u64, to_block: u64) -> Vec<AiredRow> {
     let window = from_block..to_block;
     let mut out = Vec::new();
-    for st in stretches {
+    // Items of the stretch at hand that play on from the one before: where in `placed`, and
+    // the frame their range began.
+    let mut begun: HashMap<usize, u64> = HashMap::new();
+    for (i, st) in stretches.iter().enumerate() {
         let tl = &st.timeline;
-        for p in &tl.placed {
-            let (s, e) = (p.start_frame.max(st.from_frame), p.end_frame());
+        let planned_afresh = st.to_frame < tl.to_frame;
+        let next = stretches.get(i + 1).filter(|n| planned_afresh && n.from_frame == st.to_frame);
+        let mut go_on = HashMap::new();
+        for (j, p) in tl.placed.iter().enumerate() {
+            let (s, e) = (p.start_frame.max(st.from_frame), p.end_frame().min(st.to_frame));
             if e <= s {
+                continue;
+            }
+            let s = begun.get(&j).copied().unwrap_or(s);
+            let cut_off = e < p.end_frame();
+            let on = next.filter(|_| cut_off).and_then(|n| n.timeline.placed.iter().position(|q| plays_on(p, q, n.from_frame)));
+            if let Some(k) = on {
+                go_on.insert(k, s);
                 continue;
             }
             let (sb, eb) = (s / FRAMES_PER_BLOCK, e.div_ceil(FRAMES_PER_BLOCK));
             if window.contains(&eb) {
-                out.push(placed_row(st, p, (s, e), (sb, eb), played));
+                out.push(placed_row(st, p, (s, e), (sb, eb), cut_off, played));
             }
         }
-        if !window.contains(&tl.to_frame.div_ceil(FRAMES_PER_BLOCK)) {
+        begun = go_on;
+        if !window.contains(&st.to_frame.div_ceil(FRAMES_PER_BLOCK)) {
             continue;
         }
         for d in &tl.dropped {
             let item = find_item(&st.logs, d.log_date, &d.item_id);
-            let frame = item.map_or(tl.to_frame, item_frame);
-            if frame < st.from_frame {
-                // Scheduled before this stretch went on air: not its to report.
+            let frame = item.map_or(st.to_frame, item_frame);
+            if frame < st.from_frame || (planned_afresh && item.is_some() && frame >= st.to_frame) {
+                // Scheduled before this stretch went on air, or after it went off: not its
+                // to report.
                 continue;
             }
             let block = frame / FRAMES_PER_BLOCK;
@@ -345,6 +387,7 @@ fn placed_row(
     p: &Placed,
     (s, e): (u64, u64),
     (sb, eb): (u64, u64),
+    cut_off: bool,
     played: &Played<'_>,
 ) -> AiredRow {
     let played_as = match &p.role {
@@ -375,7 +418,7 @@ fn placed_row(
     }
     let ended = if !aired {
         Ended::NotAired
-    } else if p.outcome == Outcome::Cut {
+    } else if p.outcome == Outcome::Cut || cut_off {
         Ended::Cut
     } else {
         Ended::Complete
@@ -687,7 +730,7 @@ pub struct Recorder {
 
 impl Recorder {
     /// Opens the record of the station at `station_dir` whose main output writes
-    /// `events_file`. With no cursor yet it starts at `now_block`; a cursor more than 48 h old
+    /// `events_file`. With no cursor yet it starts at `now_block`; a cursor more than 49 h old
     /// starts 48 h back, after writing a gap line (once: a gap line from the same cursor,
     /// left by a crash before the cursor was saved, is taken as written).
     pub fn open(station_dir: &Path, events_file: PathBuf, settings: RenderSettings, now_block: u64) -> io::Result<Recorder> {
@@ -740,8 +783,8 @@ impl Recorder {
         self.gap
     }
 
-    /// The gap line written since the last call (by `open` or by a hold that lasted over
-    /// 48 h), once.
+    /// The gap line written since the last call (by `open`, or by a `catch_up` whose cursor
+    /// was held too far behind), once.
     pub fn take_gap(&mut self) -> Option<(u64, u64)> {
         self.new_gap.take()
     }
@@ -750,14 +793,15 @@ impl Recorder {
     /// call, and returns the new cursor (call again while it moved by a whole window). Fails,
     /// holding the cursor, while the library index cannot be opened, the planner cannot
     /// answer, or state the engines read cannot be read: a window is never passed over
-    /// unplanned. A cursor more than 48 h behind first moves on after a gap line
-    /// ([`Recorder::take_gap`]), so a hold never lasts for ever.
+    /// unplanned. A cursor more than 49 h behind first moves to 48 h behind after a gap line
+    /// ([`Recorder::take_gap`]), so a hold never lasts for ever, and one that goes on writes
+    /// one gap line an hour.
     pub fn catch_up(&mut self, now_block: u64) -> io::Result<u64> {
         // The output's record is read even while the cursor is held, so a rotation in the
         // meantime loses nothing.
         self.events.read_new()?;
-        // A hold never lasts for ever: a cursor left more than 48 h behind moves on as at
-        // `open`, after a gap line.
+        // A hold never lasts for ever: a cursor left too far behind moves on as at `open`,
+        // after a gap line (the next one an hour later, if the hold goes on).
         if let Some(g) = skip_old(&self.aired_dir, self.cursor, now_block)? {
             self.cursor = g.1;
             self.gap = Some(g);
@@ -830,13 +874,15 @@ impl Recorder {
         Ok(())
     }
 
-    /// The stretches holding any frame from block `from − 1` up to block `to`, each once.
+    /// What was on air from block `from − 1` up to block `to`, in air order: each stretch with
+    /// the frames the engines played it over, as [`rows`] wants them.
     ///
-    /// Each one is what played from where the one before it ended, as an engine meets it: the
-    /// stretch holding a frame can be built from a wider set of logs than the one before it
-    /// (after a UTC midnight the logs of a further date are read) and start before that frame,
-    /// so one met after another is taken as joined part-way there, and what the one before it
-    /// already covered is not reported twice.
+    /// The engines ask the planner per frame, and at each UTC midnight the answer is worked
+    /// out afresh from the dates read from then on ([`Planner::stretch_holding`] answers for
+    /// one day). So the walk asks again at each midnight. The same timeline again is the same
+    /// stretch going on; another one took over there, and the one before it ends there. The
+    /// first stretch is followed back over the midnights before it in the same way, so that an
+    /// item on air over a midnight is seen whole from whichever side the walk starts.
     fn stretches(&mut self, from: u64, to: u64) -> io::Result<Vec<Stretch>> {
         let mut out: Vec<Stretch> = Vec::new();
         let end = to.saturating_mul(FRAMES_PER_BLOCK);
@@ -845,15 +891,58 @@ impl Recorder {
             match self.planner.stretch_holding(f).map_err(io::Error::other)? {
                 Some(mut st) => {
                     if !out.is_empty() {
+                        // Never again what the one before it covered.
                         st.from_frame = st.from_frame.max(f);
                     }
-                    f = st.timeline.to_frame.max(f + 1);
-                    out.push(st);
+                    f = st.to_frame.max(f + 1);
+                    match out.last_mut() {
+                        Some(last) if goes_on(last, &st) => {
+                            last.to_frame = st.to_frame;
+                            add_logs(&mut last.logs, &st.logs);
+                        }
+                        _ => out.push(st),
+                    }
                 }
                 None => f = self.planner.no_stretch_until(f).map_err(io::Error::other)?.unwrap_or(f + 1),
             }
         }
+        // No stretch lasts longer than the planner looks back (7 days).
+        for _ in 0..8 {
+            let Some(first) = out.first_mut() else { break };
+            if first.from_frame == 0 || first.from_frame % FRAMES_PER_DAY != 0 {
+                break;
+            }
+            let Some(mut before) = self.planner.stretch_holding(first.from_frame - 1).map_err(io::Error::other)? else { break };
+            if before.to_frame != first.from_frame || before.to_frame >= before.timeline.to_frame {
+                // It ended at the midnight by its own plan: nothing of it goes on.
+                break;
+            }
+            if goes_on(&before, first) {
+                first.from_frame = before.from_frame;
+                add_logs(&mut before.logs, &first.logs);
+                first.logs = before.logs;
+            } else {
+                out.insert(0, before);
+            }
+        }
         Ok(out)
+    }
+}
+
+/// Whether `b`, asked for at the midnight where `a`'s day ended, is `a` going on: the same
+/// timeline, worked out again.
+fn goes_on(a: &Stretch, b: &Stretch) -> bool {
+    a.to_frame == b.from_frame
+        && a.to_frame < a.timeline.to_frame
+        && (Arc::ptr_eq(&a.timeline, &b.timeline) || *a.timeline == *b.timeline)
+}
+
+/// Adds to `logs` those of `more` it does not hold yet.
+fn add_logs(logs: &mut Vec<Arc<Log>>, more: &[Arc<Log>]) {
+    for l in more {
+        if !logs.iter().any(|have| Arc::ptr_eq(have, l)) {
+            logs.push(l.clone());
+        }
     }
 }
 
@@ -876,12 +965,15 @@ fn append(path: &Path, text: &str) -> io::Result<()> {
     f.sync_all()
 }
 
-/// A cursor more than 48 h behind `now_block` moves to 48 h back: the move is declared in the
-/// cursor first, so a crash cannot leave a second line, then the gap line is written and the
-/// cursor saved. Returns the gap (from_block, to_block) when it moved.
+/// A cursor more than 49 h behind `now_block` ([`MAX_BACKFILL_BLOCKS`] and
+/// [`GAP_STEP_BLOCKS`]) moves to 48 h back: the move is declared in the cursor first, so a
+/// crash cannot leave a second line, then the gap line is written and the cursor saved.
+/// Returns the gap (from_block, to_block) when it moved. Called again and again while the
+/// cursor cannot move otherwise, it moves it once an hour, each gap starting where the one
+/// before it ended.
 fn skip_old(aired_dir: &Path, cursor: u64, now_block: u64) -> io::Result<Option<(u64, u64)>> {
     let oldest = now_block.saturating_sub(MAX_BACKFILL_BLOCKS);
-    if cursor >= oldest {
+    if cursor.saturating_add(GAP_STEP_BLOCKS) >= oldest {
         return Ok(None);
     }
     save_cursor(aired_dir, cursor, Some(oldest))?;

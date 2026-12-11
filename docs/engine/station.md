@@ -292,7 +292,7 @@ A row is written a few seconds after its item ends, never changed afterwards. Th
 claims nothing it cannot back: up to 5 s that the output played just before it was killed
 hard is not credited. `state/aired/cursor.json` says how far the record is complete; a
 supervisor that was not running fills in the time it was away when it starts again (from
-the output's events file, which holds about two days). A record left more than 48 hours
+the output's events file, which holds about two days). A record left more than 49 hours
 behind restarts 48 hours back with a line `{"gap":true,"from_block":...,"to_block":...,
 "reason":"no record kept"}`. A supervisor running for the first time starts the record at
 that moment. While the station's library index, the list of published logs, the skip list,
@@ -302,12 +302,35 @@ the supervisor cannot, so a record written without it could name the wrong items
 version that is corrupt, or whose file is not there at all, is passed over as the engines
 pass it over (the version before it is used), with no wait. Rows written after a wait
 reflect what could be read when it ended; that matches what played only when the failure
-was the supervisor's alone. A wait never lasts for ever: once the record is more than 48
-hours behind, it moves on with a gap line as at a start. The output's events are read all
-the while, so a rotation of its events file during the wait loses nothing.
+was the supervisor's alone. A wait never lasts for ever: once the record is more than 49
+hours behind, it moves to 48 hours behind with a gap line (and an `aired_gap` event) as at
+a start. If the wait goes on, that happens again an hour later, and so on: one gap line an
+hour, each starting where the one before it ended, until the cause is gone; then rows go on
+from the end of the last gap. The output's events are read all the while, so a rotation of
+its events file during the wait loses nothing.
+
+At each UTC midnight the engines work out what is on air afresh, from the logs of the dates
+they read from then on (the day before, the day, the day after). Nearly always that is the
+same programme going on, and an item on air over the midnight has one row as anywhere else.
+When it is not (see the known limits), the record follows what the engines played: an item
+they stopped at the midnight has a row that ends there (`ended` is `cut`), and whatever they
+went on with has its row from the midnight.
 
 ### Known limits
 
+- What is on air can change at a UTC midnight without a log asking for it, in two rare
+  cases. (1) An item of the log dated two days before the new day (a log may hold items up
+  to the end of the day after its date) that is still on air at the midnight is cut off
+  there with no fade, and the engines go on with whatever the remaining logs give for that
+  moment (nothing, if they give nothing: the fallback plays). (2) When the log dated the day
+  after the new day has an item before the end of the stretch on air (a log may hold items
+  from the day before its date), the stretch is planned again from its start with that item
+  in it; if that plan differs from what was playing (items dropped or fill added to land on
+  a hard item, say), the programme jumps to the new plan at the midnight, part-way through
+  files. This does not happen when that log was published while the stretch was already on
+  air. Logs whose items all lie within their own UTC date, or within a day's usual offset
+  of it with hard items every hour, are not affected. The record of what aired says what
+  was really played in both cases.
 - Rebuilding or replacing a station's `library.sqlite` while the station runs makes the record
   of earlier stretches read `dropped: missing` if the supervisor restarts before they are
   written (the files they were built from are no longer in the index as it was then).

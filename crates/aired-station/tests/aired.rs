@@ -71,7 +71,7 @@ fn stretch(from: u64, to: u64, placed: Vec<Placed>, dropped: Vec<Dropped>, items
         hard_anchor: true,
     };
     let log = Log { station: "wtst".into(), date: DAY, items };
-    Stretch { from_frame: from * FRAMES_PER_BLOCK, timeline: Arc::new(tl), logs: vec![Arc::new(log)] }
+    Stretch { from_frame: from * FRAMES_PER_BLOCK, to_frame: to * FRAMES_PER_BLOCK, timeline: Arc::new(tl), logs: vec![Arc::new(log)] }
 }
 
 fn run(from_block: u64, to_block: u64, source: Source) -> SourceRun {
@@ -301,6 +301,60 @@ fn row_json() {
     let v: Value = serde_json::from_str(&r[0].to_json()).unwrap();
     assert_eq!((v["kind"].as_str(), v["title"].as_str()), (Some("spot"), Some("Title s1")));
     assert_eq!(v["faults"][0], "output down 30000 ms");
+}
+
+// --- a stretch planned again part-way (the engines at a UTC midnight) ----------------------------
+
+/// A stretch whose plan runs to `plan_to` but which is on air only over blocks `[from, to)`.
+fn piece(from: u64, to: u64, plan_from: u64, plan_to: u64, placed: Vec<Placed>) -> Stretch {
+    let mut st = stretch(plan_from, plan_to, placed, vec![], vec![]);
+    st.from_frame = from * FRAMES_PER_BLOCK;
+    st.to_frame = to * FRAMES_PER_BLOCK;
+    st
+}
+
+#[test]
+fn a_stretch_planned_again_part_way_reports_only_what_it_played() {
+    // At M the engines plan the stretch again and play fill from there: "x", 20 s long, was
+    // on air for its first 10 s only. By the second plan "w" played before M: it did not.
+    let m = T + 5_000;
+    let a = piece(T, m, T, m + 1_000, vec![scheduled("a", T, 4_000), scheduled("x", m - 1_000, 2_000)]);
+    let fill = placed("w+fill1", m - 300, 800, Outcome::Fill, Outcome::Fill);
+    let b = piece(m, m + 500, T, m + 500, vec![scheduled("w", T, 4_700), fill]);
+    let runs = [engine(T, m + 1_000)];
+    let r = rows(&[a, b], &played(&runs), T, m + 1_000);
+    let got: Vec<_> = r.iter().map(|r| (r.item_id.as_str(), r.start_block, r.end_block, r.ended, r.on_air_ms)).collect();
+    let want = [
+        ("a", T, T + 4_000, Ended::Complete, 40_000),
+        ("x", m - 1_000, m, Ended::Cut, 10_000),
+        ("w+fill1", m, m + 500, Ended::Complete, 5_000),
+    ];
+    assert_eq!(got, want, "{r:#?}");
+    assert_eq!(r[1].end, at_block(m));
+}
+
+#[test]
+fn an_item_that_plays_on_into_the_stretch_planned_again_gets_one_row() {
+    // The second plan holds "x" at the same place (the same file frames go on playing) and
+    // cuts it 5 s after M.
+    let m = T + 5_000;
+    let a = || piece(T, m, T, m + 1_000, vec![scheduled("x", m - 1_000, 2_000)]);
+    let b = || piece(m, m + 500, T, m + 500, vec![placed("x", m - 1_000, 1_500, Outcome::Cut, Outcome::AsScheduled)]);
+    let runs = [engine(T, m - 800), run(m - 800, m - 760, Source::Fallback), engine(m - 760, m + 1_000)];
+    let r = rows(&[a(), b()], &played(&runs), T, m + 1_000);
+    assert_eq!(r.len(), 1, "{r:#?}");
+    assert_eq!((r[0].start_block, r[0].end_block, r[0].ended, r[0].on_air_ms), (m - 1_000, m + 500, Ended::Cut, 14_600));
+    assert_eq!(r[0].faults, ["fallback 400 ms"]);
+    assert_eq!(r[0].start, at_block(m - 1_000));
+    // Written once, in the window it ends in.
+    assert!(rows(&[a(), b()], &played(&runs), T, m + 500).is_empty());
+    assert_eq!(rows(&[a(), b()], &played(&runs), m + 500, m + 501).len(), 1);
+    // At another place in its file it is another play: the first ends at M.
+    let mut moved = b();
+    Arc::get_mut(&mut moved.timeline).unwrap().placed[0].start_frame -= 480;
+    let r = rows(&[a(), moved], &played(&runs), T, m + 1_000);
+    let got: Vec<_> = r.iter().map(|r| (r.start_block, r.end_block, r.ended)).collect();
+    assert_eq!(got, [(m - 1_000, m, Ended::Cut), (m, m + 499, Ended::Cut)]);
 }
 
 // --- the recorder -------------------------------------------------------------------------------
@@ -671,9 +725,6 @@ fn a_log_version_whose_file_is_gone_is_passed_over_as_the_engines_do() {
     assert!(titles(&s).iter().all(|t| t.starts_with("Title")), "version 1's items: {:?}", titles(&s));
 }
 
-/// A version of a date two days on is read from the next UTC midnight (the dates read change
-/// there), though it was in force long before the window: unreadable, it holds the cursor
-/// from that midnight.
 /// A station whose log ends 30 s before a UTC midnight, with the log of the date two days on
 /// already published (read from that midnight on; its one item is hours later). Returns the
 /// station, the midnight and that log's version file.
@@ -700,6 +751,9 @@ fn a_catch_up_over_a_midnight_writes_each_item_once() {
     assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
 }
 
+/// A version of a date two days on is read from the next UTC midnight (the dates read change
+/// there), though it was in force long before the window: unreadable, it holds the cursor
+/// from that midnight.
 #[test]
 fn a_version_read_from_a_midnight_inside_the_window_is_checked() {
     let (s, midnight, path) = station_over_midnight_with_a_later_log();
@@ -711,7 +765,6 @@ fn a_version_read_from_a_midnight_inside_the_window_is_checked() {
     assert!(rec.cursor() <= midnight, "{}", rec.cursor() as i64 - midnight as i64);
     unblock_file(&path);
     rec.catch_up(s.l0 + 12_000).unwrap();
-    for e in fs::read_dir(s.dir.join("state/aired")).unwrap() { let e=e.unwrap(); eprintln!("{:?}", e.path()); for l in fs::read_to_string(e.path()).unwrap().lines() { let v: Value = serde_json::from_str(l).unwrap(); eprintln!("  {} {} {} {}", v["item_id"], v["log_date"], v["start_block"].as_u64().map(|b| b as i64 - midnight as i64).unwrap_or(0), v["title"]); } }
     assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
 }
 
@@ -775,6 +828,178 @@ fn an_item_over_midnight_goes_in_its_log_dates_file() {
         .count();
     assert_eq!(crossing, 1, "one item spans midnight");
     assert!(!file(log_date.next_day().unwrap()).exists(), "nothing goes in the next day's file");
+}
+
+// --- over a UTC midnight, where the engines plan afresh ------------------------------------------
+
+/// A station with 20 s tones `names` and a 5 s fill file, scanned, and no log yet. The main
+/// output played engine A from a minute before `midnight` (yesterday's) to a minute after.
+fn midnight_station(names: &[&str]) -> (Station, u64) {
+    let midnight = aired_station::aired::now_block() / 8_640_000 * 8_640_000 - 8_640_000;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("wtst");
+    for (i, name) in names.iter().enumerate() {
+        write_tone(&dir.join(format!("audio/music/{name}.wav")), 19_900, 300.0 + 50.0 * i as f32);
+    }
+    write_tone(&dir.join("audio/fill/f.wav"), 4_900, 700.0);
+    scan(&dir, (midnight - 60_000) * 10_000_000);
+    let events = aired_ring::events_path(&tmp.path().join("run"), "wtst", "main").unwrap();
+    write_events(&events, midnight - 6_000, midnight + 6_000);
+    (Station { _tmp: tmp, dir, events, l0: midnight - 6_000 }, midnight)
+}
+
+fn publish_log(s: &Station, date: Date, items: Vec<Item>) {
+    publish(&s.dir.join("state"), &Log { station: "wtst".into(), date, items }, 0).unwrap();
+}
+
+fn hard(id: &str, block: u64) -> Item {
+    let mut it = item(id, block, Kind::Song);
+    it.timing = Timing::Hard;
+    it
+}
+
+/// The record's rows that sounded, as (log date, item id, start block, end block, ended,
+/// on-air ms), in the order they ended.
+fn sounded(s: &Station) -> Vec<(String, String, u64, u64, String, u64)> {
+    let mut out: Vec<_> = all_rows(&s.dir)
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["gap"] != true && v["end_block"].as_u64() > v["start_block"].as_u64())
+        .map(|v| {
+            let text = |k: &str| v[k].as_str().unwrap().to_owned();
+            let n = |k: &str| v[k].as_u64().unwrap();
+            (text("log_date"), text("item_id"), n("start_block"), n("end_block"), text("ended"), n("on_air_ms"))
+        })
+        .collect();
+    out.sort_by_key(|r| (r.3, r.2));
+    out
+}
+
+/// The record against the engines' own renderer, block by block over `[from, to)`: every
+/// block of a row's range has that item sounding in it, every item sounding in a block has a
+/// row over that block, no row is there twice, and (the output having played an engine
+/// throughout) each row was on air for its whole range.
+fn assert_record_is_what_the_engines_played(s: &Station, from: u64, to: u64) {
+    let rows = sounded(s);
+    let mut renderer = aired_render::Renderer::new(&s.dir, Settings::default()).unwrap();
+    for k in from..to {
+        let on_air: Vec<(String, String)> = renderer.sounding(k).into_iter().map(|(d, id)| (d.to_string(), id)).collect();
+        let claimed: Vec<(String, String)> =
+            rows.iter().filter(|r| r.2 <= k && k < r.3).map(|r| (r.0.clone(), r.1.clone())).collect();
+        for c in &claimed {
+            assert!(on_air.contains(c), "block {} (midnight{:+}): the record names {c:?}, the engines played {on_air:?}", k, k as i64 - (from + 6_000) as i64);
+        }
+        for o in &on_air {
+            assert_eq!(claimed.iter().filter(|c| *c == o).count(), 1, "block {k}: {o:?} sounded; rows {claimed:?}");
+        }
+    }
+    for r in &rows {
+        assert_eq!(r.5, (r.3 - r.2) * 10, "{r:?}");
+    }
+}
+
+/// The record kept second by second, and again caught up in one go and from a start after the
+/// midnight: the same rows each time.
+fn record_each_way(s: &Station, midnight: u64) -> Vec<String> {
+    let end = midnight + 5_000;
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    drive(&mut rec, s.l0, end);
+    drop(rec);
+    let stepped = all_rows(&s.dir);
+    fs::remove_dir_all(s.dir.join("state/aired")).unwrap();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    rec.catch_up(end).unwrap();
+    drop(rec);
+    assert_eq!(all_rows(&s.dir), stepped, "caught up in one go");
+    // Stopped two seconds before the midnight, started again two seconds after it.
+    fs::remove_dir_all(s.dir.join("state/aired")).unwrap();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    drive(&mut rec, s.l0, midnight - 200);
+    drop(rec);
+    let mut rec = open(&s.dir, &s.events, midnight + 200);
+    drive(&mut rec, midnight + 200, end);
+    assert_eq!(all_rows(&s.dir), stepped, "stopped over the midnight");
+    stepped
+}
+
+/// The log of two days on has a hard item 5 s after the midnight. The engines read that log
+/// from the midnight on and plan the stretch on air again there: x3 stops at the midnight and
+/// fill goes on (aired-render's tests pin this). The record says the same: x3 for the 10 s it
+/// was on air, the fill from the midnight, nothing the second plan only imagines before it.
+#[test]
+fn a_further_dates_hard_item_after_a_midnight_is_recorded_as_the_engines_played_it() {
+    let (s, midnight) = midnight_station(&["x1", "x2", "x3", "h"]);
+    let day = at_block(midnight - 1).date();
+    let mut x2 = item("x2", midnight - 3_000, Kind::Song);
+    x2.droppable = true;
+    publish_log(&s, day, vec![hard("x1", midnight - 5_000), x2, item("x3", midnight - 1_000, Kind::Song)]);
+    publish_log(&s, day.next_day().unwrap().next_day().unwrap(), vec![hard("h", midnight + 500)]);
+    record_each_way(&s, midnight);
+    assert_record_is_what_the_engines_played(&s, s.l0, midnight + 4_000);
+    let rows = sounded(&s);
+    let ids: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+    assert_eq!(ids[..3], ["x1", "x2", "x3"], "{rows:#?}");
+    assert_eq!(ids[ids.len() - 1], "h");
+    assert!(ids[3..ids.len() - 1].iter().all(|id| id.contains("+fill")), "{rows:#?}");
+    // (x3 starts a few frames before 23:59:50, under the end of x2.)
+    let x3 = &rows[2];
+    assert_eq!((x3.2, x3.3, x3.4.as_str(), x3.5), (midnight - 1_001, midnight, "cut", 10_010));
+    assert_eq!(rows[3].2, midnight, "the fill on air at the midnight counts from there");
+}
+
+/// An item of the date that stops being read at the midnight, on air over it: the engines cut
+/// it off there (aired-render's tests pin this). One row, for the part before the midnight,
+/// though the output's record says an engine was on air throughout.
+#[test]
+fn an_item_of_the_date_no_longer_read_after_a_midnight_is_recorded_to_the_midnight() {
+    let (s, midnight) = midnight_station(&["y"]);
+    let day = at_block(midnight - 1).date();
+    publish_log(&s, day.previous_day().unwrap(), vec![hard("y", midnight - 1_000)]);
+    record_each_way(&s, midnight);
+    assert_record_is_what_the_engines_played(&s, s.l0, midnight + 4_000);
+    let rows = sounded(&s);
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!((rows[0].1.as_str(), rows[0].2, rows[0].3, rows[0].4.as_str(), rows[0].5), ("y", midnight - 1_000, midnight, "cut", 10_000));
+}
+
+/// The usual midnight: the same stretch either side of it. The item on air over it has one
+/// row, whole, whichever side the recorder was started on.
+#[test]
+fn an_item_on_air_over_a_midnight_the_engines_play_through_has_one_whole_row() {
+    let (s, midnight) = midnight_station(&["x1", "x2", "x3"]);
+    let day = at_block(midnight - 1).date();
+    publish_log(&s, day, vec![hard("x1", midnight - 5_000), item("x2", midnight - 3_000, Kind::Song), item("x3", midnight - 1_000, Kind::Song)]);
+    record_each_way(&s, midnight);
+    assert_record_is_what_the_engines_played(&s, s.l0, midnight + 4_000);
+    let rows = sounded(&s);
+    // (Each starts a few frames early, under the end of the one before.)
+    let got: Vec<_> = rows.iter().map(|r| (r.1.as_str(), r.2, r.3, r.4.as_str())).collect();
+    let want = [
+        ("x1", midnight - 5_000, midnight - 3_000, "complete"),
+        ("x2", midnight - 3_001, midnight - 1_000, "complete"),
+        ("x3", midnight - 1_001, midnight + 1_000, "complete"),
+    ];
+    assert_eq!(got, want);
+}
+
+/// A stretch the engines play through a midnight is one stretch to the record too: the items
+/// it dropped are written when it ends (until then a skip can bring one back), not at the
+/// midnight.
+#[test]
+fn dropped_items_of_a_stretch_over_a_midnight_wait_for_its_end() {
+    let (s, midnight) = midnight_station(&["x1", "x2", "x3", "h"]);
+    let day = at_block(midnight - 1).date();
+    let mut x2 = item("x2", midnight - 3_000, Kind::Song);
+    x2.droppable = true;
+    publish_log(&s, day, vec![hard("x1", midnight - 5_000), x2, item("x3", midnight - 1_000, Kind::Song), hard("h", midnight + 500)]);
+    let dropped = |s: &Station| all_rows(&s.dir).iter().filter(|l| l.contains("dropped: droppable")).count();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    drive(&mut rec, s.l0, midnight + 400);
+    assert!(rec.cursor() > midnight && rec.cursor() < midnight + 500);
+    assert_eq!(dropped(&s), 0, "the stretch has not ended");
+    drive(&mut rec, midnight + 400, midnight + 4_000);
+    assert_eq!(dropped(&s), 1);
+    assert_record_is_what_the_engines_played(&s, s.l0, midnight + 4_000);
 }
 
 #[test]
@@ -867,37 +1092,138 @@ fn the_runner_reports_a_missing_index_once_and_recovers() {
     assert!(matches!(&events[0], RecorderEvent::Error(e) if e.contains("index")), "{events:?}");
 }
 
-/// A hold never lasts for ever: once the cursor is more than 48 h behind, the record moves on
-/// after a gap line (as at a start), and goes on holding while the cause lasts.
+/// Ten more items from block `l1` on, in the log of `l1`'s date, and the output's record of
+/// playing them.
+fn publish_ten_more(s: &Station, l1: u64) {
+    let items = (0..10)
+        .map(|i| {
+            let mut it = item(&format!("i{i:03}"), l1, Kind::Song);
+            it.audio = Some(if i % 2 == 0 { "music/one.wav" } else { "music/two.wav" }.into());
+            it.timing = if i == 0 { Timing::Hard } else { Timing::None };
+            it
+        })
+        .collect();
+    publish_log(s, at_block(l1).date(), items);
+    append_lines(&s.events, &[src(l1 - 1_000, "a", r#","start":true"#), at(l1 + 20_000, "a")]);
+}
+
+/// The gap lines are one unbroken run from `from` to `to`, each more than an hour long.
+fn assert_gaps_follow_on(gaps: &[(u64, u64)], from: u64, to: u64) {
+    assert_eq!((gaps[0].0, gaps[gaps.len() - 1].1), (from, to), "{gaps:?}");
+    for pair in gaps.windows(2) {
+        assert_eq!(pair[0].1, pair[1].0, "each gap starts where the one before it ended: {gaps:?}");
+    }
+    for g in gaps {
+        assert!(g.1 > g.0 + 360_000, "a gap line of an hour or less: {g:?}");
+    }
+}
+
+/// A hold never lasts for ever: once the cursor is more than 49 h behind, the record moves to
+/// 48 h behind after a gap line, as at a start. While the hold goes on that happens once an
+/// hour, not at every try: three days of tries a second apart leave 72 gap lines, one after
+/// the other. When the hold ends, rows go on from the cursor.
 #[test]
-fn a_hold_over_48_hours_moves_on_after_a_gap_line() {
+fn a_hold_that_goes_on_past_48_hours_writes_one_gap_line_an_hour() {
+    const HOUR: u64 = 360_000;
+    let s = station();
+    let list = s.dir.join("state").join(aired_log::LOGS_LIST);
+    block_file(&list);
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    assert!(rec.catch_up(s.l0 + 47 * HOUR).is_err());
+    assert_eq!((rec.cursor(), rec.take_gap()), (s.l0, None), "held, no gap yet");
+    let mut reported = Vec::new();
+    let end = s.l0 + 48 * HOUR + 72 * HOUR;
+    for now in (s.l0 + 48 * HOUR..=end).step_by(100) {
+        assert!(rec.catch_up(now).is_err(), "still held");
+        reported.extend(rec.take_gap());
+    }
+    let gaps = gap_lines(&s);
+    assert!(gaps.len() >= 71 && gaps.len() <= 73, "{} gap lines in 72 hours", gaps.len());
+    let mut in_order = gaps.clone();
+    in_order.sort_unstable();
+    assert_eq!(reported, in_order, "one report per line");
+    assert_gaps_follow_on(&in_order, s.l0, rec.cursor());
+    assert!(rec.cursor() + 49 * HOUR >= end && rec.cursor() + 48 * HOUR <= end);
+    assert_eq!(all_rows(&s.dir).len(), gaps.len(), "no rows while held");
+
+    // The hold ends. Ten items were on air an hour after the cursor: each has its row, once,
+    // and the items given up (before the cursor) have none.
+    unblock_file(&list);
+    let l1 = (rec.cursor() + HOUR) / 100 * 100;
+    publish_ten_more(&s, l1);
+    let mut now = end;
+    for _ in 0..200 {
+        let before = rec.cursor();
+        if rec.catch_up(now).unwrap() == before {
+            break;
+        }
+        now += 100;
+    }
+    assert!(rec.cursor() > l1 + 12_000, "caught up past the ten items: {} behind", now - rec.cursor());
+    assert_eq!(rec.take_gap(), None);
+    assert_eq!(gap_lines(&s).len(), gaps.len(), "no gap line after the hold");
+    let rows: Vec<String> = all_rows(&s.dir).into_iter().filter(|l| !l.contains("\"gap\"")).collect();
+    assert_eq!(ids_complete(&rows), ten());
+    for l in &rows {
+        let v: Value = serde_json::from_str(l).unwrap();
+        assert!(v["start_block"].as_u64().unwrap() >= l1, "a row for time given up: {l}");
+    }
+}
+
+/// The same through the recorder thread, its clock a minute further on at every look: one
+/// `Gap` event per gap line, one `Error` for the whole hold.
+#[test]
+fn the_runner_reports_each_gap_line_of_a_long_hold_once() {
+    const HOUR: u64 = 360_000;
     static NOW: AtomicU64 = AtomicU64::new(0);
+    static STEP: AtomicU64 = AtomicU64::new(0);
+    static END: AtomicU64 = AtomicU64::new(u64::MAX);
     let s = station();
     let list = s.dir.join("state").join(aired_log::LOGS_LIST);
     block_file(&list);
     NOW.store(s.l0, Ordering::SeqCst);
-    let r = runner(&s, || NOW.load(Ordering::SeqCst), None);
+    // 5 h 30 min past the 48 h, and no further.
+    let end = s.l0 + 48 * HOUR + 5 * HOUR + HOUR / 2;
+    END.store(end, Ordering::SeqCst);
+    // (Only the recorder's thread moves the clock once STEP is set; the test sets the time
+    // only before that.)
+    let clock: fn() -> u64 = || {
+        let (now, step) = (NOW.load(Ordering::SeqCst), STEP.load(Ordering::SeqCst));
+        if step > 0 {
+            NOW.store((now + step).min(END.load(Ordering::SeqCst)), Ordering::SeqCst);
+        }
+        now
+    };
+    let r = runner(&s, clock, None);
     let (stop, events) = (AtomicBool::new(false), Mutex::new(Vec::new()));
     let report = |e: RecorderEvent| events.lock().unwrap().push(e);
-    let later = s.l0 + MAX_BACKFILL_BLOCKS + 360_000;
     std::thread::scope(|sc| {
         sc.spawn(|| run_recorder(&r, &stop, &report));
         let _stop = StopOnDrop(&stop);
         assert!(wait_for(Duration::from_secs(10), || cursor_of(&s) == s.l0), "the record did not start");
-        NOW.store(s.l0 + 47 * 360_000, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(cursor_of(&s), s.l0, "held");
-        NOW.store(later, Ordering::SeqCst);
-        let moved = wait_for(Duration::from_secs(10), || cursor_of(&s) == later - MAX_BACKFILL_BLOCKS);
+        NOW.store(s.l0 + 47 * HOUR, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(cursor_of(&s), s.l0, "held");
+        STEP.store(6_000, Ordering::SeqCst);
+        let there = wait_for(Duration::from_secs(60), || NOW.load(Ordering::SeqCst) >= end);
+        // A few more looks at the last time.
+        std::thread::sleep(Duration::from_millis(50));
         stop.store(true, Ordering::SeqCst);
-        assert!(moved, "cursor {}", cursor_of(&s));
+        assert!(there, "the clock got to {}", NOW.load(Ordering::SeqCst) - s.l0);
     });
-    assert_eq!(cursor_of(&s), later - MAX_BACKFILL_BLOCKS, "moved once, then held again");
-    assert_eq!(gap_lines(&s), [(s.l0, later - MAX_BACKFILL_BLOCKS)]);
+    let gaps = gap_lines(&s);
+    assert_eq!(gaps.len(), 5, "{gaps:?}");
+    assert_gaps_follow_on(&gaps, s.l0, cursor_of(&s));
     let events = events.into_inner().unwrap();
-    assert!(matches!(&events[..], [RecorderEvent::Error(_), RecorderEvent::Gap { from_block, to_block }]
-        if *from_block == s.l0 && *to_block == later - MAX_BACKFILL_BLOCKS), "{events:?}");
+    assert!(matches!(&events[0], RecorderEvent::Error(e) if e.contains("published logs")), "{events:?}");
+    let reported: Vec<(u64, u64)> = events[1..]
+        .iter()
+        .map(|e| match e {
+            RecorderEvent::Gap { from_block, to_block } => (*from_block, *to_block),
+            other => panic!("{other:?} in {events:?}"),
+        })
+        .collect();
+    assert_eq!(reported, gaps);
 }
 
 #[test]

@@ -22,6 +22,16 @@
 //! before `f` counts as taken over at its own `from_block` (no stretch lasts that long:
 //! a log's items lie within a day of its date).
 //!
+//! **At a UTC midnight** the dates read change (D − 1 stops being read, D + 1 starts), and the
+//! rule is asked afresh for the first frame of the new day with those dates: the takeover rule
+//! is about newly published versions, not about this. Almost always the answer is the same
+//! stretch (no item of the date dropped or added lies in it). It can be another, taking over
+//! at the midnight itself and part-way, when an item of the date no longer read was still in
+//! the stretch on air, or when the date newly read has an item before that stretch's end.
+//! (Not when the newest change of versions among the dates read from the midnight on came
+//! into force while that stretch was on air: then the takeover rule keeps it to its end.)
+//! `tests/renderer.rs` pins this.
+//!
 //! The answer is a pure function of the list, the version files, the index, the skip list and
 //! the frame, so a planner started before a publish and one started after agree about every
 //! frame after the publish's `from_block` (and before it too, when nothing before it had been
@@ -63,6 +73,8 @@ use crate::timeline::{FRAMES_PER_BLOCK, RenderError, Settings, Timeline, segment
 
 const FRAMES_PER_SECOND: u64 = 48_000;
 const BLOCKS_PER_SECOND: u64 = 100;
+/// A UTC day (program frame 0 is a midnight).
+pub const FRAMES_PER_DAY: u64 = 86_400 * FRAMES_PER_SECOND;
 /// How far back a change of versions can still be waiting for the stretch on air to end.
 pub const LOOK_BACK_FRAMES: u64 = 7 * 86_400 * FRAMES_PER_SECOND;
 /// Stretches (and frame runs without one) kept.
@@ -77,13 +89,16 @@ pub(crate) struct Found {
     pub(crate) logs: Arc<[Arc<Log>]>,
 }
 
-/// A stretch as it is on air: `timeline` holds frames `[from_frame, timeline.to_frame)`.
-/// `from_frame` is later than `timeline.from_frame` only for a stretch joined part-way (the
-/// frames before it belong to the stretch on air before). `logs` are the versions it was
-/// built from, so its items can be looked up by id.
+/// A stretch as it is on air: `timeline` holds frames `[from_frame, to_frame)`.
+/// `from_frame` is later than `timeline.from_frame` for a stretch joined part-way (the frames
+/// before it belong to the stretch on air before). `to_frame` is earlier than
+/// `timeline.to_frame` when the frames after it are asked about afresh (see
+/// [`Planner::stretch_holding`]). `logs` are the versions it was built from, so its items can
+/// be looked up by id.
 #[derive(Clone)]
 pub struct Stretch {
     pub from_frame: u64,
+    pub to_frame: u64,
     pub timeline: Arc<Timeline>,
     pub logs: Vec<Arc<Log>>,
 }
@@ -231,10 +246,22 @@ impl Planner {
         Ok(self.found_at(frame)?.map(|f| f.tl))
     }
 
-    /// The stretch holding program frame `frame`, with the first frame it holds and the
-    /// versions it was built from.
+    /// The stretch holding program frame `frame`, with the frames of `frame`'s UTC day it
+    /// holds and the versions it was built from.
+    ///
+    /// The rule is asked per frame, and the dates read change at each UTC midnight, so the
+    /// answer for a frame says nothing about the frames of another day: `from_frame` is not
+    /// before that day's first frame and `to_frame` not after its last. The stretch holding
+    /// the first frame of the next day is usually the same timeline again (ask, and compare);
+    /// it is another when the dates read from then on give another, whatever was on air.
     pub fn stretch_holding(&mut self, frame: u64) -> Result<Option<Stretch>, RenderError> {
-        Ok(self.found_at(frame)?.map(|f| Stretch { from_frame: f.from, timeline: f.tl, logs: f.logs.to_vec() }))
+        let day = frame - frame % FRAMES_PER_DAY;
+        Ok(self.found_at(frame)?.map(|f| Stretch {
+            from_frame: f.from.max(day),
+            to_frame: f.tl.to_frame.min(day.saturating_add(FRAMES_PER_DAY)),
+            timeline: f.tl,
+            logs: f.logs.to_vec(),
+        }))
     }
 
     /// When no stretch holds `frame`: a later frame such that none holds the frames between

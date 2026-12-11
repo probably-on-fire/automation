@@ -13,7 +13,7 @@ mod timeline;
 mod voice;
 
 pub use commands::{COMMANDS_FILE, Hold, HoldRecord, append_hold, read_holds, stopped_at};
-pub use planner::{LOOK_BACK_FRAMES, NewRecord, Planner, RecordKind, Stretch};
+pub use planner::{FRAMES_PER_DAY, LOOK_BACK_FRAMES, NewRecord, Planner, RecordKind, Stretch};
 pub use renderer::{DEFAULT_PREPARE_BUDGET, RenderEvent, Renderer};
 pub use voice::{DecodeObserver, DecodePhase};
 pub use skips::{SKIPS_FILE, Skip, append_skip, read_skips};
