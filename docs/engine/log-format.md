@@ -90,28 +90,61 @@ be replaced while the station is on air.)
   repairs it. `aired-library import-playlist` writes
   `logs/` and publishes at once (`--replace` overwrites the file in `logs/`; publishing a new
   version is always allowed). Every item's time comes from `--start` alone. The version
-  is never in force from a block the station may already have played or made ready. The
-  station's own position decides when it is known, whatever the importing computer's clock
-  says (it may be another computer, or a clock being corrected):
-  - **250 blocks (2.5 s) past the furthest of** the playhead of the station's sound outputs
-    that are playing (the largest look-ahead, 50 blocks, plus 200 blocks) and the block its
-    engines have made ready. The outputs are looked for in `--runtime-dir` when it is given,
-    else in the runtime folder the station's `watch` was started with (the supervisor starts
-    it with one, and the watch records it, as an absolute path, in
-    `state/library-runtime-dir`); an output counts as playing when its control file's
-    heartbeat is under 2 s old. The engines are read from their status records
-    (`state/status-a.bin`, `status-b.bin`, written under 2 s ago; a record that says 0, an
-    engine with nothing rendered yet, is passed over).
-  - **Only when no engine of the station is running at all: 8 s past the computer's clock.**
+  is never in force from a block the station has already played or made ready, and never
+  from a moment in the past. One function with no I/O decides the block
+  (`aired_library::takeover::take_over`; its doc comment numbers what it guarantees, and its
+  tests check each guarantee on 20 000 made-up stations). It is given every record found:
+  - **the station's sound outputs**: the control files `output-*.ctl` in the station's
+    runtime folder (`--runtime-dir` when given, else the runtime folder the station's `watch`
+    was started with, which the watch records, as an absolute path, in
+    `state/library-runtime-dir`): the block each plays next, and its sign of life;
+  - **the station's engines**: their status records `state/status-a.bin`, `status-b.bin`:
+    the first block each has not made ready, and its sign of life;
+  - **this computer's clock.**
+
+  A record counts only while its program is alive. That is not told by comparing the time
+  written in the record with this computer's clock (the record carries the station
+  computer's clock; the import may run on another computer, or one of the clocks may be
+  wrong): the import watches the records, and a record whose sign of life changes is alive
+  (an output writes it every 50 ms, an engine every 100 ms). One that has not changed after
+  2 s is stale and left out altogether. With the station on air the import spends about a
+  tenth of a second on this; 2 s only when a record is left from a program that has stopped.
+  A field that is 0 or no time at all (outside the years 2000 to 2200) is left out: an
+  engine that has just started says it has made ready up to block 0.
+
+  With `P` the furthest block an output plays, `R` the furthest block an engine has made
+  ready, `C` the station computer's clock as the newest sign of life tells it, and
+  `now` = the later of `P` and `C`, or this computer's clock when there is neither:
+
+  `from_block = max(P + 250, R + 250, now + 250 if an output is seen playing, else now + 800)`
+
+  - **250 blocks (2.5 s) past what is played or made ready**: the largest look-ahead
+    (50 blocks), plus 2 s for the publishing itself.
+  - **`now` is the station's own time whenever anything of the station tells it.** An engine
+    that is alive but idle (its output away for an hour) still says where its output
+    stopped; that is no reason to put the log in force from an hour ago, and its sign of
+    life says what time it is on the station's computer. A wrong clock on the importing
+    computer never decides while the station tells the time.
+  - **800 blocks (8 s) past the clock when no output is seen playing**: an output that plays
+    unseen (the runtime folder is not known) follows the station's clock to within 5 s, and
+    the engines are at most 0.5 s ahead of it: 5.5 s, plus the same 2 s.
+  - **Only when nothing of the station is found running: 8 s past this computer's clock.**
 
   The command says when the log takes over, as a UTC time, and why, in seconds (never in
-  blocks). When the computer's clock and the station's position are more than 5 s apart it
-  also prints a warning saying by how much, when the log will take over by the station's
-  clock and in how many seconds, and to check the clock or import on the station's own
-  computer. As a last guard the version is published through `aired_log::publish_checked`,
-  which answers "unchanged" for a log identical to the newest version, and otherwise refuses
-  it (writing nothing, with an error that gives times) when its `from_block` is below the
-  playhead plus 40 blocks and what the engines have made ready, or with neither, the clock.
+  blocks). It warns, on stderr, when this computer's clock and the station computer's clock
+  (`C`, never an engine's position) are more than 5 s apart: which way, by how much, when
+  the log takes over by the station's clock, and to check both clocks or import on the
+  station's own computer. It warns in other words when the station is playing or has made
+  ready more than 5.5 s ahead of its own clock (after that clock was set back): then the log
+  takes over later, and no clock on either computer is called wrong. What was seen of the
+  station is read again if more than 1 s has passed before a log is published with it. The
+  version is published through `aired_log::publish_checked` with the floor the same answer
+  gives (`max(P + 40, R, now)`, always at least 210 blocks below the block): it answers
+  "unchanged" for a log identical to the newest version, and otherwise refuses a
+  `from_block` below the floor, writing nothing, with an error that gives times.
+  What this cannot protect: blocks an output played *ahead* of the clock (after the clock
+  was set back) once that output has been silent for 2 s and no engine is alive that
+  remembers them; a record that does not move cannot be told from one left months ago.
 - **Which logs are read.** For each block the engine uses, for the dates from the day before
   the block's UTC date to two days after it, the newest version of each in force at that
   block. Item times must lie within a day of their log's date, so these four are exactly the

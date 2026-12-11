@@ -11,12 +11,13 @@ mod lock;
 mod scan;
 mod status;
 mod store;
+pub mod takeover;
 
 pub use index::{INDEX_FILE, Index, IndexError, REMOVED, Row, Status, wall_clock_ns};
 pub use lock::{LOCK_FILE, LockError, StationLock, lock_station};
 pub use scan::{
     AUDIO_DIR, AUDIO_EXTENSIONS, DISK_FULL, Folders, MASS_REMOVAL_CONFIRMATIONS, MASS_REMOVAL_MIN, Progress, SETTLE_NS,
-    ScanReport, WatchMemory, category_of, run_pass, scan_applying_removals, scan_once, scan_once_with, scan_until,
+    ScanReport, WatchMemory, category_of, run_pass, run_pass_with_space, scan_applying_removals, scan_once, scan_once_with, scan_until,
     scan_with_space, watch_pass, watch_pass_with_space,
 };
 pub use status::{

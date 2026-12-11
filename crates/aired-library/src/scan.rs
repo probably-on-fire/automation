@@ -261,6 +261,23 @@ pub fn run_pass(
     pass(folders, index, at, convert, &free_bytes, stop, memory, apply_removals, progress)
 }
 
+/// [`run_pass`] taking the free space of the store volume from `free` instead of the real
+/// figure (see [`scan_with_space`]; `watch --test-pretend-disk-full-file` uses it).
+#[allow(clippy::too_many_arguments)]
+pub fn run_pass_with_space(
+    folders: &Folders,
+    index: &mut Index,
+    at: Option<u64>,
+    memory: Option<&mut WatchMemory>,
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
+    free: &dyn Fn(&Path) -> io::Result<u64>,
+    stop: &dyn Fn() -> bool,
+    apply_removals: bool,
+    progress: &mut dyn FnMut(Progress),
+) -> ScanReport {
+    pass(folders, index, at, convert, free, stop, memory, apply_removals, progress)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pass(
     folders: &Folders,

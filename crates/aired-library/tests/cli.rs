@@ -924,11 +924,18 @@ impl Beating {
 
     /// Engine `role` of the station in `dir`, with blocks up to `next` rendered.
     fn engine(dir: &Path, role: &'static str, next: u64) -> Beating {
+        Beating::engine_on_a_clock(dir, role, next, 0)
+    }
+
+    /// The same on a station computer whose clock is `ahead_ms` ahead of this one's (behind
+    /// when negative): the engine's signs of life are written by that clock.
+    fn engine_on_a_clock(dir: &Path, role: &'static str, next: u64, ahead_ms: i64) -> Beating {
         let state = dir.join("state");
         fs::create_dir_all(&state).unwrap();
         Beating::start(move || {
             let w = aired_ring::engine_status::StatusWriter::open(&state, role).unwrap();
             let heartbeat_ms = u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap();
+            let heartbeat_ms = heartbeat_ms.checked_add_signed(ahead_ms).unwrap();
             w.write(&aired_ring::engine_status::EngineStatus {
                 run_id: 1,
                 pid: std::process::id(),
@@ -1011,39 +1018,119 @@ fn import_with_an_engine_running_goes_past_what_it_made_ready() {
     assert_plain(&out);
 }
 
-/// An engine that has just started (or opened its ring again) says it has rendered nothing
-/// (0): that is no engine position, and with nothing else known the clock decides. An engine
-/// whose position is far from this computer's clock decides by its position, and the import
-/// warns, in seconds and times, that the clocks differ.
+/// One import of a playlist naming `song` for today (a different song each time publishes a
+/// new version): what it printed, what it warned of, the block it published from, and the
+/// blocks of this computer's clock just before and after.
+fn import_song_today(dir: &Path, song: &str) -> (String, String, u64, u64, u64) {
+    fs::write(dir.join("p.m3u"), format!("{song}\n")).unwrap();
+    let today = OffsetDateTime::now_utc().date();
+    let start = format!("{today}T12:00:00Z");
+    let before = now_block();
+    let out = run(dir, &["import-playlist", "p.m3u", "--start", &start, "--replace"]);
+    let after = now_block();
+    let text = ok(&out);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let from = aired_log::read_published(&dir.join("state")).unwrap().last().unwrap().from_block;
+    assert_plain(&format!("{text}{err}"));
+    (text, err, from, before, after)
+}
+
+/// How far a test engine's last sign of life may lie behind the clock on a slow PC (blocks).
+const BEAT_SLACK: u64 = 200;
+
+/// Re-review C-1 and round 3, I-R3-1. An engine that has just started (or opened its ring
+/// again) says it has made ready up to 0; an engine whose sound output went away an hour ago
+/// still says the block where that output stopped. Both are alive, and neither says where
+/// the station is now: the log takes over 8 s from now by the station computer's clock (as
+/// the engines' signs of life tell it), not from 1970 and not from an hour ago. And nobody
+/// is told that a clock is wrong: none is.
 #[test]
-fn import_goes_by_the_station_and_warns_when_the_clocks_differ() {
+fn import_with_idle_engines_goes_by_the_station_clock() {
     let (_tmp, dir) = scanned_station();
-    let behind = now_block() - 100_000;
-    // A different log each time, so each import publishes a new version.
-    for (a, b, song) in [(0, 0, "songs/a.wav"), (0, behind, "songs/b.wav")] {
+    let an_hour_ago = now_block() - 360_000;
+    for (a, b, song) in [(0, 0, "songs/a.wav"), (0, an_hour_ago, "songs/b.wav"), (an_hour_ago, an_hour_ago - 7, "songs/c.wav")] {
         let _a = Beating::engine(&dir, "a", a);
         let _b = Beating::engine(&dir, "b", b);
-        fs::write(dir.join("p.m3u"), format!("{song}\n")).unwrap();
-        let today = OffsetDateTime::now_utc().date();
-        let start = format!("{today}T12:00:00Z");
-        let before = now_block();
-        let out = run(&dir, &["import-playlist", "p.m3u", "--start", &start, "--replace"]);
-        let after = now_block();
-        let text = ok(&out);
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        let from = aired_log::read_published(&dir.join("state")).unwrap().last().unwrap().from_block;
-        if b == 0 {
-            assert!((before + 800..=after + 800).contains(&from), "{from} not in {before}+800..={after}+800");
-            assert!(text.contains("8 s from now by this computer's clock"), "{text}");
-            assert!(err.is_empty(), "{err}");
-        } else {
-            assert_eq!(from, behind + 250);
-            assert!(text.contains("2.5 s after what the station's engines have made ready"), "{text}");
-            assert!(err.contains("warning: this computer's clock is") && err.contains("ahead of the station's"), "{err}");
-            assert!(err.contains("in 2.5 s") && err.contains("Check this computer's clock"), "{err}");
-        }
-        assert_plain(&format!("{text}{err}"));
+        let (text, err, from, before, after) = import_song_today(&dir, song);
+        assert!((before + 800 - BEAT_SLACK..=after + 800).contains(&from), "{a} {b}: {from} not near {before}+800..={after}+800");
+        assert!(text.contains("8 s from now by the station computer's clock (no sound output was found playing)"), "{text}");
+        assert!(err.is_empty(), "{err}");
     }
+}
+
+/// Re-review round 2, I-R2-1, as it really happens: the import runs on a computer whose
+/// clock is an hour behind, or an hour ahead of, the station computer's (here the engines
+/// write their signs of life by a clock an hour off this PC's). The station computer's clock
+/// decides when the log takes over, and the warning says which way the clocks differ.
+#[test]
+fn import_from_a_computer_whose_clock_is_an_hour_out() {
+    let (_tmp, dir) = scanned_station();
+    const HOUR_MS: i64 = 3_600_000;
+    for (ahead_ms, way, song) in [(HOUR_MS, "behind", "songs/a.wav"), (-HOUR_MS, "ahead of", "songs/b.wav")] {
+        // The station plays on its own clock: its engines have made ready just past it.
+        let station_now = now_block().checked_add_signed(ahead_ms / 10).unwrap();
+        let _a = Beating::engine_on_a_clock(&dir, "a", station_now + 50, ahead_ms);
+        let _b = Beating::engine_on_a_clock(&dir, "b", 0, ahead_ms);
+        let (text, err, from, before, after) = import_song_today(&dir, song);
+        let (before, after) = (before.checked_add_signed(ahead_ms / 10).unwrap(), after.checked_add_signed(ahead_ms / 10).unwrap());
+        assert!((before + 800 - BEAT_SLACK..=after + 800).contains(&from), "{from} not near {before}+800..={after}+800");
+        assert!(text.contains("8 s from now by the station computer's clock"), "{text}");
+        assert!(err.contains("warning: this computer's clock is") && err.contains(&format!("{way} the station computer's clock")), "{err}");
+        assert!(err.contains("Check both clocks"), "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+    }
+}
+
+/// A record left by a program that has stopped is not taken for a running one, however
+/// new the time written in it looks: here an engine's record whose sign of life was written
+/// just now and never again, saying a position far ahead. The import waits to see it move,
+/// does not, and goes by this computer's clock.
+#[test]
+fn import_leaves_out_a_record_that_does_not_move() {
+    let (_tmp, dir) = scanned_station();
+    drop(Beating::engine(&dir, "a", now_block() + 500_000));
+    let (text, err, from, before, after) = import_song_today(&dir, "songs/a.wav");
+    assert!((before + 800..=after + 800).contains(&from), "{from} not in {before}+800..={after}+800");
+    assert!(text.contains("nothing of this station was found running"), "{text}");
+    assert!(err.is_empty(), "{err}");
+}
+
+/// For tests only (the soak uses it): while the file named by
+/// `--test-pretend-disk-full-file` exists, a watch behaves as on a disk with too little free
+/// space: "disk full" in its status (what the supervisor's alarm reads), the file rejected
+/// as "disk full", nothing converted. Once the file is gone, the file is converted. The
+/// option is not in the help people read.
+#[test]
+fn watch_pretends_the_disk_is_full_while_the_test_file_exists() {
+    use std::time::{Duration, Instant};
+    let (tmp, dir) = common::station();
+    let pretend = tmp.path().join("pretend-disk-full");
+    fs::write(&pretend, b"").unwrap();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    let watch = start_watch(&dir, &["--test-pretend-disk-full-file", pretend.to_str().unwrap()]);
+    let newest = || Index::open_ro(&dir).ok().and_then(|ix| ix.lookup("songs/a.wav", u64::MAX).ok().flatten());
+    let st = status_when(&dir, "a full disk", |s| s.disk_full == 1);
+    assert!(st.last_pass_wall_ms > 0, "{st:?}");
+    let row = newest().unwrap();
+    assert_eq!((row.status, row.store_file), (aired_library::Status::Rejected(aired_library::DISK_FULL.into()), None));
+    // It stays so, pass after pass, and nothing is converted.
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(aired_library::read_status(&dir).unwrap().unwrap().disk_full, 1);
+    assert_eq!(newest().unwrap().version, 1);
+    let converted = |d: &Path| fs::read_dir(d).map_or(0, |entries| entries.flatten().filter(|e| e.path().is_dir()).count());
+    assert_eq!(converted(&dir.join("store")), 0, "a folder of converted audio was made");
+    // Room again.
+    fs::remove_file(&pretend).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while newest().is_none_or(|r| r.status != aired_library::Status::Ok) {
+        assert!(Instant::now() < deadline, "never converted: {:?}", newest());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(dir.join("store").join(newest().unwrap().store_file.unwrap()).is_file());
+    status_when(&dir, "room again", |s| s.disk_full == 0);
+    drop(watch);
+    let help = ok(&run(&dir, &["watch", "--help"]));
+    assert!(help.contains("--interval-seconds") && !help.contains("pretend"), "{help}");
 }
 
 /// Words a person never reads from Aired: its own inner names.
@@ -1053,7 +1140,8 @@ fn assert_plain(text: &str) {
     }
 }
 
-/// No engine running at all: 8 s past the PC clock, and it says so.
+/// Review, Important 4: nothing of the station running and no runtime folder to look in:
+/// 8 s past this computer's clock, and it says so.
 #[test]
 fn import_with_no_engine_running_goes_by_the_clock() {
     let (_tmp, dir) = scanned_station();
@@ -1061,6 +1149,6 @@ fn import_with_no_engine_running_goes_by_the_clock() {
     let (out, from) = import_today(&dir, &[]);
     let after = now_block();
     assert!((before + 800..=after + 800).contains(&from), "{from} not in {before}+800..={after}+800");
-    assert!(out.contains("no engine of this station is running"), "{out}");
+    assert!(out.contains("8 s from now by this computer's clock, as nothing of this station was found running"), "{out}");
     assert_plain(&out);
 }

@@ -15,6 +15,7 @@ use aired_library::{
     lock_station, missing_store_files_with, read_status, run_pass, store_is_away_with, sweep_with, wall_clock_ns,
     write_status,
 };
+use aired_library::takeover::{EngineSeen, FRESH_MS, OutputSeen, take_over};
 use aired_log::{Item, Kind, Log, Segue, Timing};
 use aired_media::PROGRAM_RATE;
 use clap::{Parser, Subcommand};
@@ -61,6 +62,11 @@ enum Command {
         /// The station id, for the pid file (see --runtime-dir).
         #[arg(long, requires = "runtime_dir")]
         station: Option<String>,
+        /// For tests only: while this file exists, the watch behaves exactly as if the disk
+        /// of converted audio had less free space than it must keep (nothing is converted,
+        /// "disk full" in the status and the report).
+        #[arg(long, hide = true)]
+        test_pretend_disk_full_file: Option<PathBuf>,
     },
     /// Delete the store files of rows superseded or removed more than 8 days ago, and files
     /// no row names that are older than that (`watch` does this once an hour).
@@ -94,8 +100,9 @@ enum Command {
         replace: bool,
         /// The station's runtime folder. Not needed when the station's watch has run: the
         /// runtime folder it was started with is used. While the station is on air the log
-        /// takes over 2.5 s past what its sound outputs are playing; failing that, past what
-        /// its engines have made ready; only with no engine running, 8 s past the PC clock.
+        /// takes over 2.5 s after what it is playing; when no sound output is found playing,
+        /// 8 s from now by the station computer's clock; only when nothing of the station
+        /// is found running, 8 s from now by this computer's clock.
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
     },
@@ -130,9 +137,12 @@ fn main() -> ExitCode {
     let folders = Folders::with_audio(dir, cli.audio_dir.as_deref());
     let result: Result<(), Failure> = match cli.command {
         Command::Scan { effective_ns, apply_removals } => cmd_scan(&folders, effective_ns, apply_removals),
-        Command::Watch { interval_seconds, runtime_dir, station } => {
-            cmd_watch(&folders, interval_seconds, runtime_dir.as_deref().zip(station.as_deref()))
-        }
+        Command::Watch { interval_seconds, runtime_dir, station, test_pretend_disk_full_file } => cmd_watch(
+            &folders,
+            interval_seconds,
+            runtime_dir.as_deref().zip(station.as_deref()),
+            test_pretend_disk_full_file.as_deref(),
+        ),
         Command::Sweep => cmd_sweep(dir).map_err(Failure::from),
         Command::List { rejected } => cmd_list(dir, rejected).map_err(Failure::from),
         Command::PrepareFallback { target_lufs, items } => {
@@ -214,7 +224,12 @@ const LOCK_RETRY: Duration = Duration::from_millis(500);
 /// over as soon as the lock is free. (A second watch beside a running one, which the
 /// supervisor never starts, waits the same way; meanwhile both write the status file, so it
 /// says "waiting" at times though the running watch is working.)
-fn cmd_watch(folders: &Folders, interval_seconds: u64, pid_at: Option<(&Path, &str)>) -> Result<(), Failure> {
+fn cmd_watch(
+    folders: &Folders,
+    interval_seconds: u64,
+    pid_at: Option<(&Path, &str)>,
+    pretend_full: Option<&Path>,
+) -> Result<(), Failure> {
     // Panics (caught ones too) become one non-blocking log line, never a stderr write.
     aired_proc::install_panic_hook();
     let stop = aired_proc::install_stop_handlers();
@@ -294,15 +309,16 @@ fn cmd_watch(folders: &Folders, interval_seconds: u64, pid_at: Option<(&Path, &s
         pid_file = Some(write_pid(path)?);
     }
     let _pid_file = pid_file;
-    // Temporary status files left by a library program that stopped half-way.
-    aired_library::remove_stale_temporary_files(dir, Duration::from_secs(60));
+    // Temporary status files left by a library program that stopped half-way: 10 minutes
+    // old, so that a write held up by a very slow disk never has its file taken from under it.
+    aired_library::remove_stale_temporary_files(dir, Duration::from_secs(600));
     // For import-playlist, which finds the station's sound outputs from it.
     if let Some((runtime_dir, _)) = pid_at
         && let Err(e) = aired_library::write_runtime_dir(dir, &std::path::absolute(runtime_dir).unwrap_or(runtime_dir.to_path_buf()))
     {
         aired_proc::say(format!("error\tcannot record the runtime folder in {}: {e}", dir.join("state").display()));
     }
-    let result = watch_loop(folders, interval_seconds, &stopping, &pulse).map_err(Failure::from);
+    let result = watch_loop(folders, interval_seconds, &stopping, &pulse, pretend_full).map_err(Failure::from);
     if result.is_ok() {
         aired_proc::say("stopped");
     }
@@ -371,7 +387,19 @@ impl<'a> Pulse<'a> {
     }
 }
 
-fn watch_loop(folders: &Folders, interval_seconds: u64, stopping: &dyn Fn() -> bool, pulse: &Pulse) -> Result<(), String> {
+fn watch_loop(
+    folders: &Folders,
+    interval_seconds: u64,
+    stopping: &dyn Fn() -> bool,
+    pulse: &Pulse,
+    pretend_full: Option<&Path>,
+) -> Result<(), String> {
+    // The free space of the store's disk; none while the test file exists (see
+    // `--test-pretend-disk-full-file`): the pass then takes the same path as on a full disk.
+    let free = |store: &Path| match pretend_full {
+        Some(file) if file.exists() => Ok(0),
+        _ => aired_library::free_bytes(store),
+    };
     let dir = folders.station.as_path();
     let mut ix = Index::open_rw(dir).map_err(err)?;
     let interval = Duration::from_secs(interval_seconds);
@@ -408,7 +436,17 @@ fn watch_loop(folders: &Folders, interval_seconds: u64, stopping: &dyn Fn() -> b
             }
         }
         let mut convert = |s: &Path, d: &Path| aired_media::write_store_file_with(s, d, &mut || pulse.alive());
-        let r = run_pass(folders, &mut ix, None, Some(&mut memory), &mut convert, stopping, false, &mut |p| pulse.progress(p));
+        let r = aired_library::run_pass_with_space(
+            folders,
+            &mut ix,
+            None,
+            Some(&mut memory),
+            &mut convert,
+            &free,
+            stopping,
+            false,
+            &mut |p| pulse.progress(p),
+        );
         // For the supervisor's alarms: what the index does not record.
         // Looked at every pass, so the alarm is up while the store is away even when no file
         // is waiting for it (cheap: see `store_is_away`). When the index cannot be read it is
@@ -527,7 +565,7 @@ fn cmd_prepare_fallback(folders: &Folders, target_lufs: f64, items: &[String]) -
     // it back before anything else, so it is never lost.
     if !fallback.exists() && old.exists() {
         fs::rename(&old, &fallback).map_err(|e| format!("cannot restore {}: {e}", old.display()))?;
-        eprintln!("aired-library: restored the fallback set an earlier run left aside");
+        let _ = writeln!(std::io::stderr(), "aired-library: restored the fallback set an earlier run left aside");
     }
 
     // Backslashes are read as separators (Windows habit), then the same checks apply.
@@ -596,7 +634,7 @@ fn swap_in(fresh: &Path, fallback: &Path, old: &Path) -> Result<(), String> {
     }
     if had_old {
         if let Err(e) = fs::remove_dir_all(old) {
-            eprintln!("aired-library: warning: cannot remove {}: {e}", old.display());
+            let _ = writeln!(std::io::stderr(), "aired-library: warning: cannot remove {}: {e}", old.display());
         }
     }
     Ok(())
@@ -799,159 +837,91 @@ fn rfc3339(ns: u64) -> String {
         .unwrap_or_else(|| format!("{ns} ns"))
 }
 
-/// How far past the station's furthest playhead a published log comes into force, in 10 ms
-/// blocks: past any block an engine can have rendered (the playhead plus the largest
-/// look-ahead a station may have, [`aired_ring::MAX_LOOKAHEAD_BLOCKS`]), plus the 2 s the
-/// supervisor leaves for a log dropped in `logs/`. 250 blocks, 2.5 s.
-const PUBLISH_PAST_PLAYHEAD_BLOCKS: u64 = aired_ring::MAX_LOOKAHEAD_BLOCKS + 200;
-/// How far past this computer's clock a published log comes into force when no engine of the
-/// station is running: 8 s.
-const PUBLISH_PAST_CLOCK_BLOCKS: u64 = 800;
-/// A sound output or engine whose heartbeat is older than this is not taken to be running.
-const PLAYING_HEARTBEAT_MS: u64 = 2_000;
 /// The engines' roles, as their status records are named (`state/status-<role>.bin`).
 const ENGINE_ROLES: [&str; 2] = ["a", "b"];
+/// How often the station's records are looked at while they are watched for a sign of life.
+const LOOK_EVERY: Duration = Duration::from_millis(20);
+/// Evidence older than this is read again before a log is published with it.
+const EVIDENCE_KEEPS: Duration = Duration::from_secs(1);
 
-/// The furthest playhead of the station's sound outputs that are playing (a control file
-/// `output-*.ctl` in `<runtime>/<station>/` whose heartbeat is under 2 s old), if any.
+/// Something of the station that says it is alive: a sound output's control file or an
+/// engine's status record.
+enum Alive {
+    Output(aired_ring::ControlView),
+    Engine(&'static str),
+}
+
+/// Every record of the station's sound outputs and engines that can be found, for
+/// [`take_over`], and this computer's clock (Unix ms) when they were read. Only reads.
 ///
-/// Read through [`aired_ring::ControlView`], which maps a control file read-only, rather than
+/// The sound outputs are the control files `output-*.ctl` in `<runtime>/<station>/`, read
+/// through [`aired_ring::ControlView`], which maps a control file read-only, rather than
 /// [`aired_ring::PlayheadWatcher`] or [`aired_ring::ControlBlock`]: those open the file for
 /// writing and create it when it is missing, and this command must never create, change or
-/// take over a file of a running output. A control file left by an output that has stopped
-/// keeps its last playhead; the heartbeat rule leaves it out.
-fn furthest_playhead(runtime: &Path, station: &str) -> Option<u64> {
-    let dir = aired_ring::station_dir(runtime, station).ok()?;
-    let now_ms = wall_clock_ns() / 1_000_000;
-    let mut best: Option<u64> = None;
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !(name.starts_with("output-") && name.ends_with(".ctl")) {
-            continue;
+/// take over a file of a running output. The engines are the status records in `state`.
+///
+/// How old a record's sign of life is cannot be told from the time written in it: that is
+/// the station computer's clock, and this may be another computer, or a clock that is wrong.
+/// So the records are watched instead: a sound output writes its sign of life every 50 ms
+/// and an engine every 100 ms, and a record seen to change is alive. A record that has not
+/// changed after 2 s is stale (what a stopped program leaves behind). With the station on
+/// air this takes about a tenth of a second; with nothing found, no time at all; 2 s only
+/// when a record is left over from a program that has stopped.
+fn station_evidence(runtime: Option<&Path>, station: &str, state: &Path) -> (u64, Vec<OutputSeen>, Vec<EngineSeen>) {
+    let engine = |role: &str| aired_ring::engine_status::read_status(state, role);
+    let mut found: Vec<Alive> = runtime
+        .and_then(|rt| aired_ring::station_dir(rt, station).ok())
+        .and_then(|dir| fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("output-") && n.ends_with(".ctl")))
+        .filter_map(|e| aired_ring::ControlView::open(&e.path()))
+        .map(Alive::Output)
+        .collect();
+    found.extend(ENGINE_ROLES.iter().filter(|role| engine(role).is_some()).map(|role| Alive::Engine(role)));
+    let beat = |a: &Alive| match a {
+        Alive::Output(c) => c.heartbeat_ms(),
+        Alive::Engine(role) => engine(role).map_or(0, |s| s.heartbeat_ms),
+    };
+    let first: Vec<u64> = found.iter().map(beat).collect();
+    let mut changed: Vec<Option<Instant>> = vec![None; found.len()];
+    let started = Instant::now();
+    loop {
+        let now = Instant::now();
+        for (i, a) in found.iter().enumerate() {
+            if changed[i].is_none() && beat(a) != first[i] {
+                changed[i] = Some(now);
+            }
         }
-        let Some(c) = aired_ring::ControlView::open(&entry.path()) else { continue };
-        let beat = c.heartbeat_ms();
-        if beat == 0 || now_ms.abs_diff(beat) > PLAYING_HEARTBEAT_MS {
-            continue;
+        if changed.iter().all(Option::is_some) || now.duration_since(started) > Duration::from_millis(FRESH_MS) {
+            break;
         }
-        if let Some(p) = c.playhead_block() {
-            best = Some(best.map_or(p, |b| b.max(p)));
-        }
+        std::thread::sleep(LOOK_EVERY);
     }
-    best
-}
-
-/// The furthest block the station's running engines have made ready (the first block not yet
-/// rendered of each engine whose status record, in the station folder, is under 2 s old).
-/// A record that says 0 is passed over: an engine that has just started, or has just opened
-/// its ring again, has no playhead yet and has rendered nothing that says where the station
-/// is. Only reads.
-fn furthest_rendered(state: &Path) -> Option<u64> {
-    let now_ms = wall_clock_ns() / 1_000_000;
-    ENGINE_ROLES
-        .iter()
-        .filter_map(|role| aired_ring::engine_status::read_status(state, role))
-        .filter(|s| s.heartbeat_ms != 0 && now_ms.abs_diff(s.heartbeat_ms) <= PLAYING_HEARTBEAT_MS)
-        .map(|s| s.next_unrendered)
-        .filter(|&n| n != 0)
-        .max()
-}
-
-/// Past a playhead found, at the least (what an output plays next, plus a margin), whatever
-/// else is known: the floor the publisher is held to.
-const PAST_PLAYHEAD_AT_LEAST: u64 = 40;
-/// A difference between this computer's clock and the station's position beyond which the
-/// import warns (5 s).
-const CLOCK_WARNING_BLOCKS: u64 = 500;
-
-/// What was known about the station when a log was published.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Seen {
-    /// A sound output is playing.
-    Playing,
-    /// No sound output found playing, but an engine is running.
-    Rendering,
-    /// No engine of the station is running.
-    Nothing,
-}
-
-/// From which block a log published now is in force, why, and the floor it is checked
-/// against when published.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TakeOver {
-    block: u64,
-    floor: u64,
-    seen: Seen,
-    /// The station's own position (the furthest playhead, else what its engines have made
-    /// ready), when one is known.
-    station: Option<u64>,
-    now_block: u64,
-}
-
-/// Blocks as seconds, in plain words ("2.5 s", "3600 s").
-fn seconds(blocks: u64) -> String {
-    if blocks % 100 == 0 { format!("{} s", blocks / 100) } else { format!("{:.1} s", blocks as f64 / 100.0) }
-}
-
-impl TakeOver {
-    /// When it takes over and why, for a person.
-    fn words(self) -> String {
-        let at = aired_log::utc_time_of_block(self.block);
-        match self.seen {
-            Seen::Playing => format!("it takes over at {at}, 2.5 s after what the station is playing now"),
-            Seen::Rendering => format!(
-                "it takes over at {at}, 2.5 s after what the station's engines have made ready (no sound output was \
-                 found playing)"
-            ),
-            Seen::Nothing => {
-                format!("it takes over at {at}, 8 s from now by this computer's clock, as no engine of this station is running")
+    let end = Instant::now();
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let (mut outputs, mut engines) = (Vec::new(), Vec::new());
+    for (a, changed) in found.iter().zip(changed) {
+        // Seen to change: that long ago. Never seen to: watched for more than 2 s.
+        let heartbeat_age_ms = match changed {
+            Some(at) => ms(end.duration_since(at)),
+            None => ms(end.duration_since(started)).max(FRESH_MS + 1),
+        };
+        match a {
+            Alive::Output(c) => outputs.push(OutputSeen {
+                playhead: c.playhead_block().unwrap_or(0),
+                heartbeat_ms: c.heartbeat_ms(),
+                heartbeat_age_ms,
+            }),
+            Alive::Engine(role) => {
+                if let Some(s) = engine(role) {
+                    engines.push(EngineSeen { next_unrendered: s.next_unrendered, heartbeat_ms: s.heartbeat_ms, heartbeat_age_ms });
+                }
             }
         }
     }
-
-    /// A warning when this computer's clock and the station's position are more than 5 s
-    /// apart: the station's position decides, so the person is told when that will be.
-    fn clock_warning(self) -> Option<String> {
-        let station = self.station?;
-        let apart = self.now_block.abs_diff(station);
-        if apart <= CLOCK_WARNING_BLOCKS {
-            return None;
-        }
-        let way = if self.now_block > station { "ahead of" } else { "behind" };
-        Some(format!(
-            "warning: this computer's clock is {} {way} the station's. The station's time decides: the new log takes \
-             over at {} by the station's clock, in {}. Check this computer's clock, or import on the station's own \
-             computer.",
-            seconds(apart),
-            aired_log::utc_time_of_block(self.block),
-            seconds(self.block.saturating_sub(station)),
-        ))
-    }
-}
-
-/// The block a log published now comes into force from. When the station's position is known
-/// (the furthest playhead of its sound outputs, else what its engines have made ready), that
-/// decides: 250 blocks past the furthest of them, whatever this computer's clock says (it may
-/// be another computer, or a clock being corrected). Only with no engine running at all, 8 s
-/// past this computer's clock. The floor it must not fall below is the playhead plus 40 blocks
-/// and what the engines have made ready, or with neither, the clock.
-fn take_over_block(now_block: u64, playhead: Option<u64>, rendered: Option<u64>) -> TakeOver {
-    let station = playhead.max(rendered);
-    let block = match station {
-        Some(b) => b.saturating_add(PUBLISH_PAST_PLAYHEAD_BLOCKS),
-        None => now_block.saturating_add(PUBLISH_PAST_CLOCK_BLOCKS),
-    };
-    let floor = match station {
-        Some(_) => playhead.map_or(0, |p| p.saturating_add(PAST_PLAYHEAD_AT_LEAST)).max(rendered.unwrap_or(0)),
-        None => now_block,
-    };
-    let seen = match (playhead, rendered) {
-        (Some(_), _) => Seen::Playing,
-        (None, Some(_)) => Seen::Rendering,
-        (None, None) => Seen::Nothing,
-    };
-    TakeOver { block, floor, seen, station: playhead.or(rendered), now_block }
+    (wall_clock_ns() / 1_000_000, outputs, engines)
 }
 
 fn cmd_import(
@@ -1060,16 +1030,15 @@ fn cmd_import(
     // The file in logs/ is what people look at; engines play only what is published. A new
     // version for a day on air is safe: it takes over when the stretch on air ends.
     let state = dir.join("state");
-    // Every item's time above comes from --start alone; the PC clock and the station's
-    // playhead only say from which block the published version is in force.
-    let now_block = unix_ns(OffsetDateTime::now_utc()) / 10_000_000;
+    // Every item's time above comes from --start alone; where the station is, and the clocks,
+    // only say from when the published version is in force (see `aired_library::takeover`).
     let runtime_dir = runtime_dir.map(Path::to_path_buf).or_else(|| aired_library::read_runtime_dir(dir));
-    let playhead = runtime_dir.as_deref().and_then(|rt| furthest_playhead(rt, &station));
-    let take_over = take_over_block(now_block, playhead, furthest_rendered(&state));
-    let from_block = take_over.block;
-    if let Some(w) = take_over.clock_warning() {
-        eprintln!("{w}");
-    }
+    let look = || {
+        let (clock_ms, outputs, engines) = station_evidence(runtime_dir.as_deref(), &station, &state);
+        (take_over(clock_ms, &outputs, &engines), Instant::now())
+    };
+    let (mut rule, mut looked_at) = look();
+    let mut warned: Vec<String> = Vec::new();
     for (target, json, log) in out {
         let logs_dir = target.parent().expect("a log path has a folder");
         fs::create_dir_all(logs_dir).map_err(|e| format!("{}: {e}", logs_dir.display()))?;
@@ -1077,10 +1046,22 @@ fn cmd_import(
         fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
         fs::rename(&tmp, &target).map_err(|e| format!("{}: {e}", target.display()))?;
         println!("wrote {} ({} items)", target.display(), log.items.len());
-        let (p, wrote) = aired_log::publish_checked(&state, &log, from_block, take_over.floor)
+        // What was seen of the station must be new when it is used: the margins leave 2 s
+        // for the publishing, not for whatever came before it.
+        if looked_at.elapsed() > EVIDENCE_KEEPS {
+            (rule, looked_at) = look();
+        }
+        let (p, wrote) = aired_log::publish_checked(&state, &log, rule.block, rule.floor)
             .map_err(|e| format!("publishing the log for {}: {e}", log.date))?;
         if wrote {
-            println!("published {} as version {}; {}", log.date, p.version, take_over.words());
+            println!("published {} as version {}; {}", log.date, p.version, rule.words());
+            for w in rule.warnings() {
+                if !warned.contains(&w) {
+                    // Not eprintln!: a closed stderr must not turn a warning into a panic.
+                    let _ = writeln!(std::io::stderr(), "{w}");
+                    warned.push(w);
+                }
+            }
         } else {
             println!("{} is unchanged: already published as version {}", log.date, p.version);
         }
@@ -1091,54 +1072,6 @@ fn cmd_import(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The station's own position decides when it is known, whatever this computer's clock
-    /// says; the clock only when no engine is running. Never below the floor it is checked
-    /// against.
-    #[test]
-    fn the_station_decides_the_take_over_block() {
-        let now = 1_000_000;
-        let t = take_over_block(now, None, None);
-        assert_eq!((t.block, t.floor, t.seen, t.station), (now + 800, now, Seen::Nothing, None));
-        assert_eq!(t.clock_warning(), None);
-        // A playhead ahead of this computer's clock, or an hour behind it: 250 past it.
-        for p in [now + 3_000, now - 360_000] {
-            let t = take_over_block(now, Some(p), None);
-            assert_eq!((t.block, t.floor, t.seen), (p + 250, p + 40, Seen::Playing));
-        }
-        // Within 5 s of the clock: no warning; beyond: a warning that says when, in seconds.
-        assert_eq!(take_over_block(now, Some(now - 500), None).clock_warning(), None);
-        let w = take_over_block(now, Some(now - 360_000), None).clock_warning().unwrap();
-        assert!(w.contains("3600 s ahead of the station's") && w.contains("in 2.5 s"), "{w}");
-        let w = take_over_block(now, Some(now + 501), None).clock_warning().unwrap();
-        assert!(w.contains("5 s behind") || w.contains("5.0 s behind"), "{w}");
-        // Engines only: 250 past what they have made ready; with an output too, the further.
-        let t = take_over_block(now, None, Some(now - 100_000));
-        assert_eq!((t.block, t.floor, t.seen), (now - 99_750, now - 100_000, Seen::Rendering));
-        let t = take_over_block(now, Some(now + 1_000), Some(now + 1_200));
-        assert_eq!((t.block, t.floor), (now + 1_450, now + 1_200));
-        for (p, r) in [(None, None), (Some(0), None), (None, Some(1)), (Some(now + 9_000), Some(now + 9_050)), (Some(u64::MAX - 10), None)] {
-            let t = take_over_block(now, p, r);
-            assert!(t.block >= t.floor, "{p:?} {r:?}: {t:?}");
-            assert!(p.is_none_or(|p| t.block >= p.saturating_add(40)), "{p:?} {r:?}: {t:?}");
-        }
-    }
-
-    /// What a person reads about the take-over says times and seconds, never blocks.
-    #[test]
-    fn take_over_words_are_plain() {
-        let now = 179_694_720_000; // 2026-12-11 00:00:00 UTC
-        for (p, r) in [(None, None), (Some(now + 3_000), None), (None, Some(now - 100_000)), (Some(now - 360_000), Some(now))] {
-            let t = take_over_block(now, p, r);
-            let text = format!("{} {}", t.words(), t.clock_warning().unwrap_or_default());
-            assert!(text.contains("UTC"), "{text}");
-            for word in BANNED_WORDS {
-                assert!(!text.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case(word)), "{word:?} in {text}");
-            }
-        }
-    }
-
-    const BANNED_WORDS: [&str; 7] = ["block", "blocks", "playhead", "ring", "segment", "segments", "lease"];
 
     /// During a pass the status is written as the pass gets on, at most every half of
     /// ALIVE_EVERY_MS, so it moves at least every ALIVE_EVERY_MS while files are handled. The
