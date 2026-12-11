@@ -654,9 +654,9 @@ fn cmd_import(dir: &Path, playlist: &Path, start: &str, station: Option<String>,
         fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
         fs::rename(&tmp, &target).map_err(|e| format!("{}: {e}", target.display()))?;
         println!("wrote {} ({} items)", target.display(), log.items.len());
-        let p = aired_log::publish(&state, &log, from_block)
+        let (p, wrote) = aired_log::publish_reporting(&state, &log, from_block)
             .map_err(|e| format!("publishing the log for {}: {e}", log.date))?;
-        if p.from_block == from_block {
+        if wrote {
             println!("published {} as version {} (in force from block {})", log.date, p.version, p.from_block);
         } else {
             println!("{} is unchanged: already published as version {}", log.date, p.version);

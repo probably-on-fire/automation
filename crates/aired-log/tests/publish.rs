@@ -6,7 +6,7 @@ use std::path::Path;
 
 use aired_log::{
     Item, Kind, LOGS_LIST, Log, LogError, Published, Segue, Timing, in_force, load_version, publish,
-    read_published, version_path,
+    publish_reporting, read_published, version_path,
 };
 use time::Date;
 use time::macros::date;
@@ -132,4 +132,22 @@ fn unfinished_list_line_ignored() {
     let p2 = publish(&state, &log(DAY, &["b"]), 10).unwrap();
     assert_eq!(p2.version, 2);
     assert_eq!(read_published(&state).unwrap(), vec![p1, p2]);
+}
+
+/// `publish_reporting` says whether it wrote a version: a new log yes, the identical log again
+/// no (even asking for the same from_block as the version it returns), a changed log yes.
+#[test]
+fn publish_reporting_says_whether_a_version_was_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let a = log(DAY, &["a"]);
+    let (p1, wrote) = publish_reporting(&state, &a, 100).unwrap();
+    assert!(wrote);
+    assert_eq!(p1.version, 1);
+    assert_eq!(publish_reporting(&state, &a, 100).unwrap(), (p1.clone(), false));
+    assert_eq!(publish_reporting(&state, &a, 300).unwrap(), (p1, false));
+    let (p2, wrote) = publish_reporting(&state, &log(DAY, &["b"]), 100).unwrap();
+    assert!(wrote);
+    assert_eq!((p2.version, p2.from_block), (2, 100));
+    assert_eq!(read_published(&state).unwrap().len(), 2);
 }

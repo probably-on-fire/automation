@@ -59,13 +59,21 @@ pub fn version_path(state_dir: &Path, date: Date, version: u32) -> PathBuf {
 /// version file left by a writer that died before appending its line is never listed, and its
 /// number is not used again.
 pub fn publish(state_dir: &Path, log: &Log, from_block: u64) -> io::Result<Published> {
+    publish_reporting(state_dir, log, from_block).map(|(p, _)| p)
+}
+
+/// [`publish`], also saying whether it wrote and listed a new version (true) or found the log
+/// identical to the newest version of its date and changed nothing (false). The returned
+/// version's `from_block` cannot tell these apart: an identical log published again in the
+/// same block asks for the `from_block` the newest version already has.
+pub fn publish_reporting(state_dir: &Path, log: &Log, from_block: u64) -> io::Result<(Published, bool)> {
     validate(log).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let fnv = log.fnv();
     let list = read_published(state_dir)?;
     let same_date = || list.iter().filter(|p| p.date == log.date);
     if let Some(newest) = same_date().max_by_key(|p| p.version) {
         if newest.fnv == fnv {
-            return Ok(newest.clone());
+            return Ok((newest.clone(), false));
         }
     }
     fs::create_dir_all(state_dir.join(VERSIONS_DIR))?;
@@ -87,7 +95,7 @@ pub fn publish(state_dir: &Path, log: &Log, from_block: u64) -> io::Result<Publi
     }
     let published = Published { date: log.date, version, from_block, fnv };
     append_line(state_dir, &published)?;
-    Ok(published)
+    Ok((published, true))
 }
 
 fn write_version(path: &Path, log: &Log) -> io::Result<()> {
