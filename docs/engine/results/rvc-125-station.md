@@ -116,6 +116,47 @@ programs build with no warnings; they have still not been run.
 other half of that finding cannot happen, the planner always opens), and the reviewers'
 notes that were for information only.
 
+### A second look at those fixes (same night), and the sixth run
+
+A re-review of the fixes above found two more things that mattered, and they were fixed:
+
+1. **A leftover note from before a power cut could have kept a program from starting.**
+   The supervisor notes the process number of each program it starts. After a reboot that
+   number can belong to an unrelated system process the supervisor is not allowed to look
+   at. The fix above ("cannot look is not gone") would then have waited for it for ever,
+   with the station off the air from boot. Now such a process is waited for only while it
+   keeps writing this station's heartbeat; with none for 5 seconds the note is dropped and
+   the program is started. The alarm no longer tells anyone to end a process by its number
+   (it might not be Aired's). The price: a program of ours that is hung **and** cannot be
+   looked at gets a second copy started beside it.
+2. **The "edit is waiting" warning could be switched off by the next log handed in.** If
+   tomorrow's log, or a second edit, arrived while the first edit was still waiting, the
+   warning cleared although the edit was still not on air. It now compares what is in
+   force with what is actually on air, so it stays up until the edit plays or is taken
+   back.
+
+Also: the proof's check after an output kill had been loosened in the fix above (it would
+have passed up to half a second of over-credit if the killed output's own record stopped
+short). That is undone: **any** over-credit fails again, and the failure says when the
+output's record may be what is short, so the run is simply made again. The `store-away`
+alarm is now up whenever the store is away (not only when a new file is waiting) and says
+what to do if the disk was replaced for good.
+
+**The sixth run** (20:33 UTC, on the final programs): **all 35 checks passed.** File:
+`bakeoff-results/rvc-125/station-run-null-default-20261211T203309Z.json`. Engine blocks
+71 794 + 71 425, 0 differ; the fallback ended 0.03 s before the sound after the silent
+file (one run of 605 blocks, kept across the supervisor kill); what-aired 62 + 59 rows, 0
+wrong, 0 holes, nothing credited past a tap; the item on air at the output kill 0.07 s
+under-credited (allowed 0.15 s); commands heard 403.1 to 410.6 ms after the request; the
+300 ppm station at worst 0.42 ms from the clock.
+
+**Tests:** 989 pass, 0 fail, 11 ignored. Windows build: no warnings, still not run.
+
+**Limits newly written down** (`station.md`, "Known limits"): the switch back from the
+fallback needs 0.2 to 0.4 s of unbroken sound in practice, so speech with digital silence
+between words could stay under the fallback longer (not measured); the "edit is waiting"
+warning is judged once, at hand-in, by a running supervisor.
+
 ## The open issues, fixed (2026-12-11, evening)
 
 After the third run you said to fix what was known rather than carry it. This is what was
