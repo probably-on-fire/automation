@@ -2,9 +2,9 @@
 //! runs, say exactly what the per-block tap says; the control block carries the last block's
 //! levels and source, and the force-fallback flag set through another mapping takes effect.
 //! The test stands in for engines A and B and the fallback player: threads that write
-//! constant blocks ahead of the output's playhead, A and B pausable. Unix only: the output is
-//! stopped politely with SIGTERM, so its last run is closed exactly.
-#![cfg(unix)]
+//! constant blocks ahead of the output's playhead, A and B pausable. The tests that stop the
+//! output politely (SIGTERM, so its last run is closed exactly) are Unix only; the others stop
+//! it with `Child::kill`, where the last run ends at its last checkpoint.
 
 use aired_output::{Source, SourceRun, TapRecord, read_taps, source_runs};
 use aired_ring::{ControlBlock, Geometry, Role, RingWriter, ctl_path, ring_path, tap_path};
@@ -136,6 +136,7 @@ fn recent(rt: &Path, n: usize, source: Source) -> bool {
 }
 
 /// Stops the output with SIGTERM and waits for it to exit cleanly.
+#[cfg(unix)]
 fn stop_politely(out: &mut Kill) {
     // SAFETY: sends a signal to our own child, which is still running (not yet reaped).
     assert_eq!(unsafe { libc::kill(out.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
@@ -162,16 +163,15 @@ fn wall_ms() -> u64 {
     aired_ring::wall_ns() / 1_000_000
 }
 
-#[test]
-fn source_events_match_tap() {
-    let dir = tempfile::tempdir().unwrap();
-    let rt = dir.path().join("run");
-    let mut out = spawn_output(&rt);
-    let a = Writer::start(&rt, Role::EngineA, 0.25);
-    let b = Writer::start(&rt, Role::EngineB, 0.5);
-    let _fallback = Writer::start(&rt, Role::Fallback, 0.125);
-    assert!(wait_until(10, || recent(&rt, 100, Source::EngineA)), "engine A never played");
-    let ctl = ControlBlock::open_existing(&ctl_path(&rt, STATION, "main").unwrap()).unwrap();
+/// The same sequence for every run: A; both engines gone for 1 s (the fallback plays); A
+/// again; a 1.5 s force-fallback lease through the test's own mapping that nobody renews or
+/// clears; A again by itself. Checks the levels and clock read through that mapping too.
+fn play_the_sequence(rt: &Path) {
+    let a = Writer::start(rt, Role::EngineA, 0.25);
+    let b = Writer::start(rt, Role::EngineB, 0.5);
+    let _fallback = Writer::start(rt, Role::Fallback, 0.125);
+    assert!(wait_until(10, || recent(rt, 100, Source::EngineA)), "engine A never played");
+    let ctl = ControlBlock::open_existing(&ctl_path(rt, STATION, "main").unwrap()).unwrap();
     assert_eq!(ctl.levels(), (0.25, 0.25, Source::EngineA as u8));
 
     // Both engines gone for 1 s: the fallback plays once their look-ahead runs out.
@@ -181,31 +181,92 @@ fn source_events_match_tap() {
     assert_eq!(ctl.levels(), (0.125, 0.125, Source::Fallback as u8));
     a.paused.store(false, Ordering::SeqCst);
     b.paused.store(false, Ordering::SeqCst);
-    assert!(wait_until(5, || recent(&rt, 100, Source::EngineA)), "engine A never came back");
+    assert!(wait_until(5, || recent(rt, 100, Source::EngineA)), "engine A never came back");
 
     // The supervisor forces the fallback through its own mapping with a 1.5 s lease, and is
     // then gone: nobody renews or clears it, and the engines come back by themselves.
-    ctl.set_force_fallback_until(wall_ms() + 1_500);
-    assert!(wait_until(2, || recent(&rt, 30, Source::Fallback)), "forced fallback never played");
+    let until = wall_ms() + 1_500;
+    ctl.set_force_fallback_until(until);
+    assert!(wait_until(2, || recent(rt, 30, Source::Fallback)), "forced fallback never played");
     assert_eq!(ctl.levels().2, Source::Fallback as u8);
-    assert!(wait_until(5, || recent(&rt, 50, Source::EngineA)), "engine A never came back after the lease");
-    assert!(ctl.force_fallback(0), "the lease was cleared, not run out");
+    assert!(wait_until(5, || recent(rt, 50, Source::EngineA)), "engine A never came back after the lease");
+    // Still in the file (a moment before its end it is in force): it ran out, nobody cleared it.
+    assert!(ctl.force_fallback(until - 1), "the lease was cleared, not run out");
     // The clock figures are published with every observation (once a second).
     assert_ne!(ctl.clock().0, 0, "no clock offset published");
+}
 
-    // Stopped politely: the last run is closed at its last block.
+/// The source sequence every run of `play_the_sequence` shows.
+fn assert_sequence(runs: &[SourceRun]) {
+    use Source::*;
+    assert!(in_order(runs, &[EngineA, Fallback, EngineA, Fallback, EngineA]), "{runs:?}");
+    assert_eq!(runs.last().map(|r| r.source), Some(EngineA));
+}
+
+/// The last block a `source` or `source_at` line names.
+fn last_named(rt: &Path) -> u64 {
+    events(rt)
+        .iter()
+        .filter(|e| e["kind"] == "source" || e["kind"] == "source_at")
+        .filter_map(|e| e["block"].as_u64())
+        .last()
+        .unwrap()
+}
+
+/// `from_events` equals `from_tap` run for run, except the runs at `cut`, which a kill ended:
+/// same start and source, ending right after `last_named[i]`, at most a few blocks past the
+/// tap's end (blocks fetched but not yet in the tap) and at most `max_short` blocks before it
+/// (what played after the last checkpoint).
+fn assert_runs(from_events: &[SourceRun], from_tap: &[SourceRun], cut: &[(usize, u64)], max_short: u64) {
+    eprintln!("events: {from_events:?}");
+    eprintln!("tap:    {from_tap:?}");
+    assert_eq!(from_events.len(), from_tap.len());
+    for (i, (e, t)) in from_events.iter().zip(from_tap).enumerate() {
+        match cut.iter().find(|(c, _)| *c == i) {
+            Some((_, named)) => {
+                assert_eq!((e.from_block, e.source, e.to_block), (t.from_block, t.source, named + 1), "run {i}");
+                assert!(e.to_block <= t.to_block + 10 && t.to_block - e.to_block <= max_short, "run {i}: {e:?} vs {t:?}");
+            }
+            None => assert_eq!(e, t, "run {i}"),
+        }
+    }
+}
+
+/// On every platform: the output is killed at the end, so its last run ends at its last
+/// checkpoint (at most 5 s, here up to 6 s with the kill's timing, before the tap's end).
+#[test]
+fn source_events_match_tap() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("run");
+    let mut out = spawn_output(&rt);
+    play_the_sequence(&rt);
+    let _ = out.0.kill();
+    let _ = out.0.wait();
+    assert!(!event_lines(&rt).iter().any(|l| l.contains("source_unknown")), "hand-overs lost");
+    let from_events = source_runs(event_lines(&rt).into_iter());
+    let from_tap = tap_runs(&taps(&rt));
+    let last = from_events.len().saturating_sub(1);
+    assert_runs(&from_events, &from_tap, &[(last, last_named(&rt))], 600);
+    assert_sequence(&from_tap);
+}
+
+/// Stopped politely: the last run is closed at its last block, so every run is exact.
+#[cfg(unix)]
+#[test]
+fn source_events_match_tap_exactly_after_a_polite_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("run");
+    let mut out = spawn_output(&rt);
+    play_the_sequence(&rt);
     stop_politely(&mut out);
     assert!(!event_lines(&rt).iter().any(|l| l.contains("source_unknown")), "hand-overs lost");
     let from_events = source_runs(event_lines(&rt).into_iter());
     let from_tap = tap_runs(&taps(&rt));
-    eprintln!("runs: {from_tap:?}");
-    assert_eq!(from_events, from_tap);
-    use Source::*;
-    // A; the fallback in the outage; A again; the forced fallback; A at the end.
-    assert!(in_order(&from_tap, &[EngineA, Fallback, EngineA, Fallback, EngineA]), "{from_tap:?}");
-    assert_eq!(from_tap.last().map(|r| r.source), Some(EngineA));
+    assert_runs(&from_events, &from_tap, &[], 0);
+    assert_sequence(&from_tap);
 }
 
+#[cfg(unix)]
 #[test]
 fn source_runs_survive_a_kill_and_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -228,14 +289,7 @@ fn source_runs_survive_a_kill_and_restart() {
     std::thread::sleep(Duration::from_millis(1_500));
     let _ = out.0.kill();
     let _ = out.0.wait();
-    let killed_record = event_lines(&rt);
-    let last_named = killed_record
-        .iter()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|e| e["kind"] == "source" || e["kind"] == "source_at")
-        .filter_map(|e| e["block"].as_u64())
-        .last()
-        .unwrap();
+    let killed_at = last_named(&rt);
 
     // Restarted on the same runtime folder: its own record, starting with a `start` event.
     out = spawn_output(&rt);
@@ -245,19 +299,8 @@ fn source_runs_survive_a_kill_and_restart() {
 
     let from_events = source_runs(event_lines(&rt).into_iter());
     let from_tap = tap_runs(&taps(&rt));
-    eprintln!("events: {from_events:?}");
-    eprintln!("tap:    {from_tap:?}");
-    assert_eq!(from_events.len(), from_tap.len());
-    // The run the kill cut short ends at the last block the record named before the kill.
-    let cut = from_events.iter().position(|r| r.to_block == last_named + 1).expect("no run ends at the last word");
-    for (i, (e, t)) in from_events.iter().zip(&from_tap).enumerate() {
-        assert_eq!((e.from_block, e.source), (t.from_block, t.source), "run {i}");
-        if i == cut {
-            // Up to a few blocks the tap had not yet written, and at most about 1.5 s of
-            // playing (the time since the checkpoint) not credited.
-            assert!(e.to_block <= t.to_block + 10 && t.to_block - e.to_block <= 300, "run {i}: {e:?} vs {t:?}");
-        } else {
-            assert_eq!(e, t, "run {i}");
-        }
-    }
+    // The run the kill cut short ends at the last block the record named before the kill
+    // (about 1.5 s after a checkpoint).
+    let cut = from_events.iter().position(|r| r.to_block == killed_at + 1).expect("no run ends at the last word");
+    assert_runs(&from_events, &from_tap, &[(cut, killed_at)], 300);
 }

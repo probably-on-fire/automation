@@ -184,6 +184,10 @@ pub struct SourceRun {
 /// explicit end, following the reading rule in the aired-output program's docs (`main.rs`).
 /// What is not known (a `source_unknown` hole) is simply absent. Lines that are not JSON (a
 /// torn last line), other events and unknown source names are skipped.
+///
+/// File order is play order. After a backward clock jump, or a restart with the clock stepped
+/// back, later runs can cover block numbers an earlier run already covered: both were played,
+/// one after the other. Do not sort, merge or deduplicate runs by block number.
 pub fn source_runs(lines: impl Iterator<Item = String>) -> Vec<SourceRun> {
     /// The open run: its first block, source, and the last block known to have played in it.
     struct Open {

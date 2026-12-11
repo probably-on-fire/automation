@@ -17,7 +17,7 @@ mod playheads;
 mod ring;
 
 pub use checksum::checksum;
-pub use control::{ControlBlock, PlayheadSnapshot, PlayheadWatcher};
+pub use control::{ControlBlock, MAX_FORCE_LEASE_MS, PlayheadSnapshot, PlayheadWatcher};
 pub use files::{FileId, create_zeroed, fill_with_zeros, still_at};
 pub use playheads::{ControlOpener, PlayheadNote, Playheads};
 pub use ring::{BlockSource, RingReader, RingWriter};

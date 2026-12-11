@@ -50,6 +50,11 @@ const OFF_CLOCK_OFFSET_NS: usize = 64;
 const OFF_CLOCK_PPM: usize = 72;
 const OFF_FORCE_FALLBACK_UNTIL_MS: usize = 80;
 
+/// The longest force-fallback lease in force: a deadline further ahead of the output's clock
+/// than this is ignored (a clock stepped back, a bad value), so a dead supervisor can never
+/// leave the station on the fallback for longer than this.
+pub const MAX_FORCE_LEASE_MS: u64 = 30_000;
+
 /// How often `PlayheadWatcher` looks for new control files.
 const RELIST_EVERY: Duration = Duration::from_millis(500);
 /// How many times `snapshot` retries while a publish is in progress before giving up.
@@ -178,14 +183,22 @@ impl ControlBlock {
     /// supervisor renews it every second with now + 5 s, and it runs out by itself 5 s after
     /// the last renewal. The output clears it whenever it opens its control file (at start and
     /// when the file is replaced), so a renewal is needed within a second of that too.
+    ///
+    /// A deadline more than [`MAX_FORCE_LEASE_MS`] ahead of the output's clock is not in force,
+    /// so a clock stepped back (or a bad value) cannot stretch a lease. The supervisor must
+    /// therefore compute deadlines from the same wall clock the output reads (Unix time in ms).
+    /// The output's TEST-ONLY `--test-clock-file` offset moves its clock, not the supervisor's:
+    /// a test that uses it must add the same offset to the deadlines it writes.
     pub fn set_force_fallback_until(&self, wall_ms: u64) {
         self.map.u64_at(OFF_FORCE_FALLBACK_UNTIL_MS).store(wall_ms, Ordering::Relaxed);
     }
 
     /// Whether the fallback is forced at wall-clock millisecond `now_wall_ms`: true while it is
-    /// before the lease's end. One relaxed load (the audio callback asks once per block).
+    /// before the lease's end and that end is at most [`MAX_FORCE_LEASE_MS`] away. One relaxed
+    /// load and two compares (the audio callback asks once per block).
     pub fn force_fallback(&self, now_wall_ms: u64) -> bool {
-        now_wall_ms < self.map.u64_at(OFF_FORCE_FALLBACK_UNTIL_MS).load(Ordering::Relaxed)
+        let until = self.map.u64_at(OFF_FORCE_FALLBACK_UNTIL_MS).load(Ordering::Relaxed);
+        now_wall_ms < until && until - now_wall_ms <= MAX_FORCE_LEASE_MS
     }
 
     /// Output main thread: the clock offset (ns, programme ahead of the clock positive) and the
@@ -368,6 +381,28 @@ pub(crate) mod tests {
         assert_eq!(supervisor.clock(), (-1_234_567, 12.5));
         output.publish_clock(i64::MAX, -0.25);
         assert_eq!(supervisor.clock(), (i64::MAX, -0.25));
+    }
+
+    #[test]
+    fn force_fallback_lease_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ControlBlock::open(&ctl_path(dir.path(), "s1", "main").unwrap()).unwrap();
+        let now = 1_000_000_000u64;
+        // A deadline far in the future (a bug, another clock) is not in force.
+        c.set_force_fallback_until(now + 3_600_000);
+        assert!(!c.force_fallback(now));
+        c.set_force_fallback_until(u64::MAX);
+        assert!(!c.force_fallback(now));
+        // Exactly the longest lease ahead: in force; one ms more: not.
+        c.set_force_fallback_until(now + MAX_FORCE_LEASE_MS);
+        assert!(c.force_fallback(now));
+        c.set_force_fallback_until(now + MAX_FORCE_LEASE_MS + 1);
+        assert!(!c.force_fallback(now));
+        // A 5 s lease, then the output's clock steps back an hour: not in force, although
+        // "now" is long before the deadline.
+        c.set_force_fallback_until(now + 5_000);
+        assert!(c.force_fallback(now));
+        assert!(!c.force_fallback(now - 3_600_000));
     }
 
     #[test]

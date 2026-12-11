@@ -57,7 +57,10 @@
 //!   checkpoint (or a later run start): up to 5 s of what it played last is not credited.
 //!
 //! Blocks not in any run (a hole after `source_unknown`, the gap of a restart or a jump) were
-//! not played or are not known. `aired_output::source_runs` implements this rule.
+//! not played or are not known. File order is play order: after a backward jump, or a restart
+//! with the clock stepped back, a later run can cover block numbers an earlier one already
+//! covered; both were played, one after the other, so runs must never be sorted, merged or
+//! deduplicated by block number. `aired_output::source_runs` implements this rule.
 //!
 //! Every fetched block's peak level and source also go to the control block (`publish_levels`),
 //! and the callback compares the control block's force-fallback lease with its clock reading
