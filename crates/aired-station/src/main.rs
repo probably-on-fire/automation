@@ -6,11 +6,14 @@
 //!
 //! Every event is one JSON line on standard output:
 //! `{"wall_ms":…,"event":"started","station":"wxyz-fm","kind":"engine-a","pid":1234}`, with
-//! `event` one of `supervisor_started`, `adopted`, `unknown` (a process of that kind runs that
-//! cannot be verified as started by a supervisor: left alone, nothing started until it is
-//! gone), `started`, `died` (with `code`, null when
-//! not known, and `error` when the program could not be started), `hang_killed`,
-//! `crash_loop`, `supervisor_stopped`. Exit codes: 0 after a stop (or `--check` of good
+//! `event` one of `supervisor_started`, `adopted` (with `pid`), `unknown` (with `pid`: a
+//! process of that kind runs that cannot be verified as started by a supervisor but shows it
+//! is this station's: left alone, nothing started while it does; repeated every minute),
+//! `started` (with `pid`), `record_failed` (with `pid` and `error`: started, but its child
+//! record could not be written), `died` (with `code`, null when not known, and `error` when
+//! the program could not be started), `hang_killed`, `crash_loop`, `watch_gap` (with `ms`
+//! and no `kind`: the supervisor was held up; at most one a minute per station),
+//! `supervisor_stopped`. Exit codes: 0 after a stop (or `--check` of good
 //! settings), 1 when another supervisor holds the runtime folder or the lock cannot be taken,
 //! 2 for bad arguments or settings.
 
@@ -59,8 +62,11 @@ fn say(text: &str) {
 
 fn report(station: &Station, ev: &StationEvent) {
     let kind = ev.kind();
-    let proc = station.procs().iter().find(|p| p.kind() == kind);
-    let mut line = json!({"station": station.settings().id, "kind": kind.label()});
+    let proc = kind.and_then(|k| station.procs().iter().find(|p| p.kind() == k));
+    let mut line = json!({"station": station.settings().id});
+    if let Some(k) = kind {
+        line["kind"] = json!(k.label());
+    }
     let event = match ev {
         StationEvent::Started { pid, .. } => {
             line["pid"] = json!(pid);
@@ -80,6 +86,15 @@ fn report(station: &Station, ev: &StationEvent) {
                 line["error"] = json!(e);
             }
             "died"
+        }
+        StationEvent::RecordFailed { pid, error, .. } => {
+            line["pid"] = json!(pid);
+            line["error"] = json!(error);
+            "record_failed"
+        }
+        StationEvent::WatchGap { ms } => {
+            line["ms"] = json!(ms);
+            "watch_gap"
         }
         StationEvent::HangKilled(_) => "hang_killed",
         StationEvent::CrashLoop(_) => "crash_loop",

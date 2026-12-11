@@ -28,6 +28,10 @@ pub struct Settings {
     #[serde(default)]
     pub crash_dumps: bool,
     pub stations: Vec<StationSettings>,
+    /// TEST ONLY: how often the `unknown` event is repeated while a process is waited for, in
+    /// ms (default 60 000). Never set in production.
+    #[serde(default)]
+    pub test_unknown_repeat_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

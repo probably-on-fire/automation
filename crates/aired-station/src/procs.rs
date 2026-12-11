@@ -17,10 +17,12 @@
 //!   pid file names it), then `Running`.
 //! - **Adoption.** A process is adopted only through its [`ChildRecord`] (pid plus the OS start
 //!   time): Running if its heartbeat is fresh, otherwise Starting with the grace from now. A
-//!   live process of the right name with no matching record is `WaitingForUnknown`: never
-//!   signalled, never duplicated, started for again only once it has gone.
-//! - **Freeze.** [`Proc::rebase`] restarts every heartbeat and hang check from now; the station
-//!   calls it when its own ticks were more than a second apart.
+//!   live process with no matching record that shows it is this station's ([`UnknownCheck`])
+//!   is `WaitingForUnknown`: never signalled, never duplicated, reported every
+//!   [`UNKNOWN_REPEAT`], and started for again once it has gone or stops showing it. A young
+//!   spawning marker without a record is `WaitingForSpawn`.
+//! - **Freeze.** [`Proc::rebase`] times every heartbeat from now and moves the hang checks on
+//!   by the gap; the station calls it when its own ticks were more than a second apart.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -44,6 +46,15 @@ pub const CRASH_LOOP_DEATHS: usize = 3;
 pub const ADOPT_HEARTBEAT_WITHIN: Duration = Duration::from_secs(2);
 /// How long a process asked to stop gets before it is killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How often a process waited for (an unknown one, or a spawn in progress) is looked at again.
+pub const WAIT_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// How often the `unknown` event is repeated while a process is waited for.
+pub const UNKNOWN_REPEAT: Duration = Duration::from_secs(60);
+/// A spawning marker younger than this means an earlier supervisor may have just started the
+/// process and not yet written its child record.
+pub const SPAWN_MARKER_WAIT: Duration = Duration::from_secs(30);
+/// A gap in watching is reported at most this often.
+pub const WATCH_GAP_REPORT_EVERY: Duration = Duration::from_secs(60);
 
 /// The wait before a restart, after `recent_deaths_in_60s` deaths (this one included).
 pub fn backoff(recent_deaths_in_60s: u32) -> Duration {
@@ -124,9 +135,65 @@ pub enum ProcState {
     /// Stopped by the supervisor's own stop; not restarted.
     Stopped,
     /// Not started, because a process of this kind that this supervisor cannot verify as its
-    /// own (no child record with its start time) is running: starting a second output or
-    /// engine would be worse than waiting. Started once that process is gone.
+    /// own (no child record with its start time) is running and shows that it is this
+    /// station's (see [`UnknownCheck`]): starting a second output or engine would be worse than
+    /// waiting. Started once that process is gone or no longer shows it.
     WaitingForUnknown,
+    /// Not started yet, because an earlier supervisor left a spawning marker younger than
+    /// [`SPAWN_MARKER_WAIT`] and no child record: it may have started this process just before
+    /// it died. Started when the marker reaches that age with no such process found.
+    WaitingForSpawn,
+}
+
+/// What the supervisor could find out about a process it waits for (see
+/// [`ProcState::WaitingForUnknown`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UnknownCheck {
+    /// Alive and runs the right program.
+    pub alive_named: bool,
+    /// Its command line names this station and this process (Linux only; false elsewhere).
+    pub names_this: bool,
+    /// The record it published (status, control file, ring, pid file) names it and has a
+    /// heartbeat newer than [`ADOPT_HEARTBEAT_WITHIN`].
+    pub fresh: bool,
+}
+
+/// What [`Proc::judge_unknown`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownVerdict {
+    /// Still waited for.
+    Wait,
+    /// Still waited for; report it again (the `unknown` event).
+    Report(u32),
+    /// Gone, or no longer shown to be this station's: due to be started.
+    Gone,
+}
+
+/// While waiting for an unknown process.
+#[derive(Debug, Clone, Copy)]
+struct UnknownWait {
+    pid: u32,
+    /// The last time it showed it is this station's.
+    evidence_at: Instant,
+    /// The last time it was reported.
+    reported_at: Instant,
+}
+
+/// Rate-limits the `watch_gap` event to one per [`WATCH_GAP_REPORT_EVERY`].
+#[derive(Debug, Default)]
+pub struct GapReport {
+    last: Option<Instant>,
+}
+
+impl GapReport {
+    /// A gap was seen at `now`: whether to report it.
+    pub fn note(&mut self, now: Instant) -> bool {
+        let due = self.last.is_none_or(|l| now.saturating_duration_since(l) >= WATCH_GAP_REPORT_EVERY);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
 }
 
 /// What the supervisor could read of a process's own record at one moment.
@@ -146,8 +213,12 @@ pub struct Proc {
     pid: Option<u32>,
     /// The running process's operating-system start time (see `os::start_time`).
     os_start: Option<u64>,
-    /// While waiting for an unknown process: its pid.
-    unknown: Option<u32>,
+    /// While waiting for an unknown process.
+    unknown: Option<UnknownWait>,
+    /// While waiting for a spawn in progress: until when.
+    spawn_until: Option<Instant>,
+    /// When a process waited for was last looked at.
+    wait_checked_at: Option<Instant>,
     state: ProcState,
     restarts: u32,
     started: Option<Instant>,
@@ -182,6 +253,8 @@ impl Proc {
             pid: None,
             os_start: None,
             unknown: None,
+            spawn_until: None,
+            wait_checked_at: None,
             state: ProcState::BackingOff,
             restarts: 0,
             started: None,
@@ -216,7 +289,7 @@ impl Proc {
 
     /// While [`ProcState::WaitingForUnknown`]: the pid of the process waited for.
     pub fn unknown_pid(&self) -> Option<u32> {
-        self.unknown
+        self.unknown.map(|u| u.pid)
     }
 
     /// How many times it was started again after a death.
@@ -270,28 +343,83 @@ impl Proc {
 
     /// Waits for unknown process `pid` instead of starting this kind (see
     /// [`ProcState::WaitingForUnknown`]).
-    pub fn wait_for_unknown(&mut self, pid: u32) {
-        self.unknown = Some(pid);
+    /// It was reported (the `unknown` event) at `now`.
+    pub fn wait_for_unknown(&mut self, pid: u32, now: Instant) {
+        self.unknown = Some(UnknownWait { pid, evidence_at: now, reported_at: now });
+        self.spawn_until = None;
+        self.wait_checked_at = Some(now);
         self.state = ProcState::WaitingForUnknown;
     }
 
-    /// The unknown process waited for is gone: due to start now.
+    /// Waits until `until` for a spawn an earlier supervisor may have made (see
+    /// [`ProcState::WaitingForSpawn`]).
+    pub fn wait_for_spawn(&mut self, until: Instant) {
+        self.unknown = None;
+        self.spawn_until = Some(until);
+        self.wait_checked_at = None;
+        self.state = ProcState::WaitingForSpawn;
+    }
+
+    /// A process waited for was looked at, at `now`.
+    pub fn wait_checked(&mut self, now: Instant) {
+        self.wait_checked_at = Some(now);
+    }
+
+    /// Whether the wait for a spawn in progress is over.
+    pub fn spawn_wait_over(&self, now: Instant) -> bool {
+        self.spawn_until.is_some_and(|u| now >= u)
+    }
+
+    /// Whether a process waited for is due to be looked at again ([`WAIT_CHECK_EVERY`]).
+    pub fn unknown_check_due(&self, now: Instant) -> bool {
+        self.wait_checked_at.is_none_or(|t| now.saturating_duration_since(t) >= WAIT_CHECK_EVERY)
+    }
+
+    /// One look at the unknown process waited for. It stays waited for while it is alive, runs
+    /// the right program and shows it is this station's (its command line, or a fresh
+    /// heartbeat in its record) at least once every [`HANG_AFTER`]; otherwise this kind is due
+    /// to start. Reported again every `repeat`.
+    pub fn judge_unknown(&mut self, now: Instant, check: UnknownCheck, repeat: Duration) -> UnknownVerdict {
+        self.wait_checked_at = Some(now);
+        let Some(u) = self.unknown.as_mut() else { return UnknownVerdict::Wait };
+        if !check.alive_named {
+            self.unknown_gone();
+            return UnknownVerdict::Gone;
+        }
+        if check.names_this || check.fresh {
+            u.evidence_at = now;
+        } else if now.saturating_duration_since(u.evidence_at) > HANG_AFTER {
+            self.unknown_gone();
+            return UnknownVerdict::Gone;
+        }
+        if now.saturating_duration_since(u.reported_at) >= repeat {
+            u.reported_at = now;
+            return UnknownVerdict::Report(u.pid);
+        }
+        UnknownVerdict::Wait
+    }
+
+    /// The process waited for (unknown, or a spawn in progress) is gone or the wait is over:
+    /// due to start now.
     pub fn unknown_gone(&mut self) {
         self.unknown = None;
+        self.spawn_until = None;
+        self.wait_checked_at = None;
         self.restart_at = None;
         self.state = ProcState::BackingOff;
     }
 
-    /// The supervisor was not watching until `now` (its own process stood still: a VM pause,
-    /// a machine-wide stall). Heartbeats are timed from now, so the gap is never taken for a
-    /// hang of the processes, which stood still with it.
-    pub fn rebase(&mut self, now: Instant) {
+    /// The supervisor was not watching for `gap`, until `now` (its own process stood still: a
+    /// VM pause, a machine-wide stall). Heartbeats are timed from now, so the gap is never
+    /// taken for a hang of the processes, which stood still with it, and the hang checks start
+    /// `gap` later than they would have (a start-up grace keeps the part not yet used).
+    pub fn rebase(&mut self, now: Instant, gap: Duration) {
         self.watched_from = Some(now);
         if let Some((v, _)) = self.heartbeat {
             self.heartbeat = Some((v, now));
         }
         if let Some(from) = self.hang_checks_from {
-            self.hang_checks_from = Some(from.max(now));
+            self.hang_checks_from = Some(from + gap);
         }
     }
 
@@ -299,6 +427,7 @@ impl Proc {
         self.pid = Some(pid);
         self.os_start = os_start;
         self.unknown = None;
+        self.spawn_until = None;
         self.started = Some(now);
         self.started_wall = Some(SystemTime::now());
         self.hang_checks_from = hang_checks_from;
@@ -403,6 +532,7 @@ impl Proc {
         self.pid = None;
         self.os_start = None;
         self.unknown = None;
+        self.spawn_until = None;
         self.state = ProcState::Stopped;
         self.restart_at = None;
     }
@@ -426,21 +556,7 @@ pub fn child_record_path(runtime_dir: &Path, station: &str, kind: &Kind) -> Path
 /// Writes a child record ("pid\nos-start\nsupervisor-wall-ms\n") through a temporary file
 /// in the same folder and a rename, so a reader never sees half of one.
 pub fn write_child_record(path: &Path, pid: u32, os_start: u64) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    let tmp = dir.join(format!(".{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(format!("{pid}\n{os_start}\n{now_ms}\n").as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    write_atomic(path, &format!("{pid}\n{os_start}\n{}\n", wall_ms_now()))
 }
 
 /// Reads a child record; None when missing or malformed.
@@ -457,6 +573,57 @@ pub fn remove_child_record(path: &Path, pid: u32) {
     if read_child_record(path).is_some_and(|r| r.pid == pid) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// `<runtime>/<station>/<kind label>.spawning`: written just before a process is started,
+/// removed once its child record is in place (see [`ProcState::WaitingForSpawn`]).
+pub fn spawning_marker_path(runtime_dir: &Path, station: &str, kind: &Kind) -> PathBuf {
+    runtime_dir.join(station).join(format!("{}.spawning", kind.label()))
+}
+
+/// Writes a spawning marker holding the supervisor's wall clock (ms).
+pub fn write_spawning_marker(path: &Path) -> io::Result<()> {
+    write_atomic(path, &format!("{}\n", wall_ms_now()))
+}
+
+/// The wall clock (ms) in a spawning marker; None when missing or unreadable.
+pub fn read_spawning_marker(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+pub fn remove_spawning_marker(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// How much longer to wait for a spawn whose marker says `marker_ms`, at wall clock `now_ms`:
+/// None once the marker is [`SPAWN_MARKER_WAIT`] old. A marker from the future (the clock was
+/// set back) gets the whole wait, no more.
+pub fn spawn_marker_wait(marker_ms: u64, now_ms: u64) -> Option<Duration> {
+    let age = Duration::from_millis(now_ms.saturating_sub(marker_ms));
+    SPAWN_MARKER_WAIT.checked_sub(age).filter(|d| !d.is_zero())
+}
+
+fn wall_ms_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Writes `text` to `path` through a temporary file in the same folder and a rename, so a
+/// reader never sees half of it.
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Starts `program` with `args`, detached (see [`crate::os::detach`]): stdin closed, stdout
@@ -532,7 +699,7 @@ mod tests {
         let s = Duration::from_secs;
         let mut p = adopted(Kind::Output("main".into()), t0);
         assert_eq!(p.look(t0, |_| true, || hb(1)), None);
-        p.rebase(t0 + s(20));
+        p.rebase(t0 + s(20), s(20));
         assert_eq!(p.look(t0 + s(20), |_| true, || hb(1)), None);
         assert_eq!(p.look(t0 + s(24), |_| true, || hb(1)), None);
         assert_eq!(p.look(t0 + s(25), |_| true, || hb(1)), Some(Change::Hung));
@@ -557,12 +724,115 @@ mod tests {
     fn waiting_for_an_unknown_process_never_starts_it() {
         let t0 = Instant::now();
         let mut p = Proc::new(Kind::EngineA);
-        p.wait_for_unknown(1234);
+        p.wait_for_unknown(1234, t0);
         assert_eq!(p.state(), ProcState::WaitingForUnknown);
         assert_eq!(p.unknown_pid(), Some(1234));
         assert!(!p.due(t0 + Duration::from_secs(60)));
         p.unknown_gone();
         assert!(p.due(t0));
+    }
+
+    #[test]
+    fn a_freeze_moves_the_start_up_grace_on_by_the_gap() {
+        // Started at t0 with a 10 s grace; at t0 + 5 s the supervisor finds it was not
+        // watching for 3 s. The grace ends 3 s later than it would have (13 s), not at once.
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut p = Proc::new(Kind::EngineA);
+        p.begin(std::process::id(), None, t0, Some(t0 + s(10)));
+        p.state = ProcState::Starting;
+        p.rebase(t0 + s(5), s(3));
+        assert_eq!(p.look(t0 + Duration::from_millis(12_999), |_| true, Probe::default), None);
+        assert_eq!(p.look(t0 + s(13), |_| true, Probe::default), Some(Change::Hung));
+        // Already past its grace: hang checks go on at once, timed from the re-base.
+        let mut q = adopted(Kind::EngineB, t0);
+        assert_eq!(q.look(t0, |_| true, || hb(1)), None);
+        q.rebase(t0 + s(30), s(30));
+        assert_eq!(q.look(t0 + Duration::from_millis(34_999), |_| true, || hb(1)), None);
+        assert_eq!(q.look(t0 + s(35), |_| true, || hb(1)), Some(Change::Hung));
+    }
+
+    #[test]
+    fn watch_gaps_are_reported_at_most_once_a_minute() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut r = GapReport::default();
+        assert!(r.note(t0));
+        assert!(!r.note(t0 + s(1)));
+        assert!(!r.note(t0 + s(59)));
+        assert!(r.note(t0 + s(60)));
+        assert!(!r.note(t0 + s(61)));
+    }
+
+    #[test]
+    fn an_unknown_process_is_reported_again_and_given_up_without_evidence() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let repeat = Duration::from_secs(60);
+        let both = UnknownCheck { alive_named: true, names_this: true, fresh: true };
+        let cmdline = UnknownCheck { alive_named: true, names_this: true, fresh: false };
+        let none = UnknownCheck { alive_named: true, names_this: false, fresh: false };
+        let gone = UnknownCheck { alive_named: false, names_this: true, fresh: true };
+
+        let mut p = Proc::new(Kind::EngineA);
+        p.wait_for_unknown(77, t0);
+        // Checked once a second.
+        assert!(!p.unknown_check_due(t0 + ms(999)));
+        assert!(p.unknown_check_due(t0 + ms(1_000)));
+        assert_eq!(p.judge_unknown(t0 + ms(1_000), both, repeat), UnknownVerdict::Wait);
+        assert!(!p.unknown_check_due(t0 + ms(1_500)));
+        // Its own command line keeps it waited for, heartbeat or not; reported every minute.
+        assert_eq!(p.judge_unknown(t0 + ms(30_000), cmdline, repeat), UnknownVerdict::Wait);
+        assert_eq!(p.judge_unknown(t0 + ms(60_000), cmdline, repeat), UnknownVerdict::Report(77));
+        assert_eq!(p.judge_unknown(t0 + ms(61_000), cmdline, repeat), UnknownVerdict::Wait);
+        assert_eq!(p.judge_unknown(t0 + ms(120_000), cmdline, repeat), UnknownVerdict::Report(77));
+        assert_eq!(p.state(), ProcState::WaitingForUnknown);
+        // No evidence for longer than HANG_AFTER: given up, due to start.
+        assert_eq!(p.judge_unknown(t0 + ms(121_000), none, repeat), UnknownVerdict::Wait);
+        assert_eq!(p.judge_unknown(t0 + ms(125_000), none, repeat), UnknownVerdict::Wait);
+        assert_eq!(p.judge_unknown(t0 + ms(125_001), none, repeat), UnknownVerdict::Gone);
+        assert!(p.due(t0 + ms(125_001)));
+
+        // Gone (or another program now): at once.
+        let mut q = Proc::new(Kind::Fallback);
+        q.wait_for_unknown(78, t0);
+        assert_eq!(q.judge_unknown(t0 + ms(1_000), gone, repeat), UnknownVerdict::Gone);
+        assert!(q.due(t0 + ms(1_000)));
+    }
+
+    #[test]
+    fn a_spawn_in_progress_is_waited_for_until_its_marker_is_30_s_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = spawning_marker_path(dir.path(), "wtst", &Kind::EngineB);
+        assert_eq!(path, dir.path().join("wtst").join("engine-b.spawning"));
+        assert_eq!(read_spawning_marker(&path), None);
+        write_spawning_marker(&path).unwrap();
+        let ms = read_spawning_marker(&path).unwrap();
+        assert!(ms > 1_700_000_000_000);
+        remove_spawning_marker(&path);
+        assert!(!path.exists());
+        // Injected states: what a supervisor starting at `now` makes of a marker.
+        let now = 2_000_000_000_000u64;
+        assert_eq!(spawn_marker_wait(now - 5_000, now), Some(Duration::from_secs(25)));
+        assert_eq!(spawn_marker_wait(now - 29_999, now), Some(Duration::from_millis(1)));
+        assert_eq!(spawn_marker_wait(now - 30_000, now), None);
+        assert_eq!(spawn_marker_wait(now - 3_600_000, now), None);
+        // A marker from the future (the clock was set back): at most the full wait.
+        assert_eq!(spawn_marker_wait(now + 10_000, now), Some(SPAWN_MARKER_WAIT));
+        // Unreadable marker text counts as no marker.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "garbage").unwrap();
+        assert_eq!(read_spawning_marker(&path), None);
+
+        let t0 = Instant::now();
+        let mut p = Proc::new(Kind::EngineB);
+        p.wait_for_spawn(t0 + Duration::from_secs(25));
+        assert_eq!(p.state(), ProcState::WaitingForSpawn);
+        assert!(!p.due(t0 + Duration::from_secs(24)));
+        assert!(!p.spawn_wait_over(t0 + Duration::from_secs(24)));
+        assert!(p.spawn_wait_over(t0 + Duration::from_secs(25)));
+        p.unknown_gone();
+        assert!(p.due(t0 + Duration::from_secs(25)));
     }
 
     #[test]

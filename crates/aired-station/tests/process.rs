@@ -145,6 +145,13 @@ impl Rig {
         bytes.chunks_exact(32).map(|c| (u64_at(c, 0), c[8], u64_at(c, 24))).collect()
     }
 
+    /// Adds a top-level field (`"name": value`) to the settings file.
+    #[cfg(target_os = "linux")]
+    fn add_setting(&self, field: &str) {
+        let text = fs::read_to_string(&self.settings).unwrap();
+        fs::write(&self.settings, text.replacen("{\"runtime_dir\": \"run\",", &format!("{{\"runtime_dir\": \"run\", {field},"), 1)).unwrap();
+    }
+
     fn playing_engine(&self, station: &str) -> bool {
         self.taps(station).iter().any(|t| t.1 == 1 || t.1 == 2)
     }
@@ -224,11 +231,49 @@ fn program_of(kind: &str) -> &'static str {
     }
 }
 
-/// Kills `pid` hard if it runs `program` and started after `began` (with a second's slack for
-/// the start-time resolution). Returns whether it was killed.
-fn kill_test_process(pid: u32, program: &str, began: SystemTime) -> bool {
+/// `pid`'s start time if it runs `program` and started after `began` (with slack for the
+/// start-time resolution): a process of this test, safe to signal.
+fn test_process(pid: u32, program: &str, began: SystemTime) -> Option<u64> {
     let recent = os::start_wall(pid).is_some_and(|t| t + Duration::from_secs(2) >= began);
-    recent && os::start_time(pid).is_some_and(|s| os::kill_if_ours(pid, program, s))
+    let start = os::start_time(pid)?;
+    (recent && os::is_ours(pid, program, start)).then_some(start)
+}
+
+/// Kills `pid` hard if it is a process of this test (see [`test_process`]). Returns whether it
+/// was killed.
+fn kill_test_process(pid: u32, program: &str, began: SystemTime) -> bool {
+    test_process(pid, program, began).is_some_and(|s| os::kill_if_ours(pid, program, s))
+}
+
+/// A process of this test stopped with SIGSTOP. When dropped (the test passing or failing) it
+/// is continued and killed, if it is still that very process.
+#[cfg(unix)]
+struct Frozen {
+    pid: u32,
+    program: &'static str,
+    start: u64,
+}
+
+#[cfg(unix)]
+impl Frozen {
+    /// Stops `pid` after checking it is `program` started during this test.
+    fn new(pid: u32, program: &'static str, began: SystemTime) -> Frozen {
+        let start = test_process(pid, program, began).unwrap_or_else(|| panic!("pid {pid} is not this test's {program}"));
+        // SAFETY: plain integers; `pid` was just checked to be this test's own process.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+        Frozen { pid, program, start }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        if os::is_ours(self.pid, self.program, self.start) {
+            // SAFETY: plain integers; checked just above to be the process this test stopped.
+            unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGCONT) };
+            os::kill_if_ours(self.pid, self.program, self.start);
+        }
+    }
 }
 
 impl Cleanup {
@@ -401,9 +446,7 @@ fn hung_engine_is_killed() {
     let mut c = Cleanup::default();
     let n = start_playing(&mut c, &rig, &["wtst"], &[]);
     let pid = c.sup(n).pid("wtst", "engine-a").unwrap();
-    // SAFETY: stops one process the supervisor started; Cleanup kills it (SIGKILL ends a
-    // stopped process) if the supervisor does not.
-    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+    let _frozen = Frozen::new(pid, "aired-engine", c.began);
     let frozen_at = wall_ms();
     let s = c.sup(n);
     let ok = wait_until(Duration::from_secs(20), || !s.of("hang_killed", "wtst", "engine-a").is_empty());
@@ -569,30 +612,57 @@ fn running_under(root: &Path, program: &str) -> Vec<u32> {
     pids
 }
 
-/// The supervisor dies a second after starting everything, before any engine or output has a
-/// heartbeat: the next one adopts every process through its child record and starts no second
-/// copy.
+/// Whether engine `role` of `station` in `rig` has a status record naming `pid` with a
+/// heartbeat newer than 2 s.
+#[cfg(target_os = "linux")]
+fn engine_fresh(rig: &Rig, station: &str, role: &str, pid: u32) -> bool {
+    aired_engine::read_status(&rig.root.join(station).join("state"), role)
+        .is_some_and(|s| s.pid == pid && wall_ms().saturating_sub(s.heartbeat_ms) <= 2_000)
+}
+
+/// The supervisor dies as soon as it has started everything, before (at least) one engine has
+/// a fresh heartbeat: the next one adopts every process through its child record and starts no
+/// second copy. (Tried up to three times for a moment where an engine is not fresh yet.)
 #[cfg(target_os = "linux")]
 #[test]
 fn early_supervisor_death_leaves_no_second_copies() {
     let _serial = serial();
-    let rig = Rig::new(&["wtst"]);
+    // Declared before the Cleanup so it is dropped after it: the Cleanup reads the events in
+    // the rig's folder to find what to kill.
+    let mut attempt = None;
     let mut c = Cleanup::default();
-    let first = c.start(&rig, &[], None);
-    let ok = wait_until(Duration::from_secs(5), || KINDS.iter().all(|k| c.sups[first].pid("wtst", k).is_some()));
-    assert!(ok, "{}", c.sup(first).describe());
-    std::thread::sleep(Duration::from_millis(1_000));
-    let pids: Vec<u32> = KINDS.iter().map(|k| c.sup(first).pid("wtst", k).unwrap()).collect();
-    c.sup(first).child.kill().unwrap();
-    c.sup(first).child.wait().unwrap();
+    for _ in 0..3 {
+        let rig = Rig::new(&["wtst"]);
+        let first = c.start(&rig, &[], None);
+        let mut pids = Vec::new();
+        let ok = wait_until(Duration::from_secs(5), || {
+            pids = KINDS.iter().filter_map(|k| c.sups[first].pid("wtst", k)).collect();
+            pids.len() == KINDS.len()
+        });
+        assert!(ok, "{}", c.sup(first).describe());
+        c.sup(first).child.kill().unwrap();
+        c.sup(first).child.wait().unwrap();
+        let stale: Vec<&str> =
+            [("a", pids[1]), ("b", pids[2])].into_iter().filter(|(r, p)| !engine_fresh(&rig, "wtst", r, *p)).map(|(r, _)| r).collect();
+        if !stale.is_empty() {
+            attempt = Some((rig, pids, stale));
+            break;
+        }
+        c.kill_everything();
+    }
+    // Borrowed, not moved out: the rig must outlive the Cleanup (see above).
+    let Some((rig, pids, stale)) = attempt.as_ref() else {
+        panic!("in three tries the supervisor never died before an engine's first heartbeat")
+    };
+    eprintln!("engines without a fresh heartbeat when the supervisor died: {stale:?}");
 
-    let second = c.start(&rig, &[], None);
+    let second = c.start(rig, &[], None);
     let s = c.sup(second);
     let ok = wait_until(Duration::from_secs(5), || KINDS.iter().all(|k| !s.of("adopted", "wtst", k).is_empty()));
     assert!(ok, "not everything was adopted\n{}", s.describe());
     // Give anything that would start a second copy time to do it.
     std::thread::sleep(Duration::from_secs(3));
-    for (kind, pid) in KINDS.iter().zip(&pids) {
+    for (kind, pid) in KINDS.iter().zip(pids) {
         assert_eq!(s.pid("wtst", kind), Some(*pid), "{kind}\n{}", s.describe());
         assert!(s.of("started", "wtst", kind).is_empty(), "{kind} started again\n{}", s.describe());
     }
@@ -617,8 +687,7 @@ fn stalled_engine_is_adopted_then_replaced() {
     let pid = c.sup(first).pid("wtst", "engine-a").unwrap();
     c.sup(first).child.kill().unwrap();
     c.sup(first).child.wait().unwrap();
-    // SAFETY: stops one engine of this test; Cleanup kills it (SIGKILL ends a stopped process).
-    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+    let _frozen = Frozen::new(pid, "aired-engine", c.began);
     // Long enough that its heartbeat is no longer fresh.
     std::thread::sleep(Duration::from_millis(2_500));
 
@@ -640,4 +709,73 @@ fn stalled_engine_is_adopted_then_replaced() {
     assert!(!os::alive(pid), "the stalled engine is still there");
     #[cfg(target_os = "linux")]
     assert_eq!(running_under(&rig.root, "aired-engine").len(), 2);
+}
+
+/// Writes an engine status record (the engine's 64-byte format) for `station`'s `role` naming
+/// `pid`, with a heartbeat `age_ms` old: what a dead engine leaves behind.
+fn plant_status(rig: &Rig, station: &str, role: &str, pid: u32, age_ms: u64) {
+    let state = rig.root.join(station).join("state");
+    let mut b = vec![0u8; aired_engine::STATUS_SIZE];
+    b[0..4].copy_from_slice(b"AIST");
+    b[4..8].copy_from_slice(&1u32.to_le_bytes());
+    b[8..16].copy_from_slice(&2u64.to_le_bytes());
+    b[16..24].copy_from_slice(&7u64.to_le_bytes());
+    b[24..28].copy_from_slice(&pid.to_le_bytes());
+    b[40..48].copy_from_slice(&(wall_ms() - age_ms).to_le_bytes());
+    fs::write(aired_engine::status_path(&state, role), b).unwrap();
+    assert_eq!(aired_engine::read_status(&state, role).map(|s| s.pid), Some(pid));
+}
+
+/// Station two's status record (left from before, say a reboot) names a pid that is now
+/// station one's live engine: station two's engine is started, not waited for.
+#[test]
+fn a_stale_record_naming_another_stations_engine_does_not_block() {
+    let _serial = serial();
+    let one = Rig::new(&["wone"]);
+    let two = Rig::new(&["wtwo"]);
+    let mut c = Cleanup::default();
+    let first = start_playing(&mut c, &one, &["wone"], &[]);
+    let theirs = c.sup(first).pid("wone", "engine-a").unwrap();
+    plant_status(&two, "wtwo", "a", theirs, 10_000);
+
+    let second = start_playing(&mut c, &two, &["wtwo"], &[]);
+    let s = c.sup(second);
+    assert!(s.of("unknown", "wtwo", "engine-a").is_empty(), "{}", s.describe());
+    let started = s.of("started", "wtwo", "engine-a");
+    assert_eq!(started.len(), 1, "{}", s.describe());
+    assert_ne!(started[0]["pid"].as_u64(), Some(u64::from(theirs)));
+    assert!(os::alive(theirs), "station one's engine was touched");
+    assert_eq!(c.sup(first).of("started", "wone", "engine-a").len(), 1);
+}
+
+/// An engine of this station with no child record (its supervisor died before writing it): it
+/// shows it is this station's by its command line, so it is reported as unknown (again and
+/// again), never signalled, and no second engine A is started.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_genuine_orphan_is_waited_for_and_never_touched() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let first = start_playing(&mut c, &rig, &["wtst"], &[]);
+    let orphan = c.sup(first).pid("wtst", "engine-a").unwrap();
+    c.sup(first).child.kill().unwrap();
+    c.sup(first).child.wait().unwrap();
+    fs::remove_file(rig.rt.join("wtst").join("engine-a.child")).unwrap();
+    rig.add_setting("\"test_unknown_repeat_ms\": 1000");
+
+    let second = c.start(&rig, &[], None);
+    let s = c.sup(second);
+    let ok = wait_until(Duration::from_secs(5), || s.of("unknown", "wtst", "engine-a").len() >= 3);
+    assert!(ok, "the orphan was not reported again and again\n{}", s.describe());
+    assert!(s.of("unknown", "wtst", "engine-a").iter().all(|e| e["pid"].as_u64() == Some(u64::from(orphan))));
+    assert!(s.of("started", "wtst", "engine-a").is_empty(), "a second engine A was started\n{}", s.describe());
+    assert!(s.of("adopted", "wtst", "engine-a").is_empty());
+    assert_eq!(running_under(&rig.root, "aired-engine").len(), 2);
+    // A polite stop stops what it adopted, and leaves the orphan alone.
+    assert!(os::ask_child_to_stop(&mut s.child));
+    assert!(wait_until(Duration::from_secs(8), || !s.running()), "the supervisor did not stop\n{}", s.describe());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(os::alive(orphan), "the orphan was signalled");
+    assert!(!os::alive(c.sup(first).pid("wtst", "engine-b").unwrap()), "the adopted engine B was not stopped");
 }

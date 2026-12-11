@@ -57,9 +57,16 @@ pub fn is_ours(pid: u32, program: &str, recorded_start: u64) -> bool {
 }
 
 /// Kills `pid` at once (SIGKILL / TerminateProcess), only if [`is_ours`] says it is the
-/// recorded process. Returns whether the kill was sent.
+/// recorded process. On Windows the check and the kill use one process handle, so the pid
+/// cannot be reused in between. Returns whether the kill was sent.
 pub fn kill_if_ours(pid: u32, program: &str, recorded_start: u64) -> bool {
-    is_ours(pid, program, recorded_start) && imp::kill_hard(pid).is_ok()
+    pid != 0 && imp::kill_if_ours(pid, program, recorded_start)
+}
+
+/// The process's command line (program first), where it can be read cheaply: Linux only
+/// (`/proc/<pid>/cmdline`). None elsewhere, or when it cannot be read.
+pub fn command_line(pid: u32) -> Option<Vec<String>> {
+    if pid == 0 { None } else { imp::command_line(pid) }
 }
 
 /// Asks a process adopted from an earlier supervisor to stop, only if [`is_ours`]: SIGTERM on
@@ -156,6 +163,10 @@ mod imp {
         signal(pid, libc::SIGKILL)
     }
 
+    pub fn kill_if_ours(pid: u32, program: &str, recorded_start: u64) -> bool {
+        super::is_ours(pid, program, recorded_start) && kill_hard(pid).is_ok()
+    }
+
     pub fn ask_adopted_to_stop(pid: u32) -> bool {
         signal(pid, libc::SIGTERM).is_ok()
     }
@@ -171,7 +182,7 @@ mod imp {
     use macos as sys;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     use other as sys;
-    pub use sys::{name_is, start_time, start_wall};
+    pub use sys::{command_line, name_is, start_time, start_wall};
 
     #[cfg(target_os = "linux")]
     mod linux {
@@ -198,6 +209,16 @@ mod imp {
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .is_some_and(|n| n == program || n.strip_suffix(" (deleted)") == Some(program))
+        }
+
+        pub fn command_line(pid: u32) -> Option<Vec<String>> {
+            let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let args: Vec<String> = raw
+                .split(|b| *b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            (!args.is_empty()).then_some(args)
         }
 
         /// Field 22, starttime: clock ticks after boot.
@@ -235,6 +256,10 @@ mod imp {
             (usize::try_from(n).ok() == Some(size)).then_some(info)
         }
 
+        pub fn command_line(_pid: u32) -> Option<Vec<String>> {
+            None
+        }
+
         fn text(chars: &[libc::c_char]) -> String {
             let bytes: Vec<u8> = chars.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
             String::from_utf8_lossy(&bytes).into_owned()
@@ -270,6 +295,9 @@ mod imp {
             None
         }
         pub fn start_wall(_pid: u32) -> Option<SystemTime> {
+            None
+        }
+        pub fn command_line(_pid: u32) -> Option<Vec<String>> {
             None
         }
     }
@@ -312,7 +340,6 @@ mod imp {
 mod imp {
     use super::LockError;
     use std::fs::{File, OpenOptions};
-    use std::io;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::process::CommandExt;
     use std::path::Path;
@@ -345,53 +372,67 @@ mod imp {
         Some(out)
     }
 
+    /// `h` (query access) has not exited.
+    fn alive_h(h: HANDLE) -> bool {
+        let mut code = 0u32;
+        // SAFETY: `h` is a valid process handle with query access; `code` is ours.
+        unsafe { GetExitCodeProcess(h, &mut code) }.is_ok() && code == STILL_ACTIVE
+    }
+
+    /// `h` (query access) runs `program`.exe.
+    fn name_is_h(h: HANDLE, program: &str) -> bool {
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` u16s; the call writes at most that many and sets `len`.
+        if unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_err() {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or("");
+        let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+        stem.eq_ignore_ascii_case(program)
+    }
+
+    /// `h`'s (query access) creation time.
+    fn start_time_h(h: HANDLE) -> Option<u64> {
+        let (mut created, mut exited, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        // SAFETY: `h` has query access; the four FILETIMEs are ours.
+        unsafe { GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
     pub fn alive(pid: u32) -> bool {
-        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| {
-            let mut code = 0u32;
-            // SAFETY: `h` is a valid process handle with query access; `code` is ours.
-            unsafe { GetExitCodeProcess(h, &mut code) }.is_ok() && code == STILL_ACTIVE
-        })
-        .unwrap_or(false)
+        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, alive_h).unwrap_or(false)
     }
 
     pub fn name_is(pid: u32, program: &str) -> bool {
-        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| {
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            // SAFETY: `buf` holds `len` u16s; the call writes at most that many and sets `len`.
-            if unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_err() {
-                return false;
-            }
-            let path = String::from_utf16_lossy(&buf[..len as usize]);
-            let file = path.rsplit(['\\', '/']).next().unwrap_or("");
-            let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
-            stem.eq_ignore_ascii_case(program)
-        })
-        .unwrap_or(false)
+        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| name_is_h(h, program)).unwrap_or(false)
     }
 
     pub fn start_time(pid: u32) -> Option<u64> {
-        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| {
-            let (mut created, mut exited, mut kernel, mut user) =
-                (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-            // SAFETY: `h` has query access; the four FILETIMEs are ours.
-            unsafe { GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
-            Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, start_time_h).flatten()
+    }
+
+    pub fn command_line(_pid: u32) -> Option<Vec<String>> {
+        // Reading another process's command line needs its memory (PEB); not done here.
+        None
+    }
+
+    /// One handle, opened for query and terminate, for both the check and the kill: while it
+    /// is open the process object (and so its pid) cannot be given to another process.
+    pub fn kill_if_ours(pid: u32, program: &str, recorded_start: u64) -> bool {
+        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, |h| {
+            let ours = alive_h(h) && name_is_h(h, program) && start_time_h(h) == Some(recorded_start);
+            // SAFETY: `h` is a valid process handle with terminate access.
+            ours && unsafe { TerminateProcess(h, 1) }.is_ok()
         })
-        .flatten()
+        .unwrap_or(false)
     }
 
     pub fn start_wall(pid: u32) -> Option<SystemTime> {
         let t = start_time(pid)?.checked_sub(EPOCH_DIFF_100NS)?;
         Some(UNIX_EPOCH + Duration::from_nanos(t.saturating_mul(100)))
-    }
-
-    pub fn kill_hard(pid: u32) -> io::Result<()> {
-        with_process(pid, PROCESS_TERMINATE, |h| {
-            // SAFETY: `h` is a valid process handle with terminate access.
-            unsafe { TerminateProcess(h, 1) }.map_err(io::Error::other)
-        })
-        .unwrap_or_else(|| Err(io::Error::last_os_error()))
     }
 
     pub fn ask_adopted_to_stop(_pid: u32) -> bool {
@@ -440,8 +481,11 @@ mod imp {
     pub fn start_wall(_pid: u32) -> Option<SystemTime> {
         None
     }
-    pub fn kill_hard(_pid: u32) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "not supported on this system"))
+    pub fn command_line(_pid: u32) -> Option<Vec<String>> {
+        None
+    }
+    pub fn kill_if_ours(_pid: u32, _program: &str, _recorded_start: u64) -> bool {
+        false
     }
     pub fn ask_adopted_to_stop(_pid: u32) -> bool {
         false
@@ -482,6 +526,8 @@ mod tests {
         // Never signalled when not ours (this would kill the test otherwise).
         assert!(!kill_if_ours(me, &name, started + 1));
         assert!(!ask_to_stop_if_ours(me, "aired-engine", started));
+        let args = command_line(me).expect("own command line");
+        assert_eq!(args.first().map(|a| a.ends_with(&name)), Some(true), "{args:?}");
         let wall = start_wall(me).unwrap();
         let age = SystemTime::now().duration_since(wall).unwrap();
         assert!(age < std::time::Duration::from_secs(600), "{age:?}");

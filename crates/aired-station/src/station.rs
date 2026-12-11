@@ -11,11 +11,22 @@
 //! whatever its heartbeat says: Running when the heartbeat moved in the last 2 s, otherwise
 //! Starting, with its grace counted from now, so one that never comes up is killed for a hang
 //! and replaced, never duplicated. Without a verified record, a pid the process published
-//! itself (output: control file; engine: status record; fallback and library: pid file) that
-//! is alive and names the right program cannot be verified: it is never adopted or signalled,
-//! it is reported once (`Unknown`), and nothing of that kind is started until it is gone,
-//! because a second output on one device or a second engine of one role is worse than
-//! waiting.
+//! itself (output: control file; engine: status record; fallback: its ring; library: pid
+//! file) cannot be verified. It counts only with positive evidence that it is this station's
+//! process of this kind: alive, the right program, and either its command line names this
+//! runtime folder, station and output or role (Linux; elsewhere the command line is not read)
+//! or the record naming it has a heartbeat newer than 2 s. Such a process is never adopted
+//! or signalled; it is reported (`Unknown`, again every minute), and nothing of that kind is
+//! started while it keeps that evidence (looked at every second; without evidence for 5 s it
+//! is given up and the kind started), because a second output on one device or a second
+//! engine of one role is worse than waiting. A published pid without that evidence (a stale
+//! status record naming a pid given since to another station's engine, say) is ignored.
+//!
+//! **Spawning markers.** Just before a start the supervisor writes `<kind>.spawning` and
+//! removes it once the child record is in place (or the start failed). A supervisor that finds
+//! a marker younger than 30 s and no child record waits, until the marker is 30 s old, for a
+//! published pid with the evidence above (then `Unknown`); otherwise it starts the kind. An
+//! older marker is removed.
 //!
 //! **Heartbeats** (read-only, never creating or writing any file of a process on air):
 //!
@@ -30,7 +41,8 @@
 //! earlier process left behind is never taken for a live one. Views are kept open and opened
 //! again when their path names another file (checked once a second). If the supervisor itself
 //! was not running for over a second between two ticks (a machine-wide stall), every heartbeat
-//! is timed afresh from that tick: a period it did not watch is never judged.
+//! is timed afresh from that tick and every hang check starts that much later: a period it did
+//! not watch is never judged. It is reported (`WatchGap`) at most once a minute.
 //!
 //! **Kills.** Own children are killed and stopped through their `Child`. Every signal to an
 //! adopted pid goes through [`os::is_ours`] immediately before it. Engines: every stop or kill
@@ -40,8 +52,10 @@
 
 use crate::os;
 use crate::procs::{
-    ADOPT_HEARTBEAT_WITHIN, Change, Kind, Probe, Proc, ProcState, STOP_GRACE, child_record_path, read_child_record,
-    remove_child_record, spawn, write_child_record,
+    ADOPT_HEARTBEAT_WITHIN, Change, GapReport, Kind, Probe, Proc, ProcState, STOP_GRACE, UNKNOWN_REPEAT, UnknownCheck,
+    UnknownVerdict, child_record_path, read_child_record, read_spawning_marker, remove_child_record,
+    remove_spawning_marker, spawn, spawn_marker_wait, spawning_marker_path, write_child_record,
+    write_spawning_marker,
 };
 use crate::settings::{Settings, StationSettings};
 use aired_ring::{ControlView, Role, RingView, ctl_path, ring_path};
@@ -72,20 +86,29 @@ pub enum StationEvent {
     /// again.
     Adopted { kind: Kind, pid: u32 },
     /// A process of this kind is running that cannot be verified as one this supervisor (or
-    /// an earlier one) started; it is left alone and nothing of this kind is started until it
-    /// is gone.
+    /// an earlier one) started, but shows it is this station's; it is left alone and nothing
+    /// of this kind is started while it does. Repeated every minute while waited for.
     Unknown { kind: Kind, pid: u32 },
+    /// Started as `pid`, but its child record could not be written: it is supervised as
+    /// usual, but a later supervisor will not be able to adopt it.
+    RecordFailed { kind: Kind, pid: u32, error: String },
+    /// The supervisor itself was not running for `ms` between two looks (a frozen or sleeping
+    /// machine); every heartbeat was timed afresh. At most one a minute.
+    WatchGap { ms: u64 },
 }
 
 impl StationEvent {
-    pub fn kind(&self) -> &Kind {
+    /// The process it is about (None for [`StationEvent::WatchGap`]).
+    pub fn kind(&self) -> Option<&Kind> {
         match self {
             StationEvent::HangKilled(k)
             | StationEvent::CrashLoop(k)
             | StationEvent::Started { kind: k, .. }
             | StationEvent::Adopted { kind: k, .. }
             | StationEvent::Unknown { kind: k, .. }
-            | StationEvent::Died { kind: k, .. } => k,
+            | StationEvent::RecordFailed { kind: k, .. }
+            | StationEvent::Died { kind: k, .. } => Some(k),
+            StationEvent::WatchGap { .. } => None,
         }
     }
 }
@@ -142,6 +165,8 @@ pub struct Station {
     /// Events from `start`, handed out by the first `tick`.
     queued: Vec<StationEvent>,
     last_tick: Option<Instant>,
+    gap_report: GapReport,
+    unknown_repeat: Duration,
 }
 
 impl Station {
@@ -164,22 +189,30 @@ impl Station {
             reaping: Vec::new(),
             queued: Vec::new(),
             last_tick: None,
+            gap_report: GapReport::default(),
+            unknown_repeat: global.test_unknown_repeat_ms.map_or(UNKNOWN_REPEAT, Duration::from_millis),
         };
         let _ = std::fs::create_dir_all(st.runtime_dir.join(&st.settings.id));
         let now = Instant::now();
         let mut events = Vec::new();
         for i in 0..st.procs.len() {
             let kind = st.procs[i].kind().clone();
+            let marker = spawning_marker_path(&st.runtime_dir, &st.settings.id, &kind);
             match st.find_running(i) {
                 Found::Ours { pid, os_start, fresh, start_wall } => {
+                    remove_spawning_marker(&marker);
                     st.procs[i].adopt(pid, os_start, now, fresh, start_wall);
                     events.push(StationEvent::Adopted { kind, pid });
                 }
                 Found::Unknown(pid) => {
-                    st.procs[i].wait_for_unknown(pid);
+                    remove_spawning_marker(&marker);
+                    st.procs[i].wait_for_unknown(pid, now);
                     events.push(StationEvent::Unknown { kind, pid });
                 }
-                Found::Nothing => {}
+                Found::Nothing => match read_spawning_marker(&marker).and_then(|ms| spawn_marker_wait(ms, wall_ms())) {
+                    Some(wait) => st.procs[i].wait_for_spawn(now + wait),
+                    None => remove_spawning_marker(&marker),
+                },
             }
         }
         for i in 0..st.procs.len() {
@@ -196,9 +229,12 @@ impl Station {
     /// a file: it reads a few small mapped words, at most every 100 ms per process.
     pub fn tick(&mut self, now: Instant) -> Vec<StationEvent> {
         let mut events = std::mem::take(&mut self.queued);
-        if self.last_tick.is_some_and(|t| now.saturating_duration_since(t) > WATCH_GAP) {
+        if let Some(gap) = self.last_tick.map(|t| now.saturating_duration_since(t)).filter(|g| *g > WATCH_GAP) {
             for p in &mut self.procs {
-                p.rebase(now);
+                p.rebase(now, gap);
+            }
+            if self.gap_report.note(now) {
+                events.push(StationEvent::WatchGap { ms: gap.as_millis() as u64 });
             }
         }
         self.last_tick = Some(now);
@@ -211,12 +247,7 @@ impl Station {
         });
         for i in 0..self.procs.len() {
             self.procs[i].forget_old_deaths(now);
-            if self.procs[i].state() == ProcState::WaitingForUnknown {
-                let program = self.procs[i].kind().program();
-                if self.procs[i].unknown_pid().is_none_or(|p| !(os::alive(p) && os::name_is(p, program))) {
-                    self.procs[i].unknown_gone();
-                }
-            }
+            self.look_at_waits(i, now, &mut events);
             if self.procs[i].due(now) {
                 self.start_proc(i, now, &mut events);
                 continue;
@@ -250,6 +281,37 @@ impl Station {
             }
         }
         events
+    }
+
+    /// For a process waited for (unknown, or a spawn in progress), once a second: is it still
+    /// this station's (see the module docs)?
+    fn look_at_waits(&mut self, i: usize, now: Instant, events: &mut Vec<StationEvent>) {
+        let state = self.procs[i].state();
+        if !matches!(state, ProcState::WaitingForUnknown | ProcState::WaitingForSpawn) || !self.procs[i].unknown_check_due(now) {
+            return;
+        }
+        let kind = self.procs[i].kind().clone();
+        if state == ProcState::WaitingForUnknown {
+            let Some(pid) = self.procs[i].unknown_pid() else {
+                self.procs[i].unknown_gone();
+                return;
+            };
+            let check = self.unknown_check(i, pid, now);
+            if let UnknownVerdict::Report(pid) = self.procs[i].judge_unknown(now, check, self.unknown_repeat) {
+                events.push(StationEvent::Unknown { kind, pid });
+            }
+            return;
+        }
+        self.procs[i].wait_checked(now);
+        let marker = spawning_marker_path(&self.runtime_dir, &self.settings.id, &kind);
+        if let Some(pid) = self.evidenced_published(i, now) {
+            remove_spawning_marker(&marker);
+            self.procs[i].wait_for_unknown(pid, now);
+            events.push(StationEvent::Unknown { kind, pid });
+        } else if self.procs[i].spawn_wait_over(now) {
+            remove_spawning_marker(&marker);
+            self.procs[i].unknown_gone();
+        }
     }
 
     /// Stops every process politely: the outputs first (asked to stop, killed after 2 s if
@@ -347,19 +409,30 @@ impl Station {
         let log = self.runtime_dir.join("logs").join(format!("{}-{}.log", self.settings.id, kind.label()));
         self.probes[i] = None;
         self.views[i] = Views::default();
-        match spawn(&program, &self.args(&kind), &log) {
+        let marker = spawning_marker_path(&self.runtime_dir, &self.settings.id, &kind);
+        // Best effort: without it a supervisor dying in the next moment leaves no trace of this
+        // start (the next one then finds the process by its command line or heartbeat only).
+        let _ = write_spawning_marker(&marker);
+        let spawned = spawn(&program, &self.args(&kind), &log);
+        match spawned {
             Ok(child) => {
                 let pid = child.id();
                 // Read at once, while the child cannot have been reaped: an own unreaped child's
                 // pid cannot have been reused.
                 let os_start = os::start_time(pid);
-                if let Some(s) = os_start {
-                    let _ = write_child_record(&self.record_path(&kind), pid, s);
-                }
+                let written = match os_start {
+                    Some(s) => write_child_record(&self.record_path(&kind), pid, s).map_err(|e| e.to_string()),
+                    None => Err("its start time could not be read".to_owned()),
+                };
+                remove_spawning_marker(&marker);
                 self.procs[i].started(child, os_start, now);
-                events.push(StationEvent::Started { kind, pid });
+                events.push(StationEvent::Started { kind: kind.clone(), pid });
+                if let Err(error) = written {
+                    events.push(StationEvent::RecordFailed { kind, pid, error });
+                }
             }
             Err(e) => {
+                remove_spawning_marker(&marker);
                 let looped = self.procs[i].start_failed(now, format!("cannot start {}: {e}", program.display()));
                 events.push(StationEvent::Died { kind: kind.clone(), code: None });
                 if looped {
@@ -444,9 +517,46 @@ impl Station {
             // Names a process that is gone (or a pid given since to another).
             remove_child_record(&path, rec.pid);
         }
-        match self.published_pid(i) {
-            Some(pid) if pid != 0 && os::alive(pid) && os::name_is(pid, program) => Found::Unknown(pid),
-            _ => Found::Nothing,
+        match self.evidenced_published(i, Instant::now()) {
+            Some(pid) => Found::Unknown(pid),
+            None => Found::Nothing,
+        }
+    }
+
+    /// The pid process `i`'s kind published, if that process shows it is this station's (see
+    /// [`Station::unknown_check`]).
+    fn evidenced_published(&mut self, i: usize, now: Instant) -> Option<u32> {
+        let pid = self.published_pid(i).filter(|p| *p != 0)?;
+        let c = self.unknown_check(i, pid, now);
+        (c.alive_named && (c.names_this || c.fresh)).then_some(pid)
+    }
+
+    /// What shows that `pid` is this station's process `i`.
+    fn unknown_check(&mut self, i: usize, pid: u32, now: Instant) -> UnknownCheck {
+        let program = self.procs[i].kind().program();
+        if !(os::alive(pid) && os::name_is(pid, program)) {
+            return UnknownCheck::default();
+        }
+        let names_this = os::command_line(pid).is_some_and(|args| self.names_this(i, &args));
+        let fresh = self.probe(i, pid, now).heartbeat_ms.is_some_and(|hb| {
+            hb <= wall_ms() + 1_000 && wall_ms().saturating_sub(hb) <= ADOPT_HEARTBEAT_WITHIN.as_millis() as u64
+        });
+        UnknownCheck { alive_named: true, names_this, fresh }
+    }
+
+    /// Whether a command line is that of process `i` of this station: the same runtime folder
+    /// and station, and the same output name or engine role.
+    fn names_this(&self, i: usize, args: &[String]) -> bool {
+        let has = |flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
+        let rt = self.runtime_dir.display().to_string();
+        if !(has("--runtime-dir", &rt) && has("--station", &self.settings.id)) {
+            return false;
+        }
+        match self.procs[i].kind() {
+            Kind::Output(name) => has("--name", name),
+            Kind::EngineA | Kind::EngineB => self.procs[i].kind().engine_role().is_some_and(|r| has("--role", r)),
+            Kind::Fallback => args.iter().any(|a| a == "--audio-dir"),
+            Kind::Library => args.iter().any(|a| a == "watch"),
         }
     }
 

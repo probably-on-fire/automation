@@ -127,9 +127,10 @@ list is an error (so a misspelt name is caught rather than ignored).
 | `period_frames` | `256` | How much audio the card takes at a time, in samples per channel (256 is 5.3 ms at 48 kHz). Larger is safer, smaller is quicker. |
 | `exclusive` | `false` | Ask for the device to itself (WASAPI exclusive mode). |
 
-One more field exists for the automated tests only and is never used on a station:
+Two more fields exist for the automated tests only and are never used on a station:
 `test_args` on an output (extra arguments for that `aired-output`, such as `["--tap"]`, which
-makes it record every block it played).
+makes it record every block it played) and `test_unknown_repeat_ms` at the top level (how
+often the `unknown` event is repeated; normally once a minute).
 
 ### Checking a settings file
 
@@ -167,6 +168,8 @@ A change to the settings takes effect the next time the supervisor starts.
 <runtime dir>/<station>/<process>.child   the supervisor's record of each process it
                                           started: pid, the system's start time for that
                                           pid, when (removed when the process has gone)
+<runtime dir>/<station>/<process>.spawning written just before a process is started and
+                                          removed once its .child record is in place
 ```
 
 `<process>` is `output-<name>`, `engine-a`, `engine-b`, `fallback` or `library`.
@@ -212,13 +215,27 @@ process that is still running and healthy, and starts only what is missing.
   last 2 seconds it counts as running; if not, it gets the starting grace (15 s for an output,
   10 s for an engine or the fallback player) and is then killed for a hang like any other. A
   new process is started only when no process of ours is alive.
-- **A process it cannot vouch for is left alone.** If there is no child record (or it does not
-  match) but the pid the process published (the output's control file, the engine's status
-  record, the fallback player's or the library's pid file) is alive and is the right program,
-  the supervisor cannot know whether it is the process it once started, so it never adopts,
-  signals or kills it. It reports it once as an `unknown` event and starts no second copy
-  while that pid stays alive with that program's name; once it has gone, the supervisor
-  starts the process as usual. Stop such a process by hand if it is stuck.
+- **A process it cannot vouch for is left alone, if it shows it belongs here.** If there is no
+  child record (or it does not match), the supervisor looks at the pid the process published
+  (the output's control file, the engine's status record, the fallback player's ring, the
+  library's pid file). That pid counts only with evidence that it is *this* station's process
+  of *this* kind: it is alive, is the right program, and either its command line names this
+  runtime folder, this station and this output or engine role (Linux; on Mac and Windows the
+  command line is not read), or the record naming it has a heartbeat from the last 2 seconds.
+  Such a process is never adopted, signalled or killed (the supervisor cannot know it is the
+  process it once started). It is reported as an `unknown` event, again every minute while it
+  lasts, and no second copy is started. It is looked at every second: once it has gone, or has
+  shown no evidence for 5 seconds, the supervisor starts the process as usual. Stop such a
+  process by hand if it is stuck. A published pid *without* that evidence is ignored: a
+  status record left in a station folder from before a reboot may name a pid that now belongs
+  to another station's engine, and that never holds this station up.
+- **A start in progress is waited for.** Just before starting a process the supervisor writes
+  `<process>.spawning`, and removes it once the child record is in place. A supervisor that
+  finds such a marker less than 30 seconds old and no child record (its predecessor died in
+  the middle of a start) waits until the marker is 30 seconds old for that process to show
+  itself as above (then `unknown`), and otherwise starts it. An older marker is removed.
+- **A record that cannot be written is reported** (`record_failed`, with the error); the
+  process is supervised as usual, but a later supervisor could not adopt it.
 - **Every signal is checked.** Before the supervisor stops or kills any process it did not
   start itself in this run, it checks again, immediately before, that the pid is alive, is
   the right program and has the recorded start time.
@@ -227,15 +244,18 @@ process that is still running and healthy, and starts only what is missing.
   creates, clears or changes them, and no look at them waits. It keeps them open and opens
   them again when a process has replaced its file.
 - **A frozen PC is not a hang.** If the supervisor itself was held up for over a second (the
-  PC slept, or was frozen), it starts every heartbeat and hang check afresh from that moment
-  rather than killing processes that were held up along with it.
+  PC slept, or was frozen), it times every heartbeat afresh from that moment and moves every
+  hang check (and what was left of a start-up grace) on by the time it lost, rather than
+  killing processes that were held up along with it. It reports this as a `watch_gap` event
+  (with `ms`), at most once a minute, so a supervisor that is always held up shows.
 - **Nothing it does is in the audio path.** Its children write their messages to files, not
   to the supervisor; they are in a session (Mac, Linux) or process group (Windows) of their
   own; nothing ties their life to the supervisor's.
 
 The supervisor writes one JSON line per event to its standard output, for example
 `{"event":"died","station":"wxyz-fm","kind":"engine-a","code":null,"wall_ms":...}`. Events:
-`supervisor_started`, `adopted` and `started` (with the pid), `unknown` (with the pid), `died` (with the exit code when it is known, and
+`supervisor_started`, `adopted` and `started` (with the pid), `unknown` (with the pid),
+`record_failed` (with the pid and `error`), `watch_gap` (with `ms`, no `kind`), `died` (with the exit code when it is known, and
 an `error` when a program could not be started), `hang_killed`, `crash_loop`,
 `supervisor_stopped`.
 
@@ -249,9 +269,10 @@ an `error` when a program could not be started), `hang_killed`, `crash_loop`,
   something else): on stop it is checked to be ours and then stopped hard
   (TerminateProcess). On Mac and Linux an adopted process is asked to stop (SIGTERM) after
   the same check.
-- There is a moment just after a process starts, before its child record is written, in which
-  a supervisor killed at that instant leaves no record; the next one then reports that
-  process as `unknown` and waits for it rather than starting a second copy.
+- A supervisor killed in the middle of a start leaves a spawning marker and no child record.
+  On Linux the next one finds the new process by its command line; on Mac and Windows only
+  by its heartbeat, so a process that has not written one within the 30 seconds (or a
+  library, which has none) can be started a second time there.
 
 ## For the installer
 
