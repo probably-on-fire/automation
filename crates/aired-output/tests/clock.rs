@@ -134,6 +134,9 @@ fn output_tracks_a_fast_card() {
     assert!(details(&rt, "clock_jump").is_empty());
 }
 
+/// A card that keeps time: every once-a-minute `clock` event reports a correction of exactly
+/// 0 ppm (this samples those events, not every instant), and the tap holds the engine's
+/// blocks untouched.
 #[test]
 fn a_card_that_keeps_time_is_never_resampled() {
     let dir = tempfile::tempdir().unwrap();
