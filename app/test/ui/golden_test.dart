@@ -12,6 +12,8 @@
 //
 // and look at the changed pictures in test/ui/goldens/ before committing them.
 
+import 'package:aired_app/core/live/screen_rules.dart';
+import 'package:aired_app/core/live/freshness.dart';
 import 'package:aired_app/ui/gallery.dart';
 import 'package:aired_app/ui/parts/big_button.dart';
 import 'package:aired_app/ui/parts/hold_to_confirm.dart';
@@ -83,7 +85,7 @@ void main() {
             BigButton(
               label: 'STOP CARTS',
               kind: BigButtonKind.danger,
-              control: alwaysOn,
+              control: AiredControl.skip, level: Freshness.live,
               autofocus: true,
               onPressed: () {},
             ),
@@ -91,7 +93,7 @@ void main() {
             BigButton(
               label: 'STOP CARTS',
               kind: BigButtonKind.danger,
-              control: alwaysOn,
+              control: AiredControl.skip, level: Freshness.live,
               onPressed: () {},
             ),
           ],
@@ -113,7 +115,8 @@ void main() {
           label: 'STOP',
           sentence: stopSentence,
           action: 'stop',
-          control: alwaysOn,
+          control: AiredControl.stop,
+          level: Freshness.live,
           clock: FakeClock(),
           onConfirmed: () {},
         ),

@@ -1,6 +1,6 @@
 import 'package:flutter/widgets.dart';
 
-import '../../core/live/screen_rules.dart';
+import '../../core/live/freshness.dart';
 import '../../core/models/alarm.dart';
 import '../../core/time/station_time.dart';
 import '../../words/words.dart';
@@ -23,7 +23,7 @@ class AlarmCard extends StatelessWidget {
     super.key,
     required this.alarm,
     required this.zone,
-    required this.seenControl,
+    required this.level,
     this.now,
     this.contact,
     this.onSeen,
@@ -48,10 +48,9 @@ class AlarmCard extends StatelessWidget {
   final VoidCallback? onAsk;
   final VoidCallback? onDetails;
 
-  /// Whether the staleness state allows **I've seen this** now: it acts on the station, so
-  /// it is off while the display is not live. Required; there is no default that leaves
-  /// it lit.
-  final ControlState seenControl;
+  /// How fresh the picture is. **I've seen this** acts on the station, so it is off while
+  /// the display is not live. Required.
+  final Freshness level;
 
   /// "I've seen this" has been sent and Aired has not answered yet.
   final bool seenWaiting;
@@ -144,22 +143,20 @@ class AlarmCard extends StatelessWidget {
                         runSpacing: look.gap,
                         children: [
                           if (onSeen != null && seen == null)
-                            BigButton(
+                            BigButton.actsOnPicture(
                               label: Words.alarmSeenButton,
-                              control: seenControl,
+                              level: this.level,
                               waiting: seenWaiting,
                               onPressed: onSeen,
                             ),
                           if (onAsk != null)
-                            BigButton(
+                            BigButton.local(
                               label: Words.alarmAskButton,
-                              control: alwaysOn,
                               onPressed: onAsk,
                             ),
                           if (onDetails != null)
-                            BigButton(
+                            BigButton.local(
                               label: Words.alarmDetailsButton,
-                              control: alwaysOn,
                               onPressed: onDetails,
                             ),
                         ],

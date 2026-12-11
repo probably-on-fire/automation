@@ -172,12 +172,10 @@ class Band extends StatelessWidget {
       excludeSemantics: true,
       child: words,
     );
-    final String? buttonLabel = open != null ? Words.bandOpen : spec.actionLabel;
-    final VoidCallback? buttonAction = open ?? spec.onAction;
-
+    final action = spec.actionLabel;
     Widget inside = Padding(
       padding: EdgeInsets.symmetric(horizontal: look.pad, vertical: look.gap),
-      child: buttonLabel == null
+      child: open == null && action == null
           ? words
           : Column(
               mainAxisSize: MainAxisSize.min,
@@ -186,7 +184,14 @@ class Band extends StatelessWidget {
                 words,
                 SizedBox(height: look.gap),
                 // Neither button acts on the station: one opens a screen, one reconnects.
-                BigButton(label: buttonLabel, control: alwaysOn, onPressed: buttonAction),
+                Wrap(
+                  spacing: look.gap,
+                  runSpacing: look.gap,
+                  children: [
+                    if (open != null) BigButton.local(label: Words.bandOpen, onPressed: open),
+                    if (action != null) BigButton.local(label: action, onPressed: spec.onAction),
+                  ],
+                ),
               ],
             ),
     );

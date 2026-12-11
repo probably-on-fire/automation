@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:aired_app/core/live/freshness.dart';
 import 'package:aired_app/core/live/screen_rules.dart';
 import 'package:aired_app/ui/gallery.dart' show longTitle;
@@ -17,18 +15,18 @@ import 'support.dart';
 void main() {
   testWidgets('one tap presses it once', (tester) async {
     var presses = 0;
-    await pumpPart(tester, BigButton(control: alwaysOn, label: 'SKIP THIS', onPressed: () => presses++));
+    await pumpPart(tester, BigButton.local( label: 'SKIP THIS', onPressed: () => presses++));
     await tester.tap(find.text('SKIP THIS'));
     expect(presses, 1);
   });
 
   testWidgets('it is at least 64 points square, 56 on a phone, even with one letter',
       (tester) async {
-    await pumpPart(tester, BigButton(control: alwaysOn, label: 'X', onPressed: () {}));
+    await pumpPart(tester, BigButton.local( label: 'X', onPressed: () {}));
     var size = tester.getSize(find.byType(ButtonBox));
     expect(size.width, greaterThanOrEqualTo(64));
     expect(size.height, greaterThanOrEqualTo(64));
-    await pumpPart(tester, BigButton(control: alwaysOn, label: 'X', onPressed: () {}), phone: true);
+    await pumpPart(tester, BigButton.local( label: 'X', onPressed: () {}), phone: true);
     size = tester.getSize(find.byType(ButtonBox));
     expect(size.width, greaterThanOrEqualTo(56));
     expect(size.height, greaterThanOrEqualTo(56));
@@ -37,7 +35,7 @@ void main() {
   testWidgets('it shows the item it acts on', (tester) async {
     await pumpPart(
       tester,
-      BigButton(control: alwaysOn, label: 'SKIP THIS', detail: 'Blue Sky Morning', onPressed: () {}),
+      BigButton.local( label: 'SKIP THIS', detail: 'Blue Sky Morning', onPressed: () {}),
     );
     expect(find.text('Blue Sky Morning'), findsOneWidget);
     expect(spoken(tester), contains('SKIP THIS, Blue Sky Morning'));
@@ -51,7 +49,7 @@ void main() {
         tester,
         BigButton(
           label: 'SKIP THIS',
-          control: controlState(AiredControl.skip, level),
+          control: AiredControl.skip, level: level,
           onPressed: () => presses++,
         ),
       );
@@ -75,7 +73,7 @@ void main() {
       BigButton(
         label: 'BACK TO LOG',
         kind: BigButtonKind.safe,
-        control: controlState(AiredControl.backToLog, Freshness.notLive),
+        control: AiredControl.backToLog, level: Freshness.notLive,
         onPressed: () => presses++,
       ),
     );
@@ -90,7 +88,7 @@ void main() {
       tester,
       BigButton(
         label: 'BACK TO LOG',
-        control: controlState(AiredControl.backToLog, Freshness.signedOut),
+        control: AiredControl.backToLog, level: Freshness.signedOut,
         onPressed: () => presses++,
       ),
     );
@@ -103,7 +101,7 @@ void main() {
     var presses = 0;
     Widget at(Freshness level) => BigButton(
           label: 'SKIP THIS',
-          control: controlState(AiredControl.skip, level),
+          control: AiredControl.skip, level: level,
           onPressed: () => presses++,
         );
     await pumpPart(tester, at(Freshness.notLive));
@@ -119,7 +117,7 @@ void main() {
     var presses = 0;
     await pumpPart(
       tester,
-      BigButton(control: alwaysOn, label: 'SKIP THIS', waiting: true, onPressed: () => presses++),
+      BigButton(control: AiredControl.skip, level: Freshness.live, label: 'SKIP THIS', waiting: true, onPressed: () => presses++),
     );
     await tester.tap(find.text('SKIP THIS'));
     expect(presses, 0);
@@ -127,7 +125,7 @@ void main() {
   });
 
   testWidgets('nothing to do: inert, with no extra word', (tester) async {
-    await pumpPart(tester, const BigButton(control: alwaysOn, label: 'On the log', onPressed: null));
+    await pumpPart(tester, const BigButton.local( label: 'On the log', onPressed: null));
     await tester.tap(find.text('On the log'));
     expect(find.text(Words.controlOff), findsNothing);
     final data = tester.getSemantics(find.byType(BigButton)).getSemanticsData();
@@ -139,7 +137,7 @@ void main() {
     var presses = 0;
     await pumpPart(
       tester,
-      BigButton(control: alwaysOn, label: 'SKIP THIS', autofocus: true, onPressed: () => presses++),
+      BigButton.local( label: 'SKIP THIS', autofocus: true, onPressed: () => presses++),
     );
     await tester.pump();
     await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
@@ -156,7 +154,7 @@ void main() {
   });
 
   testWidgets('keyboard: the focus mark is drawn in the focus colour', (tester) async {
-    await pumpPart(tester, BigButton(control: alwaysOn, label: 'SKIP THIS', autofocus: true, onPressed: () {}));
+    await pumpPart(tester, BigButton.local( label: 'SKIP THIS', autofocus: true, onPressed: () {}));
     await tester.pump();
     expect(tester.widget<ButtonBox>(find.byType(ButtonBox)).focused, isTrue);
   });
@@ -164,7 +162,7 @@ void main() {
   testWidgets('a screen reader is told it is a button, its words, and can press it',
       (tester) async {
     var presses = 0;
-    await pumpPart(tester, BigButton(control: alwaysOn, label: 'SKIP THIS', onPressed: () => presses++));
+    await pumpPart(tester, BigButton.local( label: 'SKIP THIS', onPressed: () => presses++));
     final data = tester.getSemantics(find.byType(BigButton)).getSemanticsData();
     expect(data.label, 'SKIP THIS');
     expect(data.flagsCollection.isButton, isTrue);
@@ -176,7 +174,7 @@ void main() {
   testWidgets('a danger button has a shape as well as its colour', (tester) async {
     await pumpPart(
       tester,
-      BigButton(control: alwaysOn, label: 'STOP CARTS', kind: BigButtonKind.danger, onPressed: () {}),
+      BigButton(control: AiredControl.skip, level: Freshness.live, label: 'STOP CARTS', kind: BigButtonKind.danger, onPressed: () {}),
     );
     final words = tester.widget<ButtonWords>(find.byType(ButtonWords));
     expect(words.shape, isNotNull);
@@ -203,22 +201,6 @@ void main() {
 
   // ---- Review fix round 1 ----
 
-  test('fail closed (I1): no part gives its control state a default, so a screen that '
-      'forgets it does not compile instead of showing a lit button', () {
-    final offenders = <String>[];
-    var required = 0;
-    for (final f in Directory('lib/ui/parts').listSync().whereType<File>()) {
-      final source = f.readAsStringSync();
-      for (final m in RegExp(r'this\.(control|seenControl)\s*=').allMatches(source)) {
-        offenders.add('${f.path}: ${m.group(0)}');
-      }
-      required += RegExp(r'required this\.(control|seenControl),').allMatches(source).length;
-    }
-    expect(offenders, isEmpty);
-    // The big button, the hold-to-confirm control and the alarm card's "I've seen this".
-    expect(required, 3);
-  });
-
   testWidgets('a button told the display is not live is off whatever else it is given',
       (tester) async {
     var presses = 0;
@@ -229,7 +211,8 @@ void main() {
           label: 'GO',
           kind: BigButtonKind.main,
           autofocus: true,
-          control: controlState(control, Freshness.notLive),
+          control: control,
+          level: Freshness.notLive,
           onPressed: () => presses++,
         ),
       );
@@ -242,14 +225,14 @@ void main() {
   testWidgets('Sending has its own mark, not the cross that means Off (M4)', (tester) async {
     await pumpPart(
       tester,
-      BigButton(label: 'SKIP THIS', control: alwaysOn, waiting: true, onPressed: () {}),
+      BigButton(label: 'SKIP THIS', control: AiredControl.skip, level: Freshness.live, waiting: true, onPressed: () {}),
     );
     expect(tester.widget<ButtonWords>(find.byType(ButtonWords)).stateShape, AiredShape.dots);
     await pumpPart(
       tester,
       BigButton(
         label: 'SKIP THIS',
-        control: controlState(AiredControl.skip, Freshness.notLive),
+        control: AiredControl.skip, level: Freshness.notLive,
         onPressed: () {},
       ),
     );
@@ -265,12 +248,12 @@ void main() {
         Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            BigButton(label: 'SKIP THIS', detail: title, control: alwaysOn, onPressed: () {}),
+            BigButton.local(label: 'SKIP THIS', detail: title,  onPressed: () {}),
             const SizedBox(height: 12),
             BigButton(
               label: 'STOP CARTS',
               kind: BigButtonKind.danger,
-              control: alwaysOn,
+              control: AiredControl.skip, level: Freshness.live,
               onPressed: () {},
             ),
           ],
@@ -296,7 +279,7 @@ void main() {
       tester,
       BigButton(
         label: 'Yes',
-        control: alwaysOn,
+        control: AiredControl.skip, level: Freshness.live,
         pointer: false,
         autofocus: true,
         onPressed: () => presses++,

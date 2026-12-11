@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
@@ -36,7 +37,9 @@ LevelWord levelWordFor(double? leftDb, double? rightDb) {
 /// **For a screen reader** the value is not the moving picture: it changes at most once in
 /// [spokenEvery], and only when something worth saying changed (the word, "(slow)", or a
 /// side by [spokenStepDb] dB or more), so a meter in focus is not read out ten times a
-/// second.
+/// second. A change that had to wait is said when its second is up even if the picture has
+/// stopped moving by then, and a change of the word, of "(slow)" or of [notLive] never
+/// waits: a screen reader is never left with "OK" while the screen says otherwise.
 class LevelMeter extends StatefulWidget {
   const LevelMeter({
     super.key,
@@ -44,6 +47,7 @@ class LevelMeter extends StatefulWidget {
     required this.leftDb,
     required this.rightDb,
     this.slow = false,
+    this.notLive = false,
     this.okWord = Words.levelOk,
     this.clock,
   });
@@ -58,6 +62,9 @@ class LevelMeter extends StatefulWidget {
   final double? leftDb;
   final double? rightDb;
   final bool slow;
+
+  /// The display is not live: the bars are the last ones known, and it says "(not live)".
+  final bool notLive;
 
   /// The word for a good level: `OK` on the board, `GOOD` for a talent's microphone.
   final String okWord;
@@ -79,6 +86,14 @@ class _LevelMeterState extends State<LevelMeter> {
   double? _spokenLeft;
   double? _spokenRight;
   bool _spokenSlow = false;
+  bool _spokenNotLive = false;
+  Timer? _flush;
+
+  @override
+  void dispose() {
+    _flush?.cancel();
+    super.dispose();
+  }
   String? _spokenFor;
 
   static bool _moved(double? now, double? then) {
@@ -91,19 +106,31 @@ class _LevelMeterState extends State<LevelMeter> {
     // Another meter altogether (its name or its good word changed) is said at once.
     final meter = [widget.name, widget.okWord].join(Words.pause);
     final otherMeter = _spoken == null || _spokenFor != meter;
-    final worthIt = word != _spokenWord ||
+    // The word and the two notes are what the meter means: they never wait.
+    final mustSay = word != _spokenWord ||
         widget.slow != _spokenSlow ||
-        _moved(widget.leftDb, _spokenLeft) ||
-        _moved(widget.rightDb, _spokenRight);
+        widget.notLive != _spokenNotLive;
+    final figuresMoved =
+        _moved(widget.leftDb, _spokenLeft) || _moved(widget.rightDb, _spokenRight);
     final now = _clock.elapsed;
-    if (otherMeter || (worthIt && now - _spokenAt >= LevelMeter.spokenEvery)) {
+    final waited = now - _spokenAt;
+    if (otherMeter || mustSay || (figuresMoved && waited >= LevelMeter.spokenEvery)) {
+      _flush?.cancel();
+      _flush = null;
       _spoken = fresh;
       _spokenAt = now;
       _spokenWord = word;
       _spokenLeft = widget.leftDb;
       _spokenRight = widget.rightDb;
       _spokenSlow = widget.slow;
+      _spokenNotLive = widget.notLive;
       _spokenFor = meter;
+    } else if (figuresMoved) {
+      // Said when its second is up, even if nothing draws this meter again before then.
+      _flush ??= Timer(LevelMeter.spokenEvery - waited, () {
+        _flush = null;
+        if (mounted) setState(() => _spokenAt = _clock.elapsed - LevelMeter.spokenEvery);
+      });
     }
     return _spoken!;
   }
@@ -116,6 +143,7 @@ class _LevelMeterState extends State<LevelMeter> {
     final leftDb = widget.leftDb;
     final rightDb = widget.rightDb;
     final slow = widget.slow;
+    final notLive = widget.notLive;
     final okWord = widget.okWord;
     final word = levelWordFor(leftDb, rightDb);
     final (String text, AiredShape shape) = switch (word) {
@@ -130,6 +158,7 @@ class _LevelMeterState extends State<LevelMeter> {
       Words.levelSideSpoken(Words.levelRight, rightDb?.round()),
       text,
       if (slow) Words.slowMeters,
+      if (notLive) Words.levelNotLive,
     ].join(Words.pause);
 
     return Semantics(
@@ -159,6 +188,7 @@ class _LevelMeterState extends State<LevelMeter> {
               ShapeMark(shape, colour: c.text),
               Text(text, style: look.state),
               if (slow) Text(Words.slowMeters, style: look.small),
+              if (notLive) Text(Words.levelNotLive, style: look.small),
             ],
           ),
         ],

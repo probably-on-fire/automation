@@ -187,6 +187,7 @@ abstract final class Words {
   static const String levelTooLoud = 'TOO LOUD';
   static const String levelSilent = 'SILENT';
   static const String levelUnknown = 'NO READING';
+  static const String levelNotLive = '(not live)';
 
   // ---- Countdown (design 8.1) ----
   static const String countdownTitle = 'NEXT TIMED ITEM';

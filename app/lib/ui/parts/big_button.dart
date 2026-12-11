@@ -1,16 +1,11 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import '../../core/live/freshness.dart';
 import '../../core/live/screen_rules.dart';
 import '../../words/words.dart';
 import '../theme/aired_theme.dart';
 import 'shape_mark.dart';
-
-/// For a control that does not act on the station at all (a menu, **Try now**, **No**,
-/// **Details**): always on. A control that acts on the station must be given
-/// `controlState(...)` from the app core instead; there is no default, so a screen cannot
-/// forget and leave a button lit while the display is not live.
-const ControlState alwaysOn = ControlState(enabled: true);
 
 /// What a button is for; it sets the colour and, for [danger], the shape.
 enum BigButtonKind {
@@ -28,14 +23,27 @@ enum BigButtonKind {
 
 /// The big button: one tap, at least 64 points square (56 on a phone).
 ///
-/// It knows nothing about Aired or the network. The screen gives it:
-/// - [control] (required): whether the staleness state allows this control now
-///   (`controlState(...)` from the app core, or [alwaysOn] for a control that does not act
-///   on the station). When that says off, the button shows the "switched off" look with the
-///   word **Off** and nothing can press it.
-/// - [waiting]: the press has been sent and Aired has not answered yet. The button is off
-///   and says **Sending…**.
-/// - [onPressed]: null when pressing would do nothing (Back to log while on the log).
+/// It knows nothing about the network. There are three kinds, and the kind decides whether
+/// the button can ever be lit while the display is not live:
+///
+/// - `BigButton(control:, level:)` — **a control that acts on the station.** It is given
+///   which control it is (the app core's [AiredControl]) and the staleness level
+///   ([Freshness]) and asks the core's one rule, `controlState`, itself. It cannot be told
+///   "you are on": when the rule says off it shows the "switched off" look with the word
+///   **Off** and nothing can press it; a safe control that stays on shows the core's added
+///   line.
+/// - `BigButton.actsOnPicture(level:)` — a control that acts on the station but has no
+///   name in the core's list yet (**I've seen this**). It follows the rule for controls
+///   that act on what the screen shows: off unless live.
+/// - `BigButton.local(...)` — **a control that does not act on the station at all**: a
+///   menu, **No**, **Details**, **Try now**. Always on. It cannot have the look of an
+///   on-air control (no main, danger or safe colour) and cannot be "sending".
+///   `test/ui/station_controls_test.dart` scans all of `lib/` and fails if one of these
+///   sends a command.
+///
+/// Also: [waiting] (the press has been sent and Aired has not answered: off, says
+/// **Sending…**), and [onPressed] null when pressing would do nothing (Back to log while
+/// on the log).
 ///
 /// With a keyboard it is pressed by Enter or Space, once per press of the key: a key held
 /// down does not press it again and again.
@@ -44,7 +52,8 @@ class BigButton extends StatefulWidget {
     super.key,
     required this.label,
     required this.onPressed,
-    required this.control,
+    required AiredControl this.control,
+    required Freshness this.level,
     this.detail,
     this.waiting = false,
     this.kind = BigButtonKind.plain,
@@ -52,7 +61,40 @@ class BigButton extends StatefulWidget {
     this.autofocus = false,
     this.focusNode,
     this.pointer = true,
-  });
+    this.onAccessibilityFocus,
+  }) : _local = false;
+
+  const BigButton.actsOnPicture({
+    super.key,
+    required this.label,
+    required this.onPressed,
+    required Freshness this.level,
+    this.detail,
+    this.waiting = false,
+    this.shape,
+    this.autofocus = false,
+    this.focusNode,
+  })  : control = null,
+        kind = BigButtonKind.plain,
+        pointer = true,
+        onAccessibilityFocus = null,
+        _local = false;
+
+  const BigButton.local({
+    super.key,
+    required this.label,
+    required this.onPressed,
+    this.detail,
+    this.shape,
+    this.autofocus = false,
+    this.focusNode,
+    this.onAccessibilityFocus,
+  })  : control = null,
+        level = null,
+        waiting = false,
+        kind = BigButtonKind.plain,
+        pointer = true,
+        _local = true;
 
   /// The words on the button, exactly as the word list has them.
   final String label;
@@ -60,7 +102,12 @@ class BigButton extends StatefulWidget {
   /// A second line: the item the button acts on, or a cart's length.
   final String? detail;
   final VoidCallback? onPressed;
-  final ControlState control;
+
+  /// Which control this is, and how fresh the picture is. Null only as the constructors
+  /// above allow.
+  final AiredControl? control;
+  final Freshness? level;
+  final bool _local;
   final bool waiting;
   final BigButtonKind kind;
 
@@ -73,6 +120,9 @@ class BigButton extends StatefulWidget {
   /// can (the **Yes** of a hold-to-confirm's question).
   final bool pointer;
 
+  /// A screen reader's own focus arrived on this button.
+  final VoidCallback? onAccessibilityFocus;
+
   @override
   State<BigButton> createState() => _BigButtonState();
 }
@@ -82,7 +132,17 @@ class _BigButtonState extends State<BigButton> {
   bool _pressed = false;
   bool _keyDown = false;
 
-  bool get _on => widget.control.enabled && !widget.waiting && widget.onPressed != null;
+  /// Whether the staleness state allows this control, and the line that goes with it:
+  /// always from the core's rule, except for a control that does not act on the station.
+  ({bool enabled, String? line}) get _gate {
+    if (widget._local) return (enabled: true, line: null);
+    // Every control that acts on the picture gets the same answer from the rule, so one
+    // of them stands in for a control the core's list has no name for yet.
+    final state = controlState(widget.control ?? AiredControl.skip, widget.level!);
+    return (enabled: state.enabled, line: state.line);
+  }
+
+  bool get _on => _gate.enabled && !widget.waiting && widget.onPressed != null;
 
   void _press() {
     if (_on) widget.onPressed!();
@@ -120,11 +180,11 @@ class _BigButtonState extends State<BigButton> {
         (widget.kind == BigButtonKind.danger ? AiredShape.square : null);
     final String? stateWord = widget.waiting
         ? Words.sending
-        : !widget.control.enabled
+        : !_gate.enabled
             ? Words.controlOff
             : null;
     // A control that stays on while the display is not live says so (design 9.2).
-    final String? line = _on ? widget.control.line : null;
+    final String? line = _on ? _gate.line : null;
     final words = [
       widget.label,
       ?widget.detail,
@@ -140,6 +200,7 @@ class _BigButtonState extends State<BigButton> {
       focused: _focused,
       label: words,
       onTap: _on ? _press : null,
+      onDidGainAccessibilityFocus: widget.onAccessibilityFocus,
       excludeSemantics: true,
       child: Focus(
         focusNode: widget.focusNode,
@@ -151,7 +212,7 @@ class _BigButtonState extends State<BigButton> {
         }),
         onKeyEvent: _onKey,
         child: MouseRegion(
-          cursor: _on ? SystemMouseCursors.click : SystemMouseCursors.basic,
+          cursor: _on && widget.pointer ? SystemMouseCursors.click : SystemMouseCursors.basic,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTapDown: _on && widget.pointer ? (_) => setState(() => _pressed = true) : null,

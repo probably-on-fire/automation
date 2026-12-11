@@ -7,6 +7,7 @@ import 'package:aired_app/ui/parts/hold_to_confirm.dart';
 import 'package:aired_app/ui/parts/shape_mark.dart';
 import 'package:aired_app/ui/theme/aired_theme.dart';
 import 'package:aired_app/words/words.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -26,7 +27,8 @@ void main() {
   });
 
   Widget stop({
-    ControlState control = alwaysOn,
+    AiredControl control = AiredControl.stop,
+    Freshness level = Freshness.live,
     bool waiting = false,
     String label = 'STOP',
     Object action = AiredControl.stop,
@@ -37,6 +39,7 @@ void main() {
         sentence: sentence,
         action: action,
         control: control,
+        level: level,
         waiting: waiting,
         clock: clock,
         onConfirmed: onConfirmed ?? () => fired++,
@@ -282,7 +285,7 @@ void main() {
   for (final level in [Freshness.notLive, Freshness.longGone, Freshness.starting]) {
     testWidgets('not live (${level.name}): Stop stays on, says so, and still works',
         (tester) async {
-      await pumpPart(tester, stop(control: controlState(AiredControl.stop, level)));
+      await pumpPart(tester, stop(control: AiredControl.stop, level: level));
       expect(find.text(Words.safeControlNotLive), findsOneWidget);
       expect(spoken(tester), contains(Words.safeControlNotLive));
       final g = await tester.startGesture(tester.getCenter(box()));
@@ -293,7 +296,7 @@ void main() {
 
     testWidgets('not live (${level.name}): a hold that acts on the picture is inert',
         (tester) async {
-      await pumpPart(tester, stop(control: controlState(AiredControl.liveOn, level)));
+      await pumpPart(tester, stop(control: AiredControl.liveOn, level: level));
       expect(find.text(Words.controlOff), findsOneWidget);
       final g = await tester.startGesture(tester.getCenter(box()));
       await wait(tester, 2000);
@@ -310,7 +313,7 @@ void main() {
 
   testWidgets('signed out: even Stop is inert', (tester) async {
     await pumpPart(
-        tester, stop(control: controlState(AiredControl.stop, Freshness.signedOut)));
+        tester, stop(control: AiredControl.stop, level: Freshness.signedOut));
     final g = await tester.startGesture(tester.getCenter(box()));
     await wait(tester, 2000);
     await g.up();
@@ -319,14 +322,14 @@ void main() {
 
   testWidgets('the display stops being live during a hold: nothing is sent, then or later',
       (tester) async {
-    await pumpPart(tester, stop(control: controlState(AiredControl.liveOn, Freshness.live)));
+    await pumpPart(tester, stop(control: AiredControl.liveOn, level: Freshness.live));
     final g = await tester.startGesture(tester.getCenter(box()));
     await wait(tester, 600);
-    await pumpPart(tester, stop(control: controlState(AiredControl.liveOn, Freshness.notLive)));
+    await pumpPart(tester, stop(control: AiredControl.liveOn, level: Freshness.notLive));
     expect(find.text(Words.notSentNotLive), findsOneWidget);
     await wait(tester, 2000);
     // Live again with the finger still down: the old hold is not picked up.
-    await pumpPart(tester, stop(control: controlState(AiredControl.liveOn, Freshness.live)));
+    await pumpPart(tester, stop(control: AiredControl.liveOn, level: Freshness.live));
     await wait(tester, 2000);
     await g.up();
     await tester.pump();
@@ -335,11 +338,11 @@ void main() {
 
   testWidgets('the display stops being live while the question is open: it closes unsent',
       (tester) async {
-    await pumpPart(tester, stop(control: controlState(AiredControl.liveOn, Freshness.live)));
+    await pumpPart(tester, stop(control: AiredControl.liveOn, level: Freshness.live));
     tester.semantics.tap(find.semantics.byLabel(RegExp('^STOP')));
     await tester.pump();
     expect(find.text(Words.holdYes('STOP')), findsOneWidget);
-    await pumpPart(tester, stop(control: controlState(AiredControl.liveOn, Freshness.notLive)));
+    await pumpPart(tester, stop(control: AiredControl.liveOn, level: Freshness.notLive));
     expect(find.text(Words.holdYes('STOP')), findsNothing);
     expect(find.text(Words.notSentNotLive), findsOneWidget);
     expect(fired, 0);
@@ -639,7 +642,7 @@ void main() {
         Column(
           children: [
             stop(),
-            BigButton(label: 'SKIP THIS', control: alwaysOn, onPressed: () => other++),
+            BigButton.local(label: 'SKIP THIS',  onPressed: () => other++),
           ],
         ),
       );
@@ -658,9 +661,9 @@ void main() {
 
     testWidgets('it closes when the staleness state changes, even for a control that stays on',
         (tester) async {
-      await pumpPart(tester, stop(control: controlState(AiredControl.stop, Freshness.live)));
+      await pumpPart(tester, stop(control: AiredControl.stop, level: Freshness.live));
       await ask(tester);
-      await pumpPart(tester, stop(control: controlState(AiredControl.stop, Freshness.notLive)));
+      await pumpPart(tester, stop(control: AiredControl.stop, level: Freshness.notLive));
       expect(find.text(Words.holdYes('STOP')), findsNothing);
       expect(find.text(Words.holdAskClosed), findsOneWidget);
       expect(fired, 0);
@@ -692,7 +695,199 @@ void main() {
   testWidgets('Sending has its own mark, not the cross that means Off (M4)', (tester) async {
     await pumpPart(tester, stop(waiting: true));
     expect(tester.widget<ButtonWords>(find.byType(ButtonWords)).stateShape, AiredShape.dots);
-    await pumpPart(tester, stop(control: controlState(AiredControl.liveOn, Freshness.notLive)));
+    await pumpPart(tester, stop(control: AiredControl.liveOn, level: Freshness.notLive));
     expect(tester.widget<ButtonWords>(find.byType(ButtonWords)).stateShape, AiredShape.cross);
+  });
+
+  // ---- Review fix round 2 ----
+
+  group('a lost finger never jams the button (N1)', () {
+    Future<void> cleanHold(WidgetTester tester, int pointer) async {
+      final g = await tester.startGesture(tester.getCenter(box()), pointer: pointer);
+      await wait(tester, 1000);
+      await g.up();
+      await wait(tester, 50);
+    }
+
+    testWidgets('down, the window loses focus, the lift is never delivered, the window '
+        'comes back: a new hold completes', (tester) async {
+      addTearDown(
+          () => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+      await pumpPart(tester, stop());
+      await tester.startGesture(tester.getCenter(box()), pointer: 1); // never lifted
+      await wait(tester, 400);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await wait(tester, 500);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await wait(tester, 100);
+      expect(fired, 0);
+      await cleanHold(tester, 2);
+      expect(fired, 1);
+    });
+
+    testWidgets('a lift lost with nothing else to show for it: the finger is forgotten '
+        'after three hold-times, and a new hold completes', (tester) async {
+      await pumpPart(tester, stop());
+      await tester.startGesture(tester.getCenter(box()), pointer: 1); // never lifted
+      await wait(tester, 1000);
+      expect(fired, 1);
+      // Too soon: the first finger still counts, so a second one is refused.
+      await wait(tester, 500);
+      await cleanHold(tester, 2);
+      expect(fired, 1);
+      // Three seconds with nothing heard from either lost finger.
+      await wait(tester, 3000);
+      await cleanHold(tester, 3);
+      expect(fired, 2);
+    });
+
+    testWidgets('a finger that is still moving is not forgotten', (tester) async {
+      await pumpPart(tester, stop());
+      final centre = tester.getCenter(box());
+      final palm = await tester.startGesture(centre + const Offset(30, 0), pointer: 1);
+      await wait(tester, 1000);
+      expect(fired, 1, reason: 'the first finger is a hold like any other');
+      for (var i = 0; i < 8; i++) {
+        await wait(tester, 500);
+        await palm.moveBy(Offset(i.isEven ? 1 : -1, 0));
+      }
+      await cleanHold(tester, 2);
+      expect(fired, 1, reason: 'a resting, moving palm still blocks a second finger');
+      await palm.up();
+    });
+
+    testWidgets('a touch the system cancels takes every remembered finger with it',
+        (tester) async {
+      await pumpPart(tester, stop());
+      final centre = tester.getCenter(box());
+      await tester.startGesture(centre, pointer: 1); // never lifted
+      await wait(tester, 200);
+      final two = await tester.startGesture(centre, pointer: 2);
+      await two.cancel();
+      await wait(tester, 50);
+      await cleanHold(tester, 3);
+      expect(fired, 1);
+    });
+
+    testWidgets('leaving the screen and coming back forgets fingers too', (tester) async {
+      final key = GlobalKey();
+      await pumpPart(tester, KeyedSubtree(key: key, child: stop()));
+      await tester.startGesture(tester.getCenter(box()), pointer: 1); // never lifted
+      await wait(tester, 200);
+      // Moved to another place in the tree: deactivated, then active again.
+      await pumpPart(tester, Padding(padding: EdgeInsets.zero, child: KeyedSubtree(key: key, child: stop())));
+      await wait(tester, 50);
+      await cleanHold(tester, 2);
+      expect(fired, 1);
+    });
+  });
+
+  group('how long the question stays open (N2, N3)', () {
+    Finder yes() => find.widgetWithText(BigButton, Words.holdYes('STOP'));
+    void readerFocus(WidgetTester tester, Finder on) {
+      tester.binding.renderViews.first.owner!.semanticsOwner!.performAction(
+        tester.getSemantics(on).id,
+        SemanticsAction.didGainAccessibilityFocus,
+      );
+    }
+
+    testWidgets('keyboard: 5 seconds from the last key or focus move, not from the asking',
+        (tester) async {
+      await pumpPart(tester, stop());
+      await focusIt(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.pump();
+      await wait(tester, 4000);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab); // No -> Yes
+      await tester.pump();
+      await wait(tester, 4000);
+      expect(yes(), findsOneWidget, reason: '8 s after asking, 4 s after the last key');
+      await wait(tester, 1100);
+      expect(yes(), findsNothing);
+      expect(find.text(Words.holdAskExpired), findsOneWidget);
+      expect(fired, 0);
+    });
+
+    testWidgets('screen reader: 20 seconds from its last move of focus, long enough to hear '
+        'the question and reach Yes', (tester) async {
+      await pumpPart(tester, stop());
+      tester.semantics.tap(find.semantics.byLabel(RegExp('^STOP')));
+      await tester.pump();
+      await tester.pump();
+      // Hears the question read out, then swipes on, slowly.
+      await wait(tester, 12000);
+      expect(yes(), findsOneWidget);
+      readerFocus(tester, find.text(Words.holdAsk('STOP')));
+      await wait(tester, 12000);
+      readerFocus(tester, find.widgetWithText(BigButton, Words.no));
+      await wait(tester, 12000);
+      readerFocus(tester, yes());
+      await wait(tester, 12000);
+      expect(yes(), findsOneWidget, reason: '48 s after asking, 12 s after the last move');
+      tester.semantics.tap(find.semantics.byLabel(Words.holdYes('STOP')));
+      await tester.pump();
+      expect(fired, 1);
+    });
+
+    testWidgets('screen reader: it still closes 20 seconds after the last move',
+        (tester) async {
+      await pumpPart(tester, stop());
+      tester.semantics.tap(find.semantics.byLabel(RegExp('^STOP')));
+      await tester.pump();
+      await tester.pump();
+      await wait(tester, 19000);
+      expect(yes(), findsOneWidget);
+      await wait(tester, 1100);
+      expect(yes(), findsNothing);
+      expect(find.text(Words.holdAskExpired), findsOneWidget);
+      expect(fired, 0);
+    });
+
+    testWidgets('Yes checks the time itself: with the ticker not running, a late Yes is '
+        'refused (N3)', (tester) async {
+      await pumpPart(tester, TickerMode(enabled: false, child: stop()));
+      await focusIt(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.pump();
+      // Nothing ticks, so nothing closes the question; 6 seconds pass.
+      clock.advanceMs(6000);
+      await tester.pump(const Duration(seconds: 6));
+      expect(yes(), findsOneWidget, reason: 'the ticker that would close it is not running');
+      tester.semantics.tap(find.semantics.byLabel(Words.holdYes('STOP')));
+      await tester.pump();
+      expect(fired, 0);
+      expect(find.text(Words.holdAskExpired), findsOneWidget);
+      expect(yes(), findsNothing);
+    });
+
+    testWidgets('a late key inside an expired question does not bring it back to life',
+        (tester) async {
+      await pumpPart(tester, TickerMode(enabled: false, child: stop()));
+      await focusIt(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.pump();
+      clock.advanceMs(6000);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(fired, 0);
+    });
+
+    testWidgets('Yes shows no "click here" cursor, because a click does nothing (N7)',
+        (tester) async {
+      await pumpPart(tester, stop());
+      tester.semantics.tap(find.semantics.byLabel(RegExp('^STOP')));
+      await tester.pump();
+      await tester.pump();
+      MouseCursor cursorOf(Finder button) => tester
+          .widget<MouseRegion>(find.descendant(of: button, matching: find.byType(MouseRegion)))
+          .cursor;
+      expect(cursorOf(yes()), SystemMouseCursors.basic);
+      expect(cursorOf(find.widgetWithText(BigButton, Words.no)), SystemMouseCursors.click);
+    });
   });
 }

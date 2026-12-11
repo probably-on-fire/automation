@@ -97,9 +97,9 @@ void main() {
       Column(
         children: [
           TopBand(bands: [BandSpec.urgentAlarm(alarm, onOpen: () => opened++)]),
-          BigButton(
+          BigButton.local(
             label: 'SKIP THIS',
-            control: alwaysOn,
+            
             autofocus: true,
             onPressed: () => other++,
           ),
@@ -125,6 +125,28 @@ void main() {
     final data = tester.getSemantics(open).getSemanticsData();
     expect(data.flagsCollection.isButton, isTrue);
     expect(data.label, Words.bandOpen);
+  });
+
+  testWidgets('a band given both a thing to open and an action keeps both (N6)',
+      (tester) async {
+    final pressed = <String>[];
+    await pumpPart(
+      tester,
+      Band(
+        BandSpec(
+          rank: 2,
+          signal: Signal.urgent,
+          shape: AiredShape.triangle,
+          sentences: const ['URGENT — sample.'],
+          onOpen: () => pressed.add('open'),
+          actionLabel: Words.tryNow,
+          onAction: () => pressed.add('try'),
+        ),
+      ),
+    );
+    await tester.tap(find.text(Words.tryNow));
+    await tester.tap(find.text(Words.bandOpen));
+    expect(pressed, ['try', 'open']);
   });
 
   testWidgets('an urgent band with nothing to open has no button', (tester) async {

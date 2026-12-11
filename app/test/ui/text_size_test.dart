@@ -65,7 +65,7 @@ void main() {
     Future<double> labelHeight(double scale) async {
       await pumpPart(
         tester,
-        BigButton(control: alwaysOn, label: 'STOP', onPressed: () {}),
+        BigButton.local( label: 'STOP', onPressed: () {}),
         textScale: scale,
       );
       return tester.getSize(find.text('STOP')).height;

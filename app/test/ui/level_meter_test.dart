@@ -140,6 +140,54 @@ void main() {
       expect(find.text(Words.levelTooLoud), findsOneWidget);
     });
   });
+
+  group('a screen reader is never left with an old word (N5)', () {
+    String value(WidgetTester tester) =>
+        tester.getSemantics(find.byType(LevelMeter)).getSemanticsData().value;
+
+    testWidgets('a change of word is said at once, even a moment after the last value',
+        (tester) async {
+      final clock = FakeClock();
+      await pumpPart(tester, LevelMeter(name: 'main', leftDb: -12, rightDb: -12, clock: clock));
+      clock.advanceMs(100);
+      await pumpPart(tester, LevelMeter(name: 'main', leftDb: -90, rightDb: -90, clock: clock));
+      expect(value(tester), contains(Words.levelSilent));
+      expect(value(tester), isNot(contains(Words.levelOk)));
+    });
+
+    testWidgets('"(slow)" and "(not live)" are said at once, and shown', (tester) async {
+      final clock = FakeClock();
+      await pumpPart(tester, LevelMeter(name: 'main', leftDb: -12, rightDb: -12, clock: clock));
+      clock.advanceMs(100);
+      await pumpPart(
+        tester,
+        LevelMeter(name: 'main', leftDb: -12, rightDb: -12, slow: true, clock: clock),
+      );
+      expect(value(tester), contains(Words.slowMeters));
+      clock.advanceMs(100);
+      await pumpPart(
+        tester,
+        LevelMeter(name: 'main', leftDb: -12, rightDb: -12, notLive: true, clock: clock),
+      );
+      expect(value(tester), contains(Words.levelNotLive));
+      expect(value(tester), isNot(contains(Words.slowMeters)));
+      expect(find.text(Words.levelNotLive), findsOneWidget);
+    });
+
+    testWidgets('figures that moved just before the picture froze are said when their '
+        'second is up, with no further drawing by the screen', (tester) async {
+      final clock = FakeClock();
+      await pumpPart(tester, LevelMeter(name: 'main', leftDb: -12, rightDb: -12, clock: clock));
+      clock.advanceMs(200);
+      await pumpPart(tester, LevelMeter(name: 'main', leftDb: -17, rightDb: -17, clock: clock));
+      expect(value(tester), contains('left: -12 dB'), reason: 'held back for now');
+      // The screen stops rebuilding the meter. Only time passes.
+      clock.advanceMs(800);
+      await tester.pump(const Duration(milliseconds: 800));
+      await tester.pump();
+      expect(value(tester), contains('left: -17 dB'));
+    });
+  });
 }
 
 /// The figure on screen after the last frame of the fast loop above (i = 29: -15 dB).
