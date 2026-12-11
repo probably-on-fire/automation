@@ -8,6 +8,9 @@
 //! - [`aired`]: the record of what aired.
 //! - [`alarms`]: the alarm set and its history; the silence rule.
 //! - [`logs`]: the log folder.
+//! - [`commands`]: on-air commands (skip, stop, resume, play now, reload a log) and the audit.
+//! - [`status`]: the status snapshot and each station's status producer.
+//! - [`api`]: the control API (HTTP on this PC), its token and its routes.
 //! - [`watch`]: each station's watchers (alarms, the silence watch, the log folder).
 //! - [`tail`]: following an events file.
 //! - [`os`]: pids, signals, detached children and the single-instance lock, per system.
@@ -16,11 +19,14 @@
 
 pub mod aired;
 pub mod alarms;
+pub mod api;
+pub mod commands;
 pub mod logs;
 pub mod os;
 pub mod procs;
 pub mod settings;
 pub mod station;
+pub mod status;
 pub mod tail;
 pub mod watch;
 

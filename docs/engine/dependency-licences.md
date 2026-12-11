@@ -2,11 +2,11 @@
 
 Made by: `python3 scripts/dependency-licences.py > docs/engine/dependency-licences.md` (from the `aired/` folder), which reads `cargo metadata --format-version 1 --all-features --offline --locked` for the current `Cargo.lock`.
 
-Generated 2026-12-05. Every package Cargo resolves is listed, with every optional feature switched on (so the packages behind a build option, such as `aired-sound/pipewire`, are here too), for every target (Linux and Windows), including build and dev dependencies; some are never compiled on a given host or build. Run the script again after any change to `Cargo.lock`.
+Generated 2026-12-11. Every package Cargo resolves is listed, with every optional feature switched on (so the packages behind a build option, such as `aired-sound/pipewire`, are here too), for every target (Linux and Windows), including build and dev dependencies; some are never compiled on a given host or build. Run the script again after any change to `Cargo.lock`.
 
 Accepted without asking: 0BSD, Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, CC0-1.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0, Unicode-DFS-2016, Unlicense, Zlib (with LLVM-exception). A package is flagged when its licence expression names anything else, even on the side of an OR that we do not use.
 
-Our own crates (12, not listed): aired-bakeoff, aired-engine, aired-fallback, aired-library, aired-log, aired-media, aired-output, aired-proc, aired-render, aired-ring, aired-sound, aired-testsource.
+Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, aired-library, aired-log, aired-media, aired-output, aired-proc, aired-render, aired-ring, aired-sound, aired-station, aired-testsource.
 
 ## Flagged
 

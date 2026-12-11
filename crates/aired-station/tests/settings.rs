@@ -131,8 +131,12 @@ fn settings_errors_name_the_field() {
     assert!(e.contains("stations"), "{e}");
     let e = error(r#"{"stations": []}"#);
     assert!(e.contains("runtime_dir"), "{e}");
-    let e = error(&format!(r#"{{"runtime_dir": "run", "api": {{"port": 0}}, "stations": [{}]}}"#, station("s", "")));
-    assert!(e.contains("api.port"), "{e}");
+    // Port 0 is any free port; an address other computers can reach is taken by the settings
+    // (the API itself refuses it at start without allow_lan, and the supervisor runs on).
+    let ok = parse(&format!(r#"{{"runtime_dir": "run", "api": {{"port": 0, "listen": "0.0.0.0"}}, "stations": [{}]}}"#, station("s", ""))).unwrap();
+    assert_eq!((ok.api.port, ok.api.allow_lan), (0, false));
+    let ok = parse(&format!(r#"{{"runtime_dir": "run", "api": {{"allow_lan": true}}, "stations": [{}]}}"#, station("s", ""))).unwrap();
+    assert!(ok.api.allow_lan);
     let e = error(&one(&station("wxyz-fm", r#", "lookahead_blocks": 51"#)));
     assert!(e.contains("stations[0].lookahead_blocks"), "{e}");
 }

@@ -119,7 +119,7 @@ fn make_station_first(dir: &Path, id: &str, first: Option<&str>) {
 }
 
 /// A temp folder with `aired.json` (runtime folder `run`, one station folder per id, each with
-/// one null output that writes its tap).
+/// one null output that writes its tap; the control API on 127.0.0.1, any free port).
 struct Rig {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -149,7 +149,8 @@ impl Rig {
             })
             .collect();
         let settings = root.join("aired.json");
-        fs::write(&settings, format!(r#"{{"runtime_dir": "run", "stations": [{}]}}"#, stations.join(","))).unwrap();
+        // Any free port for the control API: never 8787 on the machine running the tests.
+        fs::write(&settings, format!(r#"{{"runtime_dir": "run", "api": {{"port": 0}}, "stations": [{}]}}"#, stations.join(","))).unwrap();
         Rig { rt: root.join("run"), settings, root, _tmp: tmp }
     }
 
@@ -976,3 +977,182 @@ fn silent_file_goes_to_fallback() {
     assert!(alarm_events(&rig, "wtst", "on-fallback").is_empty(), "{:?}", alarm_lines(&rig, "wtst"));
 }
 
+
+// --- the control API ------------------------------------------------------------------------------
+
+/// Every played block of `station`'s main output with its checksum: (block, source, checksum,
+/// wall ns).
+fn taps_full(rig: &Rig, station: &str) -> Vec<(u64, u8, u64, u64)> {
+    let bytes = fs::read(rig.rt.join(station).join("output-main.tap")).unwrap_or_default();
+    let u64_at = |c: &[u8], i: usize| u64::from_le_bytes(c[i..i + 8].try_into().unwrap());
+    bytes.chunks_exact(32).map(|c| (u64_at(c, 0), c[8], u64_at(c, 16), u64_at(c, 24))).collect()
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as u64
+}
+
+/// The API of a running supervisor: its port (from `run/api-port`) and token.
+struct ApiClient {
+    port: u16,
+    token: String,
+}
+
+impl ApiClient {
+    fn of(rig: &Rig) -> ApiClient {
+        let port_file = rig.rt.join("api-port");
+        assert!(wait_until(Duration::from_secs(10), || fs::read_to_string(&port_file).is_ok_and(|t| t.trim().parse::<u16>().is_ok())));
+        let port = fs::read_to_string(&port_file).unwrap().trim().parse().unwrap();
+        let token = fs::read_to_string(rig.rt.join("api-token")).unwrap().trim().to_owned();
+        ApiClient { port, token }
+    }
+
+    /// (status, body as JSON, wall ns when the answer was in).
+    fn call(&self, method: &str, path: &str, body: &str) -> (u16, Value, u64) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            self.token,
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let at = now_ns();
+        let text = String::from_utf8(raw).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or(Value::Null), at)
+    }
+
+    fn command(&self, station: &str, body: &str) -> (u16, Value, u64) {
+        self.call("POST", &format!("/api/v1/stations/{station}/commands"), body)
+    }
+}
+
+/// Every engine block in `taps` is the block the reference renderer makes of the station as
+/// it is now (its skips and stops included); returns how many were compared.
+fn assert_engine_blocks_are_reference(rig: &Rig, station: &str, taps: &[(u64, u8, u64, u64)]) -> usize {
+    let mut reference = aired_render::Renderer::new(&rig.root.join(station), aired_render::Settings::default()).unwrap();
+    let mut out = vec![0.0f32; 960];
+    let mut compared = 0;
+    for t in taps.iter().filter(|t| t.1 == 1 || t.1 == 2) {
+        out.iter_mut().for_each(|x| *x = 0.0);
+        reference.render_block(t.0, &mut out).unwrap();
+        assert_eq!(t.2, aired_ring::checksum(&out), "block {} (source {}) is not the reference's", t.0, t.1);
+        compared += 1;
+    }
+    compared
+}
+
+/// A skip through the API is heard within half a second of its answer: the next item's first
+/// block reaches the tap within 500 ms, and every engine block played, before and after, is
+/// exactly the reference render of the log with that skip.
+#[test]
+fn skip_is_heard_within_half_a_second() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    let api = ApiClient::of(&rig);
+    std::thread::sleep(Duration::from_secs(2));
+    let (status, answer, answered_at) = api.command("wtst", r#"{"command": "skip", "who": "test", "reason": "checking the skip"}"#);
+    assert_eq!(status, 200, "{answer}\n{}", c.sup(n).describe());
+    let from = answer["from_block"].as_u64().unwrap();
+    // Where the timeline now starts the next item.
+    let mut planner = aired_render::Planner::open(&rig.root.join("wtst"), aired_render::Settings::default()).unwrap();
+    let stretch = planner.stretch_holding(from * 480).unwrap().unwrap();
+    let next = stretch.timeline.placed.iter().find(|p| p.start_frame >= from * 480).expect("an item after the skip");
+    let next_block = next.start_frame / 480;
+    assert!(next_block <= from + 5, "the next item starts {} blocks after from_block", next_block - from);
+    let done = wait_until(Duration::from_secs(10), || taps_full(&rig, "wtst").iter().any(|t| t.0 >= next_block + 300));
+    assert!(done, "the tap did not get past the skip\n{}", c.sup(n).describe());
+    let taps = taps_full(&rig, "wtst");
+    let heard = taps.iter().find(|t| t.0 == next_block).expect("the next item's first block in the tap");
+    assert!(heard.1 == 1 || heard.1 == 2, "the next item's first block came from source {}", heard.1);
+    let ms = (heard.3 as f64 - answered_at as f64) / 1e6;
+    eprintln!("the next item was heard {ms:.0} ms after the answer (from_block {from}, next item at block {next_block})");
+    assert!(heard.3 <= answered_at + 500_000_000, "the next item was heard {ms:.0} ms after the answer");
+    let compared = assert_engine_blocks_are_reference(&rig, "wtst", &taps);
+    assert!(compared > 500, "{compared} blocks compared");
+    // The audit holds the command; the token is nowhere in it.
+    let (status, audit, _) = api.call("GET", "/api/v1/stations/wtst/audit", "");
+    assert_eq!(status, 200);
+    let lines = audit["audit"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "{audit}");
+    assert_eq!((lines[0]["command"].as_str(), lines[0]["result"].as_str(), lines[0]["from_block"].as_u64()), (Some("skip"), Some("done"), Some(from)));
+    let audit_text = fs::read_to_string(rig.root.join("wtst/state/audit.jsonl")).unwrap();
+    assert!(!audit_text.contains(&api.token));
+    let events = fs::read_to_string(&c.sup(n).out).unwrap();
+    assert!(!events.contains(&api.token) && !c.sup(n).stderr().contains(&api.token));
+    assert!(c.sup(n).events().iter().any(|e| e["event"] == "api_started" && e["address"] == "127.0.0.1"));
+}
+
+/// Stop is silence the engines play (not the fallback), and resume rejoins the programme where
+/// the log is by then: every engine block matches the reference render with the stop and
+/// resume.
+#[test]
+fn stop_is_engine_silence_and_resume_rejoins() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    let api = ApiClient::of(&rig);
+    std::thread::sleep(Duration::from_secs(2));
+    let (status, stop, _) = api.command("wtst", r#"{"command": "stop", "who": "test", "reason": "checking stop"}"#);
+    assert_eq!(status, 200, "{stop}\n{}", c.sup(n).describe());
+    let (status, again, _) = api.command("wtst", r#"{"command": "stop", "who": "test", "reason": "twice"}"#);
+    assert_eq!(status, 409, "{again}");
+    std::thread::sleep(Duration::from_secs(3));
+    let (status, resume, _) = api.command("wtst", r#"{"command": "resume", "who": "test", "reason": "checking resume"}"#);
+    assert_eq!(status, 200, "{resume}\n{}", c.sup(n).describe());
+    let (stopped_from, resumed_from) = (stop["from_block"].as_u64().unwrap(), resume["from_block"].as_u64().unwrap());
+    assert!(resumed_from > stopped_from + 200, "{stopped_from}..{resumed_from}");
+    let done = wait_until(Duration::from_secs(10), || taps_full(&rig, "wtst").iter().any(|t| t.0 >= resumed_from + 300));
+    assert!(done, "the tap did not get past the resume\n{}", c.sup(n).describe());
+    let taps = taps_full(&rig, "wtst");
+    let zero = aired_ring::checksum(&[0.0f32; 960]);
+    let quiet: Vec<_> = taps.iter().filter(|t| (stopped_from..resumed_from - 5).contains(&t.0)).collect();
+    assert!(quiet.len() as u64 >= (resumed_from - 5 - stopped_from) * 9 / 10, "{} blocks of the stop in the tap", quiet.len());
+    let bad: Vec<_> = quiet.iter().filter(|t| !(t.1 == 1 || t.1 == 2) || t.2 != zero).take(5).collect();
+    assert!(bad.is_empty(), "blocks of the stop that are not engine silence: {bad:?}");
+    let after = taps.iter().filter(|t| t.0 >= resumed_from + 5 && t.0 < resumed_from + 300);
+    assert!(after.clone().all(|t| (t.1 == 1 || t.1 == 2) && t.2 != zero), "the programme did not come back after the resume");
+    let compared = assert_engine_blocks_are_reference(&rig, "wtst", &taps);
+    assert!(compared > 800, "{compared} blocks compared");
+}
+
+/// The status route answers what is on air now and next, the outputs and the engines.
+#[test]
+fn status_has_now_and_next() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    let api = ApiClient::of(&rig);
+    let mut last = Value::Null;
+    let ok = wait_until(Duration::from_secs(10), || {
+        let (status, body, _) = api.call("GET", "/api/v1/stations/wtst/status", "");
+        last = body;
+        // The first statuses may come before the output's control file is open.
+        status == 200
+            && last["now"]["item_id"].is_string()
+            && last["outputs"][0]["running"] == true
+            && matches!(last["outputs"][0]["source"].as_str(), Some("a" | "b"))
+            && last["engines"].as_array().is_some_and(|e| e.iter().all(|e| e["running"] == true))
+    });
+    assert!(ok, "{last:#}\n{}", c.sup(n).describe());
+    assert_eq!(last["station"], "wtst");
+    let next = last["next"].as_array().unwrap();
+    assert!(!next.is_empty() && next.iter().all(|i| i["progress_ms"] == 0), "{last:#}");
+    assert!(last["now"]["progress_ms"].as_i64().unwrap() > 0, "{last:#}");
+    assert!(last["playhead_block"].is_u64(), "{last:#}");
+    assert_eq!(last["stopped"], false);
+    assert!(matches!(last["outputs"][0]["source"].as_str(), Some("a" | "b")), "{last:#}");
+    let engines = last["engines"].as_array().unwrap();
+    assert!(engines.iter().filter(|e| e["running"] == true).count() >= 2, "{last:#}");
+    let (status, stations, _) = api.call("GET", "/api/v1/stations", "");
+    assert_eq!((status, stations["stations"].clone()), (200, serde_json::json!(["wtst"])));
+}

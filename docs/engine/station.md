@@ -98,8 +98,9 @@ list is an error (so a misspelt name is caught rather than ignored).
 | Field | Default | Meaning |
 |---|---|---|
 | `runtime_dir` | (required) | A folder for the files the processes share while they run: the audio hand-over between them, their pid files, the supervisor's lock and the processes' own log files. It can be emptied whenever nothing is running. |
-| `api.listen` | `"127.0.0.1"` | The address the control API will listen on (it arrives in a later step). `127.0.0.1` means only this PC can reach it. |
-| `api.port` | `8787` | The control API's port. |
+| `api.listen` | `"127.0.0.1"` | The address the control API listens on. `127.0.0.1` means only this PC can reach it. Any other address is refused at start (the supervisor runs on without the API) unless `api.allow_lan` is `true`. |
+| `api.port` | `8787` | The control API's port. `0` takes any free port; the one taken is written to `<runtime dir>/api-port`. |
+| `api.allow_lan` | `false` | `true` lets the API listen on an address other computers can reach (such as `0.0.0.0`). Anyone who has the token can then control the stations from the network, over plain HTTP: use it only on a network you trust. |
 | `crash_dumps` | `false` | Leave crash dumps on in the output, engines and fallback player. Off, a crashed process is gone at once and restarted at once; on, the system may spend seconds writing a dump first. Turn it on only to collect a dump for a bug report. |
 | `stations` | (required) | One to eight stations. |
 
@@ -160,9 +161,12 @@ A change to the settings takes effect the next time the supervisor starts.
                                 crashes, deliberate kills (kills.jsonl), status records;
                                 the alarm history (alarms.jsonl) and the active alarms'
                                 counts (alarms-active.json); the library watcher's
-                                last pass (library-status.json)
+                                last pass (library-status.json); every command
+                                received, carried out or refused (audit.jsonl)
 
 <runtime dir>/aired-station.lock          held by the running supervisor; holds its pid
+<runtime dir>/api-token                   the control API's token (made at the first start)
+<runtime dir>/api-port                    the port the control API listens on (each start)
 <runtime dir>/logs/<station>-<process>.log each process's own messages (appended)
 <runtime dir>/<station>/                  the audio hand-over: rings (engine-a.ring, ...),
                                           each output's control file and events
@@ -456,6 +460,99 @@ went on with has its row from the midnight.
   On Linux the next one finds the new process by its command line; on Mac and Windows only
   by its heartbeat, so a process that has not written one within the 30 seconds (or a
   library, which has none) can be started a second time there.
+
+## The control API
+
+The supervisor answers HTTP on `api.listen`, `api.port` (127.0.0.1 port 8787 unless the
+settings say otherwise), JSON in and out. It says `{"event":"api_started","address":"127.0.0.1","port":8787}`
+when it listens, or `{"event":"api_refused","error":"…"}` when it does not (another program
+holds the port, an address other computers can reach without `allow_lan`): the stations play
+on either way. `GET /` is a placeholder page for now (the status page arrives with the next
+step).
+
+**The token.** Every other route needs the header `Authorization: Bearer <token>`. The token
+is in `<runtime dir>/api-token`: 64 hex characters (32 random bytes), made at the first start
+and kept. On Mac and Linux the file is readable by its user only (mode 0600). On Windows it
+has the runtime folder's permissions: put the runtime folder where only the station's user
+(and administrators) can read, such as under that user's profile or `C:\ProgramData\Aired`
+with its permissions narrowed by the installer. Delete the file and restart the supervisor
+for a new token. A wrong or missing token is answered 401; the token is never written to the
+event lines, the audit or any answer. There is no CORS: a web page from elsewhere cannot use
+the API from a browser.
+
+| Route | Answers |
+|---|---|
+| `GET /api/v1/stations` | `{"stations": ["wxyz-fm", …]}` |
+| `GET /api/v1/stations/<id>/status` | What is on air now (`now`: item id, kind, title, artist, `started`, `ends` with the log's offset, `progress_ms`), what comes `next`, `next_hard` (the next hard item's time and how far off), `stopped`, the `outputs` (name, device, running, playing from `a`, `b`, `fallback` or `silence`, peaks in dBFS, clock offset and ppm), the `engines` (role, running, pid, restarts), `fallback_ready`, the active `alarms` and `disk_free_bytes`. Made four times a second; 503 until the first is ready. |
+| `GET /api/v1/stations/<id>/log?date=YYYY-MM-DD` | The log of that date in force now, every item with where the engines will play it (`planned_start`, `planned_end`, `outcome`, or `dropped` with why) and the `fill` added. 404 when no log of that date is in force. |
+| `GET /api/v1/stations/<id>/aired?date=YYYY-MM-DD` | `{"date": …, "rows": [...]}`: that day's record of what aired (see *What aired*). 404 when there is none; 413 when the day's file is over 50 MB. |
+| `GET /api/v1/stations/<id>/alarms` | `{"alarms": [...]}`: the active alarms. With `?history=1`, `{"history": [...]}`: the last 500 lines of `alarms.jsonl` (and `alarms.jsonl.1` before it). |
+| `GET /api/v1/stations/<id>/audit` | `{"audit": [...]}`: the last 500 commands received (`audit.jsonl` and `.1`). |
+| `POST /api/v1/stations/<id>/commands` | Carries out one command (below). |
+
+Errors are `{"error": "<plain words>"}` with the status: 400 for a request that is not well
+formed (bad JSON, an unknown field, a bad date or item id, a missing reason), 401 without the
+token, 404 for an unknown route, station, item or log, 405 for the wrong method (with
+`Allow`), 408 when the request does not arrive within 5 seconds, 409 when the command does not
+fit the state (nothing is playing, already stopped, not stopped), 411 for a body without a
+`Content-Length`, 413 for a body over 64 KB, 422 for a log file that cannot be played, 431
+for headers over 16 KB, 500 when something failed inside, 503 when 16 requests are already in
+service or a command was not answered within 2 seconds. Every answer has
+`Cache-Control: no-store` and `Connection: close`. Station ids, item ids
+(`^[A-Za-z0-9_+-]{1,96}$`) and dates (exactly `YYYY-MM-DD`) are taken only as written: nothing
+in a path or query is decoded.
+
+### Commands
+
+```text
+{"command": "skip", "reason": "wrong song", "who": "Sam"}
+{"command": "stop", "reason": "emergency"}
+{"command": "resume", "reason": "all clear"}
+{"command": "play_now", "item_id": "i004", "log_date": "2026-12-11", "reason": "requested"}
+{"command": "reload_log", "date": "2026-12-11", "reason": "fixed the log"}
+```
+
+`reason` is required and `who` is optional (`"unnamed"` when left out); each 1 to 200
+characters with no control characters (no line breaks). The answer is
+`{"from_block": …, "heard_at": "<RFC 3339>", "detail": "<what was done>"}`.
+
+**When a command is heard.** A command takes effect at `from_block`: the furthest playhead of
+the station's outputs, plus the engines' lookahead (30 blocks), plus 10 blocks of margin.
+With the usual lookahead that is about 0.4 s after the command arrives, whatever the engines
+had already rendered. With no output playing, a command is refused ("nothing is playing").
+If an output's playhead has moved on so far while the command was written that the engines
+may already have rendered past it, the supervisor restarts engine A, waits until it renders
+again, then restarts engine B (the outputs play the other engine, or the fallback, meanwhile);
+the answer's `detail` says so.
+
+- **skip** skips the item on air at `from_block`: the item whose start is latest at or before
+  that moment and still sounding there. An item already past its segue point when the skip
+  takes effect (its tail sounding under the next item) is not the one skipped: the next item
+  is. A skip of an item cuts it with a 20 ms fade and the log goes on from the next item.
+- **stop** fills the air with silence played by the engines (not the fallback) from
+  `from_block` (it fades over the 5 blocks before); the log moves on underneath. **resume**
+  brings the programme back where the log is by then. A second stop is refused (409), as is a
+  resume when not stopped.
+- **play_now** plays an item of the stretch on air (the log now playing, up to its next hard
+  item) that has not started yet: every item sounding between `from_block` and it is skipped,
+  so it starts at `from_block`. An item of another stretch, or one already playing or played,
+  is refused (404).
+- **reload_log** publishes `logs/<date>.json` now, from `from_block` (the same checks as a log
+  dropped in the folder; a log that cannot be played is refused with 422 and why).
+
+**The audit.** Every command received, carried out or refused, is one line in
+`<station dir>/state/audit.jsonl`: time, station, who, source (`api`, or `page` for the status
+page), command and arguments, reason, and the result (`done` with `from_block` and `detail`,
+or `refused` with the error). Each line is one write followed by a sync; at 10 MB the file is
+moved to `audit.jsonl.1` (replacing the one before) and a new one is started.
+
+**Limits of the server.** The API is a small HTTP/1.1 server of its own (on the standard
+library), not a library: one request per connection, request line and headers at most 16 KB,
+bodies only with a `Content-Length` of at most 64 KB (refused before reading), the whole
+request within 5 seconds, at most 16 requests in service at once. A panic while answering is
+answered 500 and the server goes on. (`tiny_http`, approved for this, was tried and set aside:
+a request claiming a huge `Content-Length` made it allocate that much and abort the process,
+and it has no read timeouts or limits on header size or threads.)
 
 ## For the installer
 

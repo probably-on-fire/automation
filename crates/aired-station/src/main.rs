@@ -24,10 +24,20 @@
 //! the log folder), on threads of their own. Alarms are not printed: they are kept per
 //! station in `state/alarms.jsonl` ([`aired_station::alarms`]).
 //!
+//! The control API ([`aired_station::api`]) adds `api_started` (with `address` and `port`)
+//! or `api_refused` (with `error`: it did not start, and the supervisor runs on without it).
+//! Commands from it are carried out here, in the main loop, between ticks
+//! ([`aired_station::commands`]); each station's status is made by a producer thread of its
+//! own ([`aired_station::status`]). `restarted` (with `kind`) marks an engine killed and
+//! started again for a command that came too late for what it had rendered.
+//!
 //! Exit codes: 0 after a stop (or `--check` of good settings), 1 when another supervisor
 //! holds the runtime folder or the lock cannot be taken, 2 for bad arguments or settings.
 
 use aired_station::aired::{RecorderEvent, Runner, run_recorder};
+use aired_station::api::{self, Backend, CommandMsg, StationApi, SupervisorBackend};
+use aired_station::commands;
+use aired_station::status::{StatusShared, StatusSource, start_producer};
 use aired_station::os::{self, LockError};
 use aired_station::watch::{Watch, WatchMsg};
 use aired_station::{LOCK_FILE, Settings, Station, StationEvent, settings};
@@ -37,6 +47,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often every station is looked at.
@@ -110,6 +122,7 @@ fn report(station: &Station, ev: &StationEvent) {
         }
         StationEvent::HangKilled(_) => "hang_killed",
         StationEvent::CrashLoop(_) => "crash_loop",
+        StationEvent::Restarted(_) => "restarted",
     };
     line["event"] = json!(event);
     emit(line);
@@ -152,6 +165,38 @@ fn start_recorder(
         Ok(h) => Some(h),
         Err(e) => {
             emit(json!({"event": "aired_error", "station": station.settings().id, "error": format!("cannot start the record: {e}")}));
+            None
+        }
+    }
+}
+
+/// Starts the control API (see [`api::start`]); the commands it sends come out of the
+/// receiver. None (and `api_refused`) when it does not start.
+fn start_api(
+    settings: &Settings,
+    stations: &[Station],
+    watches: &[Watch],
+    shared: &[Arc<StatusShared>],
+    stop: &'static AtomicBool,
+) -> Option<Receiver<CommandMsg>> {
+    let (tx, rx) = channel();
+    let backend = SupervisorBackend {
+        stations: stations
+            .iter()
+            .zip(watches)
+            .zip(shared)
+            .map(|((st, w), sh)| StationApi { settings: st.settings().clone(), status: sh.clone(), alarms: w.alarms.clone() })
+            .collect(),
+        commands: Mutex::new(tx),
+    };
+    let backend: Arc<dyn Backend> = Arc::new(backend);
+    match api::start(settings, backend, stop) {
+        Ok(addr) => {
+            emit(json!({"event": "api_started", "address": addr.ip().to_string(), "port": addr.port()}));
+            Some(rx)
+        }
+        Err(e) => {
+            emit(json!({"event": "api_refused", "error": e}));
             None
         }
     }
@@ -206,16 +251,41 @@ fn main() -> ExitCode {
         settings.stations.iter().map(|s| Station::start(s, &settings, &exe_dir)).collect();
     let watches: Vec<Watch> = stations.iter().map(|st| Watch::start(st.settings(), st.runtime_dir(), stop)).collect();
     let recorders: Vec<_> = stations.iter().zip(&watches).map(|(st, w)| start_recorder(st, w.sender(), stop)).collect();
+    let shared: Vec<Arc<StatusShared>> = stations.iter().map(|_| Arc::new(StatusShared::default())).collect();
+    let producers: Vec<_> = stations
+        .iter()
+        .zip(&watches)
+        .zip(&shared)
+        .map(|((st, w), sh)| {
+            let src = StatusSource::new(st.settings(), st.runtime_dir(), sh.clone(), w.alarms.clone(), w.disk_free.clone());
+            start_producer(src, stop)
+                .map_err(|e| emit(json!({"event": "status_error", "station": st.settings().id, "error": e.to_string()})))
+                .ok()
+        })
+        .collect();
+    let commands = start_api(&settings, &stations, &watches, &shared, stop);
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
-        for (st, w) in stations.iter_mut().zip(&watches) {
+        for ((st, w), sh) in stations.iter_mut().zip(&watches).zip(&shared) {
             let events = st.tick(now);
             for ev in &events {
                 report(st, ev);
             }
             w.station_events(&events);
+            sh.share_procs(st);
+        }
+        if let Some(rx) = &commands {
+            // Each command answered at once (an engine restart goes on in the ticks).
+            while let Ok((i, req, reply)) = rx.try_recv() {
+                if let Some(st) = stations.get_mut(i) {
+                    let _ = reply.send(commands::run(st, &req));
+                }
+            }
         }
         std::thread::sleep(TICK);
+    }
+    for h in producers.into_iter().flatten() {
+        let _ = h.join();
     }
     if args.leave_running {
         join_recorders(recorders);

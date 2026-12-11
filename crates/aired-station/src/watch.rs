@@ -105,6 +105,9 @@ const RESTART_AFTER: Duration = Duration::from_secs(10);
 /// A supervisor held up longer than this raises `supervisor-stalled`.
 const STALL_MS: u64 = 5_000;
 
+/// [`Watch::disk_free`] before the first measure, or while the free space cannot be read.
+pub const DISK_FREE_UNKNOWN: u64 = u64::MAX;
+
 /// What the supervisor hands the live watch.
 #[derive(Debug, Clone)]
 pub enum WatchMsg {
@@ -117,6 +120,9 @@ pub enum WatchMsg {
 pub struct Watch {
     /// The station's alarms (the status page reads them).
     pub alarms: Arc<Mutex<Alarms>>,
+    /// The free space on the store's disk as the slow watch last measured it, in bytes
+    /// ([`DISK_FREE_UNKNOWN`] before the first measure or while it cannot be read).
+    pub disk_free: Arc<AtomicU64>,
     tx: Sender<WatchMsg>,
     threads: Vec<JoinHandle<()>>,
     read_delay_ms: Arc<AtomicU64>,
@@ -177,6 +183,7 @@ impl Watch {
         let (snap_tx, snap_rx) = channel();
         let resend = Arc::new(AtomicBool::new(true));
         let read_delay_ms = Arc::new(AtomicU64::new(0));
+        let disk_free = Arc::new(AtomicU64::new(DISK_FREE_UNKNOWN));
         let mut threads = Vec::new();
         let (st, al, re) = (station.clone(), alarms.clone(), resend.clone());
         let live = std::thread::Builder::new().name(format!("watch-{}", station.id)).spawn(move || {
@@ -191,9 +198,9 @@ impl Watch {
         let reader = std::thread::Builder::new().name(format!("watch-read-{}", station.id)).spawn(move || {
             guarded("the file reader", &al, stop, || Reader::new(&st, &rt, resend.clone(), delay.clone()).run(&snap_tx, stop));
         });
-        let (st, rt, al) = (station.clone(), runtime_dir.to_path_buf(), alarms.clone());
+        let (st, rt, al, free) = (station.clone(), runtime_dir.to_path_buf(), alarms.clone(), disk_free.clone());
         let slow = std::thread::Builder::new().name(format!("watch-slow-{}", station.id)).spawn(move || {
-            guarded("the log folder and library watch", &al, stop, || Slow::new(&st, &rt).run(&al, stop));
+            guarded("the log folder and library watch", &al, stop, || Slow::new(&st, &rt, free.clone()).run(&al, stop));
         });
         for t in [live, reader, slow] {
             match t {
@@ -204,7 +211,7 @@ impl Watch {
                 }
             }
         }
-        Watch { alarms, tx, threads, read_delay_ms }
+        Watch { alarms, disk_free, tx, threads, read_delay_ms }
     }
 
     /// TEST ONLY: every pass of the file reader takes `d` longer (a slow or hung disk).
@@ -947,7 +954,7 @@ impl<'c> Live<'c> {
                 );
                 a.raise_for("supervisor-stalled", Severity::Warning, &text, Duration::from_secs(600));
             }
-            StationEvent::WatchGap { .. } => {}
+            StationEvent::WatchGap { .. } | StationEvent::Restarted(_) => {}
         }
     }
 }
@@ -1081,10 +1088,11 @@ struct Slow {
     views: Vec<Option<ControlView>>,
     index: Option<aired_library::Index>,
     last_library: Option<Instant>,
+    disk_free: Arc<AtomicU64>,
 }
 
 impl Slow {
-    fn new(station: &StationSettings, runtime_dir: &Path) -> Slow {
+    fn new(station: &StationSettings, runtime_dir: &Path, disk_free: Arc<AtomicU64>) -> Slow {
         let ctls: Vec<PathBuf> = station.outputs.iter().filter_map(|o| ctl_path(runtime_dir, &station.id, &o.name).ok()).collect();
         Slow {
             folder: LogFolder::new(&station.dir, &station.id),
@@ -1093,6 +1101,7 @@ impl Slow {
             station: station.clone(),
             index: None,
             last_library: None,
+            disk_free,
         }
     }
 
@@ -1163,6 +1172,7 @@ impl Slow {
         let status = aired_library::read_status(dir).ok().flatten();
         let store = dir.join(aired_library::STORE_DIR);
         let free = aired_library::free_bytes(if store.is_dir() { &store } else { dir }).map_err(|e| e.to_string());
+        self.disk_free.store(free.as_ref().map_or(DISK_FREE_UNKNOWN, |f| *f), Ordering::SeqCst);
         let disk_full = status.is_some_and(|s| s.disk_full > 0) || disk_full_rows > 0;
         let mut raise = Vec::new();
         let mut clear = Vec::new();

@@ -69,6 +69,13 @@ const PROBE_EVERY: Duration = Duration::from_millis(100);
 const VIEW_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// A gap between two ticks longer than this means the supervisor was not watching.
 const WATCH_GAP: Duration = Duration::from_secs(1);
+/// An output counts as playing while its heartbeat is this fresh.
+const PLAYING_HEARTBEAT_MS: u64 = 1_000;
+/// A restarted engine counts as rendering again while its status heartbeat is this fresh.
+const RENDERING_HEARTBEAT_MS: u64 = 1_000;
+/// A deliberate engine restart moves on to the other engine after this long even if the first
+/// is not rendering again (it is then the hang and crash rules' business).
+const RESTART_WAIT: Duration = Duration::from_secs(15);
 
 /// What happened to a station's processes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +102,9 @@ pub enum StationEvent {
     /// The supervisor itself was not running for `ms` between two looks (a frozen or sleeping
     /// machine); every heartbeat was timed afresh. At most one a minute.
     WatchGap { ms: u64 },
+    /// Killed on purpose to be started again at once (an engine, so that it renders a command
+    /// that arrived late; see [`Station::restart_engines`]). Its start follows.
+    Restarted(Kind),
 }
 
 impl StationEvent {
@@ -102,6 +112,7 @@ impl StationEvent {
     pub fn kind(&self) -> Option<&Kind> {
         match self {
             StationEvent::HangKilled(k)
+            | StationEvent::Restarted(k)
             | StationEvent::CrashLoop(k)
             | StationEvent::Started { kind: k, .. }
             | StationEvent::Adopted { kind: k, .. }
@@ -149,6 +160,15 @@ enum Found {
     Nothing,
 }
 
+/// Where a deliberate restart of both engines is (see [`Station::restart_engines`]).
+#[derive(Debug, Clone, Copy)]
+struct EngineRestart {
+    /// The engine being restarted: [`Kind::EngineA`] first, then [`Kind::EngineB`].
+    kind_b: bool,
+    /// Killed at this instant (None: not yet), waiting for it to render again.
+    killed_at: Option<Instant>,
+}
+
 /// One station's processes.
 pub struct Station {
     settings: StationSettings,
@@ -167,6 +187,7 @@ pub struct Station {
     last_tick: Option<Instant>,
     gap_report: GapReport,
     unknown_repeat: Duration,
+    restart: Option<EngineRestart>,
 }
 
 impl Station {
@@ -191,6 +212,7 @@ impl Station {
             last_tick: None,
             gap_report: GapReport::default(),
             unknown_repeat: global.test_unknown_repeat_ms.map_or(UNKNOWN_REPEAT, Duration::from_millis),
+            restart: None,
         };
         let _ = std::fs::create_dir_all(st.runtime_dir.join(&st.settings.id));
         let now = Instant::now();
@@ -280,7 +302,89 @@ impl Station {
                 }
             }
         }
+        self.advance_restart(now, &mut events);
         events
+    }
+
+    /// The furthest playhead of the station's outputs that are playing (running, the control
+    /// file naming the running process, its heartbeat under a second old); None when none is.
+    /// Reads the mapped control files (opening one not mapped yet).
+    pub fn playhead(&mut self) -> Option<u64> {
+        let now = Instant::now();
+        let wall = wall_ms();
+        let mut best: Option<u64> = None;
+        for i in 0..self.procs.len() {
+            let Kind::Output(name) = self.procs[i].kind().clone() else { continue };
+            let Some(pid) = self.procs[i].pid() else { continue };
+            let Ok(path) = ctl_path(&self.runtime_dir, &self.settings.id, &name) else { continue };
+            let v = &mut self.views[i];
+            if v.ctl.as_ref().is_none_or(|c| c.pid() != pid) {
+                v.ctl = ControlView::open(&path);
+                v.checked_at = Some(now);
+            }
+            let Some(c) = v.ctl.as_ref().filter(|c| c.pid() == pid) else { continue };
+            if c.heartbeat_ms() == 0 || wall.saturating_sub(c.heartbeat_ms()) > PLAYING_HEARTBEAT_MS {
+                continue;
+            }
+            if let Some(p) = c.playhead_block() {
+                best = Some(best.map_or(p, |b| b.max(p)));
+            }
+        }
+        best
+    }
+
+    /// Restarts both engines, one after the other: engine A at the next tick, engine B once A
+    /// is rendering again (its status record fresh and past the playhead; at most 15 s later).
+    /// Each kill is marked deliberate first, so it never counts as a crash. For a command that
+    /// may have met a block an engine had already rendered ([`crate::commands`]): an engine
+    /// started afresh renders everything from the records as they are. Never waits; the
+    /// restart goes on in [`Station::tick`]. Asked again while one is under way, it starts
+    /// again from engine A.
+    pub fn restart_engines(&mut self) {
+        self.restart = Some(EngineRestart { kind_b: false, killed_at: None });
+    }
+
+    /// Whether a deliberate engine restart is under way.
+    pub fn restarting_engines(&self) -> bool {
+        self.restart.is_some()
+    }
+
+    fn advance_restart(&mut self, now: Instant, events: &mut Vec<StationEvent>) {
+        let Some(r) = self.restart else { return };
+        let kind = if r.kind_b { Kind::EngineB } else { Kind::EngineA };
+        let Some(i) = self.procs.iter().position(|p| *p.kind() == kind) else {
+            self.restart = None;
+            return;
+        };
+        match r.killed_at {
+            None => {
+                let running = matches!(self.procs[i].state(), ProcState::Starting | ProcState::Running);
+                if let Some(pid) = self.procs[i].pid().filter(|_| running) {
+                    self.mark_deliberate(i, pid);
+                    self.kill_hard(i);
+                    self.procs[i].killed_for_restart(now);
+                    self.probes[i] = None;
+                    self.views[i] = Views::default();
+                    events.push(StationEvent::Restarted(kind));
+                }
+                // One not running is started afresh anyway: only waited for.
+                self.restart = Some(EngineRestart { killed_at: Some(now), ..r });
+            }
+            Some(at) => {
+                if self.engine_rendering(i) || now.saturating_duration_since(at) >= RESTART_WAIT {
+                    self.restart = (!r.kind_b).then_some(EngineRestart { kind_b: true, killed_at: None });
+                }
+            }
+        }
+    }
+
+    /// Whether engine process `i` runs and renders: its status record names its pid, with a
+    /// heartbeat under a second old and the first block not yet rendered past the playhead.
+    fn engine_rendering(&mut self, i: usize) -> bool {
+        let (Some(pid), Some(role)) = (self.procs[i].pid(), self.procs[i].kind().engine_role()) else { return false };
+        let Some(s) = aired_engine::read_status(&self.state_dir, role) else { return false };
+        let fresh = s.pid == pid && wall_ms().saturating_sub(s.heartbeat_ms) <= RENDERING_HEARTBEAT_MS;
+        fresh && self.playhead().is_none_or(|p| s.next_unrendered > p)
     }
 
     /// For a process waited for (unknown, or a spawn in progress), once a second: is it still

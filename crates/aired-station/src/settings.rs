@@ -39,13 +39,18 @@ pub struct Settings {
 pub struct ApiSettings {
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// 0: any free port (the one taken is written to `<runtime-dir>/api-port`).
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Whether the API may listen on an address other computers can reach (default false:
+    /// it refuses to start on one).
+    #[serde(default)]
+    pub allow_lan: bool,
 }
 
 impl Default for ApiSettings {
     fn default() -> Self {
-        ApiSettings { listen: default_listen(), port: default_port() }
+        ApiSettings { listen: default_listen(), port: default_port(), allow_lan: false }
     }
 }
 
@@ -214,9 +219,6 @@ fn validate(s: &Settings) -> Result<(), SettingsError> {
     if s.api.listen.parse::<std::net::IpAddr>().is_err() {
         return Err(invalid("api.listen", format!("{:?} is not an IP address such as 127.0.0.1", s.api.listen)));
     }
-    if s.api.port == 0 {
-        return Err(invalid("api.port", "must be between 1 and 65535"));
-    }
     if s.stations.is_empty() {
         return Err(invalid("stations", "at least one station is needed"));
     }
@@ -340,7 +342,11 @@ impl Settings {
     pub fn summary(&self) -> String {
         let mut lines = vec![
             format!("Runtime folder: {}", self.runtime_dir.display()),
-            format!("Control API address: {}:{}", self.api.listen, self.api.port),
+            if self.api.port == 0 {
+                format!("Control API address: {} (any free port, written to api-port in the runtime folder)", self.api.listen)
+            } else {
+                format!("Control API address: {}:{}", self.api.listen, self.api.port)
+            },
             format!("Crash dumps: {}", if self.crash_dumps { "on" } else { "off" }),
             format!("{} station(s):", self.stations.len()),
         ];

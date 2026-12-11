@@ -17,6 +17,7 @@ aired-proc = { path = "../aired-proc" }
 aired-render = { path = "../aired-render" }
 aired-ring = { path = "../aired-ring", features = ["events"] }
 clap = { workspace = true, features = ["derive"] }
+getrandom.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 time.workspace = true

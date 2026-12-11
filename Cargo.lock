@@ -189,6 +189,7 @@ dependencies = [
  "aired-render",
  "aired-ring",
  "clap",
+ "getrandom",
  "libc",
  "serde",
  "serde_json",

@@ -514,6 +514,17 @@ impl Proc {
         looped
     }
 
+    /// Records that the supervisor killed it on purpose to start it again (not a death: no
+    /// back-off is counted); it is started again after [`FIRST_RESTART`].
+    pub fn killed_for_restart(&mut self, now: Instant) {
+        self.child = None;
+        self.pid = None;
+        self.os_start = None;
+        self.heartbeat = None;
+        self.restart_at = Some(now + FIRST_RESTART);
+        self.state = ProcState::BackingOff;
+    }
+
     /// Records a start that failed (the program could not be run): a death with a reason.
     pub fn start_failed(&mut self, now: Instant, why: String) -> bool {
         let looped = self.died(now);

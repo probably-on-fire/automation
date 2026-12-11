@@ -38,6 +38,8 @@ ebur128 = "0.1.11"
 # Owner-approved: the library index (aired-library). SQLite is compiled in, so nothing is
 # needed on the host.
 rusqlite = { version = "0.32.1", features = ["bundled"] }
+# Owner-approved (2026-12-10, Task 11): the control API token's random bytes.
+getrandom = "0.4.3"
 
 # Every dependency above is used by at least one crate (2026-12-04). The lint stays allowed so a
 # dependency declared here ahead of the crate that needs it does not fail the build.

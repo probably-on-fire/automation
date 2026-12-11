@@ -128,16 +128,10 @@ impl HistoryWrites {
         if let Some(d) = self.delay {
             std::thread::sleep(d);
         }
-        let mut rotated = self.path.clone().into_os_string();
-        rotated.push(".1");
         for line in &self.lines {
             let mut bytes = line.to_string().into_bytes();
             bytes.push(b'\n');
-            let len = fs::metadata(&self.path).map_or(0, |m| m.len());
-            if len > 0 && len + bytes.len() as u64 > self.limit {
-                // Replaces the previous `.1`; the current file is never removed before this.
-                let _ = fs::rename(&self.path, &rotated);
-            }
+            rotate_before_append(&self.path, bytes.len() as u64, self.limit);
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
                 let _ = f.write(&bytes);
             }
@@ -149,6 +143,19 @@ impl HistoryWrites {
                 let _ = fs::rename(&tmp, &path);
             }
         }
+    }
+}
+
+/// Before `adding` bytes are appended to the history file at `path`: when they would take it
+/// past `limit`, it is moved to `<path>.1` (the rename replaces the previous `.1`; the current
+/// file is never removed before it, so a crash leaves one or the other, never neither).
+/// Shared by the alarm history and the audit file ([`crate::commands`]).
+pub(crate) fn rotate_before_append(path: &Path, adding: u64, limit: u64) {
+    let len = fs::metadata(path).map_or(0, |m| m.len());
+    if len > 0 && len + adding > limit {
+        let mut rotated = path.as_os_str().to_owned();
+        rotated.push(".1");
+        let _ = fs::rename(path, &rotated);
     }
 }
 
