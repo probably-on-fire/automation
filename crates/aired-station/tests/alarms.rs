@@ -214,7 +214,7 @@ fn tick(w: &mut SilenceWatch, t0: Instant, from_s: u64, to_s: u64, peak: f32, en
 }
 
 #[test]
-fn silence_forces_after_20_s_and_releases_after_2_s() {
+fn silence_forces_after_20_s_and_releases_at_the_first_audible_look() {
     let t0 = Instant::now();
     let mut w = SilenceWatch::new(20, -60.0);
     assert_eq!(tick(&mut w, t0, 0, 5, -20.0, -20.0), []);
@@ -224,17 +224,79 @@ fn silence_forces_after_20_s_and_releases_after_2_s() {
     assert!(w.forced());
     // While forced, only the engines' own level counts: the output's (the fallback) does not.
     assert_eq!(tick(&mut w, t0, 30, 40, -20.0, -90.0), []);
-    // The engines are audible again from 40 s: released 2 s later.
+    // The engines are audible again from 40 s: released at that very look.
     let released = tick(&mut w, t0, 40, 45, -20.0, -20.0);
-    assert_eq!(released, [(42_000, SilenceAction::Release)]);
+    assert_eq!(released, [(40_000, SilenceAction::Release)]);
     assert!(!w.forced());
-    // Audible for under 2 s does not release.
+}
+
+/// After a release the programme is on probation for 10 s: 2 s of silence forces the
+/// fallback again (not `silence_seconds`). After the probation, a silence is a new one.
+#[test]
+fn silent_again_soon_after_a_release_forces_again_after_2_s() {
+    let t0 = Instant::now();
     let mut w = SilenceWatch::new(20, -60.0);
     tick(&mut w, t0, 0, 21, -100.0, -100.0);
     assert!(w.forced());
-    assert_eq!(tick(&mut w, t0, 21, 22, -20.0, -20.0), []);
-    assert_eq!(tick(&mut w, t0, 22, 23, -20.0, -100.0), []);
+    // A blip at 21 s releases...
+    assert_eq!(tick(&mut w, t0, 21, 22, -20.0, -20.0), [(21_000, SilenceAction::Release)]);
+    // ...and silence from 22 s forces again 2 s later, not 20.
+    assert_eq!(tick(&mut w, t0, 22, 30, -100.0, -100.0), [(24_000, SilenceAction::ForceFallback)]);
+    // The programme comes back for good at 30 s and stays 12 s: the probation is over, and a
+    // silence after it needs the full 20 s again.
+    let back = tick(&mut w, t0, 30, 42, -20.0, -20.0);
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].1, SilenceAction::Release);
+    assert_eq!(tick(&mut w, t0, 42, 61, -100.0, -100.0), []);
+    assert_eq!(tick(&mut w, t0, 61, 63, -100.0, -100.0), [(62_000, SilenceAction::ForceFallback)]);
+}
+
+/// Short sounds in a long silence cannot switch the station to and fro for long: each time
+/// the fallback is forced again during a probation, the engines must be audible longer
+/// before it is released (0.25 s, 0.5 s, 1 s, then 2 s), so 100 ms blips every 3 s release
+/// it once and never again; and sustained sound after that releases within 2 s.
+#[test]
+fn blips_in_a_long_silence_do_not_flap() {
+    let t0 = Instant::now();
+    let mut w = SilenceWatch::new(20, -60.0);
+    tick(&mut w, t0, 0, 21, -100.0, -100.0);
     assert!(w.forced());
+    let mut actions = Vec::new();
+    // From 21 s to 81 s: a 100 ms blip at the start of every third second, silence between.
+    for ms in (21_000..81_000u64).step_by(100) {
+        let blip = ms % 3_000 == 0;
+        let level = if blip { -20.0 } else { -100.0 };
+        // (While not forced the output plays the engines: the same level.)
+        match w.observe(level, level, t0 + Duration::from_millis(ms)) {
+            SilenceAction::None => {}
+            a => actions.push((ms, a)),
+        }
+    }
+    let releases = actions.iter().filter(|a| a.1 == SilenceAction::Release).count();
+    assert_eq!(releases, 1, "{actions:?}");
+    assert!(w.forced(), "{actions:?}");
+    // The escalation: sound that stays is released after the hold then in force, 0.25 s.
+    let back = tick(&mut w, t0, 81, 90, -20.0, -20.0);
+    assert_eq!(back, [(81_300, SilenceAction::Release)]);
+    // Each return to the fallback during a probation doubles the hold, to 2 s at most.
+    let mut w = SilenceWatch::new(20, -60.0);
+    tick(&mut w, t0, 0, 21, -100.0, -100.0);
+    let mut waits = Vec::new();
+    let mut ms = 21_000u64;
+    for _ in 0..6 {
+        // Sound until released, then silence until forced again.
+        let from = ms;
+        while w.observe(-20.0, -20.0, t0 + Duration::from_millis(ms)) != SilenceAction::Release {
+            ms += 100;
+        }
+        waits.push(ms - from);
+        ms += 100;
+        while w.observe(-100.0, -100.0, t0 + Duration::from_millis(ms)) != SilenceAction::ForceFallback {
+            ms += 100;
+        }
+        ms += 100;
+    }
+    assert_eq!(waits, [0, 300, 500, 1_000, 2_000, 2_000]);
 }
 
 #[test]
@@ -320,9 +382,9 @@ fn gate_renews_the_lease_every_second_while_forced_and_releases_it() {
         d,
         [(21_000, SilenceAction::None, LeaseWrite::Renew), (22_000, SilenceAction::None, LeaseWrite::Renew)]
     );
-    // Engines audible again: released 2 s later, the lease set to 0.
+    // Engines audible again: released at that look, the lease set to 0.
     let d = run(&mut g, 23_000, 26_000, |ms| Look { engine_source: false, ..look(t0, ms, -20.0, Some(-20.0)) });
-    assert_eq!(d.last(), Some(&(25_000, SilenceAction::Release, LeaseWrite::Release)), "{d:?}");
+    assert_eq!(d, [(23_000, SilenceAction::Release, LeaseWrite::Release)], "{d:?}");
     assert!(!g.forced());
     assert_eq!(run(&mut g, 26_000, 30_000, |ms| look(t0, ms, -20.0, Some(-20.0))), []);
 }

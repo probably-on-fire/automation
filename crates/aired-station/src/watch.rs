@@ -76,6 +76,11 @@ const OBSERVE_HEARTBEAT_MS: u64 = 1_000;
 /// ...and its playhead moved this recently (it moves every 10 ms block while it plays; a few
 /// looks' worth, so one late look does not restart the silence count).
 const MOVED_WITHIN: Duration = Duration::from_millis(500);
+/// While the fallback is forced, the engines' level is read from the playhead to this many
+/// blocks past it (one look's worth: looks are 100 ms apart, and the engines keep at least
+/// 100 ms ready), so that the fallback is released as the first audible block reaches the
+/// air, not a look after it.
+const RELEASE_AHEAD_BLOCKS: u64 = 10;
 /// At most this many `file-rejected` alarms are read from the library index at a time.
 const REJECTED_LIMIT: usize = 200;
 /// The source of the main output must be the fallback (or silence) this long for
@@ -553,7 +558,7 @@ struct Live<'c> {
     engines: Vec<EngineWatch>,
     gate: SilenceGate,
     /// (output level, engines' level or None when unreadable) of the last looks, dBFS.
-    window: VecDeque<(f32, Option<f32>)>,
+    window: VecDeque<f32>,
     /// The main output's playhead at the last look, and when it last moved.
     last_playhead: Option<u64>,
     moved_at: Option<Instant>,
@@ -747,8 +752,9 @@ impl<'c> Live<'c> {
         }
     }
 
-    /// The engines' own peak at `block`: engine A's ring, B's when A's has no fresh writer or
-    /// does not hold the block. None when neither has it.
+    /// The engines' own peak in the blocks from `block` to [`RELEASE_AHEAD_BLOCKS`] past it
+    /// (those of them the ring holds): engine A's ring, B's when A's has no fresh writer or
+    /// holds none of them. None when neither has any.
     fn engine_peak(&mut self, block: u64) -> Option<f32> {
         let now = wall_ms();
         for e in &self.engines {
@@ -757,8 +763,15 @@ impl<'c> Live<'c> {
                 continue;
             }
             self.block.resize(r.geometry().block_samples(), 0.0);
-            if r.read_block(block, &mut self.block) {
-                return Some(self.block.iter().fold(0.0f32, |m, s| m.max(s.abs())));
+            let mut peak = None;
+            for b in block..=block + RELEASE_AHEAD_BLOCKS {
+                if r.read_block(b, &mut self.block) {
+                    let p = self.block.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                    peak = Some(peak.map_or(p, |q: f32| q.max(p)));
+                }
+            }
+            if peak.is_some() {
+                return peak;
             }
         }
         None
@@ -804,13 +817,14 @@ impl<'c> Live<'c> {
                 if self.window.len() == WINDOW {
                     self.window.pop_front();
                 }
-                self.window.push_back((if pl.is_nan() || pr.is_nan() { f32::NAN } else { db(pl.max(pr)) }, engine));
-                let out = if self.window.iter().any(|w| w.0.is_nan()) {
+                self.window.push_back(if pl.is_nan() || pr.is_nan() { f32::NAN } else { db(pl.max(pr)) });
+                let out = if self.window.iter().any(|w| w.is_nan()) {
                     f32::NAN
                 } else {
-                    self.window.iter().map(|w| w.0).fold(f32::NEG_INFINITY, f32::max)
+                    self.window.iter().copied().fold(f32::NEG_INFINITY, f32::max)
                 };
-                let engine = self.window.iter().filter_map(|w| w.1).reduce(f32::max);
+                // The engines' level is taken as it is now (not over the last second): the
+                // first look that hears them lets the fallback go.
                 (out, engine)
             }
             _ => {
@@ -2011,10 +2025,11 @@ mod tests {
         assert!(live.gate.forced(), "released though the output plays and the programme is silent");
         assert!(lock(&alarms).is_active("silence"));
         assert!(d.c.force_fallback(wall_ms() + 4_500), "the lease was not renewed");
-        // The programme is heard again: released after 2 s.
-        let t = d.looks(&mut live, &alarms, t, 19, true, true, 3, 0.5, 0.5);
-        assert!(live.gate.forced(), "released before 2 s");
-        d.looks(&mut live, &alarms, t, 3, true, true, 3, 0.5, 0.5);
+        // The programme is back, 100 ms ahead of the air (the block at the playhead is still
+        // silent): released at that look, so the fallback is gone as the sound reaches the air.
+        let loud = vec![0.5f32; aired_ring::Geometry::program(48_000).block_samples()];
+        d.w.write_block(d.block + 20, &loud);
+        d.looks(&mut live, &alarms, t, 1, true, true, 3, 0.5, 0.0);
         assert!(!live.gate.forced());
         assert!(!d.c.force_fallback(wall_ms()));
         assert!(!lock(&alarms).is_active("silence"));

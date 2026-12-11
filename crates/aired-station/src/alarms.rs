@@ -521,8 +521,9 @@ pub struct Look {
     pub observable: Seen,
     /// The main output's loudest peak of the last second, dBFS (NaN: unknown).
     pub peak_db: f32,
-    /// The engines' own loudest peak of the last second at the playhead, dBFS; None when it
-    /// cannot be read.
+    /// The engines' own level now, dBFS: their loudest peak in the blocks from the main
+    /// output's playhead to a little ahead of it (what they have ready to go on air in the
+    /// next tenth of a second); None when it cannot be read.
     pub engine_peak_db: Option<f32>,
     pub now: Instant,
 }
@@ -589,9 +590,10 @@ impl SilenceGate {
     /// - not forced: counted only while the output plays an engine; a force begins only on a
     ///   stop list checked in the last few seconds (`stop_list_fresh`); a force in place is
     ///   never ended by a stale list;
-    /// - forced: judged by the engines' own level whatever the output plays; that level
-    ///   unreadable (or NaN) for over [`UNREADABLE_RELEASE_AFTER`] ends the force, and the
-    ///   count starts again.
+    /// - forced: judged by the engines' own level whatever the output plays (released by the
+    ///   first look that finds it audible, see [`SilenceWatch`]); that level unreadable (or
+    ///   NaN) for over [`UNREADABLE_RELEASE_AFTER`] ends the force, and the count starts
+    ///   again.
     ///
     /// The lease is renewed when the force starts and every [`RENEW_EVERY`] while it lasts, and
     /// set to 0 when it ends, whichever gate ended it.
@@ -657,7 +659,17 @@ impl SilenceGate {
     }
 }
 
-/// How long the engines must be audible again before a forced fallback is released.
+/// After a forced fallback is released, the programme is on probation this long: silent
+/// again for [`REFORCE_AFTER`] (not `silence_seconds`), the fallback is forced again.
+pub const PROBATION: Duration = Duration::from_secs(10);
+/// Silence this long during the probation forces the fallback again.
+pub const REFORCE_AFTER: Duration = Duration::from_secs(2);
+/// The first time the fallback is forced again during a probation, the engines must then be
+/// audible this long before it is released; twice as long each further time, up to
+/// [`RELEASE_AFTER`]. (So a stretch of short sounds in a long silence cannot switch the
+/// station to and fro for long: after a few returns the fallback holds through them.)
+pub const FIRST_HOLD: Duration = Duration::from_millis(250);
+/// The longest the engines must be audible before a forced fallback is released.
 pub const RELEASE_AFTER: Duration = Duration::from_secs(2);
 
 /// What the supervisor must do after a look.
@@ -671,8 +683,14 @@ pub enum SilenceAction {
 }
 
 /// One station's silence rule: the programme quieter than `silence_dbfs` for
-/// `silence_seconds` forces the fallback; once forced, the engines' own level at or above it
-/// for [`RELEASE_AFTER`] releases it. Pure: driven by levels and instants.
+/// `silence_seconds` forces the fallback; once forced, the first look that finds the engines'
+/// own level at or above it releases it, so that the fallback is gone when real audio is
+/// back (the engines' level is read a little ahead of air, so the release lands on the first
+/// audible moment, not after it). For [`PROBATION`] after a release, [`REFORCE_AFTER`] of
+/// silence is enough to force the fallback again (a blip in a silent stretch costs 2 s of
+/// silence, not `silence_seconds`), and each such return makes the next release wait for the
+/// engines to stay audible ([`FIRST_HOLD`], doubling up to [`RELEASE_AFTER`]): it does not
+/// go to and fro. Pure: driven by levels and instants.
 ///
 /// The supervisor calls [`SilenceWatch::observe`] about ten times a second while the main
 /// output plays an engine (or while forced), with the loudest peak of the last second, and
@@ -684,28 +702,33 @@ pub struct SilenceWatch {
     quiet_since: Option<Instant>,
     loud_since: Option<Instant>,
     forced: bool,
+    /// When the last force was released (until the probation is over).
+    released_at: Option<Instant>,
+    /// How long the engines must be audible before the force in place is released.
+    hold: Duration,
 }
 
 impl SilenceWatch {
     /// `silence_seconds` 0 switches the watch off.
     pub fn new(silence_seconds: u32, silence_dbfs: f32) -> SilenceWatch {
         let after = (silence_seconds > 0).then(|| Duration::from_secs(u64::from(silence_seconds)));
-        SilenceWatch { after, threshold_db: silence_dbfs, quiet_since: None, loud_since: None, forced: false }
+        SilenceWatch { after, threshold_db: silence_dbfs, quiet_since: None, loud_since: None, forced: false, released_at: None, hold: Duration::ZERO }
     }
 
     /// One look: `peak_db` is the main output's level, `engine_peak_db` the engines' own (read
-    /// from their ring at the playhead), both in dBFS (digital silence is minus infinity). Not
-    /// forced, only the output's level counts; forced, the output plays the fallback, so only
-    /// the engines' level does.
+    /// from their ring at and just ahead of the playhead), both in dBFS (digital silence is
+    /// minus infinity). Not forced, only the output's level counts; forced, the output plays
+    /// the fallback, so only the engines' level does.
     pub fn observe(&mut self, peak_db: f32, engine_peak_db: f32, now: Instant) -> SilenceAction {
         let Some(after) = self.after else { return SilenceAction::None };
         if self.forced {
             if engine_peak_db >= self.threshold_db {
                 let since = *self.loud_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= RELEASE_AFTER {
+                if now.saturating_duration_since(since) >= self.hold {
                     self.forced = false;
                     self.loud_since = None;
                     self.quiet_since = None;
+                    self.released_at = Some(now);
                     return SilenceAction::Release;
                 }
             } else {
@@ -713,12 +736,19 @@ impl SilenceWatch {
             }
             return SilenceAction::None;
         }
+        let probation = self.released_at.is_some_and(|t| now.saturating_duration_since(t) <= PROBATION);
+        if !probation && self.released_at.take().is_some() {
+            // The programme held for the whole probation: the next silence is a new one.
+            self.hold = Duration::ZERO;
+        }
         if peak_db < self.threshold_db {
             let since = *self.quiet_since.get_or_insert(now);
+            let after = if probation { after.min(REFORCE_AFTER) } else { after };
             if now.saturating_duration_since(since) >= after {
                 self.forced = true;
                 self.quiet_since = None;
                 self.loud_since = None;
+                self.hold = if probation { (self.hold * 2).clamp(FIRST_HOLD, RELEASE_AFTER) } else { Duration::ZERO };
                 return SilenceAction::ForceFallback;
             }
         } else {
@@ -745,6 +775,8 @@ impl SilenceWatch {
     pub fn pause(&mut self) -> SilenceAction {
         self.quiet_since = None;
         self.loud_since = None;
+        self.released_at = None;
+        self.hold = Duration::ZERO;
         if std::mem::take(&mut self.forced) { SilenceAction::Release } else { SilenceAction::None }
     }
 
@@ -753,6 +785,8 @@ impl SilenceWatch {
         self.forced = self.after.is_some();
         self.quiet_since = None;
         self.loud_since = None;
+        self.released_at = None;
+        self.hold = Duration::ZERO;
     }
 
     /// Whether the watch has the fallback forced.

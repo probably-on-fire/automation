@@ -72,8 +72,13 @@ const SKIP_CHECK: &str = "skip heard within the look-ahead + 200 ms of the reque
 const PLAY_NOW_CHECK: &str = "play now starts the item within the look-ahead + 200 ms of the request";
 const STOP_CHECK: &str = "stop is engine-written silence (after a 50 ms fade) until the resume; both heard within the look-ahead + 200 ms";
 const CRASH_CHECK: &str = "crash item skipped under the supervisor after two crash episodes; air goes on";
-/// The silence watch lets the fallback go after 2 s of sound: allowed 2.5 s.
-const SILENCE_RELEASE_BLOCKS: u64 = 250;
+/// The silence watch lets the fallback go at the first look that finds the engines audible
+/// at or just ahead of the playhead (looks are 100 ms apart): the fallback may last at most
+/// 0.3 s into the sound.
+const SILENCE_RELEASE_BLOCKS: u64 = 30;
+/// And it reads the engines 100 ms ahead of the air, so the fallback may end up to that much
+/// (and a look's rounding) before the first audible block; the engines' own silence fills it.
+const SILENCE_RELEASE_EARLY_BLOCKS: u64 = 12;
 /// Whether engine `role`'s status record in `state_dir` has a heartbeat under 2 s old at
 /// `wall_ms`.
 #[cfg(unix)]
@@ -966,7 +971,7 @@ fn analyse(
             checks.push(Check::judge(&name, problems.is_empty(), detail));
         }
     }
-    // The silence: forced fallback from about 5 s into it until within 3 s of the sound, kept
+    // The silence: forced fallback from about 5 s into it until within 0.3 s of the sound, kept
     // across the supervisor kill.
     match silence {
         Some((from, back)) => {
@@ -977,11 +982,11 @@ fn analyse(
                 let r = inside[0];
                 (from + 500..=from + 700).contains(&r.from_block)
                     && r.last_block <= back + SILENCE_RELEASE_BLOCKS
-                    && r.last_block >= back
+                    && r.last_block + SILENCE_RELEASE_EARLY_BLOCKS >= back
                     && kill.is_some_and(|k| (r.start_wall_ns..r.end_wall_ns).contains(&k))
             };
             checks.push(Check::judge(
-                "station-two: silent file goes to the fallback 5 to 7 s in, back within 2.5 s of the sound, force kept across a supervisor kill",
+                "station-two: silent file goes to the fallback 5 to 7 s in, back within 0.3 s of the sound (at most 0.12 s before it), force kept across a supervisor kill",
                 ok,
                 format!(
                     "silence blocks {from}..{back}; runs inside: {:?}; supervisor killed at {:?}",
