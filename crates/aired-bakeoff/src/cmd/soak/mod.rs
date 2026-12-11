@@ -16,8 +16,13 @@
 //! first on channels 1-2, the second on 3-4, ...), the others on the pretend card (the null
 //! backend); without it every station plays on `--backend`. Each output gets a test clock file that the clock steps
 //! write, unless `--allow-clock-steps` steps the real system clock instead (test PCs only: it
-//! needs administrator rights, with time-sync off; refused on rvc-125). `--allow-disk-fill`
-//! names a folder (on the stations' disk) that a disk-full fault fills to under 1 GB free.
+//! needs administrator rights, with time-sync off; refused on rvc-125). One computer has one
+//! clock: every station's clock file moves together, and the clock is put back at the end
+//! (also after an error or Ctrl-C). `--allow-disk-fill` lets a disk-full fault write a ballast
+//! file in the run folder (at most `--disk-fill-max-gib`, 2 by default, and never leaving
+//! less than 20 GiB free; refused on rvc-125); one left by a killed run is removed at the next
+//! start. The load faults use at most 4 threads at the lowest priority and 64 MB unless the
+//! `AIRED_LOAD_*` variables say otherwise, and never more on rvc-125. See `docs/soak/`.
 //!
 //! This task (H1) carries the timetable out and records every step; the hour-by-hour checks,
 //! the results file that survives a killed harness and `--resume` come with H2. The three
@@ -68,17 +73,22 @@ pub struct SoakArgs {
     /// Step the real system clock (administrator rights, time-sync off; test PCs only).
     #[arg(long)]
     pub allow_clock_steps: bool,
-    /// A folder on the stations' disk that a disk-full fault may fill to under 1 GB free.
+    /// Let disk-full faults write a ballast file (aired-soak-ballast.bin) in the run folder.
+    /// FOLDER must be on the same disk as the results folder. Never on the build server.
     #[arg(long, value_name = "FOLDER")]
     pub allow_disk_fill: Option<PathBuf>,
+    /// The most a disk-full fault writes, in GiB; it always leaves 20 GiB free.
+    #[arg(long, default_value_t = faults::DISK_FILL_DEFAULT_GIB, value_parser = clap::value_parser!(u64).range(1..))]
+    pub disk_fill_max_gib: u64,
     /// Carry on an interrupted run (from its hourly results file; comes with H2).
     #[arg(long)]
     pub resume: bool,
     /// Default: bakeoff-results/<hostname>.
     #[arg(long)]
     pub results_dir: Option<PathBuf>,
-    /// Test only: the run and its timetable go this many times faster (the faults' own
-    /// lengths do not), for a short rehearsal of the harness.
+    /// Test only: the run and its timetable go this many times faster, for a short rehearsal
+    /// of the harness. The faults' own lengths do not, so they can overlap (they never do at
+    /// full speed).
     #[arg(long, hide = true, default_value_t = 1.0)]
     pub test_time_scale: f64,
 }
@@ -278,7 +288,9 @@ fn settings(args: &SoakArgs, stations: &[SoakStation]) -> Value {
     json!({ "runtime_dir": "run", "api": { "listen": "127.0.0.1", "port": 0 }, "stations": list })
 }
 
-fn check_args(args: &SoakArgs) -> Result<(), String> {
+/// Checks the arguments against each other and this computer; the load faults' size.
+fn check_args(args: &SoakArgs, results_dir: &Path) -> Result<(usize, u64), String> {
+    let build_server = faults::is_build_server(&results::host());
     if args.resume {
         return Err("--resume is not available yet: it carries on from the hourly results file, which comes with the soak's checks (task H2)".into());
     }
@@ -288,19 +300,23 @@ fn check_args(args: &SoakArgs) -> Result<(), String> {
     if args.real_card_stations.is_some_and(|n| n > args.stations) {
         return Err(format!("--real-card-stations is more than --stations ({})", args.stations));
     }
-    if args.allow_clock_steps && results::host().to_ascii_lowercase().starts_with("rvc-125") {
-        return Err("--allow-clock-steps steps this computer's clock: never on rvc-125".into());
+    if args.allow_clock_steps && build_server {
+        return Err("--allow-clock-steps steps this computer's clock: never on the build server, which runs live services".into());
     }
     if let Some(f) = &args.allow_disk_fill {
-        if !f.is_dir() {
-            return Err(format!("--allow-disk-fill: {} is not a folder", f.display()));
-        }
+        faults::check_disk_fill(f, results_dir, build_server)?;
     }
-    Ok(())
+    let env = |name: &str| std::env::var(name).ok();
+    faults::load_caps(env(aired_bakeoff::load::CPU_THREADS_ENV).as_deref(), env(aired_bakeoff::load::DISK_MB_ENV).as_deref(), build_server)
 }
 
 pub fn soak(args: &SoakArgs) -> Result<bool, String> {
-    check_args(args)?;
+    let results_dir = results::results_dir(args.results_dir.as_deref());
+    std::fs::create_dir_all(&results_dir).map_err(|e| format!("cannot create {}: {e}", results_dir.display()))?;
+    let loads = check_args(args, &results_dir)?;
+    for b in faults::remove_leftover_ballast(&results_dir) {
+        println!("aired-bakeoff soak: removed a ballast file an earlier run left: {}", b.display());
+    }
     let running = super::station::rig::aired_running()?;
     if !running.is_empty() {
         let list: Vec<String> = running.iter().map(|(p, n)| format!("{n} (pid {p})")).collect();
@@ -312,8 +328,6 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
     if !stale.is_empty() {
         return Err(format!("the programs are not up to date; run `cargo build --workspace` first:\n  {}", stale.join("\n  ")));
     }
-    let results_dir = results::results_dir(args.results_dir.as_deref());
-    std::fs::create_dir_all(&results_dir).map_err(|e| format!("cannot create {}: {e}", results_dir.display()))?;
     let started_ns = wall_ns();
     let stamp = timestamp(started_ns);
     let run_dir = RunDir::create(&results_dir, &stamp)?;
@@ -348,13 +362,19 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
         if let Some(f) = &clock_file {
             std::fs::write(f, "0").map_err(|e| e.to_string())?;
         }
-        stations.push(SoakStation { id, dir, plan: sp, clock_file, clock_ms: 0 });
+        stations.push(SoakStation { id, dir, plan: sp, clock_file });
     }
     let settings = settings(args, &stations);
     let settings_path = root.join("aired.json");
     std::fs::write(&settings_path, serde_json::to_string_pretty(&settings).unwrap_or_default()).map_err(|e| e.to_string())?;
     let rig = Rig::new(&root, settings_path, root.join("run"), super::station::rig::programs_dir())?;
-    let mut soak = Soak::new(rig, stations, deliveries, args, &root);
+    let mut rig = rig;
+    if args.allow_clock_steps {
+        // The real clock may be stepped back: a process started near the run's start can then
+        // look older than the run.
+        rig.clock_slack = Duration::from_millis(schedule::JUMP_STEP_MS.unsigned_abs() + 2_000);
+    }
+    let mut soak = Soak::new(rig, stations, deliveries, args, &root, loads);
 
     // --- start ---------------------------------------------------------------------------------
     soak.rig.start_supervisor()?;
@@ -376,6 +396,8 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
 
     // --- the run -------------------------------------------------------------------------------
     let mut next = 0;
+    let mut next_learn = Instant::now();
+    soak.rig.learn();
     while !stopping() && play.elapsed() < length {
         while next < timetable.len() && play + timetable[next].at.div_f64(scale) <= Instant::now() {
             let p = &timetable[next];
@@ -396,11 +418,16 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
         }
         soak.follow_ups(false, play_ns);
         soak.deliver_due(play_ns);
+        if Instant::now() >= next_learn {
+            next_learn += Duration::from_secs(1);
+            soak.rig.learn();
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
     let interrupted = stopping();
     // Whatever is still pending (a thaw, a start, a load) is done now.
     soak.follow_ups(true, play_ns);
+    soak.put_clock_back(play_ns);
     let end_ns = wall_ns();
     let current = soak.rig.current();
     let stopped_politely = soak.rig.stop_supervisor(current, Duration::from_secs(30));
@@ -431,11 +458,12 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
         "settings": {
             "hours": args.hours, "stations": n, "seed": args.seed, "backend": args.backend, "host_api": args.host_api,
             "device": args.device, "period_frames": args.period_frames, "real_card_stations": args.real_card_stations,
-            "allow_clock_steps": args.allow_clock_steps, "allow_disk_fill": args.allow_disk_fill, "test_time_scale": scale,
+            "allow_clock_steps": args.allow_clock_steps, "allow_disk_fill": args.allow_disk_fill,
+            "disk_fill_max_gib": args.disk_fill_max_gib, "load_cpu_threads": loads.0, "load_disk_mb": loads.1, "test_time_scale": scale,
             "zones": soak.stations.iter().map(|s| json!({ "station": s.id, "utc_offset_min": s.plan.zone.before_min, "change": s.plan.zone.change })).collect::<Vec<_>>(),
             "aired_settings": settings,
         },
-        "timetable": timetable.iter().map(|p| json!({ "at_s": p.at.as_secs_f64() / scale, "station": soak.stations[p.station].id, "step": p.fault.name(), "planned": true, "settings": p.fault.detail() })).collect::<Vec<_>>(),
+        "timetable": timetable.iter().map(|p| json!({ "at_s": p.at.as_secs_f64() / scale, "station": soak.stations[p.station].id, "fault": p.fault.name(), "settings": p.fault.detail(), "lasts_s": p.fault.lasts().as_secs_f64() })).collect::<Vec<_>>(),
         "steps": soak.steps,
         "deliveries": soak.deliveries.iter().map(|d| json!({
             "station": soak.stations[d.station].id, "date": d.log.date.to_string(), "due_wall_ns": d.due_ns,

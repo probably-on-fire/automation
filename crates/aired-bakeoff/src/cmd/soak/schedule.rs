@@ -7,7 +7,9 @@
 //! 5.5 hours), so every kind happens at least once in any 6 hours of a long run. The stations
 //! are dealt the same way, so the faults are spread over them evenly. The last fault is at
 //! least [`END_MARGIN_S`] before the end, so what it set going (a load, a frozen process) is
-//! over before the run stops.
+//! over before the run stops. No fault lasts longer than 150 s and faults are at least 180 s
+//! apart, so at full speed none is still going when the next starts. (The hidden
+//! `--test-time-scale` shortens the gaps but not the faults: there they can overlap.)
 
 use std::time::Duration;
 
@@ -19,6 +21,9 @@ pub const END_MARGIN_S: u64 = 180;
 /// The two clock steps a station's output is given: a small one, slewed, and a jump.
 pub const SMALL_STEP_MS: i64 = 500;
 pub const JUMP_STEP_MS: i64 = 8_000;
+/// How long a killed supervisor stays down, and an invalid log stays in the log folder.
+pub const SUPERVISOR_DOWN: Duration = Duration::from_secs(2);
+pub const INVALID_LOG_FOR: Duration = Duration::from_secs(15);
 
 /// One of a station's two engines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,10 +150,30 @@ impl Fault {
         }
     }
 
-    /// Whether the fault is on every station at once (the supervisor, the machine's load and
-    /// disk), rather than on the one it is planned for.
+    /// How long what the fault sets going lasts (a freeze, a load, a stop, a supervisor down,
+    /// an invalid log in the folder); zero for one that is over at once.
+    pub fn lasts(&self) -> Duration {
+        match self {
+            Fault::FreezeEngine(_, d)
+            | Fault::FreezeOutput(d)
+            | Fault::FreezeSupervisor(d)
+            | Fault::DiskFull(d)
+            | Fault::CpuLoad(d)
+            | Fault::DiskLoad(d)
+            | Fault::StopAndResume(d) => *d,
+            Fault::KillSupervisor => SUPERVISOR_DOWN,
+            Fault::InvalidLogDropped => INVALID_LOG_FOR,
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Whether the fault is on every station at once (the supervisor, the machine's load, disk
+    /// and clock: one computer has one clock), rather than on the one it is planned for.
     pub fn whole_machine(&self) -> bool {
-        matches!(self, Fault::KillSupervisor | Fault::FreezeSupervisor(_) | Fault::CpuLoad(_) | Fault::DiskLoad(_) | Fault::DiskFull(_))
+        matches!(
+            self,
+            Fault::KillSupervisor | Fault::FreezeSupervisor(_) | Fault::CpuLoad(_) | Fault::DiskLoad(_) | Fault::DiskFull(_) | Fault::ClockStep(_)
+        )
     }
 }
 
@@ -195,8 +220,8 @@ impl Rng {
 }
 
 /// One fault of kind `name`, its settings drawn from `rng`. A clock step goes back towards
-/// the station's own clock (`offset_ms`, the sum of its steps so far), so a long run never
-/// drifts more than 8 s from it.
+/// the right time (`offset_ms`, the sum of the machine's clock steps so far), so a long run
+/// never leaves the clock more than 8 s off.
 fn fault_of(name: &str, rng: &mut Rng, offset_ms: i64) -> Fault {
     match name {
         "kill-engine" => Fault::KillEngine(rng.role()),
@@ -240,7 +265,9 @@ pub fn schedule(seed: u64, hours: u32, stations: usize) -> Vec<Planned> {
     let last = (u64::from(hours) * 3600).saturating_sub(END_MARGIN_S);
     let mut kinds: Vec<&str> = Vec::new();
     let mut deck: Vec<usize> = Vec::new();
-    let mut offsets = vec![0i64; stations];
+    // One computer, one clock: the offset is the machine's, whatever station a step is
+    // planned on.
+    let mut clock_offset_ms = 0i64;
     let mut at = 0;
     loop {
         at += rng.between(MIN_GAP_S, MAX_GAP_S);
@@ -256,9 +283,9 @@ pub fn schedule(seed: u64, hours: u32, stations: usize) -> Vec<Planned> {
             rng.shuffle(&mut deck);
         }
         let (name, station) = (kinds.remove(0), deck.remove(0));
-        let fault = fault_of(name, &mut rng, offsets[station]);
+        let fault = fault_of(name, &mut rng, clock_offset_ms);
         if let Fault::ClockStep(ms) = fault {
-            offsets[station] += ms;
+            clock_offset_ms += ms;
         }
         out.push(Planned { at: Duration::from_secs(at), station, fault });
     }
@@ -305,17 +332,44 @@ mod tests {
                     prev = *a;
                 }
             }
-            // A clock never wanders more than 8 s from the right time.
-            for s in 0..4 {
-                let mut off = 0;
-                for p in t.iter().filter(|p| p.station == s) {
-                    if let Fault::ClockStep(ms) = p.fault {
-                        off += ms;
-                        assert!(off.abs() <= JUMP_STEP_MS, "seed {seed}: station {s} offset {off} ms");
-                    }
+        }
+    }
+
+    #[test]
+    fn clock_steps_are_one_machine_clock_within_8_s() {
+        // One computer has one clock: the steps of every station add up on it, and the sum
+        // never leaves +-8 s.
+        for seed in 0..50 {
+            let t = schedule(seed, 72, 4);
+            let mut off = 0;
+            let mut n = 0;
+            for p in &t {
+                if let Fault::ClockStep(ms) = p.fault {
+                    assert!(p.fault.whole_machine(), "a clock step is on the whole machine");
+                    off += ms;
+                    n += 1;
+                    assert!(off.abs() <= JUMP_STEP_MS, "seed {seed}: the machine's clock {off} ms off");
                 }
             }
+            assert!(n >= 12, "seed {seed}: {n} clock steps");
         }
+    }
+
+    #[test]
+    fn no_fault_overlaps_the_next_at_full_speed() {
+        // At full speed (no --test-time-scale) what a fault sets going is over before the
+        // next fault starts, so two never add up (only kill-both-engines takes both engines).
+        for seed in 0..20 {
+            let t = schedule(seed, 72, 4);
+            for w in t.windows(2) {
+                assert!(w[0].at + w[0].fault.lasts() < w[1].at, "seed {seed}: {:?} still going at {:?}", w[0], w[1].at);
+            }
+            let last = t.last().unwrap();
+            assert!(last.at + last.fault.lasts() <= Duration::from_secs(72 * 3600));
+        }
+        assert_eq!(Fault::FreezeEngine(Role::A, Duration::from_secs(3)).lasts(), Duration::from_secs(3));
+        assert_eq!(Fault::KillSupervisor.lasts(), Duration::from_secs(2));
+        assert_eq!(Fault::InvalidLogDropped.lasts(), Duration::from_secs(15));
     }
 
     #[test]

@@ -120,8 +120,22 @@ pub struct Rig {
     /// The folder of the programs the supervisors are started from.
     pub programs: PathBuf,
     pub sups: Vec<Sup>,
+    /// How far back the wall clock may have been stepped during the run (the soak's
+    /// `--allow-clock-steps`): a process is taken as started during the run if it seems to have
+    /// started up to this much before it began. Zero otherwise.
+    pub clock_slack: Duration,
     frozen: Vec<Frozen>,
+    /// Every process of the run already proven ours: pid, program, start time (in the system's
+    /// own units, which a clock step does not move). Checked first.
+    known: Vec<(u32, &'static str, u64)>,
     events_dir: PathBuf,
+}
+
+/// Whether a process that started at `start_wall` (as the system reports it now) started
+/// during a run that began at `began`, give or take a second and a clock stepped back by up to
+/// `slack`.
+pub fn started_during(start_wall: SystemTime, began: SystemTime, slack: Duration) -> bool {
+    start_wall + Duration::from_secs(2) + slack >= began
 }
 
 impl Rig {
@@ -135,7 +149,9 @@ impl Rig {
             rt,
             programs,
             sups: Vec::new(),
+            clock_slack: Duration::ZERO,
             frozen: Vec::new(),
+            known: Vec::new(),
             events_dir,
         })
     }
@@ -211,11 +227,31 @@ impl Rig {
         })
     }
 
-    /// `pid`'s start time when it runs `program` and started during this run.
+    /// `pid`'s start time when it runs `program` and started during this run. A process
+    /// already proven ours is known by its start time alone (a clock step cannot change that);
+    /// another one must also have started after the run began.
     fn ours(&self, pid: u32, program: &str) -> Option<u64> {
-        let recent = os::start_wall(pid).is_some_and(|t| t + Duration::from_secs(2) >= self.began);
+        if let Some(&(_, _, start)) = self.known.iter().find(|k| k.0 == pid && k.1 == program) {
+            return os::is_ours(pid, program, start).then_some(start);
+        }
+        let recent = os::start_wall(pid).is_some_and(|t| started_during(t, self.began, self.clock_slack));
         let start = os::start_time(pid)?;
         (recent && os::is_ours(pid, program, start)).then_some(start)
+    }
+
+    /// Proves and remembers every process our supervisors reported that is not known yet, so
+    /// that a later clock step cannot make it look like a stranger. Call it often.
+    pub fn learn(&mut self) {
+        for e in self.all_events() {
+            let (Some(pid), Some(kind)) = (e["pid"].as_u64(), e["kind"].as_str()) else { continue };
+            let (pid, program) = (pid as u32, program_of(kind));
+            if self.known.iter().any(|k| k.0 == pid && k.1 == program) {
+                continue;
+            }
+            if let Some(start) = self.ours(pid, program) {
+                self.known.push((pid, program, start));
+            }
+        }
     }
 
     /// Kills `station`'s `kind` hard; its pid.
@@ -342,11 +378,17 @@ impl Rig {
         for pid in pids {
             self.thaw(pid);
         }
+        // The supervisors by their handles first (so none starts anything again), then every
+        // process proven ours, by its start time alone, whatever the clock did since.
         for s in &mut self.sups {
             if matches!(s.child.try_wait(), Ok(None)) {
                 let _ = s.child.kill();
             }
             let _ = s.child.wait();
+        }
+        self.learn();
+        for &(pid, program, start) in &self.known {
+            os::kill_if_ours(pid, program, start);
         }
         for e in self.all_events() {
             let (Some(pid), Some(kind)) = (e["pid"].as_u64(), e["kind"].as_str()) else { continue };
@@ -429,4 +471,21 @@ impl Api {
 /// The folder of the Aired programs (`aired-station` and the programs it starts).
 pub fn programs_dir() -> PathBuf {
     bin_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clock_stepped_back_needs_its_slack() {
+        let began = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        // Started 1 s after the run began, then the clock went back 8 s: it now seems to have
+        // started 7 s before.
+        let seen = began - Duration::from_secs(7);
+        assert!(!started_during(seen, began, Duration::ZERO));
+        assert!(started_during(seen, began, Duration::from_secs(10)));
+        assert!(started_during(began, began, Duration::ZERO));
+        assert!(!started_during(began - Duration::from_secs(60), began, Duration::from_secs(10)), "an old process is never ours");
+    }
 }

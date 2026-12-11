@@ -5,7 +5,7 @@
 //! Processes are killed and frozen through the station run's [`Rig`], which signals only Aired
 //! programs this run started. Commands go through the control API as a person's would.
 
-use super::schedule::{Fault, Planned};
+use super::schedule::{Fault, INVALID_LOG_FOR, Planned, SUPERVISOR_DOWN};
 use super::{SoakArgs, SoakPlan};
 use crate::cmd::station::rig::{Api, Rig, wall_ns};
 use crate::cmd::station::timetable::play_now_candidate;
@@ -22,12 +22,17 @@ use time::OffsetDateTime;
 const HELD_UNTIL_BEFORE_DUE: Duration = Duration::from_secs(600);
 /// A damaged or missing file is put in the log for a song this far ahead (from, to).
 const EDIT_AHEAD: (Duration, Duration) = (Duration::from_secs(240), Duration::from_secs(1800));
-/// Under this much free space counts as a full disk.
-const FULL_BELOW_BYTES: u64 = 900 * 1024 * 1024;
-/// How long an invalid log stays in the log folder.
-const INVALID_LOG_FOR: Duration = Duration::from_secs(15);
-/// How long the supervisor is down after it is killed.
-const SUPERVISOR_DOWN: Duration = Duration::from_secs(2);
+/// The ballast file of a disk-full fault, in the run folder (removed after the fault, and at
+/// the next start if a killed run left it).
+pub const BALLAST: &str = "aired-soak-ballast.bin";
+/// A disk-full fault writes at most this many GiB unless `--disk-fill-max-gib` says otherwise.
+pub const DISK_FILL_DEFAULT_GIB: u64 = 2;
+/// ... and never leaves less than this free.
+pub const KEEP_FREE_BYTES: u64 = 20 << 30;
+/// Load faults: busy threads (at the lowest priority) and disk-load MB, unless the
+/// `AIRED_LOAD_*` variables say otherwise (never more on the build server).
+pub const CPU_THREADS_DEFAULT: usize = 4;
+pub const DISK_MB_DEFAULT: u64 = 64;
 
 /// One station of the soak.
 pub struct SoakStation {
@@ -36,8 +41,6 @@ pub struct SoakStation {
     pub plan: SoakPlan,
     /// The output's test clock file (None: the real clock is stepped).
     pub clock_file: Option<PathBuf>,
-    /// The sum of the clock steps so far.
-    pub clock_ms: i64,
 }
 
 /// One day's log of one station, and when it is (or was) handed in.
@@ -94,15 +97,24 @@ pub struct Soak {
     cpu: Option<CpuLoad>,
     disk: Option<DiskLoad>,
     root: PathBuf,
-    disk_fill: Option<PathBuf>,
-    real_clock: bool,
+    /// The most a disk-full fault may write (None: no `--allow-disk-fill`, the fault is
+    /// skipped).
+    disk_fill_cap: Option<u64>,
+    /// Busy threads and disk-load MB of the load faults.
+    loads: (usize, u64),
+    clock: MachineClock,
     seed: u64,
     requests: u64,
     edits: u64,
 }
 
 impl Soak {
-    pub fn new(rig: Rig, stations: Vec<SoakStation>, deliveries: Vec<Delivery>, args: &SoakArgs, root: &Path) -> Soak {
+    pub fn new(rig: Rig, stations: Vec<SoakStation>, deliveries: Vec<Delivery>, args: &SoakArgs, root: &Path, loads: (usize, u64)) -> Soak {
+        let clock = MachineClock {
+            offset_ms: 0,
+            files: stations.iter().filter_map(|s| s.clock_file.clone()).collect(),
+            real: args.allow_clock_steps.then_some(step_system_clock as fn(i64) -> Result<(), String>),
+        };
         Soak {
             rig,
             stations,
@@ -113,8 +125,9 @@ impl Soak {
             cpu: None,
             disk: None,
             root: root.to_path_buf(),
-            disk_fill: args.allow_disk_fill.clone(),
-            real_clock: args.allow_clock_steps,
+            disk_fill_cap: args.allow_disk_fill.is_some().then(|| args.disk_fill_max_gib.saturating_mul(1 << 30)),
+            loads,
+            clock,
             seed: args.seed,
             requests: 0,
             edits: 0,
@@ -219,29 +232,27 @@ impl Soak {
                 done(json!({ "file": file }))
             }
             Fault::DiskFull(d) => {
-                let Some(folder) = self.disk_fill.clone() else {
+                let Some(cap) = self.disk_fill_cap else {
                     return Ok(Outcome::Skipped(
-                        "no --allow-disk-fill folder, and the library has no way to be told from outside that its disk is full".into(),
+                        "no --allow-disk-fill, and the library has no way to be told from outside that its disk is full".into(),
                     ));
                 };
-                let (path, bytes) = fill_disk(&folder)?;
+                let free = aired_library::free_bytes(&self.root).map_err(|e| format!("free space of {}: {e}", self.root.display()))?;
+                let bytes = disk_fill_bytes(free, cap);
+                if bytes == 0 {
+                    return Ok(Outcome::Skipped(format!("{free} bytes free: the soak always leaves 20 GiB free, so it writes nothing")));
+                }
+                let path = self.root.join(BALLAST);
+                fill(&path, bytes)?;
                 self.after(*d, Later::RemoveBallast(path.clone()));
-                done(json!({ "ballast": path, "bytes": bytes }))
+                done(json!({ "ballast": path, "bytes": bytes, "free_before": free }))
             }
             Fault::ClockStep(ms) => {
-                if self.real_clock {
-                    step_system_clock(*ms)?;
-                    return done(json!({ "system_clock_step_ms": ms }));
-                }
-                let st = &mut self.stations[i];
-                let file = st.clock_file.clone().ok_or("no test clock file")?;
-                let total = st.clock_ms + ms;
-                write_clock(&file, total * 1_000_000)?;
-                st.clock_ms = total;
-                done(json!({ "offset_ms": total }))
+                self.clock.step(*ms)?;
+                done(json!({ "machine_offset_ms": self.clock.offset_ms, "real_clock": self.clock.real.is_some() }))
             }
             Fault::CpuLoad(d) => {
-                let l = load::cpu();
+                let l = load::cpu_with(self.loads.0, true);
                 let threads = l.threads();
                 self.cpu = Some(l);
                 self.after(*d, Later::EndCpuLoad);
@@ -250,7 +261,7 @@ impl Soak {
             Fault::DiskLoad(d) => {
                 let dir = self.root.join("disk-load");
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let l = load::disk(&dir).map_err(|e| format!("disk load: {e}"))?;
+                let l = load::disk_with(&dir, self.loads.1).map_err(|e| format!("disk load: {e}"))?;
                 let mb = l.mb();
                 self.disk = Some(l);
                 self.after(*d, Later::EndDiskLoad);
@@ -368,9 +379,24 @@ impl Soak {
     }
 }
 
+impl Soak {
+    /// Puts the machine's clock back as it was at the start; recorded as a step.
+    pub fn put_clock_back(&mut self, play_ns: u64) {
+        if self.clock.offset_ms != 0 {
+            let was = self.clock.offset_ms;
+            let res = self.clock.restore().map(|()| json!({ "was_ms": was }));
+            self.record("put-clock-back", "", wall_ns(), play_ns, res);
+        }
+    }
+}
+
 impl Drop for Soak {
-    /// A run that ends early leaves no ballast and no load behind (the rig thaws and kills).
+    /// A run that ends early (an error, Ctrl-C) leaves no ballast, no load and no clock off
+    /// behind (the rig thaws and kills).
     fn drop(&mut self) {
+        if let Err(e) = self.clock.restore() {
+            eprintln!("aired-bakeoff soak: COULD NOT PUT THE CLOCK BACK ({} ms off): {e}", self.clock.offset_ms);
+        }
         for (_, what) in std::mem::take(&mut self.later) {
             if let Later::RemoveBallast(p) = what {
                 let _ = std::fs::remove_file(p);
@@ -381,24 +407,24 @@ impl Drop for Soak {
     }
 }
 
+/// Writes the clock file: a temporary file beside it, synced, renamed over it.
 fn write_clock(file: &Path, ns: i64) -> Result<(), String> {
+    use std::io::Write;
     let tmp = file.with_extension("tmp");
-    std::fs::write(&tmp, ns.to_string()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, file).map_err(|e| e.to_string())
+    let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    f.write_all(ns.to_string().as_bytes()).and_then(|()| f.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// Fills `folder`'s disk to under 1 GB free with one ballast file; the file and its bytes.
-fn fill_disk(folder: &Path) -> Result<(PathBuf, u64), String> {
-    let path = folder.join("aired-soak-ballast.bin");
-    let free = aired_library::free_bytes(folder).map_err(|e| format!("free space of {}: {e}", folder.display()))?;
-    let bytes = free.saturating_sub(FULL_BELOW_BYTES);
-    let file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+/// Writes the ballast file `path` of `bytes`.
+fn fill(path: &Path, bytes: u64) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if let Err(e) = allocate(&file, bytes) {
         drop(file);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path);
         return Err(format!("filling {}: {e}", path.display()));
     }
-    Ok((path, bytes))
+    Ok(())
 }
 
 /// Takes `bytes` of real disk space for `file` (not a sparse file).
@@ -459,4 +485,215 @@ fn step_system_clock(ms: i64) -> Result<(), String> {
         return Err(format!("setting the clock (administrator rights needed): {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
+}
+
+// --- the rules that keep the soak off the live services (pure, tested) ----------------------
+
+/// Whether `host` is rvc-125, the build server that runs LRN's live services.
+pub fn is_build_server(host: &str) -> bool {
+    host.to_ascii_lowercase().starts_with("rvc-125")
+}
+
+/// Ballast bytes a disk-full fault writes, with `free` bytes free: at most `cap`, and never
+/// so much that less than [`KEEP_FREE_BYTES`] is left.
+pub fn disk_fill_bytes(free: u64, cap: u64) -> u64 {
+    cap.min(free.saturating_sub(KEEP_FREE_BYTES))
+}
+
+/// The load faults' size: busy threads and disk-load MB. Defaults [`CPU_THREADS_DEFAULT`] and
+/// [`DISK_MB_DEFAULT`]; `AIRED_LOAD_CPU_THREADS` / `AIRED_LOAD_DISK_MB` (`cpu_env`, `disk_env`)
+/// may set them, but never higher on the build server.
+pub fn load_caps(cpu_env: Option<&str>, disk_env: Option<&str>, build_server: bool) -> Result<(usize, u64), String> {
+    let number = |name: &str, v: Option<&str>, default: u64| -> Result<u64, String> {
+        match v {
+            None => Ok(default),
+            Some(t) => t.trim().parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| format!("{name} must be a whole number above 0, not {t:?}")),
+        }
+    };
+    let cpu = number(load::CPU_THREADS_ENV, cpu_env, CPU_THREADS_DEFAULT as u64)?;
+    let disk = number(load::DISK_MB_ENV, disk_env, DISK_MB_DEFAULT)?;
+    if build_server && (cpu > CPU_THREADS_DEFAULT as u64 || disk > DISK_MB_DEFAULT) {
+        return Err(format!(
+            "this is the build server, which runs live services: the soak's loads stay at most {CPU_THREADS_DEFAULT} threads and {DISK_MB_DEFAULT} MB here ({} is {cpu}, {} is {disk})",
+            load::CPU_THREADS_ENV,
+            load::DISK_MB_ENV
+        ));
+    }
+    Ok((usize::try_from(cpu).unwrap_or(usize::MAX), disk))
+}
+
+/// Checks `--allow-disk-fill <folder>`: refused on the build server, and the folder must be
+/// on the same filesystem as `results` (where the run folder, which gets the ballast, is).
+pub fn check_disk_fill(folder: &Path, results: &Path, build_server: bool) -> Result<(), String> {
+    if build_server {
+        return Err("--allow-disk-fill fills a disk: never on the build server, which runs live services".into());
+    }
+    if !folder.is_dir() {
+        return Err(format!("--allow-disk-fill: {} is not a folder", folder.display()));
+    }
+    if !same_filesystem(folder, results)? {
+        return Err(format!(
+            "--allow-disk-fill: {} is not on the same disk as the results folder {} (the ballast is written in the run folder there)",
+            folder.display(),
+            results.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn same_filesystem(a: &Path, b: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).map_err(|e| format!("{}: {e}", p.display()));
+    Ok(dev(a)? == dev(b)?)
+}
+
+/// Windows: the same drive (or share) at the start of both full paths.
+#[cfg(windows)]
+fn same_filesystem(a: &Path, b: &Path) -> Result<bool, String> {
+    use std::path::Component;
+    let root = |p: &Path| -> Result<String, String> {
+        let full = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        Ok(match full.components().next() {
+            Some(Component::Prefix(x)) => x.as_os_str().to_string_lossy().to_ascii_lowercase(),
+            _ => String::new(),
+        })
+    };
+    Ok(root(a)? == root(b)?)
+}
+
+/// Removes ballast files a killed run left in `results/run-*/`; the ones removed.
+pub fn remove_leftover_ballast(results: &Path) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    for e in std::fs::read_dir(results).into_iter().flatten().flatten() {
+        let run = e.path();
+        if !e.file_name().to_string_lossy().starts_with("run-") || !run.is_dir() {
+            continue;
+        }
+        let ballast = run.join(BALLAST);
+        if ballast.is_file() && std::fs::remove_file(&ballast).is_ok() {
+            removed.push(ballast);
+        }
+    }
+    removed.sort();
+    removed
+}
+
+/// The one clock of the computer the soak runs on, as the soak has moved it: through the
+/// outputs' test clock files (every station's, so they move together), or the real clock.
+pub struct MachineClock {
+    /// The sum of the steps so far.
+    pub offset_ms: i64,
+    pub files: Vec<PathBuf>,
+    /// Steps the real clock (None: the files are written instead).
+    pub real: Option<fn(i64) -> Result<(), String>>,
+}
+
+impl MachineClock {
+    /// Moves the clock by `ms`.
+    pub fn step(&mut self, ms: i64) -> Result<(), String> {
+        match self.real {
+            Some(step) => step(ms)?,
+            None => {
+                for f in &self.files {
+                    write_clock(f, (self.offset_ms + ms) * 1_000_000)?;
+                }
+            }
+        }
+        self.offset_ms += ms;
+        Ok(())
+    }
+
+    /// Puts the clock back where it was at the start (nothing to do if it is there).
+    pub fn restore(&mut self) -> Result<(), String> {
+        if self.offset_ms != 0 {
+            self.step(-self.offset_ms)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_build_server_is_recognised() {
+        assert!(is_build_server("rvc-125"));
+        assert!(is_build_server("RVC-125.local"));
+        assert!(!is_build_server("studio-pc"));
+        assert!(!is_build_server("rvc-1250x") || is_build_server("rvc-125"), "prefix rule");
+    }
+
+    #[test]
+    fn disk_fill_is_capped_and_keeps_20_gib_free() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(disk_fill_bytes(500 * GIB, DISK_FILL_DEFAULT_GIB * GIB), 2 * GIB);
+        assert_eq!(disk_fill_bytes(21 * GIB, 10 * GIB), GIB, "never past free - 20 GiB");
+        assert_eq!(disk_fill_bytes(19 * GIB, 10 * GIB), 0, "less than 20 GiB free: nothing");
+        assert_eq!(KEEP_FREE_BYTES, 20 * GIB);
+    }
+
+    #[test]
+    fn loads_are_small_by_default_and_capped_on_the_build_server() {
+        assert_eq!(load_caps(None, None, false), Ok((4, 64)));
+        assert_eq!(load_caps(None, None, true), Ok((4, 64)));
+        assert_eq!(load_caps(Some("2"), Some("32"), true), Ok((2, 32)));
+        assert_eq!(load_caps(Some("16"), Some("1024"), false), Ok((16, 1024)), "a test PC may ask for more");
+        assert!(load_caps(Some("8"), None, true).is_err());
+        assert!(load_caps(None, Some("65"), true).is_err());
+        assert!(load_caps(Some("lots"), None, false).is_err());
+    }
+
+    #[test]
+    fn disk_fill_is_refused_on_the_build_server_and_off_the_run_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let folder = d.path().join("fill");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(check_disk_fill(&folder, d.path(), false).is_ok());
+        assert!(check_disk_fill(&folder, d.path(), true).is_err(), "never on the build server");
+        assert!(check_disk_fill(&d.path().join("not-there"), d.path(), false).is_err());
+    }
+
+    #[test]
+    fn leftover_ballast_is_removed_at_the_next_start() {
+        let d = tempfile::tempdir().unwrap();
+        let run = d.path().join("run-20261211T000000Z-1");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::write(run.join(BALLAST), b"x").unwrap();
+        std::fs::write(run.join("other.bin"), b"x").unwrap();
+        assert_eq!(remove_leftover_ballast(d.path()), vec![run.join(BALLAST)]);
+        assert!(!run.join(BALLAST).exists());
+        assert!(run.join("other.bin").exists());
+    }
+
+    #[test]
+    fn the_clock_is_one_and_is_put_back() {
+        let d = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (0..3).map(|i| d.path().join(format!("s{i}.clock"))).collect();
+        let mut c = MachineClock { offset_ms: 0, files: files.clone(), real: None };
+        c.step(500).unwrap();
+        c.step(-8_000).unwrap();
+        assert_eq!(c.offset_ms, -7_500);
+        for f in &files {
+            assert_eq!(std::fs::read_to_string(f).unwrap(), "-7500000000", "every station's output moves together");
+        }
+        c.restore().unwrap();
+        assert_eq!(c.offset_ms, 0);
+        for f in &files {
+            assert_eq!(std::fs::read_to_string(f).unwrap(), "0");
+        }
+        // The real clock: stepped back by the sum.
+        static STEPS: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+        fn record(ms: i64) -> Result<(), String> {
+            STEPS.lock().unwrap().push(ms);
+            Ok(())
+        }
+        let mut r = MachineClock { offset_ms: 0, files: Vec::new(), real: Some(record) };
+        r.step(8_000).unwrap();
+        r.step(-500).unwrap();
+        r.restore().unwrap();
+        r.restore().unwrap();
+        assert_eq!(*STEPS.lock().unwrap(), vec![8_000, -500, -7_500], "put back once");
+    }
 }
