@@ -213,10 +213,16 @@ fn last_named(rt: &Path) -> u64 {
         .unwrap()
 }
 
+/// The tap is written by the output's main thread, a 50 ms tick or more behind the audio; on
+/// a loaded machine that thread can be late when the output is killed. Up to half a second
+/// of blocks fetched and not yet in the tap is taken for that.
+const TAP_LAG_BLOCKS: u64 = 50;
+
 /// `from_events` equals `from_tap` run for run, except the runs at `cut`, which a kill ended:
-/// same start and source, ending right after `last_named[i]`, at most a few blocks past the
-/// tap's end (blocks fetched but not yet in the tap) and at most `max_short` blocks before it
-/// (what played after the last checkpoint).
+/// same start and source, ending right after `last_named[i]`, at most `max_short` blocks
+/// before the tap's end (what played after the last checkpoint), and past it only by what
+/// the output had fetched and not yet written to its tap ([`TAP_LAG_BLOCKS`]; a run that
+/// ends past the tap's end is simply not short).
 fn assert_runs(from_events: &[SourceRun], from_tap: &[SourceRun], cut: &[(usize, u64)], max_short: u64) {
     eprintln!("events: {from_events:?}");
     eprintln!("tap:    {from_tap:?}");
@@ -225,11 +231,26 @@ fn assert_runs(from_events: &[SourceRun], from_tap: &[SourceRun], cut: &[(usize,
         match cut.iter().find(|(c, _)| *c == i) {
             Some((_, named)) => {
                 assert_eq!((e.from_block, e.source, e.to_block), (t.from_block, t.source, named + 1), "run {i}");
-                assert!(e.to_block <= t.to_block + 10 && t.to_block - e.to_block <= max_short, "run {i}: {e:?} vs {t:?}");
+                assert!(e.to_block <= t.to_block + TAP_LAG_BLOCKS && t.to_block.saturating_sub(e.to_block) <= max_short, "run {i}: {e:?} vs {t:?}");
             }
             None => assert_eq!(e, t, "run {i}"),
         }
     }
+}
+
+/// The comparison itself: a killed output's tap that ends before the block its record was
+/// recovered to (the main thread was late) is not a failure, and never an arithmetic panic;
+/// a record far past the tap, or too short of it, still is.
+#[test]
+fn a_tap_that_lags_at_the_kill_is_not_a_failure() {
+    let run = |to_block: u64| SourceRun { from_block: 1_000, to_block, source: Source::EngineA };
+    assert_runs(&[run(2_000)], &[run(2_000)], &[], 0);
+    // Recovered to block 1 999; the tap got to 1 970 only, or ran 12 blocks further.
+    assert_runs(&[run(2_000)], &[run(1_970)], &[(0, 1_999)], 12);
+    assert_runs(&[run(2_000)], &[run(2_012)], &[(0, 1_999)], 12);
+    let fails = |events: u64, tap: u64| std::panic::catch_unwind(|| assert_runs(&[run(events)], &[run(tap)], &[(0, events - 1)], 12)).is_err();
+    assert!(fails(2_000, 1_900), "a record a second past the tap passed");
+    assert!(fails(2_000, 2_013), "a record 13 blocks short passed");
 }
 
 /// On every platform: the output is killed at the end, so its last run ends at its last

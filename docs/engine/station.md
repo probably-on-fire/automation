@@ -246,6 +246,19 @@ process that is still running and healthy, and starts only what is missing.
   process by hand if it is stuck. A published pid *without* that evidence is ignored: a
   status record left in a station folder from before a reboot may name a pid that now belongs
   to another station's engine, and that never holds this station up.
+- **"Cannot tell" is never "gone".** The system can refuse to let the supervisor look at a
+  process (on Windows, opening it fails with access denied or a passing error; on Linux its
+  `/proc` entries cannot be read). That is not the same as the process having gone, and the
+  supervisor never treats it so, on any system: only the system's plain "no such process"
+  (or a start time that differs from the recorded one) means gone. While it cannot tell,
+  the process its child record names is kept (the record is not removed), reported as
+  `unknown`, and waited for however long it takes: no second copy is started beside it, and
+  it is adopted as soon as it can be looked at and is ours. The same holds for a process
+  found by its published pid: while it cannot be looked at, the 5 seconds do not run. A
+  process that hangs while it cannot be confirmed is not killed and is **not** counted
+  dead: the `hung-not-killed` alarm says a person must look. (One decision function for
+  every system, tested on Linux; the Windows part only turns error codes into
+  "gone / alive / cannot tell".)
 - **A start in progress is waited for.** Just before starting a process the supervisor writes
   `<process>.spawning`, and removes it once the child record is in place. A supervisor that
   finds such a marker less than 30 seconds old and no child record (its predecessor died in
@@ -295,7 +308,7 @@ process that is still running and healthy, and starts only what is missing.
 The supervisor writes one JSON line per event to its standard output, for example
 `{"event":"died","station":"wxyz-fm","kind":"engine-a","code":null,"wall_ms":...}`. Events:
 `supervisor_started`, `adopted` and `started` (with the pid), `unknown` (with the pid),
-`record_failed` (with the pid and `error`), `watch_gap` (with `ms` and `gaps_in_last_minute`, no `kind`), `panic` (a fault caught inside the supervisor: `thread`, `message`, `at`), `died` (with the exit code when it is known, and
+`record_failed` (with the pid and `error`), `hang_kill_withheld` (a hung process that could not be killed; see the `hung-not-killed` alarm), `status_unreadable` (with `seconds`), `watch_gap` (with `ms` and `gaps_in_last_minute`, no `kind`), `panic` (a fault caught inside the supervisor: `thread`, `message`, `at`), `died` (with the exit code when it is known, and
 an `error` when a program could not be started), `hang_killed`, `crash_loop`, `restarted`
 (an engine killed on purpose for a late command), `late_command_gave_up` and `clock_moved_back` (no `kind`), `log_loaded` (a reload loaded a
 log: with `date` and `fixed_start`, false when its first item has no fixed time; information only),
@@ -319,8 +332,11 @@ that are playing, read once the file has been read and checked, plus the look-ah
 200 blocks; several files dropped at once each get their own); a log that is exactly the
 newest version already published for its date changes nothing, unless that version's file
 was lost or damaged (a power cut at the wrong moment): then the log is published again as
-a new version, so saving the file again, or pressing Reload, repairs it. As with any reload, a stretch already on air
-finishes under the log it started with. A file that is not valid raises the `log-invalid`
+a new version, so saving the file again, or pressing Reload, repairs it. As with any reload, the new
+log is on air at once where it leaves everything that has played and is playing as it was;
+where it does not, what is on air plays on as it was to its end or to the new log's next
+fixed-time item, and the `log-edit-waits` alarm says until when (see `log-format.md`,
+"An edit that waits"). A file that is not valid raises the `log-invalid`
 alarm, once (again only if the file changes), and is not loaded; a file larger than 20 MB is
 not even read ("too large to be a log").
 
@@ -373,11 +389,15 @@ delay alarms, never the switch.
 |---|---|---|---|
 | `no-log` | critical | an engine reports there is no log for the moment it plays | an item starts |
 | `on-fallback` | critical | the main output plays the fallback (or silence) for over 1 s, not counting the fallback the silence watch forced, nor the first 15 s after the station starts | it plays an engine again for 2 s |
-| `silence` | critical | the silence watch switched the station to its fallback (below); if no output's control file could be opened the text says the fallback could NOT be switched in | the engines are heard again for 2 s, the station is stopped, the main output is no longer seen playing, or the engines' level cannot be read for 10 s |
+| `silence` | critical | the silence watch switched the station to its fallback (below); if no output's control file could be opened the text says the fallback could NOT be switched in | the engines' programme is back (a tenth of a second of sound in a row, with no silence prepared after it), the station is stopped, the main output is no longer seen playing, or the engines' level cannot be read for 10 s |
 | `output-down:<name>` | critical for the main output, else warning | an output is not running (its heartbeat is older than 2 s), or it is running but not playing: its position in the programme has not moved for 3 s (it cannot open its sound device, or lost it; the text says which, with the output's own reason when it gave one). Not in the first 15 s. Judged by the position itself, so it holds after a supervisor restart too | it runs and plays again |
 | `engine-down:<a\|b>` | warning | an engine's heartbeat is older than 2 s (not in the first 15 s) | it runs again |
 | `crash-loop:<process>` | critical | a process died for the third time within a minute | a minute without a death |
-| `unknown-process:<process>` | critical | a copy of a process runs that this supervisor cannot vouch for, so nothing is started in its place (see "Adopting") | that process is started or adopted |
+| `unknown-process:<process>` | critical | a copy of a process runs that this supervisor cannot vouch for, or the process its own record names cannot be looked at (the system refused, or its details could not be read), so nothing is started in its place (see "Adopting") | that process is started or adopted |
+| `hung-not-killed:<process>` | critical | a process has stopped answering (its heartbeat is stale) and the supervisor cannot kill it: it cannot confirm the process is the one it started, or the kill failed. It is not counted dead and nothing is started beside it | 150 s after the last time this was seen (it is said again every minute while it lasts) |
+| `status-unreadable:<process>` | warning | a process runs but what it writes about itself (its heartbeat) has not been readable for a minute, so a hang would not be noticed | 150 s after the last time this was seen |
+| `store-away` | critical | new or changed audio files are not being converted because the folder of converted audio (`store/`) holds none of the files the library knows (its disk or share is not there) | the next pass of the library that finds it back |
+| `log-edit-waits` | warning | a log was handed in that is not on air from its first moment and changes something before the moment it takes over (it changes what has played or is playing, or see `log-format.md`, "An edit that waits"); the text gives the time the changed log takes over | that time comes, or a newer log is handed in that is on air at once |
 | `item-skipped:<id>` | warning | the engines decided to skip an item (its file made them crash twice) | an hour later |
 | `file-rejected:<path>` | warning | the library cannot use a file in `audio/` (the reason is in the text; at most the 200 newest; a file not converted for lack of room is `disk-low` instead) | the file is taken in, or removed (an index that cannot be read keeps it) |
 | `file-missing:<id>` | warning | an item's file is not in the library (a fill file stood in, the item was left out), or the library's converted copy of it is missing or cannot be read (the fallback played; the library converts it again within the hour) | an hour later |
@@ -408,21 +428,35 @@ output's and engine's events file (`<runtime dir>/<station>/output-<name>.events
 reads only their last minute); the outputs' control files (levels, heartbeat, clock); the
 library index (read-only; only the files whose newest row is rejected, at most 200 at a
 time) and `state/library-status.json`, which `aired-library watch`
-rewrites after every pass (`{"held_removals":N,"disk_full":N,"last_pass_wall_ms":N}`); and the
+rewrites after every pass (`{"held_removals":N,"disk_full":N,"store_away":N,"last_pass_wall_ms":N}`); and the
 free space of the store's disk, every 10 s.
 
 **The silence watch.** About ten times a second the supervisor reads the main output's level
 and source. When the loudest peak of every second has been below `silence_dbfs` for
 `silence_seconds` while the output plays an engine, it switches every output of the station
-to the fallback audio and raises `silence`. While the fallback plays, it reads the engines'
-own level from the audio they prepare (engine A's, or B's when A is not running), a tenth
-of a second ahead of the air, and at the first look that finds it above `silence_dbfs` it
-switches back and clears the alarm: the fallback is gone as the real audio reaches the air
-(it may end up to a tenth of a second before it), so the next item plays whole and is
-recorded as aired. For 10 s after switching back, 2 s of silence (not `silence_seconds`) is
-enough to switch to the fallback again; and each such return makes the next switch back wait
-for the engines to stay audible (0.25 s, then 0.5 s, 1 s, 2 s at most), so a file of short
-sounds in a long silence switches back once and then stays on the fallback: it does not go
+to the fallback audio and raises `silence`. **It lets the fallback go only when the
+programme has demonstrably come back.** While the fallback plays, it reads the audio the
+engines prepare (engine A's, or B's when A is not running) block by block, ahead of the air
+(the engines keep `lookahead_blocks` ready, 0.3 s by default). It switches back, and clears
+the alarm, when they have at least a tenth of a second of sound in a row (10 blocks above
+`silence_dbfs`), with no silent block prepared after it, and the first of those blocks is
+about to reach the air: the fallback is gone as the real audio starts (it may end up to a
+tenth of a second before it), so the next item plays whole and is recorded as aired. A
+single loud block, a click, or any sound whose end the engines have already prepared never
+switches back: the fallback simply plays through it. (With `lookahead_blocks` at its
+smallest, 10, the engines have less prepared than that, and the switch back comes up to a
+tenth of a second after the sound starts instead.)
+
+A sound longer than the look-ahead can still be a stray one in a silent stretch; nothing can
+tell it from the programme when it starts. So for 10 s after switching back the watch goes
+by the engines' own level at the playhead (not the output's last second, which still holds
+the fallback), and silence switches to the fallback again after as long as the programme
+had played since the switch back: at least 0.5 s, at most 2 s, never `silence_seconds`. A
+stray sound of under half a second therefore costs about half a second of dead air after
+it, not three seconds. (The price: a programme that pauses for more than half a second
+within its first two seconds back is covered by the fallback until it sounds again.) Each
+such return makes the next switch back wait for a longer run of sound (0.25 s, then 0.5 s,
+1 s, 2 s at most), so a file of sounds in a long silence does not make the station go
 to and fro. If the fallback itself has nothing to play, the alarm's text says so. A stopped
 station is silent on purpose: a stop suspends the watch (and switches back at once). The
 list of stops is read from disk by another part of the supervisor once a second; the watch
@@ -509,16 +543,21 @@ from the end of the last gap. The output's events are read all the while, so a r
 its events file during the wait loses nothing.
 
 At each UTC midnight the dates whose logs the engines read move on by a day (from the day
-before to two days after). What is on air does not change there: the part of the log on air
-plays to its end (its next fixed-time item) as it was, and only then do the newly read logs
-take over, exactly as when a log is reloaded. An item on air over a UTC midnight has one row,
+before to two days after). What is on air does not change there, exactly as when a log is
+reloaded: the newly read logs take over at once where they leave what is on air as it was
+(nearly always), and otherwise when the part of the log on air ends or at the next
+fixed-time item. An item on air over a UTC midnight has one row,
 as anywhere else.
 
 ### Known limits
 
 - A log handed in too late for its own fixed-time item (it comes into force after that
-  item's time) cannot start that item on time: the stretch on air ends by itself and the new
-  one is joined part-way. Every other case is on time: a test sweeps 38 time zones (whole
+  item's time, or within the 50 ms fade of a cut already being made for another one) cannot
+  start that item on time: the stretch on air ends by itself and the new one is joined
+  part-way. A new log is also joined part-way where it no longer has the fixed-time item the
+  part on air was planned to end at. And some edits wait for the next fixed-time item
+  instead of being heard where the log shows them (`log-edit-waits` says so each time):
+  `log-format.md` lists the cases. Every other case is on time: a test sweeps 38 time zones (whole
   hours, the half-hour and 45-minute ones, and days on which the clocks change), eight
   shapes of log (with no fixed-time item, one a day, one an hour, a missing day, days that
   under-run) and six moments of handing in the next day's log (a day early, mid-day, a

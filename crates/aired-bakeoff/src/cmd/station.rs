@@ -1158,13 +1158,14 @@ fn analyse(
             &format!("{}: what-aired rows equal the tap; no hole (supervisor downtime included)", st.id),
             c.rows_bad.is_empty() && c.holes.is_empty() && c.gap_lines == 0 && c.rows_checked >= 10,
             format!(
-                "{} rows checked of {}; wrong {:?}; holes {:?}; gap lines {}; under-credited after the output kill {:?}",
+                "{} rows checked of {}; wrong {:?}; holes {:?}; gap lines {}; under-credited after the output kill {:?}; credited past the killed output's tap {:?}",
                 c.rows_checked,
                 lines.len(),
                 c.rows_bad.iter().take(5).collect::<Vec<_>>(),
                 c.holes,
                 c.gap_lines,
-                c.under_credited.iter().map(|r| (r.item_id.clone(), r.tap_on_air_ms - r.on_air_ms)).collect::<Vec<_>>()
+                c.under_credited.iter().map(|r| (r.item_id.clone(), r.tap_on_air_ms.saturating_sub(r.on_air_ms))).collect::<Vec<_>>(),
+                c.beyond_tap.iter().map(|r| (r.item_id.clone(), r.on_air_ms.saturating_sub(r.tap_on_air_ms))).collect::<Vec<_>>()
             ),
         ));
         if let Some(m) = figures.get_mut(st.id).and_then(Value::as_object_mut) {
