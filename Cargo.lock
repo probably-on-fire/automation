@@ -184,6 +184,7 @@ dependencies = [
  "aired-log",
  "aired-media",
  "aired-proc",
+ "aired-render",
  "aired-ring",
  "clap",
  "libc",

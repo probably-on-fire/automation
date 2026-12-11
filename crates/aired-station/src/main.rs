@@ -13,10 +13,14 @@
 //! record could not be written), `died` (with `code`, null when not known, and `error` when
 //! the program could not be started), `hang_killed`, `crash_loop`, `watch_gap` (with `ms`
 //! and no `kind`: the supervisor was held up; at most one a minute per station),
-//! `supervisor_stopped`. Exit codes: 0 after a stop (or `--check` of good
+//! `supervisor_stopped`. The record of what aired (one thread per station, see
+//! [`aired_station::aired`]) adds `aired_gap` (with `from_block`, `to_block`: the record was
+//! too old and restarts 48 h back), `aired_error` (with `error`; once until it works again) and
+//! `aired_panic` (with `error`; it starts again from its cursor 10 s later). Exit codes: 0 after a stop (or `--check` of good
 //! settings), 1 when another supervisor holds the runtime folder or the lock cannot be taken,
 //! 2 for bad arguments or settings.
 
+use aired_station::aired::{RecorderEvent, run_recorder};
 use aired_station::os::{self, LockError};
 use aired_station::{LOCK_FILE, Settings, Station, StationEvent, settings};
 use clap::Parser;
@@ -24,7 +28,7 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often every station is looked at.
@@ -103,6 +107,38 @@ fn report(station: &Station, ev: &StationEvent) {
     emit(line);
 }
 
+/// Starts `station`'s record of what aired on a thread of its own; it ends soon after `stop`.
+fn start_recorder(station: &Station, stop: &'static AtomicBool) -> Option<std::thread::JoinHandle<()>> {
+    let (settings, runtime_dir) = (station.settings().clone(), station.runtime_dir().to_path_buf());
+    let id = settings.id.clone();
+    let spawned = std::thread::Builder::new().name(format!("aired-{id}")).spawn(move || {
+        let report = |ev: RecorderEvent| {
+            let line = match ev {
+                RecorderEvent::Gap { from_block, to_block } => {
+                    json!({"event": "aired_gap", "station": id, "from_block": from_block, "to_block": to_block})
+                }
+                RecorderEvent::Error(e) => json!({"event": "aired_error", "station": id, "error": e}),
+                RecorderEvent::Panicked(e) => json!({"event": "aired_panic", "station": id, "error": e}),
+            };
+            emit(line);
+        };
+        run_recorder(&settings, &runtime_dir, stop, &report);
+    });
+    match spawned {
+        Ok(h) => Some(h),
+        Err(e) => {
+            emit(json!({"event": "aired_error", "station": station.settings().id, "error": format!("cannot start the record: {e}")}));
+            None
+        }
+    }
+}
+
+fn join_recorders(recorders: Vec<Option<std::thread::JoinHandle<()>>>) {
+    for h in recorders.into_iter().flatten() {
+        let _ = h.join();
+    }
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let settings: Settings = match settings::load(&args.settings) {
@@ -144,6 +180,7 @@ fn main() -> ExitCode {
     emit(json!({"event": "supervisor_started", "pid": std::process::id(), "stations": settings.stations.len()}));
     let mut stations: Vec<Station> =
         settings.stations.iter().map(|s| Station::start(s, &settings, &exe_dir)).collect();
+    let recorders: Vec<_> = stations.iter().map(|st| start_recorder(st, stop)).collect();
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         for st in &mut stations {
@@ -154,6 +191,7 @@ fn main() -> ExitCode {
         std::thread::sleep(TICK);
     }
     if args.leave_running {
+        join_recorders(recorders);
         emit(json!({"event": "supervisor_stopped", "left_running": true}));
     } else {
         // Every station at once: each takes up to about 4 s.
@@ -162,6 +200,7 @@ fn main() -> ExitCode {
                 s.spawn(|| st.stop());
             }
         });
+        join_recorders(recorders);
         emit(json!({"event": "supervisor_stopped", "left_running": false}));
     }
     aired_proc::stop_finished();

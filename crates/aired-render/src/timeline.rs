@@ -125,11 +125,14 @@ pub struct Placed {
     /// Program frame the fade starts at, and its length in frames.
     pub fade_out: Option<(u64, u32)>,
     pub outcome: Outcome,
+    /// What it was placed as: `AsScheduled`, `Fill` or `StandIn`, never `Cut`. `outcome`
+    /// becomes `Cut` when it is cut; this keeps what it was.
+    pub role: Outcome,
 }
 
 impl Placed {
     /// The program frame just after its last frame.
-    fn end_frame(&self) -> u64 {
+    pub fn end_frame(&self) -> u64 {
         self.start_frame.saturating_add(self.file_to - self.file_from)
     }
 }
@@ -151,6 +154,8 @@ pub enum DropReason {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dropped {
     pub item_id: String,
+    /// The log date of that item.
+    pub log_date: Date,
     pub reason: DropReason,
 }
 
@@ -614,7 +619,7 @@ impl<'a> Segment<'a> {
         for mut slot in slots {
             if slot.placed.start_frame >= h {
                 let reason = DropReason::HardOverrun;
-                st.dropped.push(Dropped { item_id: slot.placed.item_id, reason });
+                st.dropped.push(Dropped { item_id: slot.placed.item_id, log_date: slot.placed.log_date, reason });
                 continue;
             }
             if slot.placed.end_frame() > h {
@@ -640,7 +645,7 @@ impl<'a> Segment<'a> {
         for (i, e) in self.entries.iter().enumerate() {
             let id = &e.item.id;
             if dec.drops.contains(&e.key) {
-                st.dropped.push(Dropped { item_id: id.clone(), reason: DropReason::Droppable });
+                st.dropped.push(Dropped { item_id: id.clone(), log_date: e.log_date, reason: DropReason::Droppable });
                 continue;
             }
             let clip = match &e.play {
@@ -649,7 +654,7 @@ impl<'a> Segment<'a> {
                     continue;
                 }
                 Play::Missing if self.pool.is_empty() => {
-                    st.dropped.push(Dropped { item_id: id.clone(), reason: DropReason::Missing });
+                    st.dropped.push(Dropped { item_id: id.clone(), log_date: e.log_date, reason: DropReason::Missing });
                     continue;
                 }
                 Play::File(clip) => Some(clip),
@@ -695,7 +700,7 @@ impl<'a> Segment<'a> {
         let keep = st.slots.iter().rposition(kept).map_or(0, |i| i + 1);
         for slot in st.slots.split_off(keep) {
             let reason = DropReason::SoftOverrun;
-            st.dropped.push(Dropped { item_id: slot.placed.item_id, reason });
+            st.dropped.push(Dropped { item_id: slot.placed.item_id, log_date: slot.placed.log_date, reason });
         }
         st.c = st.slots.last().map_or(t, |s| s.next).max(t);
     }
@@ -759,12 +764,13 @@ impl<'a> Segment<'a> {
             file_to: clip.cue_in + clip.len,
             gain: clip.gain,
             fade_out: None,
+            role: outcome.clone(),
             outcome,
             item_id,
         };
         if let Some(at) = dec.skip_for(log_date, &placed.item_id) {
             if at <= start {
-                st.dropped.push(Dropped { item_id: placed.item_id, reason: DropReason::Skipped });
+                st.dropped.push(Dropped { item_id: placed.item_id, log_date, reason: DropReason::Skipped });
                 return None;
             }
             if at < placed.end_frame() {

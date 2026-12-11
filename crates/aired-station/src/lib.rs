@@ -5,10 +5,12 @@
 //! - [`settings`]: `aired.json`.
 //! - [`procs`]: one process's life: start, back-off, hang, crash loop.
 //! - [`station`]: one station's processes, adoption, polite stops.
+//! - [`aired`]: the record of what aired.
 //! - [`os`]: pids, signals, detached children and the single-instance lock, per system.
 //!
 //! The reference for users is `docs/engine/station.md`.
 
+pub mod aired;
 pub mod os;
 pub mod procs;
 pub mod settings;

@@ -65,6 +65,13 @@ pub struct Item {
     pub command: Option<String>,
 }
 
+impl Kind {
+    /// The name a log file uses for it: `song`, `voice_track`, `spot`, ...
+    pub fn name(self) -> &'static str {
+        name_of(&KINDS, self)
+    }
+}
+
 impl Item {
     /// Start time in 10 ms blocks since the Unix epoch (UTC), rounded down.
     pub fn start_block(&self) -> u64 {

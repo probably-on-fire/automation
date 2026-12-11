@@ -76,6 +76,17 @@ pub(crate) struct Found {
     pub(crate) logs: Arc<[Arc<Log>]>,
 }
 
+/// A stretch as it is on air: `timeline` holds frames `[from_frame, timeline.to_frame)`.
+/// `from_frame` is later than `timeline.from_frame` only for a stretch joined part-way (the
+/// frames before it belong to the stretch on air before). `logs` are the versions it was
+/// built from, so its items can be looked up by id.
+#[derive(Clone)]
+pub struct Stretch {
+    pub from_frame: u64,
+    pub timeline: Arc<Timeline>,
+    pub logs: Vec<Arc<Log>>,
+}
+
 /// What happens at a change point: the stretch on air just before it, and where it ends.
 #[derive(Clone)]
 struct Takeover {
@@ -218,6 +229,12 @@ impl Planner {
     /// The stretch holding program frame `frame`.
     pub fn stretch_at_frame(&mut self, frame: u64) -> Result<Option<Arc<Timeline>>, RenderError> {
         Ok(self.found_at(frame)?.map(|f| f.tl))
+    }
+
+    /// The stretch holding program frame `frame`, with the first frame it holds and the
+    /// versions it was built from.
+    pub fn stretch_holding(&mut self, frame: u64) -> Result<Option<Stretch>, RenderError> {
+        Ok(self.found_at(frame)?.map(|f| Stretch { from_frame: f.from, timeline: f.tl, logs: f.logs.to_vec() }))
     }
 
     /// The log versions the stretch holding `block`'s first frame was built from (by date), so

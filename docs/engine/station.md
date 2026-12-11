@@ -257,7 +257,43 @@ The supervisor writes one JSON line per event to its standard output, for exampl
 `supervisor_started`, `adopted` and `started` (with the pid), `unknown` (with the pid),
 `record_failed` (with the pid and `error`), `watch_gap` (with `ms`, no `kind`), `died` (with the exit code when it is known, and
 an `error` when a program could not be started), `hang_killed`, `crash_loop`,
-`supervisor_stopped`.
+`supervisor_stopped`; from the record of what aired: `aired_gap` (with `from_block` and
+`to_block`), `aired_error` (with `error`, once until it works again) and `aired_panic` (with
+`error`).
+
+### What aired
+
+The supervisor keeps each station's record of what went to air in
+`<station dir>/state/aired/<YYYY-MM-DD>.jsonl`, one file per log date, one JSON line per
+item, for example:
+
+```text
+{"item_id":"0412","log_date":"2026-12-10","kind":"spot","title":"...","artist":null,
+ "path":"spots/acme.wav","start":"2026-12-10T14:12:30Z","end":"2026-12-10T14:13:00Z",
+ "start_block":179691195000,"end_block":179691198000,"played_as":"scheduled",
+ "ended":"not_aired","on_air_ms":28800,"aired":false,"faults":["fallback 1200 ms"]}
+```
+
+- `start` / `end` (and the blocks): the part of the item scheduled to sound.
+- `on_air_ms`: how much of that the main output (the first in `outputs`) took from an engine
+  while the station was not stopped. Fallback, silence, a stop, and time the output was not
+  running do not count. `aired` is true when no more than 500 ms is missing.
+- `played_as`: `scheduled`, `fill`, or `stand_in` (with `for_item`: a missing item replaced
+  by a fill file). Fill and stand-ins carry no `kind`, `title` or `artist`.
+- `ended`: `complete`, `cut` (by a hard item or a skip after it started), `skipped` (before
+  it started), `dropped` (for timing, or missing with nothing to stand in: the reason is in
+  `faults`), `not_aired`.
+- `faults`: `fallback N ms`, `silence N ms`, `stopped`, `output down N ms`, `replayed N ms`
+  (a clock stepped back played part of it twice; it counts once), `dropped: <reason>`.
+
+A row is written a few seconds after its item ends, never changed afterwards. The record
+claims nothing it cannot back: up to 5 s that the output played just before it was killed
+hard is not credited. `state/aired/cursor.json` says how far the record is complete; a
+supervisor that was not running fills in the time it was away when it starts again (from
+the output's events file, which holds about two days). A record left more than 48 hours
+behind restarts 48 hours back with a line `{"gap":true,"from_block":...,"to_block":...,
+"reason":"no record kept"}`. A supervisor running for the first time starts the record at
+that moment.
 
 ### Known limits
 

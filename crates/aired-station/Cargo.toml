@@ -13,10 +13,12 @@ publish = false
 aired-engine = { path = "../aired-engine" }
 aired-log = { path = "../aired-log" }
 aired-proc = { path = "../aired-proc" }
+aired-render = { path = "../aired-render" }
 aired-ring = { path = "../aired-ring", features = ["events"] }
 clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+time.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -28,7 +30,6 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Thre
 aired-library = { path = "../aired-library" }
 aired-media = { path = "../aired-media" }
 tempfile.workspace = true
-time.workspace = true
 
 [lints]
 workspace = true

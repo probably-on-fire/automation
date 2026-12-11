@@ -599,6 +599,57 @@ fn two_stations_are_separate() {
     }
 }
 
+/// The rows of what aired written so far for `station`, from every day file.
+fn aired_rows(rig: &Rig, station: &str) -> Vec<Value> {
+    let dir = rig.root.join(station).join("state").join("aired");
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "jsonl") {
+            let text = fs::read_to_string(e.path()).unwrap_or_default();
+            out.extend(text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()));
+        }
+    }
+    out
+}
+
+/// The record of what aired, kept by the supervisor while the station plays its three-minute
+/// log with both engines killed once part-way: one row per item, and each row's time on air
+/// is exactly the engine blocks the output's tap shows in its range.
+#[test]
+fn record_matches_tap() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    std::thread::sleep(Duration::from_secs(60));
+    let s = c.sup(n);
+    let (a, b) = (s.pid("wtst", "engine-a").unwrap(), s.pid("wtst", "engine-b").unwrap());
+    c.kill(a, "engine-a");
+    c.kill(b, "engine-b");
+    // The log's 24 items each get their row once their end is recorded.
+    let all_in = wait_until(Duration::from_secs(170), || aired_rows(&rig, "wtst").len() >= 24);
+    let rows = aired_rows(&rig, "wtst");
+    assert!(all_in, "{} rows: {rows:#?}\n{}", rows.len(), c.sup(n).describe());
+    std::thread::sleep(Duration::from_secs(1));
+    let mut ids: Vec<&str> = rows.iter().map(|r| r["item_id"].as_str().unwrap()).collect();
+    ids.sort_unstable();
+    let want: Vec<String> = (0..24).map(|i| format!("i{i:03}")).collect();
+    assert_eq!(ids, want, "one row per item, none twice");
+    let taps = rig.taps("wtst");
+    for r in &rows {
+        let (from, to) = (r["start_block"].as_u64().unwrap(), r["end_block"].as_u64().unwrap());
+        let engine = taps.iter().filter(|t| (from..to).contains(&t.0) && (t.1 == 1 || t.1 == 2)).count() as u64;
+        assert_eq!(r["on_air_ms"].as_u64(), Some(engine * 10), "{r}");
+    }
+    let hit: Vec<&Value> = rows.iter().filter(|r| r["faults"].as_array().unwrap().iter().any(|f| f.as_str().unwrap().starts_with("fallback"))).collect();
+    assert!(!hit.is_empty(), "no row shows the fallback of the kill: {rows:#?}");
+    // Every item past the start played wholly from an engine except where the kill hit.
+    let later = rows.iter().filter(|r| r["item_id"] != "i000" && !hit.contains(r));
+    for r in later {
+        assert_eq!((r["aired"].as_bool(), r["ended"].as_str()), (Some(true), Some("complete")), "{r}");
+    }
+}
+
 /// Linux: the pids running `program` whose command line names a path under `root` (this
 /// test's processes only), sorted.
 #[cfg(target_os = "linux")]
