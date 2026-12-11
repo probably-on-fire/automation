@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use aired_media::{MediaError, StoreWritten};
 
 use crate::index::{Index, Row, Status, system_time_ns, wall_clock_ns};
-use crate::store::{MIN_FREE_BYTES, STORE_DIR, free_bytes, missing_store_files, store_is_away, store_name};
+use crate::store::{MIN_FREE_BYTES, STORE_DIR, free_bytes, missing_store_files_with, store_is_away_with, store_name};
 
 /// File extensions (compared without regard to case) the scanner treats as audio. What each
 /// may hold is in `docs/engine/formats.md`; the decoder goes by a file's content, not its name.
@@ -244,7 +244,9 @@ pub fn watch_pass_with_space(
 /// The pass behind every function above, for an audio folder anywhere ([`Folders`]): a watch
 /// pass when `memory` is given, else a one-shot scan (`apply_removals` as
 /// [`scan_applying_removals`]). `progress` is called after each audio file found is handled
-/// (whether it was converted, left unchanged, or left for later), and once before the first.
+/// (whether it was converted, left unchanged, or left for later), and once before the first;
+/// before that, while the folders are walked, at every folder entry read with `done` 0 and
+/// `total` the audio files found so far (and so too during a one-shot scan's store check).
 #[allow(clippy::too_many_arguments)]
 pub fn run_pass(
     folders: &Folders,
@@ -272,13 +274,12 @@ fn pass(
     progress: &mut dyn FnMut(Progress),
 ) -> ScanReport {
     let station_dir = folders.station.as_path();
-    let mut walk = Walk::default();
+    let mut walking = |found: u64| progress(Progress { done: 0, total: found });
+    let mut walk = Walk::new(&mut walking);
     walk.dir(&folders.audio, "");
-    let mut report = ScanReport {
-        rejected: std::mem::take(&mut walk.bad_names),
-        errors: std::mem::take(&mut walk.errors),
-        ..ScanReport::default()
-    };
+    let Walk { files, seen, unread, bad_names, errors, .. } = walk;
+    let total = files.len() as u64;
+    let mut report = ScanReport { rejected: bad_names, errors, ..ScanReport::default() };
 
     let newest: BTreeMap<String, Row> = match index.rows(u64::MAX) {
         Ok(rows) => rows.into_iter().map(|r| (r.path.clone(), r)).collect(),
@@ -291,7 +292,7 @@ fn pass(
     // Only for the one-shot "still arriving" test; rows are stamped by the index when committed.
     let wall = wall_clock_ns();
     let seen_now: HashMap<String, (u64, u64)> =
-        walk.files.iter().map(|f| (f.rel.clone(), (f.size, f.mtime_ns))).collect();
+        files.iter().map(|f| (f.rel.clone(), (f.size, f.mtime_ns))).collect();
     let mut stopped = false;
     let store = station_dir.join(STORE_DIR);
     // Whether the store is away (see `store_is_away`); looked at when first needed.
@@ -301,11 +302,14 @@ fn pass(
     // for a big library on a share); a one-shot scan looks now.
     let mut again: HashSet<String> = match memory.as_deref_mut() {
         Some(m) => std::mem::take(&mut m.again),
-        None => missing_store_files(station_dir, index).unwrap_or_default().into_iter().collect(),
+        None => missing_store_files_with(station_dir, index, &mut || progress(Progress { done: 0, total }))
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
     };
-    let mut handled = Progress { done: 0, total: walk.files.len() as u64 };
+    let mut handled = Progress { done: 0, total };
     progress(handled);
-    for file in walk.files {
+    for file in files {
         // Counted (and told) at the top of the next turn or after the loop, whichever way
         // this turn ends.
         if handled.done > 0 {
@@ -357,7 +361,7 @@ fn pass(
                 // a conversion must not be what makes an unmounted store look present.
                 let is_away = match away {
                     Some(a) => a,
-                    None => match store_is_away(station_dir, index) {
+                    None => match store_is_away_with(station_dir, index, &mut || progress(handled)) {
                         Ok(a) => *away.insert(a),
                         Err(e) => {
                             // Not known: nothing is converted this pass, and it is not
@@ -470,14 +474,14 @@ fn pass(
             let covered = |b: &String| {
                 b.is_empty() || *path == b || path.strip_prefix(b.as_str()).is_some_and(|r| r.starts_with('/'))
             };
-            !row.is_removed() && !walk.seen.contains(*path) && !walk.unread.iter().any(covered)
+            !row.is_removed() && !seen.contains(*path) && !unread.iter().any(covered)
         })
         .map(|(path, _)| path)
         .collect();
     let mass = vanished.len() > MASS_REMOVAL_MIN && vanished.len() * 2 > live_before;
     // An unmounted share leaves the folder missing or empty: never a reason to remove, however
     // few files vanished.
-    let no_audio = walk.unread.iter().any(String::is_empty) || walk.seen.is_empty();
+    let no_audio = unread.iter().any(String::is_empty) || seen.is_empty();
     let held_back = !vanished.is_empty() && (mass || no_audio);
     let vanished_set: HashSet<String> = vanished.iter().map(|p| (*p).clone()).collect();
     let apply = !held_back
@@ -589,8 +593,10 @@ struct Found {
     mtime_ns: u64,
 }
 
-#[derive(Default)]
-struct Walk {
+struct Walk<'a> {
+    /// Told how many audio files have been found so far, at every folder entry read: a walk
+    /// over a big library on a slow share can take minutes, and the watch shows life meanwhile.
+    found_so_far: &'a mut dyn FnMut(u64),
     files: Vec<Found>,
     /// Every audio path seen on disk, whether or not it could be measured.
     seen: HashSet<String>,
@@ -629,7 +635,22 @@ fn hidden_attribute(_meta: &Metadata) -> bool {
     false
 }
 
-impl Walk {
+impl<'a> Walk<'a> {
+    fn new(found_so_far: &'a mut dyn FnMut(u64)) -> Walk<'a> {
+        Walk {
+            found_so_far,
+            files: Vec::new(),
+            seen: HashSet::new(),
+            unread: Vec::new(),
+            bad_names: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn tick(&mut self) {
+        (self.found_so_far)(self.files.len() as u64);
+    }
+
     fn error(&mut self, rel: &str, why: String) {
         self.errors.push(format!("{}: {why}", shown(rel)));
     }
@@ -646,6 +667,7 @@ impl Walk {
         };
         let mut entries: Vec<(OsString, DirEntry)> = Vec::new();
         for entry in reader {
+            self.tick();
             match entry {
                 Ok(e) => entries.push((e.file_name(), e)),
                 Err(e) => {
@@ -656,6 +678,7 @@ impl Walk {
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, entry) in entries {
+            self.tick();
             self.entry(rel, &name, &entry);
         }
     }

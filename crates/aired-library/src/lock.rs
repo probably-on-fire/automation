@@ -2,11 +2,13 @@
 //! `<station-dir>/library.lock` for as long as they run. Two at once (a scan run by hand beside
 //! the supervisor's watch) could each convert the same new file under the same store name and
 //! rename it over a file a row already names, while an engine has it open.
+//! A scan that finds the lock held stops at once (exit 3); a watch waits for it (see
+//! `aired-library watch`).
 //!
-//! The lock is the operating system's, on the open file: `flock` on Linux and macOS, a file
-//! opened with no sharing on Windows. The system drops it when the process ends, however it
-//! ends, so a crash never leaves a station locked. The holder writes its pid into the file
-//! (readable on Linux and macOS) so the refusal can name it.
+//! The lock is the operating system's, on the open file: `flock` on Linux and macOS,
+//! `LockFileEx` on one byte far past the file's text on Windows. The system drops it when the
+//! process ends, however it ends, so a crash never leaves a station locked. The holder writes
+//! its pid into the file so the refusal can name it.
 //!
 //! The supervisor has its own copy of this pattern (`aired-station`'s `os.rs`); the plan moves
 //! both into `aired-proc` (Plan 4, Task J2).
@@ -64,7 +66,7 @@ pub fn lock_station(station_dir: &Path) -> Result<StationLock, LockError> {
 }
 
 /// The pid written in a lock file, if it can be read.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn pid_in(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
@@ -97,20 +99,41 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::{LockError, options};
+    use super::{LockError, options, pid_in};
     use std::fs::File;
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows::Win32::System::IO::OVERLAPPED;
 
-    /// ERROR_SHARING_VIOLATION.
-    const SHARING_VIOLATION: i32 = 32;
+    /// ERROR_LOCK_VIOLATION.
+    const LOCK_VIOLATION: i32 = 33;
 
     pub fn lock_file(path: &Path) -> Result<File, LockError> {
-        // Share mode 0: nobody else can open the file while we hold it; the system closes the
-        // handle (and so frees the lock) when the process ends.
-        match options().share_mode(0).open(path) {
-            Ok(f) => Ok(f),
-            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => Err(LockError::Held(None)),
+        let file = options().open(path).map_err(LockError::Io)?;
+        // One byte at 4 GiB, far past the pid text: Windows locks are mandatory, so locking
+        // the pid itself would stop a second program reading whose lock it is. The system
+        // frees the lock when the handle is closed, as it is when the process ends.
+        let mut at = OVERLAPPED::default();
+        at.Anonymous.Anonymous.OffsetHigh = 1;
+        // SAFETY: the handle is the open file's own and stays open for the call; `at` lives
+        // for the call, and with no event and a file not opened for overlapped I/O the call
+        // completes before it returns.
+        let locked = unsafe {
+            LockFileEx(
+                HANDLE(file.as_raw_handle()),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                None,
+                1,
+                0,
+                &mut at,
+            )
+        };
+        match locked.map_err(io::Error::from) {
+            Ok(()) => Ok(file),
+            Err(e) if e.raw_os_error() == Some(LOCK_VIOLATION) => Err(LockError::Held(pid_in(path))),
             Err(e) => Err(LockError::Io(e)),
         }
     }
@@ -138,7 +161,7 @@ mod tests {
         let first = lock_station(dir.path()).unwrap();
         match lock_station(dir.path()) {
             Err(LockError::Held(pid)) => {
-                if cfg!(unix) {
+                if cfg!(any(unix, windows)) {
                     assert_eq!(pid, Some(std::process::id()));
                 }
             }

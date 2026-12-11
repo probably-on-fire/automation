@@ -8,7 +8,7 @@
 //! output has published a playhead within a second of start-up.
 //!
 //! At start-up: open the ring, wait up to 1 s for a playhead, run the crash check ([`crash`]),
-//! write the status record ([`status`]), then the main loop, every 5 ms:
+//! write the status record ([`aired_ring::engine_status`]), then the main loop, every 5 ms:
 //!
 //! 1. Heartbeat the ring; read the furthest playhead of the station's outputs
 //!    ([`aired_ring::Playheads`]: a helper thread finds, opens and re-checks the control files;
@@ -70,10 +70,9 @@
 //! run, the in-flight record is not touched (it still holds what the last run left).
 
 mod crash;
-mod status;
 
 pub use crash::*;
-pub use status::{EngineStatus, STATUS_SIZE, read_status, status_path, try_read_status};
+pub use aired_ring::engine_status::{EngineStatus, STATUS_SIZE, read_status, status_path, try_read_status};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -87,7 +86,7 @@ use std::time::{Duration, Instant};
 
 use aired_proc::log::{EventFile, json_str};
 use aired_render::{DecodePhase, RenderEvent, Renderer, Settings};
-use status::StatusWriter;
+use aired_ring::engine_status::StatusWriter;
 use aired_ring::{
     ControlBlock, Geometry, PlayheadNote, Playheads, RingWriter, Role, plan_render, ring_path, station_dir,
     wall_ns,

@@ -79,7 +79,12 @@ and the other places are not mixed in). The index records which one was used
    `adtl`) with the same names: `AUDs`, `SEGs`, `AUDe`, `EOD`, `INTe` (case, and trailing
    spaces or NULs, do not matter; the first point of each name counts; other labels are
    passed over). A point's position is its sample offset (`dwSampleOffset`), in frames at the
-   file's own rate, scaled to 48 kHz. At most 4096 points and a 1 MiB label list are read.
+   file's own rate, scaled to 48 kHz. A point counts only when it names a frame of the audio
+   itself: its chunk id (`fccChunk`) is `data` and its chunk start (`dwChunkStart`) and block
+   start (`dwBlockStart`) are both 0. A point counted from a block of compressed data, or in a
+   playlist or another chunk, is passed over (as if it were not there; with no usable point
+   left, the next place is used). At most 4096 points and a 1 MiB label list are read, and
+   the chunk list is walked for at most 10 000 chunks.
 3. **Tags** `CUE_IN`, `CUE_OUT`, `SEGUE` and `INTRO` (intro end), each a time in seconds
    from the start of the audio (a decimal number, at least 0): ID3v2 `TXXX` frames, Vorbis
    comments (Ogg, Opus, FLAC) and MP4 free-form tags (`----:…:CUE_IN`). A value that is not

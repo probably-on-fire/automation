@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use aired_library::{
-    Index, IndexError, KEEP_OLD_NS, Status, WatchMemory, missing_store_files, scan_once, scan_with_space, store_is_away,
-    store_name, sweep,
+    Index, IndexError, KEEP_OLD_NS, Status, WatchMemory, missing_store_files, missing_store_files_with, scan_once,
+    scan_with_space, store_is_away, store_is_away_with, store_name, sweep, sweep_with,
     wall_clock_ns, watch_pass_with_space,
 };
 use aired_media::{StoreReader, write_store_file};
@@ -467,4 +467,28 @@ fn store_file_cut_short_is_refused_by_the_reader() {
         fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(keep).unwrap();
         assert!(StoreReader::open(&file).is_err(), "a file cut to {keep} of {len} bytes was opened");
     }
+}
+
+/// The checks of the folder of converted audio that can look at every row (a store that is
+/// away, the hourly missing-file check and sweep) say so at every row, so a watch shows it is
+/// alive however large the library.
+#[test]
+fn the_store_checks_tell_they_are_working_row_by_row() {
+    let (_tmp, dir) = common::station();
+    for i in 0..12 {
+        common::write_tone(&dir, &format!("songs/s{i:02}.wav"), 200);
+    }
+    let mut ix = Index::open_rw(&dir).unwrap();
+    assert_eq!(scan_once(&dir, &mut ix, Some(NOW)).converted, 12);
+    let count = |f: &mut dyn FnMut(&mut dyn FnMut())| {
+        let mut n = 0;
+        f(&mut || n += 1);
+        n
+    };
+    assert!(count(&mut |t| assert_eq!(missing_store_files_with(&dir, &ix, t).unwrap().len(), 0)) >= 12);
+    assert!(count(&mut |t| assert_eq!(sweep_with(&dir, &ix, NOW + 1, t).unwrap(), 0)) >= 2 * 12);
+    // Present: it stops at the first file it finds. Away: it looks at every row.
+    assert!(count(&mut |t| assert!(!store_is_away_with(&dir, &ix, t).unwrap())) >= 1);
+    fs::rename(dir.join("store"), dir.join("store-away")).unwrap();
+    assert!(count(&mut |t| assert!(store_is_away_with(&dir, &ix, t).unwrap())) >= 12);
 }

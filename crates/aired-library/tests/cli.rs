@@ -713,26 +713,127 @@ fn start_watch(dir: &Path, extra: &[&str]) -> Watch {
     watch
 }
 
-/// One library program per station: while a watch works on it, a scan (or a second watch)
-/// says so, changes nothing and exits 3. Once the watch has stopped, the scan runs.
+/// One library program per station: while a watch works on it, a scan run by hand says so,
+/// changes nothing and exits 3. Once the watch has stopped, the scan runs.
 #[test]
-fn second_library_program_exits_3() {
+fn a_scan_beside_a_watch_exits_3() {
     let (_tmp, dir) = common::station();
     common::write_tone(&dir, "songs/a.wav", 300);
     let watch = start_watch(&dir, &[]);
     common::write_tone(&dir, "songs/b.wav", 300);
-    for args in [&["scan"][..], &["watch"], &["scan", "--apply-removals"]] {
+    for args in [&["scan"][..], &["scan", "--apply-removals"]] {
         let out = run_briefly(&dir, args);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{args:?}: {err}");
         assert!(err.contains("another library program is working on this station"), "{err}");
-        if cfg!(unix) {
+        if cfg!(any(unix, windows)) {
             assert!(err.contains(&format!("process {}", watch.0.id())), "{err}");
         }
     }
     drop(watch);
     let out = ok(&run(&dir, &["scan"]));
     assert!(out.contains("errors 0"), "{out}");
+}
+
+/// Waits up to 20 s for the station's library status to meet `cond`.
+fn status_when(dir: &Path, what: &str, cond: impl Fn(&aired_library::LibraryStatus) -> bool) -> aired_library::LibraryStatus {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(s) = aired_library::read_status(dir).ok().flatten().filter(|s| cond(s)) {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "the status never showed {what}: {:?}", aired_library::read_status(dir));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A watch that finds another library program at work on the station (a scan by hand, here
+/// the test holding the lock) does not stop, which the supervisor would take for a crash: it
+/// waits, says so in its status while keeping its sign of life moving, and takes over once the
+/// lock is free.
+#[test]
+fn a_watch_waits_for_a_scan_by_hand_and_then_takes_over() {
+    use std::time::{Duration, Instant};
+    let (tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    let rt = tmp.path().join("run");
+    let held = aired_library::lock_station(&dir).unwrap();
+    let mut watch = Watch(
+        Command::new(env!("CARGO_BIN_EXE_aired-library"))
+            .arg("--station-dir")
+            .arg(&dir)
+            .args(["watch", "--interval-seconds", "1", "--runtime-dir", rt.to_str().unwrap(), "--station", "test-station"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let first = status_when(&dir, "waiting", |s| s.waiting_for_lock && s.alive_wall_ms != 0);
+    if cfg!(any(unix, windows)) {
+        assert_eq!(first.lock_holder_pid, Some(std::process::id()));
+    }
+    // The supervisor can find it: the lock is held by a program that is not a watch.
+    let pid_path = aired_proc::pid_file_path(&rt, "test-station", "library");
+    assert_eq!(aired_proc::read_pid_file(&pid_path).map(|r| r.pid), Some(watch.0.id()));
+    // Still waiting, alive, at least every ALIVE_EVERY_MS.
+    let deadline = Instant::now() + Duration::from_millis(aired_library::ALIVE_EVERY_MS + 5_000);
+    let later = loop {
+        assert!(watch.0.try_wait().unwrap().is_none(), "the waiting watch stopped");
+        let s = aired_library::read_status(&dir).unwrap().unwrap();
+        if s.alive_wall_ms > first.alive_wall_ms {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "the waiting watch's sign of life did not move");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(later.waiting_for_lock && later.last_pass_wall_ms == 0, "{later:?}");
+    // Nothing done meanwhile: no index, or an empty one.
+    if let Ok(ix) = Index::open_ro(&dir) {
+        assert!(ix.rows(u64::MAX).unwrap().is_empty());
+    }
+    // The scan by hand finishes: the watch takes over and does its pass.
+    drop(held);
+    let done = status_when(&dir, "a pass", |s| s.last_pass_wall_ms != 0);
+    assert!(!done.waiting_for_lock && done.lock_holder_pid.is_none(), "{done:?}");
+    // A watch takes a file in once two passes in a row find it the same.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Index::open_ro(&dir).unwrap().rows(u64::MAX).unwrap().len() != 1 {
+        assert!(Instant::now() < deadline, "the watch never took the song in");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(watch.0.try_wait().unwrap().is_none());
+    stop_child(&mut watch.0);
+}
+
+/// A second watch beside a running one (which the supervisor would never start, but a person
+/// could) waits too, and never takes the running watch's place in the pid file.
+#[test]
+fn a_second_watch_waits_and_leaves_the_pid_file_alone() {
+    let (tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    let rt = tmp.path().join("run");
+    let rt_arg = ["--runtime-dir", rt.to_str().unwrap(), "--station", "test-station"];
+    let first = start_watch(&dir, &rt_arg);
+    let pid_path = aired_proc::pid_file_path(&rt, "test-station", "library");
+    assert_eq!(aired_proc::read_pid_file(&pid_path).map(|r| r.pid), Some(first.0.id()));
+    let mut second = Watch(
+        Command::new(env!("CARGO_BIN_EXE_aired-library"))
+            .arg("--station-dir")
+            .arg(&dir)
+            .args(["watch", "--interval-seconds", "1"])
+            .args(rt_arg)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    status_when(&dir, "the second watch waiting", |s| s.waiting_for_lock);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(second.0.try_wait().unwrap().is_none(), "the second watch stopped");
+    assert_eq!(aired_proc::read_pid_file(&pid_path).map(|r| r.pid), Some(first.0.id()));
+    stop_child(&mut second.0);
+    drop(first);
 }
 
 /// With the folder of converted audio away (its disk not mounted), a watch converts nothing
@@ -785,25 +886,135 @@ fn import_playlist_start_is_the_time_given() {
     assert_eq!(read_log(&dir, day), first);
 }
 
-/// Given the station's runtime folder while it is on air, the log takes over just past what
+/// Something of a running station that keeps saying it is alive (a sound output's control
+/// file, or an engine's status record) from a thread of its own, every 100 ms, until dropped:
+/// however slow the PC, what it publishes is never taken for stale.
+struct Beating {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Beating {
+    fn start(beat: impl Fn() + Send + 'static) -> Beating {
+        use std::sync::atomic::Ordering;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            beat();
+            tx.send(()).unwrap();
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                beat();
+            }
+        });
+        rx.recv().unwrap();
+        Beating { stop, thread: Some(thread) }
+    }
+
+    /// A sound output `name` of test-station playing at `playhead`.
+    fn output(rt: &Path, name: &str, playhead: u64) -> Beating {
+        let path = aired_ring::ctl_path(rt, "test-station", name).unwrap();
+        let ctl = aired_ring::ControlBlock::open(&path).unwrap();
+        ctl.set_pid(std::process::id());
+        ctl.publish(playhead, 0);
+        drop(ctl);
+        Beating::start(move || aired_ring::ControlBlock::open(&path).unwrap().heartbeat())
+    }
+
+    /// Engine `role` of the station in `dir`, with blocks up to `next` rendered.
+    fn engine(dir: &Path, role: &'static str, next: u64) -> Beating {
+        let state = dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+        Beating::start(move || {
+            let w = aired_ring::engine_status::StatusWriter::open(&state, role).unwrap();
+            let heartbeat_ms = u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap();
+            w.write(&aired_ring::engine_status::EngineStatus {
+                run_id: 1,
+                pid: std::process::id(),
+                next_unrendered: next,
+                heartbeat_ms,
+                stopped: false,
+            });
+        })
+    }
+}
+
+impl Drop for Beating {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn import_today(dir: &Path, extra: &[&str]) -> (String, u64) {
+    fs::write(dir.join("p.m3u"), "songs/a.wav\n").unwrap();
+    let today = OffsetDateTime::now_utc().date();
+    let start = format!("{today}T12:00:00Z");
+    let mut args = vec!["import-playlist", "p.m3u", "--start", start.as_str(), "--replace"];
+    args.extend_from_slice(extra);
+    let out = ok(&run(dir, &args));
+    let published = aired_log::read_published(&dir.join("state")).unwrap();
+    (out, published.last().unwrap().from_block)
+}
+
+/// While the station is on air, an imported log comes into force 250 blocks (2.5 s) past what
 /// the sound outputs are playing (their playhead), not from the PC clock: here the playhead
 /// is far ahead of the PC clock, as it can be (by seconds) while a clock step is caught up.
 #[test]
 fn import_takes_over_past_the_station_playhead() {
     let (tmp, dir) = scanned_station();
-    fs::write(dir.join("p.m3u"), "songs/a.wav\n").unwrap();
     let rt = tmp.path().join("run");
     let ahead = now_block() + 3_000;
-    let ctl = aired_ring::ControlBlock::open(&aired_ring::ctl_path(&rt, "test-station", "main").unwrap()).unwrap();
-    ctl.set_pid(std::process::id());
-    ctl.heartbeat();
-    ctl.publish(ahead, 0);
+    let _main = Beating::output(&rt, "main", ahead);
     // A second output that is not playing (no heartbeat) is not counted.
     let dead = aired_ring::ControlBlock::open(&aired_ring::ctl_path(&rt, "test-station", "spare").unwrap()).unwrap();
     dead.publish(ahead + 50_000, 0);
-    let today = OffsetDateTime::now_utc().date();
-    let start = format!("{today}T12:00:00Z");
-    ok(&run(&dir, &["import-playlist", "p.m3u", "--start", &start, "--runtime-dir", rt.to_str().unwrap()]));
-    let published = aired_log::read_published(&dir.join("state")).unwrap();
-    assert_eq!(published[0].from_block, ahead + aired_ring::MAX_LOOKAHEAD_BLOCKS + 200);
+    let (out, from) = import_today(&dir, &["--runtime-dir", rt.to_str().unwrap()]);
+    assert_eq!(from, ahead + aired_ring::MAX_LOOKAHEAD_BLOCKS + 200);
+    assert!(out.contains("250 blocks (2.5 s) past what the station is playing"), "{out}");
+}
+
+/// Without --runtime-dir, the runtime folder the station's watch was started with (recorded
+/// in the station folder) is where the sound outputs are looked for.
+#[test]
+fn import_finds_the_station_runtime_folder_by_itself() {
+    let (tmp, dir) = scanned_station();
+    let rt = tmp.path().join("run");
+    let ahead = now_block() + 3_000;
+    let _main = Beating::output(&rt, "main", ahead);
+    // What a watch started by the supervisor records.
+    let watch = start_watch(&dir, &["--runtime-dir", rt.to_str().unwrap(), "--station", "test-station"]);
+    drop(watch);
+    assert_eq!(aired_library::read_runtime_dir(&dir).as_deref(), Some(rt.as_path()));
+    let (out, from) = import_today(&dir, &[]);
+    assert_eq!(from, ahead + 250);
+    assert!(out.contains("past what the station is playing"), "{out}");
+}
+
+/// An engine running with no sound output found (its runtime folder unknown, or the outputs
+/// not playing yet): in force 250 blocks past what the engines have already made ready, never
+/// from the PC clock.
+#[test]
+fn import_with_an_engine_running_goes_past_what_it_made_ready() {
+    let (_tmp, dir) = scanned_station();
+    let next = now_block() + 3_000;
+    let _a = Beating::engine(&dir, "a", next);
+    let _b = Beating::engine(&dir, "b", next - 100);
+    let (out, from) = import_today(&dir, &[]);
+    assert_eq!(from, next + 250);
+    assert!(out.contains("past what the station's engines have made ready"), "{out}");
+}
+
+/// No engine running at all: 8 s past the PC clock, and it says so.
+#[test]
+fn import_with_no_engine_running_goes_by_the_clock() {
+    let (_tmp, dir) = scanned_station();
+    let before = now_block();
+    let (out, from) = import_today(&dir, &[]);
+    let after = now_block();
+    assert!((before + 800..=after + 800).contains(&from), "{from} not in {before}+800..={after}+800");
+    assert!(out.contains("no engine of this station is running"), "{out}");
 }

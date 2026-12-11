@@ -1,13 +1,17 @@
 //! Reading a WAV file's own cue points: the post timers of a Broadcast Wave `cart` chunk
 //! (AES46-2002), and the `cue ` chunk's points whose labels (`labl`, in a `LIST` chunk of type
 //! `adtl`) are named as the cart timers are (`AUDs`, `SEGs`, `AUDe`, `EOD`, `INTe`; case and
-//! trailing spaces or NULs do not matter).
+//! trailing spaces or NULs do not matter). A cue point counts only when it is a frame of the
+//! audio itself: its chunk id is `data` and its chunk start and block start are 0 (a point
+//! counted from a block of compressed data, or in another chunk, is passed over).
 //!
 //! The RIFF chunk list is walked with seeks, never read whole, and every step is bounds- and
 //! overflow-checked and moves strictly forward. Anything malformed — a chunk running past the
 //! end of the file, a cart chunk too short to hold its timers — ends the walk: what was found
-//! before it counts, the rest reads as absent.
+//! before it counts, the rest reads as absent. The walk stops after [`MAX_CHUNKS`] chunks, or
+//! once a `cart`, a `cue ` and an `adtl` list have all been found.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -23,6 +27,8 @@ const CUE_POINT_BYTES: usize = 24;
 const MAX_CUE_POINTS: usize = 4096;
 /// A `LIST` `adtl` chunk larger than this is passed over (its labels are not read).
 const MAX_ADTL_BYTES: u64 = 1 << 20;
+/// Chunks looked at, at most: a file of many tiny chunks cannot keep the walk going for long.
+const MAX_CHUNKS: u32 = 10_000;
 
 /// The post timers Aired uses, in sample frames at the file's own rate. `None` when absent.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -93,7 +99,10 @@ fn walk_into<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<(
     }
     // The RIFF size field is not trusted; the file's real length bounds the walk.
     let mut pos: u64 = 12;
-    loop {
+    for _ in 0..MAX_CHUNKS {
+        if found.cart.is_some() && found.cue_seen && found.adtl_seen {
+            return Some(());
+        }
         let data_start = pos.checked_add(8)?;
         if data_start > len {
             return None;
@@ -121,12 +130,15 @@ fn walk_into<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<(
                 found.points = read_cue_points(r, data_start, size)?;
             }
             b"LIST" if !found.adtl_seen && (4..=MAX_ADTL_BYTES).contains(&size) => {
-                let mut body = vec![0u8; usize::try_from(size).ok()?];
+                // The list type first: only an `adtl` list is read whole.
+                let mut kind = [0u8; 4];
                 r.seek(SeekFrom::Start(data_start)).ok()?;
-                r.read_exact(&mut body).ok()?;
-                if &body[..4] == b"adtl" {
+                r.read_exact(&mut kind).ok()?;
+                if &kind == b"adtl" {
+                    let mut body = vec![0u8; usize::try_from(size - 4).ok()?];
+                    r.read_exact(&mut body).ok()?;
                     found.adtl_seen = true;
-                    found.labels = parse_labels(&body[4..]);
+                    found.labels = parse_labels(&body);
                 }
             }
             _ => {}
@@ -135,10 +147,14 @@ fn walk_into<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<(
         // position is at least 8 bytes on, so the walk always ends.
         pos = data_end.checked_add(size & 1)?;
     }
+    None
 }
 
-/// (cue id, sample offset) of each point of a `cue ` chunk of `size` bytes at `at`: a count,
-/// then 24 bytes a point. A count the chunk cannot hold is cut to what it holds.
+/// (cue id, sample offset) of each usable point of a `cue ` chunk of `size` bytes at `at`: a
+/// count, then 24 bytes a point (id, position, chunk id, chunk start, block start, sample
+/// offset). A count the chunk cannot hold is cut to what it holds. A point is usable only when
+/// its chunk id is `data` and its chunk start and block start are 0: then the sample offset is
+/// a frame of the audio. Any other point is left out.
 fn read_cue_points<R: Read + Seek>(r: &mut R, at: u64, size: u64) -> Option<Vec<(u32, u32)>> {
     if size < 4 {
         return None;
@@ -151,7 +167,12 @@ fn read_cue_points<R: Read + Seek>(r: &mut R, at: u64, size: u64) -> Option<Vec<
     let mut raw = vec![0u8; n * CUE_POINT_BYTES];
     r.read_exact(&mut raw).ok()?;
     let word = |p: &[u8], at: usize| u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
-    Some(raw.chunks_exact(CUE_POINT_BYTES).map(|p| (word(p, 0), word(p, 20))).collect())
+    Some(
+        raw.chunks_exact(CUE_POINT_BYTES)
+            .filter(|p| &p[8..12] == b"data" && word(p, 12) == 0 && word(p, 16) == 0)
+            .map(|p| (word(p, 0), word(p, 20)))
+            .collect(),
+    )
 }
 
 /// The `labl` sub-chunks of an `adtl` list (after its type): (cue id, text).
@@ -175,8 +196,13 @@ fn labelled(points: &[(u32, u32)], labels: &[(u32, Vec<u8>)]) -> Option<CartTime
     let mut t = CartTimers::default();
     let mut eod = None;
     let mut any = false;
+    // The first label of each id counts.
+    let mut by_id: HashMap<u32, &[u8]> = HashMap::with_capacity(labels.len());
+    for (id, text) in labels {
+        by_id.entry(*id).or_insert(text);
+    }
     for &(id, offset) in points {
-        let Some((_, text)) = labels.iter().find(|(l, _)| *l == id) else { continue };
+        let Some(text) = by_id.get(&id) else { continue };
         let name = String::from_utf8_lossy(text);
         let name = name.trim_end_matches(|c: char| c == '\0' || c.is_whitespace()).trim_start();
         let slot = match name.to_ascii_uppercase().as_str() {
@@ -260,6 +286,19 @@ mod tests {
         let f = riff(&[fmt(), chunk(b"cart", 2048, &data), chunk(b"data", 4, &[0; 4])]);
         let t = timers_of(&f).unwrap();
         assert_eq!(t, CartTimers { start: Some(1), segue: Some(2), end: Some(3), intro_end: Some(4) });
+    }
+
+    #[test]
+    fn the_walk_stops_after_its_chunk_limit() {
+        let data = cart_data(&[(b"AUDs", 1)]);
+        let cart = chunk(b"cart", 2048, &data);
+        let filler = |n: u32| -> Vec<Vec<u8>> { (0..n).map(|_| chunk(b"junk", 0, &[])).collect() };
+        let mut within = filler(MAX_CHUNKS - 1);
+        within.push(cart.clone());
+        assert_eq!(timers_of(&riff(&within)).unwrap().start, Some(1));
+        let mut past = filler(MAX_CHUNKS);
+        past.push(cart);
+        assert_eq!(timers_of(&riff(&past)), None);
     }
 
     #[test]

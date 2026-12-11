@@ -11,6 +11,7 @@ compile_error!("aired-ring's file layouts are little-endian; big-endian targets 
 
 mod checksum;
 mod control;
+pub mod engine_status;
 mod files;
 mod mapfile;
 mod playheads;

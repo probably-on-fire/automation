@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use aired_library::{
     ALIVE_EVERY_MS, Folders, Index, LibraryStatus, LockError, Progress, Row, ScanReport, Status, WatchMemory,
-    lock_station, missing_store_files, read_status, run_pass, store_is_away, sweep, wall_clock_ns, write_status,
+    lock_station, missing_store_files_with, read_status, run_pass, store_is_away_with, sweep_with, wall_clock_ns,
+    write_status,
 };
 use aired_log::{Item, Kind, Log, Segue, Timing};
 use aired_media::PROGRAM_RATE;
@@ -91,16 +92,17 @@ enum Command {
         /// Overwrite logs that already exist in logs/.
         #[arg(long)]
         replace: bool,
-        /// The station's runtime folder, while it is on air: the log then takes over from just
-        /// past what the station is playing, read from its sound outputs, instead of from the
-        /// PC clock (which can be a few seconds off the programme while a clock step is being
-        /// caught up).
+        /// The station's runtime folder. Not needed when the station's watch has run: the
+        /// runtime folder it was started with is used. While the station is on air the log
+        /// takes over 2.5 s past what its sound outputs are playing; failing that, past what
+        /// its engines have made ready; only with no engine running, 8 s past the PC clock.
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
     },
 }
 
-/// Exit status when another library program holds the station's lock.
+/// Exit status of a scan (or other one-off command) when another library program holds the
+/// station's lock. A watch never exits with it: it waits for the lock.
 const EXIT_BUSY: u8 = 3;
 
 /// Why a command failed, and the exit status to give.
@@ -200,8 +202,18 @@ fn cmd_scan(folders: &Folders, effective_ns: Option<u64>, apply_removals: bool) 
     }
 }
 
+/// How often a watch waiting for the station's lock tries it again.
+const LOCK_RETRY: Duration = Duration::from_millis(500);
+
 /// Scans every `interval_seconds` until a stop signal. Long-running, so it writes through the
 /// shared logger (stderr, never blocking, never panicking on a closed pipe), not print macros.
+///
+/// When another library program holds the station's lock (a scan run by hand), the watch
+/// waits for it instead of stopping: the supervisor takes any stop for a crash. Meanwhile it
+/// does nothing but say in its status that it is waiting, with its sign of life, and it takes
+/// over as soon as the lock is free. (A second watch beside a running one, which the
+/// supervisor never starts, waits the same way; meanwhile both write the status file, so it
+/// says "waiting" at times though the running watch is working.)
 fn cmd_watch(folders: &Folders, interval_seconds: u64, pid_at: Option<(&Path, &str)>) -> Result<(), Failure> {
     // Panics (caught ones too) become one non-blocking log line, never a stderr write.
     aired_proc::install_panic_hook();
@@ -209,17 +221,83 @@ fn cmd_watch(folders: &Folders, interval_seconds: u64, pid_at: Option<(&Path, &s
     if let Some((_, station)) = pid_at.filter(|(_, s)| !aired_log::valid_station_id(s)) {
         return Err(format!("bad station id {station:?} (must match ^[a-z0-9-]{{1,32}}$)").into());
     }
-    // Before the pid file: a second watch must not take the first one's place there.
-    let _lock = lock_station(&folders.station)?;
-    let _pid_file = match pid_at {
-        None => None,
-        Some((runtime_dir, station)) => {
-            let path = aired_proc::pid_file_path(runtime_dir, station, "library");
-            Some(aired_proc::PidFile::write(&path).map_err(|e| format!("cannot write {}: {e}", path.display()))?)
+    let stopping = || stop.load(Ordering::SeqCst);
+    let dir = folders.station.as_path();
+    // What the last watch found stands until this one has looked (the supervisor's alarms
+    // read it); how far its pass had got does not.
+    let mut start = read_status(dir).ok().flatten().unwrap_or_default();
+    start.pass_files_done = 0;
+    start.pass_files_total = 0;
+    start.waiting_for_lock = false;
+    start.lock_holder_pid = None;
+    let pulse = Pulse::new(dir, start);
+    let pid_path = pid_at.map(|(runtime_dir, station)| aired_proc::pid_file_path(runtime_dir, station, "library"));
+    let write_pid = |path: &Path| {
+        aired_proc::PidFile::write(path).map_err(|e| Failure::from(format!("cannot write {}: {e}", path.display())))
+    };
+    let mut pid_file = None;
+    let mut waiting = false;
+    let _lock = loop {
+        match lock_station(dir) {
+            Ok(lock) => break lock,
+            Err(LockError::Held(holder)) => {
+                if !waiting {
+                    waiting = true;
+                    let who = holder.map_or_else(String::new, |p| format!(" (process {p})"));
+                    aired_proc::say(format!(
+                        "waiting\tanother library program{who} is working on this station; this watch starts when it has finished"
+                    ));
+                    {
+                        let mut st = pulse.status.borrow_mut();
+                        st.waiting_for_lock = true;
+                        st.lock_holder_pid = holder;
+                    }
+                    pulse.write();
+                    // The supervisor finds its watch by the pid file, so a watch waiting for a
+                    // scan by hand writes it now. It is left alone when it names the program
+                    // holding the lock: that is a watch already, and keeps its place.
+                    if let Some(path) = &pid_path {
+                        let holder_is_named = holder.is_some() && aired_proc::read_pid_file(path).map(|r| r.pid) == holder;
+                        if !holder_is_named {
+                            pid_file = Some(write_pid(path)?);
+                        }
+                    }
+                } else {
+                    pulse.alive();
+                }
+                let until = Instant::now() + LOCK_RETRY;
+                while Instant::now() < until {
+                    if stopping() {
+                        aired_proc::say("stopped");
+                        aired_proc::log::flush(Duration::from_secs(2));
+                        aired_proc::stop_finished();
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
     };
-    let stopping = || stop.load(Ordering::SeqCst);
-    let result = watch_loop(folders, interval_seconds, &stopping).map_err(Failure::from);
+    if waiting {
+        aired_proc::say("the other library program has finished; this watch takes over");
+        let mut st = pulse.status.borrow_mut();
+        st.waiting_for_lock = false;
+        st.lock_holder_pid = None;
+    }
+    if let Some(path) = &pid_path
+        && pid_file.is_none()
+    {
+        pid_file = Some(write_pid(path)?);
+    }
+    let _pid_file = pid_file;
+    // For import-playlist, which finds the station's sound outputs from it.
+    if let Some((runtime_dir, _)) = pid_at
+        && let Err(e) = aired_library::write_runtime_dir(dir, runtime_dir)
+    {
+        aired_proc::say(format!("error\tcannot record the runtime folder in {}: {e}", dir.join("state").display()));
+    }
+    let result = watch_loop(folders, interval_seconds, &stopping, &pulse).map_err(Failure::from);
     if result.is_ok() {
         aired_proc::say("stopped");
     }
@@ -240,14 +318,24 @@ struct Pulse<'a> {
     status: RefCell<LibraryStatus>,
     written: Cell<Option<Instant>>,
     failing: Cell<bool>,
+    /// The monotonic clock (a test's own in tests).
+    clock: Box<dyn Fn() -> Instant + 'a>,
 }
 
-impl Pulse<'_> {
+impl<'a> Pulse<'a> {
+    fn new(dir: &'a Path, status: LibraryStatus) -> Pulse<'a> {
+        Pulse::with_clock(dir, status, Box::new(Instant::now))
+    }
+
+    fn with_clock(dir: &'a Path, status: LibraryStatus, clock: Box<dyn Fn() -> Instant + 'a>) -> Pulse<'a> {
+        Pulse { dir, status: RefCell::new(status), written: Cell::new(None), failing: Cell::new(false), clock }
+    }
+
     /// Writes the status now, with `alive_wall_ms` set to now.
     fn write(&self) {
         let mut st = self.status.borrow_mut();
         st.alive_wall_ms = wall_clock_ns() / 1_000_000;
-        self.written.set(Some(Instant::now()));
+        self.written.set(Some((self.clock)()));
         match write_status(self.dir, &st) {
             Ok(()) => self.failing.set(false),
             // Said once, not at every try, until it works again.
@@ -261,7 +349,8 @@ impl Pulse<'_> {
     /// Writes the status if it was last written half of [`ALIVE_EVERY_MS`] ago or more.
     fn alive(&self) {
         let due = Duration::from_millis(ALIVE_EVERY_MS / 2);
-        if self.written.get().is_none_or(|t| t.elapsed() >= due) {
+        let now = (self.clock)();
+        if self.written.get().is_none_or(|t| now.saturating_duration_since(t) >= due) {
             self.write();
         }
     }
@@ -277,7 +366,7 @@ impl Pulse<'_> {
     }
 }
 
-fn watch_loop(folders: &Folders, interval_seconds: u64, stopping: &dyn Fn() -> bool) -> Result<(), String> {
+fn watch_loop(folders: &Folders, interval_seconds: u64, stopping: &dyn Fn() -> bool, pulse: &Pulse) -> Result<(), String> {
     let dir = folders.station.as_path();
     let mut ix = Index::open_rw(dir).map_err(err)?;
     let interval = Duration::from_secs(interval_seconds);
@@ -286,23 +375,25 @@ fn watch_loop(folders: &Folders, interval_seconds: u64, stopping: &dyn Fn() -> b
     let mut last_sweep: Option<Instant> = None;
     let mut last_full: Option<Instant> = None;
     let mut last_away: Option<Instant> = None;
-    // What the last watch found stands until this one has looked (the supervisor's alarms
-    // read it), except what can be looked at now. Then it is written at once: alive.
-    let mut start = read_status(dir).ok().flatten().unwrap_or_default();
-    start.store_is_away = store_is_away(dir, &ix).unwrap_or(start.store_is_away);
-    let pulse = Pulse { dir, status: RefCell::new(start), written: Cell::new(None), failing: Cell::new(false) };
+    // Written at once: alive, and whether the store is away (looked at now).
+    pulse.write();
+    let away = store_is_away_with(dir, &ix, &mut || pulse.alive());
+    {
+        let mut st = pulse.status.borrow_mut();
+        st.store_is_away = away.unwrap_or(st.store_is_away);
+    }
     pulse.write();
     while !stopping() {
         let started = Instant::now();
         if last_sweep.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
             last_sweep = Some(started);
-            match sweep(dir, &ix, wall_clock_ns()) {
+            match sweep_with(dir, &ix, wall_clock_ns(), &mut || pulse.alive()) {
                 Ok(0) => {}
                 Ok(n) => aired_proc::say(format!("sweep: deleted {n} old store file(s)")),
                 Err(e) => aired_proc::say(format!("error\tsweep: {e}")),
             }
             // With the hourly sweep: ok rows whose converted copy is gone are converted again.
-            match missing_store_files(dir, &ix) {
+            match missing_store_files_with(dir, &ix, &mut || pulse.alive()) {
                 Ok(missing) if missing.is_empty() => {}
                 Ok(missing) => {
                     aired_proc::say(format!("store: {} converted file(s) missing; converting again", missing.len()));
@@ -314,21 +405,24 @@ fn watch_loop(folders: &Folders, interval_seconds: u64, stopping: &dyn Fn() -> b
         let mut convert = |s: &Path, d: &Path| aired_media::write_store_file_with(s, d, &mut || pulse.alive());
         let r = run_pass(folders, &mut ix, None, Some(&mut memory), &mut convert, stopping, false, &mut |p| pulse.progress(p));
         // For the supervisor's alarms: what the index does not record.
+        // Looked at every pass, so the alarm is up while the store is away even when no file
+        // is waiting for it (cheap: see `store_is_away`). When the index cannot be read it is
+        // not known: the last answer stands.
+        let was_away = pulse.status.borrow().store_is_away;
+        let away_now = r.store_away > 0 || store_is_away_with(dir, &ix, &mut || pulse.alive()).unwrap_or(was_away);
         {
             let mut st = pulse.status.borrow_mut();
-            let was_away = st.store_is_away;
             *st = LibraryStatus {
                 held_removals: u64::from(r.held),
                 disk_full: r.disk_full,
                 store_away: u64::from(r.store_away),
-                // Looked at every pass, so the alarm is up while the store is away even when no
-                // file is waiting for it (cheap: see `store_is_away`). When the index cannot be
-                // read it is not known: the last answer stands.
-                store_is_away: r.store_away > 0 || store_is_away(dir, &ix).unwrap_or(was_away),
+                store_is_away: away_now,
                 last_pass_wall_ms: wall_clock_ns() / 1_000_000,
                 alive_wall_ms: 0,
                 pass_files_done: 0,
                 pass_files_total: 0,
+                waiting_for_lock: false,
+                lock_holder_pid: None,
             };
         }
         pulse.write();
@@ -390,7 +484,7 @@ fn cmd_list(dir: &Path, rejected_only: bool) -> Result<(), String> {
 
 fn cmd_sweep(dir: &Path) -> Result<(), String> {
     let ix = Index::open_ro(dir).map_err(err)?;
-    let n = sweep(dir, &ix, wall_clock_ns()).map_err(err)?;
+    let n = aired_library::sweep(dir, &ix, wall_clock_ns()).map_err(err)?;
     println!("deleted {n} old store file(s)");
     Ok(())
 }
@@ -703,19 +797,24 @@ fn rfc3339(ns: u64) -> String {
 /// How far past the station's furthest playhead a published log comes into force, in 10 ms
 /// blocks: past any block an engine can have rendered (the playhead plus the largest
 /// look-ahead a station may have, [`aired_ring::MAX_LOOKAHEAD_BLOCKS`]), plus the 2 s the
-/// supervisor leaves for a log dropped in `logs/`.
+/// supervisor leaves for a log dropped in `logs/`. 250 blocks, 2.5 s.
 const PUBLISH_PAST_PLAYHEAD_BLOCKS: u64 = aired_ring::MAX_LOOKAHEAD_BLOCKS + 200;
-/// How far past the PC clock's block a published log comes into force when no playhead can
-/// be read (no runtime folder given, or no sound output playing): 8 s. While an output is
-/// catching up a clock step its playhead can be up to about 5 s ahead of the PC clock; this
-/// stays past what it can have rendered then too.
+/// How far past the PC clock's block a published log comes into force when no engine of the
+/// station is running: 8 s.
 const PUBLISH_PAST_CLOCK_BLOCKS: u64 = 800;
-/// A sound output whose heartbeat is older than this is not taken to be playing.
+/// A sound output or engine whose heartbeat is older than this is not taken to be running.
 const PLAYING_HEARTBEAT_MS: u64 = 2_000;
+/// The engines' roles, as their status records are named (`state/status-<role>.bin`).
+const ENGINE_ROLES: [&str; 2] = ["a", "b"];
 
 /// The furthest playhead of the station's sound outputs that are playing (a control file
-/// `output-*.ctl` in `<runtime>/<station>/` whose heartbeat is under 2 s old), if any. Only
-/// reads: never creates or changes a file.
+/// `output-*.ctl` in `<runtime>/<station>/` whose heartbeat is under 2 s old), if any.
+///
+/// Read through [`aired_ring::ControlView`], which maps a control file read-only, rather than
+/// [`aired_ring::PlayheadWatcher`] or [`aired_ring::ControlBlock`]: those open the file for
+/// writing and create it when it is missing, and this command must never create, change or
+/// take over a file of a running output. A control file left by an output that has stopped
+/// keeps its last playhead; the heartbeat rule leaves it out.
 fn furthest_playhead(runtime: &Path, station: &str) -> Option<u64> {
     let dir = aired_ring::station_dir(runtime, station).ok()?;
     let now_ms = wall_clock_ns() / 1_000_000;
@@ -738,12 +837,59 @@ fn furthest_playhead(runtime: &Path, station: &str) -> Option<u64> {
     best
 }
 
-/// The block a log imported now comes into force from: past the furthest playhead of the
-/// station's sound outputs when they can be read, and never earlier than 8 s past the PC
-/// clock. The PC clock only ever moves it later.
-fn publish_from_block(now_block: u64, playhead: Option<u64>) -> u64 {
-    let by_clock = now_block.saturating_add(PUBLISH_PAST_CLOCK_BLOCKS);
-    playhead.map_or(by_clock, |p| p.saturating_add(PUBLISH_PAST_PLAYHEAD_BLOCKS).max(by_clock))
+/// The furthest block the station's running engines have made ready (the first block not yet
+/// rendered of each engine whose status record, in the station folder, is under 2 s old).
+/// Only reads.
+fn furthest_rendered(state: &Path) -> Option<u64> {
+    let now_ms = wall_clock_ns() / 1_000_000;
+    ENGINE_ROLES
+        .iter()
+        .filter_map(|role| aired_ring::engine_status::read_status(state, role))
+        .filter(|s| s.heartbeat_ms != 0 && now_ms.abs_diff(s.heartbeat_ms) <= PLAYING_HEARTBEAT_MS)
+        .map(|s| s.next_unrendered)
+        .max()
+}
+
+/// From which block a log published now is in force, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakeOver {
+    /// 250 blocks past the furthest playhead of the station's sound outputs.
+    PastPlayhead(u64),
+    /// No sound output found, but an engine is running: 250 blocks past what the engines
+    /// have made ready (which is at or past the playhead).
+    PastRendered(u64),
+    /// No engine of the station is running: 800 blocks past the PC clock.
+    ByClock(u64),
+}
+
+impl TakeOver {
+    fn block(self) -> u64 {
+        match self {
+            TakeOver::PastPlayhead(b) | TakeOver::PastRendered(b) | TakeOver::ByClock(b) => b,
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            TakeOver::PastPlayhead(_) => "250 blocks (2.5 s) past what the station is playing",
+            TakeOver::PastRendered(_) => {
+                "250 blocks (2.5 s) past what the station's engines have made ready; no sound output was found playing"
+            }
+            TakeOver::ByClock(_) => "8 s from now by this PC's clock, as no engine of this station is running",
+        }
+    }
+}
+
+/// The rule, in order: past the playhead of the sound outputs when one is found playing
+/// (looked for in `runtime_dir`, else in the runtime folder the station's watch recorded);
+/// else past what a running engine has made ready; only when no engine is running at all,
+/// past the PC clock.
+fn take_over_block(now_block: u64, playhead: Option<u64>, rendered: Option<u64>) -> TakeOver {
+    match (playhead, rendered) {
+        (Some(p), _) => TakeOver::PastPlayhead(p.saturating_add(PUBLISH_PAST_PLAYHEAD_BLOCKS)),
+        (None, Some(r)) => TakeOver::PastRendered(r.saturating_add(PUBLISH_PAST_PLAYHEAD_BLOCKS)),
+        (None, None) => TakeOver::ByClock(now_block.saturating_add(PUBLISH_PAST_CLOCK_BLOCKS)),
+    }
 }
 
 fn cmd_import(
@@ -855,8 +1001,10 @@ fn cmd_import(
     // Every item's time above comes from --start alone; the PC clock and the station's
     // playhead only say from which block the published version is in force.
     let now_block = unix_ns(OffsetDateTime::now_utc()) / 10_000_000;
-    let playhead = runtime_dir.and_then(|rt| furthest_playhead(rt, &station));
-    let from_block = publish_from_block(now_block, playhead);
+    let runtime_dir = runtime_dir.map(Path::to_path_buf).or_else(|| aired_library::read_runtime_dir(dir));
+    let playhead = runtime_dir.as_deref().and_then(|rt| furthest_playhead(rt, &station));
+    let take_over = take_over_block(now_block, playhead, furthest_rendered(&state));
+    let from_block = take_over.block();
     for (target, json, log) in out {
         let logs_dir = target.parent().expect("a log path has a folder");
         fs::create_dir_all(logs_dir).map_err(|e| format!("{}: {e}", logs_dir.display()))?;
@@ -867,7 +1015,13 @@ fn cmd_import(
         let (p, wrote) = aired_log::publish_reporting(&state, &log, from_block)
             .map_err(|e| format!("publishing the log for {}: {e}", log.date))?;
         if wrote {
-            println!("published {} as version {} (in force from block {})", log.date, p.version, p.from_block);
+            println!(
+                "published {} as version {}, in force from block {}: {}",
+                log.date,
+                p.version,
+                p.from_block,
+                take_over.words()
+            );
         } else {
             println!("{} is unchanged: already published as version {}", log.date, p.version);
         }
@@ -879,32 +1033,33 @@ fn cmd_import(
 mod tests {
     use super::*;
 
-    fn pulse(dir: &Path) -> Pulse<'_> {
-        Pulse { dir, status: RefCell::new(LibraryStatus::default()), written: Cell::new(None), failing: Cell::new(false) }
-    }
-
     /// During a pass the status is written as the pass gets on, at most every half of
-    /// ALIVE_EVERY_MS, so it moves at least every ALIVE_EVERY_MS while files are handled.
+    /// ALIVE_EVERY_MS, so it moves at least every ALIVE_EVERY_MS while files are handled. The
+    /// pulse runs on a clock of the test's own, so a slow PC cannot change what it sees.
     #[test]
     fn a_pass_under_way_shows_life_in_the_status() {
         let dir = tempfile::tempdir().unwrap();
-        let p = pulse(dir.path());
+        let t0 = Instant::now();
+        let at = Cell::new(t0);
+        let p = Pulse::with_clock(dir.path(), LibraryStatus::default(), Box::new(|| at.get()));
+        let half = Duration::from_millis(ALIVE_EVERY_MS / 2);
         p.progress(Progress { done: 0, total: 40 });
         let first = read_status(dir.path()).unwrap().unwrap();
         assert!(first.alive_wall_ms > 0);
         assert_eq!((first.pass_files_done, first.pass_files_total, first.last_pass_wall_ms), (0, 40, 0));
-        // Soon after: not written again (a pass over a big library calls this per file).
+        // Just under half the interval later: not written again (a pass over a big library
+        // calls this per file).
+        at.set(t0 + half - Duration::from_millis(1));
         p.progress(Progress { done: 1, total: 40 });
         assert_eq!(read_status(dir.path()).unwrap().unwrap().pass_files_done, 0);
         // Half the interval later: written, with how far the pass has got.
-        let back = Instant::now().checked_sub(Duration::from_millis(ALIVE_EVERY_MS / 2)).unwrap();
-        p.written.set(Some(back));
+        at.set(t0 + half);
         p.progress(Progress { done: 7, total: 40 });
         let later = read_status(dir.path()).unwrap().unwrap();
         assert_eq!((later.pass_files_done, later.pass_files_total), (7, 40));
         assert!(later.alive_wall_ms >= first.alive_wall_ms);
         // The converter's calls (one long file) count as life too.
-        p.written.set(Some(back));
+        at.set(t0 + half * 2);
         std::fs::remove_file(aired_library::status_path(dir.path())).unwrap();
         p.alive();
         assert!(read_status(dir.path()).unwrap().is_some());

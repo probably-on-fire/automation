@@ -1,4 +1,6 @@
-//! The status record: `<state>/status-<role>.bin`, a small memory-mapped file the engine
+//! An engine's status record (written by `aired-engine`, read by the supervisor and by
+//! `aired-library import-playlist`; here so both can use it without depending on the engine):
+//! `<state>/status-<role>.bin`, a small memory-mapped file the engine
 //! rewrites about every 100 ms (and at start), for a supervisor to see how it is doing without
 //! talking to it. Writing it is a few stores into memory, never a file write in the loop.
 //!
@@ -88,22 +90,22 @@ impl Words {
 }
 
 /// The engine's side: opens (creating) and updates its own role's record.
-pub(crate) struct StatusWriter {
+pub struct StatusWriter {
     words: Words,
     path: PathBuf,
-    id: Option<aired_ring::FileId>,
+    id: Option<crate::FileId>,
 }
 
 impl StatusWriter {
-    pub(crate) fn open(state_dir: &Path, role: &str) -> io::Result<StatusWriter> {
+    pub fn open(state_dir: &Path, role: &str) -> io::Result<StatusWriter> {
         let path = status_path(state_dir, role);
-        aired_ring::create_zeroed(&path, STATUS_SIZE as u64)?;
+        crate::create_zeroed(&path, STATUS_SIZE as u64)?;
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         if file.metadata()?.len() != STATUS_SIZE as u64 {
             file.set_len(0)?;
-            aired_ring::fill_with_zeros(&mut file, STATUS_SIZE as u64)?;
+            crate::fill_with_zeros(&mut file, STATUS_SIZE as u64)?;
         }
-        let id = aired_ring::FileId::of_file(&file).ok();
+        let id = crate::FileId::of_file(&file).ok();
         // SAFETY: the file is exactly STATUS_SIZE bytes; this code never shrinks it once
         // mapped. Readers in other processes touch it only through atomics (see `Words`).
         let map = unsafe { MmapOptions::new().len(STATUS_SIZE).map_mut(&file)? };
@@ -121,11 +123,11 @@ impl StatusWriter {
 
     /// Whether the path still names the mapped file (false once the state folder or the file
     /// was removed or replaced: open it again).
-    pub(crate) fn still_at_path(&self) -> bool {
-        aired_ring::still_at(self.id, &self.path)
+    pub fn still_at_path(&self) -> bool {
+        crate::still_at(self.id, &self.path)
     }
 
-    pub(crate) fn write(&self, st: &EngineStatus) {
+    pub fn write(&self, st: &EngineStatus) {
         let w = &self.words;
         let seq = w.u64_at(OFF_SEQ);
         // Only this writer updates the record, so the sequence it reads is its own and even.

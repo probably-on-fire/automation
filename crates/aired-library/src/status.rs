@@ -1,7 +1,8 @@
 //! `<station-dir>/state/library-status.json`: what the last pass of a watch found that the
 //! index itself does not record, for the supervisor's alarms, and whether the watch is alive:
 //! `{"held_removals":N,"disk_full":N,"store_away":N,"store_is_away":bool,"last_pass_wall_ms":N,
-//! "alive_wall_ms":N,"pass_files_done":N,"pass_files_total":N}`.
+//! "alive_wall_ms":N,"pass_files_done":N,"pass_files_total":N,"waiting_for_lock":bool,
+//! "lock_holder_pid":N|null}`.
 //!
 //! Written by `aired-library watch` (temporary file, sync, rename, so a reader sees a whole
 //! file or none) when it starts, after every pass, and **during a pass at least every
@@ -12,6 +13,14 @@
 //! `alive_wall_ms` (falling back to `last_pass_wall_ms` for a file written before it existed):
 //! it moves at least every [`ALIVE_EVERY_MS`], except while one single file is being converted,
 //! which for a file of several hours on a slow PC can take a minute or two.
+//!
+//! A watch that finds another library program working on the station (a scan run by hand)
+//! waits for it rather than stopping: meanwhile `waiting_for_lock` is true, `lock_holder_pid`
+//! names that program when it is known, and `alive_wall_ms` still moves at the same interval.
+//!
+//! Next to it, `<station-dir>/state/library-runtime-dir` holds the runtime folder the watch was
+//! started with (one line, the path), so `import-playlist` can find the station's sound outputs
+//! without being told where they are.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -54,6 +63,13 @@ pub struct LibraryStatus {
     /// Audio files the pass under way found; 0 between passes.
     #[serde(default)]
     pub pass_files_total: u64,
+    /// The watch is waiting for another library program to finish with the station (it does
+    /// nothing else meanwhile). Absent in an older file: false.
+    #[serde(default)]
+    pub waiting_for_lock: bool,
+    /// The process id of the program waited for, when it is known.
+    #[serde(default)]
+    pub lock_holder_pid: Option<u32>,
 }
 
 impl LibraryStatus {
@@ -93,6 +109,30 @@ pub fn read_status(station_dir: &Path) -> io::Result<Option<LibraryStatus>> {
     }
 }
 
+/// The file naming the runtime folder a watch was started with, in `<station-dir>/state`.
+pub const RUNTIME_DIR_FILE: &str = "library-runtime-dir";
+
+/// Records the runtime folder (temporary file, sync, rename).
+pub fn write_runtime_dir(station_dir: &Path, runtime_dir: &Path) -> io::Result<()> {
+    let dir = station_dir.join("state");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(RUNTIME_DIR_FILE);
+    let tmp = path.with_extension("tmp");
+    let mut f = File::create(&tmp)?;
+    let text = runtime_dir.to_str().ok_or_else(|| io::Error::other("the runtime folder's name is not text"))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, &path)
+}
+
+/// The runtime folder a watch of this station was last started with, if any was recorded.
+pub fn read_runtime_dir(station_dir: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(station_dir.join("state").join(RUNTIME_DIR_FILE)).ok()?;
+    let text = text.trim_end_matches(['\r', '\n']);
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +150,8 @@ mod tests {
             alive_wall_ms: 1_800_000_009_000,
             pass_files_done: 7,
             pass_files_total: 40,
+            waiting_for_lock: true,
+            lock_holder_pid: Some(4242),
         };
         write_status(dir.path(), &s).unwrap();
         assert_eq!(read_status(dir.path()).unwrap(), Some(s));
@@ -121,5 +163,15 @@ mod tests {
         let old = read_status(dir.path()).unwrap().unwrap();
         assert_eq!((old.held_removals, old.store_away, old.store_is_away, old.last_pass_wall_ms), (1, 0, false, 5));
         assert_eq!((old.alive_wall_ms, old.pass_files_done, old.pass_files_total, old.alive_at_wall_ms()), (0, 0, 0, 5));
+        assert_eq!((old.waiting_for_lock, old.lock_holder_pid), (false, None));
+    }
+
+    #[test]
+    fn runtime_dir_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_runtime_dir(dir.path()), None);
+        let rt = dir.path().join("run dir");
+        write_runtime_dir(dir.path(), &rt).unwrap();
+        assert_eq!(read_runtime_dir(dir.path()), Some(rt));
     }
 }

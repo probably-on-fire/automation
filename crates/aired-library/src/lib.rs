@@ -19,5 +19,11 @@ pub use scan::{
     ScanReport, WatchMemory, category_of, run_pass, scan_applying_removals, scan_once, scan_once_with, scan_until,
     scan_with_space, watch_pass, watch_pass_with_space,
 };
-pub use status::{ALIVE_EVERY_MS, LibraryStatus, STATUS_FILE, read_status, status_path, write_status};
-pub use store::{KEEP_OLD_NS, MIN_FREE_BYTES, STORE_DIR, free_bytes, missing_store_files, store_is_away, store_name, sweep};
+pub use status::{
+    ALIVE_EVERY_MS, LibraryStatus, RUNTIME_DIR_FILE, STATUS_FILE, read_runtime_dir, read_status, status_path, write_runtime_dir,
+    write_status,
+};
+pub use store::{
+    KEEP_OLD_NS, MIN_FREE_BYTES, STORE_DIR, free_bytes, missing_store_files, missing_store_files_with, store_is_away,
+    store_is_away_with, store_name, sweep, sweep_with,
+};

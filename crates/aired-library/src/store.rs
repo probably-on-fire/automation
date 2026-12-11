@@ -64,7 +64,7 @@ pub fn free_bytes(dir: &Path) -> io::Result<u64> {
     Ok(free)
 }
 
-fn files_in(store: &Path) -> io::Result<Vec<(PathBuf, String)>> {
+fn files_in(store: &Path, tick: &mut dyn FnMut()) -> io::Result<Vec<(PathBuf, String)>> {
     let mut out = Vec::new();
     let top = match fs::read_dir(store) {
         Ok(rd) => rd,
@@ -77,7 +77,9 @@ fn files_in(store: &Path) -> io::Result<Vec<(PathBuf, String)>> {
             continue;
         }
         let dir = sub.file_name().to_string_lossy().into_owned();
+        tick();
         for f in fs::read_dir(sub.path())? {
+            tick();
             let f = f?;
             if f.file_type()?.is_file() {
                 out.push((f.path(), format!("{dir}/{}", f.file_name().to_string_lossy())));
@@ -97,11 +99,17 @@ struct StoreLook {
     unknown: usize,
 }
 
-fn look_at_store(station_dir: &Path, index: &Index, stop_at_first_present: bool) -> io::Result<StoreLook> {
+fn look_at_store(
+    station_dir: &Path,
+    index: &Index,
+    stop_at_first_present: bool,
+    tick: &mut dyn FnMut(),
+) -> io::Result<StoreLook> {
     let store = station_dir.join(STORE_DIR);
     let mut look = StoreLook { missing: Vec::new(), present: 0, unknown: 0 };
     index
         .each_store_file(|path, file| {
+            tick();
             match fs::metadata(store.join(file)) {
                 Ok(_) => {
                     look.present += 1;
@@ -138,7 +146,13 @@ fn look_at_store(station_dir: &Path, index: &Index, stop_at_first_present: bool)
 /// first file it finds (usually the first row: one row and one `stat`). Only while the store
 /// is away (or nearly all its files are lost) does it look at every row.
 pub fn store_is_away(station_dir: &Path, index: &Index) -> io::Result<bool> {
-    let look = look_at_store(station_dir, index, true)?;
+    store_is_away_with(station_dir, index, &mut || {})
+}
+
+/// [`store_is_away`], calling `tick` at every row it looks at (so a caller can show it is
+/// alive while a store that is away makes it look at every row).
+pub fn store_is_away_with(station_dir: &Path, index: &Index, tick: &mut dyn FnMut()) -> io::Result<bool> {
+    let look = look_at_store(station_dir, index, true, tick)?;
     Ok(look.present == 0 && look.missing.len() + look.unknown >= crate::MASS_REMOVAL_MIN)
 }
 
@@ -152,12 +166,17 @@ pub fn store_is_away(station_dir: &Path, index: &Index) -> io::Result<bool> {
 /// folder cannot be read at all, so the whole library is not converted again into the wrong
 /// place.
 pub fn missing_store_files(station_dir: &Path, index: &Index) -> io::Result<Vec<String>> {
+    missing_store_files_with(station_dir, index, &mut || {})
+}
+
+/// [`missing_store_files`], calling `tick` at every row it looks at.
+pub fn missing_store_files_with(station_dir: &Path, index: &Index, tick: &mut dyn FnMut()) -> io::Result<Vec<String>> {
     let store = station_dir.join(STORE_DIR);
     if fs::read_dir(&store).is_err() {
         // Not there, or cannot be read: cannot tell.
         return Ok(Vec::new());
     }
-    let look = look_at_store(station_dir, index, false)?;
+    let look = look_at_store(station_dir, index, false, tick)?;
     if look.present == 0 && look.missing.len() + look.unknown >= crate::MASS_REMOVAL_MIN {
         return Ok(Vec::new());
     }
@@ -169,6 +188,11 @@ pub fn missing_store_files(station_dir: &Path, index: &Index) -> io::Result<Vec<
 /// conversion in progress is younger). A file is never deleted while a row that is not yet
 /// superseded for that long names it, nor if it is the file of a path's newest row (when ok). Returns the number of files deleted.
 pub fn sweep(station_dir: &Path, index: &Index, now_ns: u64) -> io::Result<u64> {
+    sweep_with(station_dir, index, now_ns, &mut || {})
+}
+
+/// [`sweep`], calling `tick` at every row, file deleted and store entry it looks at.
+pub fn sweep_with(station_dir: &Path, index: &Index, now_ns: u64, tick: &mut dyn FnMut()) -> io::Result<u64> {
     let store = station_dir.join(STORE_DIR);
     let rows = index.all_rows().map_err(io::Error::other)?;
 
@@ -179,6 +203,7 @@ pub fn sweep(station_dir: &Path, index: &Index, now_ns: u64) -> io::Result<u64> 
     let mut alive: HashSet<&str> = HashSet::new();
     let mut expired: Vec<&str> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
+        tick();
         let Some(file) = row.store_file.as_deref() else { continue };
         named.insert(file);
         // Rows are ordered by path then version: the next row of the same path ended this one.
@@ -198,13 +223,15 @@ pub fn sweep(station_dir: &Path, index: &Index, now_ns: u64) -> io::Result<u64> 
     let doomed: Vec<&str> = expired.into_iter().filter(|f| !alive.contains(f)).collect();
     let mut deleted = 0;
     for file in doomed {
+        tick();
         match fs::remove_file(store.join(file)) {
             Ok(()) => deleted += 1,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-    for (path, rel) in files_in(&store)? {
+    for (path, rel) in files_in(&store, tick)? {
+        tick();
         if named.contains(rel.as_str()) {
             continue;
         }

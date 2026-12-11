@@ -675,10 +675,32 @@ fn a_pass_tells_its_progress_file_by_file() {
     let folders = Folders::of(&dir);
     let r = run_pass(&folders, &mut ix, Some(NOW), None, &mut convert, &|| false, false, &mut |p| seen.push((p.done, p.total)));
     assert_eq!(r.added, 5);
-    assert_eq!(seen, [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
+    let (walking, handling) = seen.split_at(seen.len() - 6);
+    assert_eq!(handling, [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
+    // Before that, while the folders are walked: told at every entry (`songs/` and its five
+    // files, each at least once), with the audio files found so far.
+    assert!(walking.len() >= 6, "{walking:?}");
+    assert!(walking.iter().all(|&(done, _)| done == 0), "{walking:?}");
+    assert!(walking.windows(2).all(|w| w[0].1 <= w[1].1), "{walking:?}");
+    assert_eq!(walking.last().map(|w| w.1), Some(4), "{walking:?}");
     // Unchanged files count too.
     seen.clear();
     run_pass(&folders, &mut ix, Some(NOW + 1), None, &mut convert, &|| false, false, &mut |p| seen.push((p.done, p.total)));
     assert_eq!(seen.last(), Some(&(5, 5)));
-    assert_eq!(seen.len(), 6);
+    assert_eq!(seen.iter().filter(|p| p.0 > 0).count(), 5);
+}
+
+/// A walk of folders that holds no audio file at all is still told, entry by entry: a large
+/// tree on a slow share takes time whatever is in it.
+#[test]
+fn a_walk_tells_its_progress_even_with_nothing_found() {
+    let (_tmp, dir) = common::station();
+    for i in 0..20 {
+        fs::create_dir_all(dir.join("audio").join(format!("empty{i:02}"))).unwrap();
+    }
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let mut seen = 0;
+    let mut convert = |s: &Path, d: &Path| aired_media::write_store_file(s, d);
+    run_pass(&Folders::of(&dir), &mut ix, Some(NOW), None, &mut convert, &|| false, false, &mut |_| seen += 1);
+    assert!(seen >= 20, "told {seen} times");
 }
