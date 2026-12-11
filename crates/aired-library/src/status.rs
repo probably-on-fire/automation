@@ -1,6 +1,6 @@
 //! `<station-dir>/state/library-status.json`: what the last pass of a watch found that the
 //! index itself does not record, for the supervisor's alarms:
-//! `{"held_removals":N,"disk_full":N,"last_pass_wall_ms":N}`. Written by `aired-library watch`
+//! `{"held_removals":N,"disk_full":N,"store_away":N,"last_pass_wall_ms":N}`. Written by `aired-library watch`
 //! after every pass (temporary file, sync, rename), so a reader sees a whole file or none.
 
 use std::fs::{self, File};
@@ -20,6 +20,10 @@ pub struct LibraryStatus {
     pub held_removals: u64,
     /// Files not converted for lack of room on the store volume.
     pub disk_full: u64,
+    /// New or changed files not converted because the folder of converted audio is away
+    /// (see [`crate::store_is_away`]). Absent in a file written before 2026-12-11: 0.
+    #[serde(default)]
+    pub store_away: u64,
     /// When the pass ended, Unix ms.
     pub last_pass_wall_ms: u64,
 }
@@ -61,11 +65,15 @@ mod tests {
     fn status_round_trips_and_a_missing_one_is_none() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read_status(dir.path()).unwrap(), None);
-        let s = LibraryStatus { held_removals: 12, disk_full: 1, last_pass_wall_ms: 1_800_000_000_000 };
+        let s = LibraryStatus { held_removals: 12, disk_full: 1, store_away: 3, last_pass_wall_ms: 1_800_000_000_000 };
         write_status(dir.path(), &s).unwrap();
         assert_eq!(read_status(dir.path()).unwrap(), Some(s));
         let text = fs::read_to_string(status_path(dir.path())).unwrap();
         assert!(text.contains("\"held_removals\":12"), "{text}");
         assert!(!status_path(dir.path()).with_extension("json.tmp").exists());
+        // A file from before `store_away` was written reads as 0 of them.
+        fs::write(status_path(dir.path()), r#"{"held_removals":1,"disk_full":0,"last_pass_wall_ms":5}"#).unwrap();
+        let old = read_status(dir.path()).unwrap().unwrap();
+        assert_eq!((old.held_removals, old.store_away, old.last_pass_wall_ms), (1, 0, 5));
     }
 }

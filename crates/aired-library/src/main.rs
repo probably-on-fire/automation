@@ -192,6 +192,7 @@ fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) ->
     let mut first = true;
     let mut last_sweep: Option<Instant> = None;
     let mut last_full: Option<Instant> = None;
+    let mut last_away: Option<Instant> = None;
     while !stopping() {
         let started = Instant::now();
         if last_sweep.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
@@ -216,6 +217,7 @@ fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) ->
         let status = LibraryStatus {
             held_removals: u64::from(r.held),
             disk_full: r.disk_full,
+            store_away: u64::from(r.store_away),
             last_pass_wall_ms: wall_clock_ns() / 1_000_000,
         };
         if let Err(e) = write_status(dir, &status) {
@@ -227,7 +229,13 @@ fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) ->
         if full_due {
             last_full = Some(Instant::now());
         }
-        if first || news || full_due || !r.rejected.is_empty() || !r.errors.is_empty() {
+        // So is a store folder that is away (it is said on every pass that has a file waiting).
+        let away_due = r.store_away > 0 && last_away.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if away_due {
+            last_away = Some(Instant::now());
+        }
+        let other_errors = r.errors.len() > usize::from(r.store_away > 0);
+        if first || news || full_due || away_due || !r.rejected.is_empty() || other_errors {
             for line in report_lines(&r) {
                 aired_proc::say(line);
             }

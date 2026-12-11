@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use aired_library::{
-    Index, IndexError, KEEP_OLD_NS, Status, WatchMemory, missing_store_files, scan_once, scan_with_space, store_name,
-    sweep,
+    Index, IndexError, KEEP_OLD_NS, Status, WatchMemory, missing_store_files, scan_once, scan_with_space, store_is_away,
+    store_name, sweep,
     wall_clock_ns, watch_pass_with_space,
 };
 use aired_media::{StoreReader, write_store_file};
@@ -320,6 +320,81 @@ fn a_store_folder_that_is_away_is_not_every_file_missing() {
     let mut missing = missing_store_files(&dir, &ix).unwrap();
     missing.sort();
     assert_eq!(missing, ["songs/s03.wav", "songs/s07.wav"]);
+}
+
+/// With the folder of converted audio away, a new or changed song is not converted: nothing
+/// is written into the bare mount point, so the folder is still seen to be away on the next
+/// pass, and the one after, and the library is never converted all over again onto the wrong
+/// disk. When the disk is back the waiting songs are converted and nothing else is.
+#[test]
+fn a_store_folder_that_is_away_stays_away_on_every_pass() {
+    let (_tmp, dir) = common::station();
+    for i in 0..12 {
+        common::write_tone(&dir, &format!("songs/s{i:02}.wav"), 200);
+    }
+    let mut ix = Index::open_rw(&dir).unwrap();
+    assert_eq!(scan_once(&dir, &mut ix, Some(NOW)).converted, 12);
+    assert!(!store_is_away(&dir, &ix).unwrap());
+    let (store, aside) = (dir.join("store"), dir.join("store-away"));
+    let versions = |ix: &Index| ix.all_rows().unwrap().len();
+    for mount_point_there in [false, true] {
+        // The disk goes away: the folder is missing, or it is its bare mount point.
+        fs::rename(&store, &aside).unwrap();
+        if mount_point_there {
+            fs::create_dir(&store).unwrap();
+        }
+        assert!(store_is_away(&dir, &ix).unwrap());
+        // A song is added and another changed while it is away.
+        let tag = u32::from(mount_point_there);
+        common::write_tone(&dir, &format!("songs/new{tag}.wav"), 300);
+        common::write_tone(&dir, "songs/s05.wav", 250 + tag);
+        let rows_before = versions(&ix);
+        for pass in 1..=4u64 {
+            let r = scan_once(&dir, &mut ix, Some(NOW + 100 + pass));
+            assert_eq!((r.converted, r.added, r.updated, r.store_away), (0, 0, 0, 2), "pass {pass}: {r:?}");
+            assert_eq!(r.errors.len(), 1, "one line, not one per file: {:?}", r.errors);
+            assert!(r.errors[0].contains("mounted"), "{:?}", r.errors);
+            assert!(files_under(&store).is_empty(), "pass {pass} wrote into the folder that is not the store");
+            assert_eq!(store.exists(), mount_point_there, "pass {pass} made the store folder");
+            assert!(store_is_away(&dir, &ix).unwrap(), "pass {pass}: no longer seen to be away");
+            assert!(missing_store_files(&dir, &ix).unwrap().is_empty(), "pass {pass}");
+            assert_eq!(versions(&ix), rows_before, "pass {pass} wrote a row");
+        }
+        // A watch is no different, whatever it was told to convert again.
+        let mut memory = WatchMemory::default();
+        memory.convert_again((0..12).map(|i| format!("songs/s{i:02}.wav")));
+        let mut convert = |s: &Path, d: &Path| write_store_file(s, d);
+        let lots = |_: &Path| -> io::Result<u64> { Ok(u64::MAX) };
+        for pass in 1..=4u64 {
+            let r = watch_pass_with_space(&dir, &mut ix, Some(NOW + 200 + pass), &mut memory, &mut convert, &lots, &|| false);
+            assert_eq!(r.converted, 0, "watch pass {pass}: {r:?}");
+            assert!(files_under(&store).is_empty(), "watch pass {pass}");
+            assert_eq!(versions(&ix), rows_before, "watch pass {pass} wrote a row");
+        }
+        // The disk is back: the two waiting songs are converted, the other eleven left alone.
+        if mount_point_there {
+            fs::remove_dir(&store).unwrap();
+        }
+        fs::rename(&aside, &store).unwrap();
+        assert!(!store_is_away(&dir, &ix).unwrap());
+        let r = scan_once(&dir, &mut ix, Some(NOW + 300));
+        assert_eq!((r.converted, r.added, r.updated, r.store_away), (2, 1, 1, 0), "{r:?}");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+    }
+    // Stray files in the mount point (not ones the index names) do not make it the store.
+    fs::rename(&store, &aside).unwrap();
+    fs::create_dir_all(store.join("ab")).unwrap();
+    fs::write(store.join("ab").join("0123456789abcdef.wav"), b"not ours").unwrap();
+    assert!(store_is_away(&dir, &ix).unwrap());
+    assert!(missing_store_files(&dir, &ix).unwrap().is_empty());
+    // A small library (under MASS_REMOVAL_MIN converted files) is never "away": its lost
+    // files are simply converted again.
+    let (_tmp2, small) = common::station();
+    common::write_tone(&small, "songs/a.wav", 200);
+    let mut ix2 = Index::open_rw(&small).unwrap();
+    scan_once(&small, &mut ix2, Some(NOW));
+    fs::remove_dir_all(small.join("store")).unwrap();
+    assert!(!store_is_away(&small, &ix2).unwrap());
 }
 
 /// A power cut (or a hand) can leave an ok row whose store file is not there. A one-shot scan

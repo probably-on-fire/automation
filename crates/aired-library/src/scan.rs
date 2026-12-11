@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use aired_media::{MediaError, StoreWritten};
 
 use crate::index::{Index, Row, Status, system_time_ns, wall_clock_ns};
-use crate::store::{missing_store_files, MIN_FREE_BYTES, STORE_DIR, free_bytes, store_name};
+use crate::store::{MIN_FREE_BYTES, STORE_DIR, free_bytes, missing_store_files, store_is_away, store_name};
 
 /// File extensions (compared without regard to case) the scanner treats as audio. What each
 /// may hold is in `docs/engine/formats.md`; the decoder goes by a file's content, not its name.
@@ -77,6 +77,10 @@ pub struct ScanReport {
     /// not be read, an I/O error while analysing, removals held back, or the index refusing or
     /// failing a write. The files are tried again next scan.
     pub errors: Vec<String>,
+    /// New or changed files not converted because the folder of converted audio is away
+    /// ([`crate::store_is_away`]: is its disk mounted?). Nothing is written anywhere for them;
+    /// they are tried again next scan. One line in `errors` says so.
+    pub store_away: u32,
 }
 
 /// Passes in a row, after the one that first held them back, that must find the same files
@@ -230,6 +234,8 @@ fn pass(
         walk.files.iter().map(|f| (f.rel.clone(), (f.size, f.mtime_ns))).collect();
     let mut stopped = false;
     let store = station_dir.join(STORE_DIR);
+    // Whether the store is away (see `store_is_away`); looked at when first needed.
+    let mut away: Option<bool> = None;
     // Ok rows whose store file is gone: a watch is told (a stat per file per pass is too much
     // for a big library on a share); a one-shot scan looks now.
     let mut again: HashSet<String> = match memory.as_deref_mut() {
@@ -276,6 +282,19 @@ fn pass(
                 };
                 if !settled {
                     report.waiting += 1;
+                    continue;
+                }
+                // Looked at once per pass, before the first conversion, and never after one:
+                // a conversion must not be what makes an unmounted store look present.
+                let is_away = *away.get_or_insert_with(|| store_is_away(station_dir, index).unwrap_or(true));
+                if is_away {
+                    if report.store_away == 0 {
+                        report.errors.push(format!(
+                            "{STORE_DIR}: the folder of converted audio holds none of the files the index names (is its disk \
+                             mounted?); nothing is converted until it is back"
+                        ));
+                    }
+                    report.store_away += 1;
                     continue;
                 }
                 if let Err(e) = fs::create_dir_all(&store) {

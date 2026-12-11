@@ -17,4 +17,4 @@ pub use scan::{
     watch_pass_with_space,
 };
 pub use status::{LibraryStatus, STATUS_FILE, read_status, status_path, write_status};
-pub use store::{KEEP_OLD_NS, MIN_FREE_BYTES, STORE_DIR, free_bytes, missing_store_files, store_name, sweep};
+pub use store::{KEEP_OLD_NS, MIN_FREE_BYTES, STORE_DIR, free_bytes, missing_store_files, store_is_away, store_name, sweep};
