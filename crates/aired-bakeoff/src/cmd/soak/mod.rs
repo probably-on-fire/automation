@@ -260,8 +260,9 @@ fn write_station_audio(dir: &Path, base_freq: f32) -> Result<u64, String> {
     Ok(bytes)
 }
 
-/// The supervisor's settings for the soak's stations.
-fn settings(args: &SoakArgs, stations: &[SoakStation]) -> Value {
+/// The supervisor's settings for the soak's stations. With `pretend`, each station's library
+/// is given [`faults::PRETEND_DISK_FULL_FLAG`] through [`faults::LIBRARY_TEST_ARGS_FIELD`].
+fn settings(args: &SoakArgs, stations: &[SoakStation], root: &Path, pretend: bool) -> Value {
     let on_card = usize::from(args.real_card_stations.unwrap_or(args.stations));
     let list: Vec<Value> = stations
         .iter()
@@ -282,10 +283,33 @@ fn settings(args: &SoakArgs, stations: &[SoakStation]) -> Value {
                 }
             }
             out["test_args"] = json!(test_args);
-            json!({ "id": st.id, "dir": st.id, "outputs": [out] })
+            let mut station = json!({ "id": st.id, "dir": st.id, "outputs": [out] });
+            if pretend {
+                let f = faults::pretend_file(root, &st.id);
+                station[faults::LIBRARY_TEST_ARGS_FIELD] = json!([faults::PRETEND_DISK_FULL_FLAG, f.display().to_string()]);
+            }
+            station
         })
         .collect();
     json!({ "runtime_dir": "run", "api": { "listen": "127.0.0.1", "port": 0 }, "stations": list })
+}
+
+/// The program's file name on this system.
+fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Whether `aired-station --check` accepts the settings file.
+fn settings_check(programs: &Path, settings: &Path) -> bool {
+    std::process::Command::new(programs.join(exe("aired-station")))
+        .arg("--settings")
+        .arg(settings)
+        .arg("--check")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Checks the arguments against each other and this computer; the load faults' size.
@@ -314,13 +338,15 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
     let results_dir = results::results_dir(args.results_dir.as_deref());
     std::fs::create_dir_all(&results_dir).map_err(|e| format!("cannot create {}: {e}", results_dir.display()))?;
     let loads = check_args(args, &results_dir)?;
-    for b in faults::remove_leftover_ballast(&results_dir) {
-        println!("aired-bakeoff soak: removed a ballast file an earlier run left: {}", b.display());
+    if let Some(note) = faults::leftover_clock_note(&results_dir) {
+        eprintln!("aired-bakeoff soak: WARNING: {note}");
+        if args.allow_clock_steps {
+            return Err(format!("refusing to step the clock again: {note}"));
+        }
     }
-    let running = super::station::rig::aired_running()?;
-    if !running.is_empty() {
-        let list: Vec<String> = running.iter().map(|(p, n)| format!("{n} (pid {p})")).collect();
-        return Err(format!("refusing to run: Aired programs are already running: {}", list.join(", ")));
+    // Only once no Aired program runs: another soak's ballast is never removed under it.
+    for b in faults::clear_leftovers(&results_dir, &super::station::rig::aired_running()?)? {
+        println!("aired-bakeoff soak: removed a ballast file an earlier run left: {}", b.display());
     }
     let mut bins: Vec<&str> = BINARIES.to_vec();
     bins.push("aired-station");
@@ -364,17 +390,39 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
         }
         stations.push(SoakStation { id, dir, plan: sp, clock_file });
     }
-    let settings = settings(args, &stations);
+    let programs = super::station::rig::programs_dir();
     let settings_path = root.join("aired.json");
-    std::fs::write(&settings_path, serde_json::to_string_pretty(&settings).unwrap_or_default()).map_err(|e| e.to_string())?;
-    let rig = Rig::new(&root, settings_path, root.join("run"), super::station::rig::programs_dir())?;
+    let write_settings = |pretend: bool| -> Result<Value, String> {
+        let v = settings(args, &stations, &root, pretend);
+        std::fs::write(&settings_path, serde_json::to_string_pretty(&v).unwrap_or_default()).map_err(|e| e.to_string())?;
+        Ok(v)
+    };
+    // A disk-full fault: the library's test flag if it has one and the supervisor passes it on
+    // (`--check` accepts the settings); else a ballast with --allow-disk-fill; else skipped.
+    let mut disk_full_by = faults::DiskFullBy::Nothing;
+    let mut settings = write_settings(false)?;
+    if faults::library_has_pretend_flag(&programs.join(exe("aired-library"))) {
+        let with = write_settings(true)?;
+        if settings_check(&programs, &settings_path) {
+            settings = with;
+            disk_full_by = faults::DiskFullBy::Pretend;
+        } else {
+            println!("aired-bakeoff soak: the library has {} but the supervisor's settings have no {}: not used", faults::PRETEND_DISK_FULL_FLAG, faults::LIBRARY_TEST_ARGS_FIELD);
+            settings = write_settings(false)?;
+        }
+    }
+    if disk_full_by == faults::DiskFullBy::Nothing && args.allow_disk_fill.is_some() {
+        disk_full_by = faults::DiskFullBy::Ballast;
+    }
+    println!("aired-bakeoff soak: disk-full faults by: {disk_full_by:?}");
+    let rig = Rig::new(&root, settings_path.clone(), root.join("run"), programs)?;
     let mut rig = rig;
     if args.allow_clock_steps {
         // The real clock may be stepped back: a process started near the run's start can then
         // look older than the run.
         rig.clock_slack = Duration::from_millis(schedule::JUMP_STEP_MS.unsigned_abs() + 2_000);
     }
-    let mut soak = Soak::new(rig, stations, deliveries, args, &root, loads);
+    let mut soak = Soak::new(rig, stations, deliveries, args, &root, &results_dir, loads, disk_full_by);
 
     // --- start ---------------------------------------------------------------------------------
     soak.rig.start_supervisor()?;
@@ -406,6 +454,7 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
             let res = soak.carry_out(p);
             let (result, detail) = match &res {
                 Ok(Outcome::Done(v)) => ("done", v.clone()),
+                Ok(Outcome::Pending(v)) => ("pending", v.clone()),
                 Ok(Outcome::Skipped(why)) => ("skipped", json!(why)),
                 Err(e) => ("failed", json!(e)),
             };
@@ -425,9 +474,11 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
         std::thread::sleep(Duration::from_millis(200));
     }
     let interrupted = stopping();
+    // The clock first: nothing after this may wait while it is off (closing the window on
+    // Windows ends the process about 5 s later).
+    soak.put_clock_back(play_ns);
     // Whatever is still pending (a thaw, a start, a load) is done now.
     soak.follow_ups(true, play_ns);
-    soak.put_clock_back(play_ns);
     let end_ns = wall_ns();
     let current = soak.rig.current();
     let stopped_politely = soak.rig.stop_supervisor(current, Duration::from_secs(30));
@@ -459,7 +510,7 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
             "hours": args.hours, "stations": n, "seed": args.seed, "backend": args.backend, "host_api": args.host_api,
             "device": args.device, "period_frames": args.period_frames, "real_card_stations": args.real_card_stations,
             "allow_clock_steps": args.allow_clock_steps, "allow_disk_fill": args.allow_disk_fill,
-            "disk_fill_max_gib": args.disk_fill_max_gib, "load_cpu_threads": loads.0, "load_disk_mb": loads.1, "test_time_scale": scale,
+            "disk_fill_max_gib": args.disk_fill_max_gib, "disk_full_by": format!("{:?}", soak.disk_full_by), "load_cpu_threads": loads.0, "load_disk_mb": loads.1, "test_time_scale": scale,
             "zones": soak.stations.iter().map(|s| json!({ "station": s.id, "utc_offset_min": s.plan.zone.before_min, "change": s.plan.zone.change })).collect::<Vec<_>>(),
             "aired_settings": settings,
         },

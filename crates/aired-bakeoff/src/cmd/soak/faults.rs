@@ -58,6 +58,33 @@ pub enum Outcome {
     Done(Value),
     /// Not carried out, and why (said in the results).
     Skipped(String),
+    /// Begun; its verdict is written into this step when it ends (a disk-full fault is
+    /// judged by whether the library reported a full disk).
+    Pending(Value),
+}
+
+/// The plain reason a disk-full fault is skipped when it could not make the library see a
+/// full disk.
+pub const DISK_FULL_NOT_REACHED: &str = "disk full not reached (cap leaves 20 GiB free)";
+
+/// How a disk-full fault is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskFullBy {
+    /// The library's test flag ([`PRETEND_DISK_FULL_FLAG`]), through the settings.
+    Pretend,
+    /// A ballast file (`--allow-disk-fill`, never on the build server).
+    Ballast,
+    /// Neither: the fault is skipped.
+    Nothing,
+}
+
+/// A disk-full fault under way on one station.
+struct DiskFullWatch {
+    station: usize,
+    since_ns: u64,
+    by: DiskFullBy,
+    /// The library's status said so during the fault.
+    seen: bool,
 }
 
 /// Something a fault set going, to be done later.
@@ -68,7 +95,8 @@ enum Later {
     DeleteInvalidLog(PathBuf),
     EndCpuLoad,
     EndDiskLoad,
-    RemoveBallast(PathBuf),
+    /// Ends a disk-full fault: removes the pretend file or the ballast and judges it.
+    EndDiskFull(usize, Option<PathBuf>),
 }
 
 impl Later {
@@ -80,7 +108,7 @@ impl Later {
             Later::DeleteInvalidLog(_) => "delete-invalid-log",
             Later::EndCpuLoad => "end-cpu-load",
             Later::EndDiskLoad => "end-disk-load",
-            Later::RemoveBallast(_) => "remove-disk-ballast",
+            Later::EndDiskFull(..) => "end-disk-full",
         }
     }
 }
@@ -100,6 +128,9 @@ pub struct Soak {
     /// The most a disk-full fault may write (None: no `--allow-disk-fill`, the fault is
     /// skipped).
     disk_fill_cap: Option<u64>,
+    /// How a disk-full fault is made on this run.
+    pub disk_full_by: DiskFullBy,
+    disk_full: Vec<DiskFullWatch>,
     /// Busy threads and disk-load MB of the load faults.
     loads: (usize, u64),
     clock: MachineClock,
@@ -109,11 +140,22 @@ pub struct Soak {
 }
 
 impl Soak {
-    pub fn new(rig: Rig, stations: Vec<SoakStation>, deliveries: Vec<Delivery>, args: &SoakArgs, root: &Path, loads: (usize, u64)) -> Soak {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        rig: Rig,
+        stations: Vec<SoakStation>,
+        deliveries: Vec<Delivery>,
+        args: &SoakArgs,
+        root: &Path,
+        results: &Path,
+        loads: (usize, u64),
+        disk_full_by: DiskFullBy,
+    ) -> Soak {
         let clock = MachineClock {
             offset_ms: 0,
             files: stations.iter().filter_map(|s| s.clock_file.clone()).collect(),
             real: args.allow_clock_steps.then_some(step_system_clock as fn(i64) -> Result<(), String>),
+            record: args.allow_clock_steps.then(|| results.join(CLOCK_RECORD)),
         };
         Soak {
             rig,
@@ -126,6 +168,8 @@ impl Soak {
             disk: None,
             root: root.to_path_buf(),
             disk_fill_cap: args.allow_disk_fill.is_some().then(|| args.disk_fill_max_gib.saturating_mul(1 << 30)),
+            disk_full_by,
+            disk_full: Vec::new(),
             loads,
             clock,
             seed: args.seed,
@@ -231,22 +275,7 @@ impl Soak {
                 self.after(INVALID_LOG_FOR, Later::DeleteInvalidLog(file.clone()));
                 done(json!({ "file": file }))
             }
-            Fault::DiskFull(d) => {
-                let Some(cap) = self.disk_fill_cap else {
-                    return Ok(Outcome::Skipped(
-                        "no --allow-disk-fill, and the library has no way to be told from outside that its disk is full".into(),
-                    ));
-                };
-                let free = aired_library::free_bytes(&self.root).map_err(|e| format!("free space of {}: {e}", self.root.display()))?;
-                let bytes = disk_fill_bytes(free, cap);
-                if bytes == 0 {
-                    return Ok(Outcome::Skipped(format!("{free} bytes free: the soak always leaves 20 GiB free, so it writes nothing")));
-                }
-                let path = self.root.join(BALLAST);
-                fill(&path, bytes)?;
-                self.after(*d, Later::RemoveBallast(path.clone()));
-                done(json!({ "ballast": path, "bytes": bytes, "free_before": free }))
-            }
+            Fault::DiskFull(d) => self.disk_full(i, *d),
             Fault::ClockStep(ms) => {
                 self.clock.step(*ms)?;
                 done(json!({ "machine_offset_ms": self.clock.offset_ms, "real_clock": self.clock.real.is_some() }))
@@ -284,6 +313,84 @@ impl Soak {
                 Ok(Outcome::Skipped("the assistant's faults are wired to the control API in task H3, once the access levels and aired-mcp are merged in".into()))
             }
         }
+    }
+
+    /// Starts a disk-full fault on station `i` for `d`: the library is told to pretend its disk
+    /// is full (its test flag), or (`--allow-disk-fill`, off the build server) a ballast file
+    /// is written. Either way a new audio file is dropped in, for the library to refuse. The
+    /// fault counts as done only if the library then reports a full disk (see
+    /// [`Soak::end_disk_full`]).
+    fn disk_full(&mut self, i: usize, d: Duration) -> Result<Outcome, String> {
+        let since_ns = wall_ns();
+        let (file, detail) = match (self.disk_full_by, self.disk_fill_cap) {
+            (DiskFullBy::Pretend, _) => {
+                let f = pretend_file(&self.root, &self.stations[i].id);
+                std::fs::write(&f, b"soak: pretend the disk is full\n").map_err(|e| format!("{}: {e}", f.display()))?;
+                (Some(f.clone()), json!({ "by": "library test flag", "file": f }))
+            }
+            (DiskFullBy::Ballast, Some(cap)) => {
+                let free = aired_library::free_bytes(&self.root).map_err(|e| format!("free space of {}: {e}", self.root.display()))?;
+                let bytes = disk_fill_bytes(free, cap);
+                if bytes == 0 {
+                    return Ok(Outcome::Skipped(DISK_FULL_NOT_REACHED.into()));
+                }
+                let path = self.root.join(BALLAST);
+                fill(&path, bytes)?;
+                (Some(path.clone()), json!({ "by": "ballast", "ballast": path, "bytes": bytes, "free_before": free }))
+            }
+            _ => return Ok(Outcome::Skipped(format!("{DISK_FULL_NOT_REACHED}; the library has no {PRETEND_DISK_FULL_FLAG} flag"))),
+        };
+        // Something new for the library to take in, which it must refuse.
+        self.edits += 1;
+        let probe = self.stations[i].dir.join("audio").join("disk-full").join(format!("probe-{}.wav", self.edits));
+        if let Some(p) = probe.parent() {
+            std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        plan::write(&probe, &aired_media::tone(48_000, 2, plan::shape(2_000, 660.0)))?;
+        self.disk_full.push(DiskFullWatch { station: i, since_ns, by: self.disk_full_by, seen: false });
+        self.after(d, Later::EndDiskFull(i, file));
+        Ok(Outcome::Pending(detail))
+    }
+
+    /// Looks at the library's status of each station with a disk-full fault under way.
+    fn watch_disk_full(&mut self) {
+        for w in &mut self.disk_full {
+            if !w.seen {
+                let text = std::fs::read_to_string(aired_library::status_path(&self.stations[w.station].dir)).ok();
+                w.seen = disk_full_reported(text.as_deref(), &[]);
+            }
+        }
+    }
+
+    /// Ends station `i`'s disk-full fault: removes `file` and writes the verdict into the
+    /// fault's step: done if the library reported a full disk (its status, or a `disk-low`
+    /// alarm since the fault began); otherwise failed when the library was told to pretend,
+    /// and skipped ([`DISK_FULL_NOT_REACHED`]) for a ballast.
+    fn end_disk_full(&mut self, i: usize, file: Option<PathBuf>) -> Result<Value, String> {
+        self.watch_disk_full();
+        let removed = file.as_ref().map(|f| std::fs::remove_file(f).map_err(|e| format!("{}: {e}", f.display())));
+        let Some(k) = self.disk_full.iter().position(|w| w.station == i) else { return Err("no disk-full fault under way".into()) };
+        let w = self.disk_full.remove(k);
+        let alarms: Vec<Value> = aired_bakeoff::procs::read_events(self.stations[i].dir.join("state").join("alarms.jsonl"))
+            .into_iter()
+            .filter(|l| alarm_line_ns(l) >= w.since_ns)
+            .collect();
+        let reported = w.seen || disk_full_reported(None, &alarms);
+        let (result, detail) = match (reported, w.by) {
+            (true, _) => ("done", json!({ "library_reported_disk_full": true })),
+            (false, DiskFullBy::Pretend) => ("failed", json!("the library was told its disk is full and did not report it")),
+            (false, _) => ("skipped", json!(DISK_FULL_NOT_REACHED)),
+        };
+        let id = self.stations[i].id.clone();
+        if let Some(step) = self.steps.iter_mut().rev().find(|s| s["step"] == "disk-full" && s["station"] == id.as_str() && s["result"] == "pending") {
+            step["result"] = json!(result);
+            step["started"] = step["detail"].take();
+            step["detail"] = detail.clone();
+        }
+        if let Some(Err(e)) = removed {
+            return Err(e);
+        }
+        Ok(json!({ "file": file, "verdict": result, "detail": detail }))
     }
 
     /// A new version of a delivered log of station `i`, a song between 4 and 30 minutes ahead
@@ -340,6 +447,7 @@ impl Soak {
 
     /// Does what faults set going: what is due, or (`all`) everything still pending.
     pub fn follow_ups(&mut self, all: bool, play_ns: u64) {
+        self.watch_disk_full();
         let now = Instant::now();
         let (due, keep): (Vec<_>, Vec<_>) = self.later.drain(..).partition(|(at, _)| all || *at <= now);
         self.later = keep;
@@ -365,7 +473,7 @@ impl Soak {
                 let l = self.disk.take();
                 (String::new(), Ok(json!({ "passes": l.as_ref().map(DiskLoad::passes), "error": l.as_ref().and_then(DiskLoad::error) })))
             }
-            Later::RemoveBallast(p) => (String::new(), std::fs::remove_file(&p).map(|()| json!({ "ballast": p })).map_err(|e| format!("{}: {e}", p.display()))),
+            Later::EndDiskFull(i, f) => (self.stations[i].id.clone(), self.end_disk_full(i, f)),
         }
     }
 
@@ -398,7 +506,7 @@ impl Drop for Soak {
             eprintln!("aired-bakeoff soak: COULD NOT PUT THE CLOCK BACK ({} ms off): {e}", self.clock.offset_ms);
         }
         for (_, what) in std::mem::take(&mut self.later) {
-            if let Later::RemoveBallast(p) = what {
+            if let Later::EndDiskFull(_, Some(p)) = what {
                 let _ = std::fs::remove_file(p);
             }
         }
@@ -563,6 +671,16 @@ fn same_filesystem(a: &Path, b: &Path) -> Result<bool, String> {
 }
 
 /// Removes ballast files a killed run left in `results/run-*/`; the ones removed.
+/// Refuses when Aired programs are `running` (another soak may be using its ballast);
+/// otherwise removes the ballast earlier runs left. Returns the files removed.
+pub fn clear_leftovers(results: &Path, running: &[(u32, String)]) -> Result<Vec<PathBuf>, String> {
+    if !running.is_empty() {
+        let list: Vec<String> = running.iter().map(|(p, n)| format!("{n} (pid {p})")).collect();
+        return Err(format!("refusing to run: Aired programs are already running: {}", list.join(", ")));
+    }
+    Ok(remove_leftover_ballast(results))
+}
+
 pub fn remove_leftover_ballast(results: &Path) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     for e in std::fs::read_dir(results).into_iter().flatten().flatten() {
@@ -579,6 +697,80 @@ pub fn remove_leftover_ballast(results: &Path) -> Vec<PathBuf> {
     removed
 }
 
+/// The flag a test build of `aired-library watch` takes: while the named file exists, the
+/// library behaves as if its disk were below its floor.
+pub const PRETEND_DISK_FULL_FLAG: &str = "--test-pretend-disk-full-file";
+
+/// Whether `aired-library watch --help` printed `help` lists [`PRETEND_DISK_FULL_FLAG`].
+pub fn help_has_pretend_flag(help: &str) -> bool {
+    help.split(|c: char| c.is_whitespace() || c == ',' || c == '=').any(|w| w == PRETEND_DISK_FULL_FLAG)
+}
+
+/// The settings field (per station) that hands test-only arguments to `aired-library watch`.
+/// It must be in the supervisor too: the soak checks the settings with `aired-station --check`
+/// before it uses it.
+pub const LIBRARY_TEST_ARGS_FIELD: &str = "library_test_args";
+
+/// The file whose being there tells station `id`'s library to pretend its disk is full.
+pub fn pretend_file(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{id}.pretend-disk-full"))
+}
+
+/// Whether `library` (the `aired-library` program) takes [`PRETEND_DISK_FULL_FLAG`]: its
+/// `watch --help` lists it.
+pub fn library_has_pretend_flag(library: &Path) -> bool {
+    std::process::Command::new(library)
+        .args(["watch", "--help"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| help_has_pretend_flag(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// An alarm history line's time, Unix ns (0 if it has none).
+fn alarm_line_ns(l: &Value) -> u64 {
+    use time::format_description::well_known::Rfc3339;
+    l["time"]
+        .as_str()
+        .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+        .and_then(|t| u64::try_from(t.unix_timestamp_nanos()).ok())
+        .unwrap_or(0)
+}
+
+/// Whether a station's library reported a full disk: its status (`library-status.json`'s
+/// text, if any) counts files refused for it, or a `disk-low` alarm was raised in
+/// `new_alarm_lines` (the alarm history written since the fault began).
+pub fn disk_full_reported(status: Option<&str>, new_alarm_lines: &[Value]) -> bool {
+    let by_status = status
+        .and_then(|t| serde_json::from_str::<aired_library::LibraryStatus>(t).ok())
+        .is_some_and(|s| s.disk_full > 0);
+    by_status || new_alarm_lines.iter().any(|l| l["event"] == "raised" && l["key"] == "disk-low")
+}
+
+/// What to tell the tester when an earlier soak left [`CLOCK_RECORD`] in `results`: it was
+/// stopped hard while it had moved this computer's clock. None when there is no such file.
+pub fn leftover_clock_note(results: &Path) -> Option<String> {
+    let f = results.join(CLOCK_RECORD);
+    let text = std::fs::read_to_string(&f).ok()?;
+    let ms = text.trim();
+    Some(format!(
+        "an earlier soak was stopped while it had moved this computer's clock by {ms} ms, and could not put it back. \
+         Set the clock right (let the computer get the time from the internet again, or set it by hand), then delete {}.",
+        f.display()
+    ))
+}
+
+/// Writes `offset_ms` to `file` (synced, renamed over it), or removes the file at 0.
+fn write_clock_record(file: &Path, offset_ms: i64) -> Result<(), String> {
+    if offset_ms == 0 {
+        return match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", file.display())),
+            _ => Ok(()),
+        };
+    }
+    write_clock(file, offset_ms)
+}
+
 /// The one clock of the computer the soak runs on, as the soak has moved it: through the
 /// outputs' test clock files (every station's, so they move together), or the real clock.
 pub struct MachineClock {
@@ -587,7 +779,13 @@ pub struct MachineClock {
     pub files: Vec<PathBuf>,
     /// Steps the real clock (None: the files are written instead).
     pub real: Option<fn(i64) -> Result<(), String>>,
+    /// With the real clock: a file in the results folder that holds the offset while it is
+    /// not zero, so a run killed hard leaves word of it ([`CLOCK_RECORD`]).
+    pub record: Option<PathBuf>,
 }
+
+/// The file in the results folder saying how far a soak has moved this computer's clock.
+pub const CLOCK_RECORD: &str = "soak-clock-offset.txt";
 
 impl MachineClock {
     /// Moves the clock by `ms`.
@@ -601,6 +799,11 @@ impl MachineClock {
             }
         }
         self.offset_ms += ms;
+        if let Some(f) = &self.record {
+            if let Err(e) = write_clock_record(f, self.offset_ms) {
+                eprintln!("aired-bakeoff soak: cannot note the clock offset ({} ms) in {e}", self.offset_ms);
+            }
+        }
         Ok(())
     }
 
@@ -622,7 +825,9 @@ mod tests {
         assert!(is_build_server("rvc-125"));
         assert!(is_build_server("RVC-125.local"));
         assert!(!is_build_server("studio-pc"));
-        assert!(!is_build_server("rvc-1250x") || is_build_server("rvc-125"), "prefix rule");
+        // A prefix rule: a name that only starts like it is taken for it too (errs safe).
+        assert!(is_build_server("rvc-1250x"));
+        assert!(!is_build_server("my-rvc-125"));
     }
 
     #[test]
@@ -668,10 +873,50 @@ mod tests {
     }
 
     #[test]
+    fn leftover_ballast_is_kept_while_aired_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let run = d.path().join("run-x");
+        std::fs::create_dir_all(&run).unwrap();
+        let b = run.join(BALLAST);
+        std::fs::write(&b, b"x").unwrap();
+        let busy = vec![(42u32, "aired-station".to_owned())];
+        assert!(clear_leftovers(d.path(), &busy).is_err());
+        assert!(b.exists(), "another run's ballast is left alone");
+        assert_eq!(clear_leftovers(d.path(), &[]).unwrap(), vec![b.clone()]);
+        assert!(!b.exists());
+    }
+
+    #[test]
+    fn a_clock_left_off_by_a_killed_run_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(leftover_clock_note(d.path()).is_none());
+        std::fs::write(d.path().join(CLOCK_RECORD), "-7500").unwrap();
+        let note = leftover_clock_note(d.path()).unwrap();
+        assert!(note.contains("-7500 ms") && note.contains("delete"), "{note}");
+    }
+
+    #[test]
+    fn the_library_flag_is_found_in_its_help() {
+        assert!(help_has_pretend_flag("Options:\n      --test-pretend-disk-full-file <PATH>\n"));
+        assert!(!help_has_pretend_flag("Options:\n      --interval-seconds <N>\n"));
+        assert!(!help_has_pretend_flag(""));
+    }
+
+    #[test]
+    fn disk_full_counts_only_when_the_library_said_so() {
+        let raised = |key: &str| serde_json::json!({ "event": "raised", "key": key, "severity": "critical" });
+        assert!(!disk_full_reported(None, &[]));
+        assert!(!disk_full_reported(Some(r#"{"held_removals":0,"disk_full":0,"last_pass_wall_ms":5}"#), &[raised("on-fallback")]));
+        assert!(disk_full_reported(Some(r#"{"held_removals":0,"disk_full":1,"last_pass_wall_ms":5}"#), &[]));
+        assert!(disk_full_reported(None, &[raised("disk-low")]));
+        assert!(!disk_full_reported(Some("not json"), &[serde_json::json!({ "event": "cleared", "key": "disk-low" })]));
+    }
+
+    #[test]
     fn the_clock_is_one_and_is_put_back() {
         let d = tempfile::tempdir().unwrap();
         let files: Vec<PathBuf> = (0..3).map(|i| d.path().join(format!("s{i}.clock"))).collect();
-        let mut c = MachineClock { offset_ms: 0, files: files.clone(), real: None };
+        let mut c = MachineClock { offset_ms: 0, files: files.clone(), real: None, record: None };
         c.step(500).unwrap();
         c.step(-8_000).unwrap();
         assert_eq!(c.offset_ms, -7_500);
@@ -689,10 +934,13 @@ mod tests {
             STEPS.lock().unwrap().push(ms);
             Ok(())
         }
-        let mut r = MachineClock { offset_ms: 0, files: Vec::new(), real: Some(record) };
+        let note = d.path().join(CLOCK_RECORD);
+        let mut r = MachineClock { offset_ms: 0, files: Vec::new(), real: Some(record), record: Some(note.clone()) };
         r.step(8_000).unwrap();
         r.step(-500).unwrap();
+        assert_eq!(std::fs::read_to_string(&note).unwrap().trim(), "7500", "how far the clock is off is on disk");
         r.restore().unwrap();
+        assert!(!note.exists(), "the clock is right again: no record");
         r.restore().unwrap();
         assert_eq!(*STEPS.lock().unwrap(), vec![8_000, -500, -7_500], "put back once");
     }

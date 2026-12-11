@@ -51,7 +51,11 @@ pub fn file_name(subcommand: &str, backend: &str, host_api: Option<&str>, stamp:
 /// Writes `value` (pretty JSON) to `dir/name`, or to `name` with `-2`, `-3`, ... before
 /// `.json` if that file already exists. Returns the path written.
 pub fn write(dir: &Path, name: &str, value: &serde_json::Value) -> Result<PathBuf, String> {
-    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
+    let mut value = value.clone();
+    if let Some(o) = value.as_object_mut() {
+        o.entry("source").or_insert_with(source);
+    }
+    let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())? + "\n";
     let stem = name.strip_suffix(".json").unwrap_or(name);
     for n in 1u32.. {
         let candidate = if n == 1 { dir.join(name) } else { dir.join(format!("{stem}-{n}.json")) };
@@ -67,6 +71,30 @@ pub fn write(dir: &Path, name: &str, value: &serde_json::Value) -> Result<PathBu
         }
     }
     unreachable!("the loop returns by n = 1000")
+}
+
+/// Which source the programs were built from, best effort: `{"commit": <hash or null>,
+/// "dirty": <true if tracked files differ from it, or null>}`, read with `git` from this
+/// crate's source tree at run time (the soak and the station run refuse programs older than
+/// their sources, so the tree is what they were built from). Null where git or the tree is
+/// not there.
+pub fn source() -> serde_json::Value {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    let commit = git(&["rev-parse", "HEAD"]).filter(|c| c.len() == 40);
+    let dirty = commit.as_ref().and_then(|_| git(&["status", "--porcelain", "--untracked-files=no"])).map(|s| !s.is_empty());
+    serde_json::json!({ "commit": commit, "dirty": dirty })
 }
 
 /// Copies `files` (source, name to keep it under) into `<dir>/artefacts/<stem of
@@ -85,6 +113,18 @@ pub fn keep_artefacts(dir: &Path, result_file: &Path, files: &[(PathBuf, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_result_says_which_source_it_ran() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(d.path(), "x.json", &serde_json::json!({ "test": "x" })).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let src = &v["source"];
+        assert!(src.is_object(), "{v}");
+        // In this repository the commit is known (best effort elsewhere: null).
+        assert_eq!(src["commit"].as_str().map(str::len), Some(40), "{src}");
+        assert!(src["dirty"].is_boolean(), "{src}");
+    }
 
     #[test]
     fn timestamp_is_utc_and_file_name_safe() {
@@ -121,7 +161,9 @@ mod tests {
         let b = write(dir.path(), "x-null-default-1.json", &v).unwrap();
         assert_eq!(a, dir.path().join("x-null-default-1.json"));
         assert_eq!(b, dir.path().join("x-null-default-1-2.json"));
-        let back: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap();
+        let mut back: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap();
+        // Every result also says which source it ran (see `every_result_says_which_source_it_ran`).
+        assert!(back.as_object_mut().unwrap().remove("source").is_some());
         assert_eq!(back, v);
     }
 }
