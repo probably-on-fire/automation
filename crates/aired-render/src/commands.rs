@@ -8,6 +8,13 @@
 //! A stop does not stop the log: the timeline moves on underneath it, and a resume is heard at
 //! full level wherever the timeline is by then. How a stop sounds (the fade before it) is the
 //! renderer's business ([`crate::Renderer`]).
+//!
+//! **What a writer must respect.** A stop (and a resume) changes blocks from `from_block -
+//! ceil(hard fade frames / 480)` on, not from `from_block`: the fade before it is rendered in
+//! the blocks just ahead. An engine renders up to playhead + look-ahead, so a writer that sets
+//! `from_block >= playhead + look-ahead + 10 blocks` avoids `late_state` only while the hard
+//! fade is 100 ms (10 blocks) or less; it is 50 ms by default (`hard_fade_ms`). A longer fade
+//! needs a correspondingly larger margin.
 
 use std::fs;
 use std::io;

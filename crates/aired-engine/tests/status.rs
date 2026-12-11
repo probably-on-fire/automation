@@ -43,3 +43,23 @@ fn half_written_record_reads_as_none() {
     let st = read_status(dir.path(), "b").expect("a finished record reads");
     assert_eq!(st.run_id, 77);
 }
+
+/// A supervisor with read access only (the file read-only to it) reads the record.
+#[cfg(unix)]
+#[test]
+fn read_only_access_is_enough() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = status_path(dir.path(), "c");
+    let mut bytes = vec![0u8; 64];
+    bytes[0..4].copy_from_slice(b"AIST");
+    bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+    bytes[8..16].copy_from_slice(&2u64.to_le_bytes());
+    bytes[16..24].copy_from_slice(&5u64.to_le_bytes());
+    bytes[32..40].copy_from_slice(&9u64.to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let st = read_status(dir.path(), "c").expect("a read-only record reads");
+    assert_eq!((st.run_id, st.next_unrendered), (5, 9));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}

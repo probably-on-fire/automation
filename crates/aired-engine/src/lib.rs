@@ -37,9 +37,10 @@
 //!
 //! **A record that comes too late.** Every record that changes what plays (a published version,
 //! a skip, a stop or resume) carries a `from_block` meant to lie past anything an engine has
-//! rendered. When one read can change a block the engine has rendered (its `from_block` is
-//! below the engine's next unrendered block; for a stop or resume, which can change the fade
-//! just before it, its `from_block` minus the hard fade), the engine logs `late_state` (the
+//! rendered. When one read can change a block the engine has rendered at or past the playhead
+//! (the first block it changes, its `from_block`, or for a stop or resume, which can change the
+//! fade just before it, its `from_block` minus the hard fade, lies below the engine's next
+//! unrendered block, and so does the playhead), the engine logs `late_state` (the
 //! record's kind and `from_block`: the supervisor treats it as an alarm) and renders again from
 //! `max(first block it changes, playhead)`, overwriting those ring slots
 //! (a reader never takes a torn block: [`aired_ring::RingWriter::write_block`]). Blocks the
@@ -582,11 +583,11 @@ impl Engine<'_> {
         let mut back = None;
         for rec in self.renderer.take_new_records() {
             // A stop or resume can change the fade just before its block, too.
-            if rec.changes_from < self.next {
+            if let Some(target) = late_rewind(self.next, rec.changes_from, playhead) {
                 let fields = json!({ "record": rec.kind.name(), "from_block": rec.from_block });
                 self.events.push(playhead, "late_state", fields);
-                self.next = self.next.min(rec.changes_from.max(playhead));
-                back = Some(self.next);
+                self.next = target;
+                back = Some(target);
             }
         }
         back
@@ -743,9 +744,32 @@ fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
     }
 }
 
+/// Where rendering goes back to for a record that changes blocks from `changes_from` on, with
+/// `next` the first block not yet rendered: None when it changes nothing rendered at or past
+/// the playhead.
+fn late_rewind(next: u64, changes_from: u64, playhead: u64) -> Option<u64> {
+    let target = changes_from.max(playhead);
+    (target < next).then_some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A late record never sends rendering below the playhead, even when the engine fell behind
+    /// it (a stall): blocks the output has passed are not rendered again.
+    #[test]
+    fn late_records_never_rewind_below_the_playhead() {
+        // Caught up: back to the first changed block, or the playhead if that is past.
+        assert_eq!(late_rewind(1_050, 1_020, 1_000), Some(1_020));
+        assert_eq!(late_rewind(1_050, 990, 1_000), Some(1_000));
+        // Not late: nothing rendered from there on.
+        assert_eq!(late_rewind(1_050, 1_050, 1_000), None);
+        // Behind after a stall (next 400, playhead 1_000): blocks from the playhead on are not
+        // rendered yet, so whatever the record changes is rendered fresh; no rewind.
+        assert_eq!(late_rewind(400, 300, 1_000), None);
+        assert_eq!(late_rewind(400, 399, 1_000), None);
+    }
 
     fn lines(path: &Path) -> Vec<Value> {
         fs::read_to_string(path)

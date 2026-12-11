@@ -20,15 +20,16 @@
 //! takes the fields only when it sees the same even sequence before and after them, so it
 //! never mixes two updates. The fields and the sequence are read and written as atomics. A
 //! new record is created full of written zeros (never a hole); a file of another size is
-//! filled again. [`read_status`] never creates or changes the file: one that is missing, short,
-//! not (yet) a record, or caught in the middle of an update reads as None.
+//! filled again. [`read_status`] needs only read access (it maps the file read-only) and never
+//! creates or changes the file: one that is missing, short, not (yet) a record, or caught in
+//! the middle of an update reads as None.
 
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-use memmap2::{MmapMut, MmapOptions};
+use memmap2::{Mmap, MmapMut, MmapOptions};
 
 /// The size of a status record file.
 pub const STATUS_SIZE: usize = 64;
@@ -142,19 +143,18 @@ impl StatusWriter {
 }
 
 /// The record of `role` as last written; None when there is no usable record (see the module
-/// docs). Never creates or changes the file.
+/// docs). Needs only read access; never creates or changes the file.
 pub fn read_status(state_dir: &Path, role: &str) -> Option<EngineStatus> {
     let path = status_path(state_dir, role);
-    // Read and write access (no create) so the words can be read as atomics; nothing is
-    // written.
-    let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
+    let file = OpenOptions::new().read(true).open(&path).ok()?;
     if file.metadata().ok()?.len() != STATUS_SIZE as u64 {
         return None;
     }
     // SAFETY: the file was just seen to be STATUS_SIZE bytes; its writer never shrinks it. A
-    // file shrunk by someone else under the mapping could fault, as any mapped file can.
-    let map = unsafe { MmapOptions::new().len(STATUS_SIZE).map_mut(&file).ok()? };
-    let w = Words { map };
+    // file shrunk by someone else under the mapping could fault, as any mapped file can. The
+    // mapping is read-only; the words are only ever loaded through it.
+    let map = unsafe { MmapOptions::new().len(STATUS_SIZE).map(&file).ok()? };
+    let w = ReadWords { map };
     if w.u32_at(OFF_MAGIC).load(Ordering::Acquire) != MAGIC || w.u32_at(OFF_VERSION).load(Ordering::Relaxed) != VERSION {
         return None;
     }
@@ -178,6 +178,28 @@ pub fn read_status(state_dir: &Path, role: &str) -> Option<EngineStatus> {
         std::thread::yield_now();
     }
     None
+}
+
+/// A read-only mapping of a status file, its words loaded as atomics.
+struct ReadWords {
+    map: Mmap,
+}
+
+impl ReadWords {
+    fn u32_at(&self, off: usize) -> &AtomicU32 {
+        debug_assert!(off % 4 == 0 && off + 4 <= STATUS_SIZE);
+        // SAFETY: as for `Words::u32_at`. The pages are mapped read-only and only loads are
+        // made through the reference. Rust allows atomic loads on read-only memory for sizes up
+        // to the target's native atomic width, 8 bytes on the x86_64 and aarch64 targets this
+        // builds for (a target that made a 64-bit load out of a compare-exchange would fault).
+        unsafe { AtomicU32::from_ptr(self.map.as_ptr().add(off).cast::<u32>().cast_mut()) }
+    }
+
+    fn u64_at(&self, off: usize) -> &AtomicU64 {
+        debug_assert!(off % 8 == 0 && off + 8 <= STATUS_SIZE);
+        // SAFETY: as for `u32_at`, 8-aligned.
+        unsafe { AtomicU64::from_ptr(self.map.as_ptr().add(off).cast::<u64>().cast_mut()) }
+    }
 }
 
 #[cfg(test)]
