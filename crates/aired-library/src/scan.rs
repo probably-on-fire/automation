@@ -236,6 +236,7 @@ fn pass(
     let store = station_dir.join(STORE_DIR);
     // Whether the store is away (see `store_is_away`); looked at when first needed.
     let mut away: Option<bool> = None;
+    let mut check_failed = false;
     // Ok rows whose store file is gone: a watch is told (a stat per file per pass is too much
     // for a big library on a share); a one-shot scan looks now.
     let mut again: HashSet<String> = match memory.as_deref_mut() {
@@ -286,7 +287,21 @@ fn pass(
                 }
                 // Looked at once per pass, before the first conversion, and never after one:
                 // a conversion must not be what makes an unmounted store look present.
-                let is_away = *away.get_or_insert_with(|| store_is_away(station_dir, index).unwrap_or(true));
+                let is_away = match away {
+                    Some(a) => a,
+                    None => match store_is_away(station_dir, index) {
+                        Ok(a) => *away.insert(a),
+                        Err(e) => {
+                            // Not known: nothing is converted this pass, and it is not
+                            // called a missing disk.
+                            if !check_failed {
+                                report.errors.push(format!("{STORE_DIR}: cannot check the folder of converted audio: {e} (tried again next scan)"));
+                            }
+                            check_failed = true;
+                            continue;
+                        }
+                    },
+                };
                 if is_away {
                     if report.store_away == 0 {
                         report.errors.push(format!(

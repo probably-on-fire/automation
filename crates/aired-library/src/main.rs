@@ -218,6 +218,9 @@ fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) ->
             held_removals: u64::from(r.held),
             disk_full: r.disk_full,
             store_away: u64::from(r.store_away),
+            // Looked at every pass, so the alarm is up while the store is away even when no
+            // file is waiting for it (a few stats; an error is not "away").
+            store_is_away: r.store_away > 0 || aired_library::store_is_away(dir, &ix).unwrap_or(false),
             last_pass_wall_ms: wall_clock_ns() / 1_000_000,
         };
         if let Err(e) = write_status(dir, &status) {

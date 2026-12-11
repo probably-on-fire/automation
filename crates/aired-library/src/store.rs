@@ -127,8 +127,9 @@ fn look_at_store(station_dir: &Path, index: &Index, stop_at_first_present: bool)
 /// missing ([`missing_store_files`]). That is what makes the check hold on every pass, with
 /// no marker file: the library itself never puts a file the index names into a folder that
 /// holds none, so a bare mount point stays recognisable however many passes run and whatever
-/// else lies in it. (A store emptied on purpose is filled again once any one of its files is
-/// back in it, or after the index file is deleted too.)
+/// else lies in it. (A store emptied or replaced for good is "away" until any one of its
+/// files is back in it, or the index file is deleted too and everything is converted
+/// afresh: the supervisor's `store-away` alarm says so.)
 ///
 /// A library of fewer than [`crate::MASS_REMOVAL_MIN`] converted files is never "away": its
 /// lost files are converted again, as before. Costs one `stat` when the store is there.
