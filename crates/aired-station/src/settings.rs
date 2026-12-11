@@ -1,0 +1,293 @@
+//! `aired.json`: the supervisor's settings, one file for every station on the PC.
+//!
+//! JSON through serde, unknown fields refused (a misspelt field is an error, never silently
+//! ignored). Relative paths are taken from the settings file's own folder. Every error names
+//! the field it is in, as a path such as `stations[1].outputs[0].backend`. The reference,
+//! with a full example, is `docs/engine/station.md`. A settings change takes effect when the
+//! supervisor is restarted.
+
+use serde::Deserialize;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// The most stations one supervisor runs.
+pub const MAX_STATIONS: usize = 8;
+/// The sound backends `aired-output` knows (`--backend`).
+pub const BACKENDS: [&str; 3] = ["cpal", "portaudio", "null"];
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// Shared-memory rings, control files, pid files, the lock and the children's logs.
+    pub runtime_dir: PathBuf,
+    #[serde(default)]
+    pub api: ApiSettings,
+    /// Leave crash dumps on in the output, engines and fallback player (`--crash-dumps`).
+    #[serde(default)]
+    pub crash_dumps: bool,
+    pub stations: Vec<StationSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSettings {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+}
+
+impl Default for ApiSettings {
+    fn default() -> Self {
+        ApiSettings { listen: default_listen(), port: default_port() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StationSettings {
+    /// Same rule as a log's station: `^[a-z0-9-]{1,32}$`.
+    pub id: String,
+    /// The station's folder: audio/, store/, logs/, fallback/, library.sqlite, state/.
+    pub dir: PathBuf,
+    #[serde(default = "default_target_lufs")]
+    pub target_lufs: f64,
+    /// 10 ms blocks the engines and the fallback player keep ready ahead of the playhead.
+    #[serde(default = "default_lookahead_blocks")]
+    pub lookahead_blocks: u64,
+    /// Seconds of silence on air before the silence alarm; 0 switches the watch off.
+    #[serde(default = "default_silence_seconds")]
+    pub silence_seconds: u32,
+    #[serde(default = "default_silence_dbfs")]
+    pub silence_dbfs: f32,
+    /// At least one; the first is the main output (the one what aired is taken from).
+    #[serde(default)]
+    pub outputs: Vec<OutputSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputSettings {
+    /// Same rule as a station id; names the output's files.
+    pub name: String,
+    /// `cpal`, `portaudio` or `null`.
+    pub backend: String,
+    #[serde(default)]
+    pub host_api: Option<String>,
+    pub device: String,
+    /// 1-based channel for left; right goes to the next one.
+    #[serde(default = "default_first_channel")]
+    pub first_channel: u16,
+    #[serde(default = "default_period_frames")]
+    pub period_frames: u32,
+    #[serde(default)]
+    pub exclusive: bool,
+    /// TEST ONLY: extra arguments given to this output's `aired-output` (the tests use
+    /// `["--tap"]` to read what played). Never set in production.
+    #[serde(default)]
+    pub test_args: Vec<String>,
+}
+
+fn default_listen() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_port() -> u16 {
+    8787
+}
+fn default_target_lufs() -> f64 {
+    -18.0
+}
+fn default_lookahead_blocks() -> u64 {
+    aired_ring::DEFAULT_LOOKAHEAD_BLOCKS
+}
+fn default_silence_seconds() -> u32 {
+    20
+}
+fn default_silence_dbfs() -> f32 {
+    -60.0
+}
+fn default_first_channel() -> u16 {
+    1
+}
+fn default_period_frames() -> u32 {
+    256
+}
+
+/// Why settings could not be used. The text always says which file or field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsError {
+    /// The file could not be read.
+    Read { path: PathBuf, error: String },
+    /// Not valid JSON, a field of the wrong type, an unknown or a missing field. serde's text
+    /// names the field and the line.
+    Json { error: String },
+    /// A field holds a value that is not allowed.
+    Invalid { field: String, problem: String },
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SettingsError::Read { path, error } => write!(f, "cannot read {}: {error}", path.display()),
+            SettingsError::Json { error } => write!(f, "not valid settings: {error}"),
+            SettingsError::Invalid { field, problem } => write!(f, "{field}: {problem}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+fn invalid(field: impl Into<String>, problem: impl Into<String>) -> SettingsError {
+    SettingsError::Invalid { field: field.into(), problem: problem.into() }
+}
+
+/// Reads, parses and checks the settings file at `path`. Relative paths in it are taken from
+/// its folder.
+pub fn load(path: &Path) -> Result<Settings, SettingsError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| SettingsError::Read { path: path.to_path_buf(), error: e.to_string() })?;
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    parse(&text, folder)
+}
+
+/// Parses and checks settings; relative paths are taken from `base_dir`. Every path in the
+/// result is absolute.
+pub fn parse(text: &str, base_dir: &Path) -> Result<Settings, SettingsError> {
+    let mut s: Settings = serde_json::from_str(text).map_err(|e| SettingsError::Json { error: e.to_string() })?;
+    let base = std::path::absolute(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    let resolve = |p: &Path| std::path::absolute(base.join(p)).unwrap_or_else(|_| base.join(p));
+    if s.runtime_dir.as_os_str().is_empty() {
+        return Err(invalid("runtime_dir", "must name a folder"));
+    }
+    s.runtime_dir = resolve(&s.runtime_dir);
+    for st in &mut s.stations {
+        if !st.dir.as_os_str().is_empty() {
+            st.dir = resolve(&st.dir);
+        }
+    }
+    validate(&s)?;
+    Ok(s)
+}
+
+fn validate(s: &Settings) -> Result<(), SettingsError> {
+    if s.api.listen.parse::<std::net::IpAddr>().is_err() {
+        return Err(invalid("api.listen", format!("{:?} is not an IP address such as 127.0.0.1", s.api.listen)));
+    }
+    if s.api.port == 0 {
+        return Err(invalid("api.port", "must be between 1 and 65535"));
+    }
+    if s.stations.is_empty() {
+        return Err(invalid("stations", "at least one station is needed"));
+    }
+    if s.stations.len() > MAX_STATIONS {
+        return Err(invalid(
+            "stations",
+            format!("at most {MAX_STATIONS} stations can run on one PC; there are {}", s.stations.len()),
+        ));
+    }
+    for (i, st) in s.stations.iter().enumerate() {
+        validate_station(s, i, st)?;
+    }
+    Ok(())
+}
+
+fn validate_station(s: &Settings, i: usize, st: &StationSettings) -> Result<(), SettingsError> {
+    let at = |f: &str| format!("stations[{i}].{f}");
+    if !aired_log::valid_station_id(&st.id) {
+        return Err(invalid(at("id"), format!("{:?} is not a station id: 1 to 32 lowercase letters, digits or '-'", st.id)));
+    }
+    if let Some(j) = s.stations[..i].iter().position(|o| o.id == st.id) {
+        return Err(invalid(at("id"), format!("{:?} is also the id of stations[{j}]", st.id)));
+    }
+    if st.dir.as_os_str().is_empty() {
+        return Err(invalid(at("dir"), "must name the station's folder"));
+    }
+    if let Some(j) = s.stations[..i].iter().position(|o| o.dir == st.dir) {
+        return Err(invalid(at("dir"), format!("{} is also the folder of stations[{j}]", st.dir.display())));
+    }
+    if !st.target_lufs.is_finite() || !(-70.0..=0.0).contains(&st.target_lufs) {
+        return Err(invalid(at("target_lufs"), "must be a loudness between -70 and 0 LUFS"));
+    }
+    let (lo, hi) = (aired_ring::MIN_LOOKAHEAD_BLOCKS, aired_ring::MAX_LOOKAHEAD_BLOCKS);
+    if !(lo..=hi).contains(&st.lookahead_blocks) {
+        return Err(invalid(
+            at("lookahead_blocks"),
+            format!("must be between {lo} and {hi} (blocks of 10 ms); it is {}", st.lookahead_blocks),
+        ));
+    }
+    if !st.silence_dbfs.is_finite() || st.silence_dbfs > 0.0 {
+        return Err(invalid(at("silence_dbfs"), "must be a level of 0 dBFS or below"));
+    }
+    if st.outputs.is_empty() {
+        return Err(invalid(at("outputs"), "at least one output is needed; the first is the main output"));
+    }
+    for (k, o) in st.outputs.iter().enumerate() {
+        let at = |f: &str| format!("stations[{i}].outputs[{k}].{f}");
+        if !aired_log::valid_station_id(&o.name) {
+            return Err(invalid(
+                at("name"),
+                format!("{:?} is not an output name: 1 to 32 lowercase letters, digits or '-'", o.name),
+            ));
+        }
+        if let Some(j) = st.outputs[..k].iter().position(|p| p.name == o.name) {
+            return Err(invalid(at("name"), format!("{:?} is also the name of outputs[{j}]", o.name)));
+        }
+        if !BACKENDS.contains(&o.backend.as_str()) {
+            return Err(invalid(at("backend"), format!("{:?} is not one of cpal, portaudio, null", o.backend)));
+        }
+        if o.device.trim().is_empty() {
+            return Err(invalid(at("device"), "must name the sound device"));
+        }
+        if o.first_channel == 0 || o.first_channel == u16::MAX {
+            return Err(invalid(at("first_channel"), "must be between 1 and 65534"));
+        }
+        if o.period_frames == 0 {
+            return Err(invalid(at("period_frames"), "must be at least 1"));
+        }
+    }
+    Ok(())
+}
+
+impl Settings {
+    /// The settings in plain English, for `--check`. Warns about station folders that do not
+    /// exist (yet).
+    pub fn summary(&self) -> String {
+        let mut lines = vec![
+            format!("Runtime folder: {}", self.runtime_dir.display()),
+            format!("Control API address: {}:{}", self.api.listen, self.api.port),
+            format!("Crash dumps: {}", if self.crash_dumps { "on" } else { "off" }),
+            format!("{} station(s):", self.stations.len()),
+        ];
+        for st in &self.stations {
+            lines.push(format!("  {} in {}", st.id, st.dir.display()));
+            if !st.dir.is_dir() {
+                lines.push("    warning: this folder does not exist".to_string());
+            }
+            lines.push(format!(
+                "    files evened out to {} LUFS; audio kept ready {} ms ahead of air",
+                st.target_lufs,
+                st.lookahead_blocks * 10
+            ));
+            lines.push(if st.silence_seconds == 0 {
+                "    silence watch off".to_string()
+            } else {
+                format!("    silence alarm after {} s below {} dBFS", st.silence_seconds, st.silence_dbfs)
+            });
+            for (k, o) in st.outputs.iter().enumerate() {
+                let host = o.host_api.as_deref().map(|h| format!(" ({h})")).unwrap_or_default();
+                lines.push(format!(
+                    "    output {}{}: {}{host} device {:?}, channels {} and {}, {} frames per period{}",
+                    o.name,
+                    if k == 0 { " (main)" } else { "" },
+                    o.backend,
+                    o.device,
+                    o.first_channel,
+                    u32::from(o.first_channel) + 1,
+                    o.period_frames,
+                    if o.exclusive { ", exclusive" } else { "" }
+                ));
+            }
+        }
+        lines.join("\n") + "\n"
+    }
+}

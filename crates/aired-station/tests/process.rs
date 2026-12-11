@@ -1,0 +1,530 @@
+//! The real supervisor over real programs (null sound backend): it starts everything, restarts
+//! what dies, kills what hangs, survives its own death without a sound changing, and adopts
+//! what is still running when it comes back.
+//!
+//! These tests start the programs next to `aired-station` in the target folder; build them
+//! first (`cargo build --workspace`). They run one at a time (each runs one or two stations),
+//! and every process a test started is killed when it ends, passing or failing ([`Cleanup`]).
+
+use aired_library::{Index, scan_once};
+use aired_log::{Item, Kind, Log, Segue, Timing, publish};
+use aired_media::{Shape, tone, write_wav_i16};
+use aired_station::os;
+use serde_json::Value;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+use time::OffsetDateTime;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// One process test at a time: each runs real stations.
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const PROGRAMS: [&str; 4] = ["aired-output", "aired-engine", "aired-fallback", "aired-library"];
+const KINDS: [&str; 5] = ["output-main", "engine-a", "engine-b", "fallback", "library"];
+
+fn supervisor_exe() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_aired-station"))
+}
+
+fn exe(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// The programs the supervisor starts must have been built.
+fn require_programs() {
+    let dir = supervisor_exe().parent().unwrap().to_path_buf();
+    for p in PROGRAMS {
+        assert!(exe(&dir, p).exists(), "{} is missing: run `cargo build --workspace` first", exe(&dir, p).display());
+    }
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + timeout;
+    loop {
+        if f() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// --- a station's content ------------------------------------------------------------------------
+
+fn backdate(path: &Path) {
+    let t = SystemTime::now() - Duration::from_secs(60);
+    File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+}
+
+fn write_tone(path: &Path, body_ms: u32, freq_hz: f32) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let shape = Shape { lead_silence_ms: 0, body_ms, fade_out_ms: 100, tail_silence_ms: 0, freq_hz, level_dbfs: -12.0 };
+    write_wav_i16(path, 48_000, 2, &tone(48_000, 2, shape)).unwrap();
+    backdate(path);
+}
+
+/// A tiny station at `dir`: two 8 s tones, scanned, a log from two seconds ago for about three
+/// minutes, and a fallback file.
+fn make_station(dir: &Path, id: &str) {
+    write_tone(&dir.join("audio/music/one.wav"), 8_000, 440.0);
+    write_tone(&dir.join("audio/music/two.wav"), 8_000, 330.0);
+    write_tone(&dir.join("fallback/0001.wav"), 2_000, 550.0);
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    let now_ns = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let mut ix = Index::open_rw(dir).unwrap();
+    let report = scan_once(dir, &mut ix, Some(now_ns - 120_000_000_000));
+    assert!(report.rejected.is_empty() && report.errors.is_empty(), "{report:?}");
+    drop(ix);
+    let start = OffsetDateTime::from_unix_timestamp((now_ns / 1_000_000_000) as i64 - 2).unwrap();
+    let items = (0..24)
+        .map(|i| Item {
+            id: format!("i{i:03}"),
+            kind: Kind::Song,
+            audio: Some(if i % 2 == 0 { "music/one.wav" } else { "music/two.wav" }.into()),
+            time: start,
+            timing: if i == 0 { Timing::Hard } else { Timing::None },
+            segue: Segue::Cue,
+            droppable: false,
+            hour: None,
+            break_id: None,
+            title: None,
+            artist: None,
+            command: None,
+        })
+        .collect();
+    let log = Log { station: id.into(), date: start.date(), items };
+    publish(&dir.join("state"), &log, 0).unwrap();
+}
+
+/// A temp folder with `aired.json` (runtime folder `run`, one station folder per id, each with
+/// one null output that writes its tap).
+struct Rig {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    settings: PathBuf,
+    rt: PathBuf,
+}
+
+impl Rig {
+    fn new(ids: &[&str]) -> Rig {
+        require_programs();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let stations: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                make_station(&root.join(id), id);
+                format!(
+                    r#"{{"id": "{id}", "dir": "{id}", "outputs": [{{"name": "main", "backend": "null",
+                        "device": "Null Output", "test_args": ["--tap"]}}]}}"#
+                )
+            })
+            .collect();
+        let settings = root.join("aired.json");
+        fs::write(&settings, format!(r#"{{"runtime_dir": "run", "stations": [{}]}}"#, stations.join(","))).unwrap();
+        Rig { rt: root.join("run"), settings, root, _tmp: tmp }
+    }
+
+    /// Every played block of `station`'s main output: (block, source byte, wall ns). Source
+    /// 1 = engine A, 2 = engine B, 3 = fallback, 4 = silence.
+    fn taps(&self, station: &str) -> Vec<(u64, u8, u64)> {
+        let bytes = fs::read(self.rt.join(station).join("output-main.tap")).unwrap_or_default();
+        let u64_at = |c: &[u8], i: usize| u64::from_le_bytes(c[i..i + 8].try_into().unwrap());
+        bytes.chunks_exact(32).map(|c| (u64_at(c, 0), c[8], u64_at(c, 24))).collect()
+    }
+
+    fn playing_engine(&self, station: &str) -> bool {
+        self.taps(station).iter().any(|t| t.1 == 1 || t.1 == 2)
+    }
+}
+
+// --- supervisors and cleanup --------------------------------------------------------------------
+
+/// A running `aired-station`, its standard output (the event lines) and error in files.
+struct Supervisor {
+    child: Child,
+    out: PathBuf,
+    err: PathBuf,
+}
+
+impl Supervisor {
+    fn events(&self) -> Vec<Value> {
+        let text = fs::read_to_string(&self.out).unwrap_or_default();
+        text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    fn stderr(&self) -> String {
+        fs::read_to_string(&self.err).unwrap_or_default()
+    }
+
+    /// Events `event` of `station`'s `kind`, in order.
+    fn of(&self, event: &str, station: &str, kind: &str) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter(|e| e["event"] == event && e["station"] == station && e["kind"] == kind)
+            .collect()
+    }
+
+    /// The pid of the last start or adoption of `station`'s `kind`.
+    fn pid(&self, station: &str, kind: &str) -> Option<u32> {
+        self.events()
+            .iter()
+            .filter(|e| (e["event"] == "started" || e["event"] == "adopted") && e["station"] == station && e["kind"] == kind)
+            .filter_map(|e| e["pid"].as_u64())
+            .last()
+            .map(|p| p as u32)
+    }
+
+    fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn describe(&self) -> String {
+        format!("events:\n{}\nstderr:\n{}", fs::read_to_string(&self.out).unwrap_or_default(), self.stderr())
+    }
+}
+
+/// Kills, when the test ends however it ends, every supervisor it started and every process
+/// any of them reported (by pid: adopted and left-running processes are nobody's `Child`).
+#[derive(Default)]
+struct Cleanup {
+    sups: Vec<Supervisor>,
+}
+
+impl Cleanup {
+    /// Starts `aired-station --settings <rig> <extra>` from `bin` (default: the built one).
+    fn start(&mut self, rig: &Rig, extra: &[&str], bin: Option<&Path>) -> usize {
+        let n = self.sups.len();
+        let out = rig.root.join(format!("supervisor-{n}.out"));
+        let err = rig.root.join(format!("supervisor-{n}.err"));
+        let child = Command::new(bin.map_or_else(supervisor_exe, Path::to_path_buf))
+            .arg("--settings")
+            .arg(&rig.settings)
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(File::create(&out).unwrap())
+            .stderr(File::create(&err).unwrap())
+            .spawn()
+            .unwrap();
+        self.sups.push(Supervisor { child, out, err });
+        n
+    }
+
+    fn sup(&mut self, n: usize) -> &mut Supervisor {
+        &mut self.sups[n]
+    }
+
+    fn kill_everything(&mut self) {
+        for s in &mut self.sups {
+            let _ = s.child.kill();
+            let _ = s.child.wait();
+        }
+        for s in &self.sups {
+            for e in s.events() {
+                let (Some(pid), Some(kind)) = (e["pid"].as_u64(), e["kind"].as_str()) else { continue };
+                let program = if kind.starts_with("output-") {
+                    "aired-output"
+                } else if kind.starts_with("engine-") {
+                    "aired-engine"
+                } else if kind == "fallback" {
+                    "aired-fallback"
+                } else {
+                    "aired-library"
+                };
+                if os::alive(pid as u32) && os::is_program(pid as u32, program) {
+                    let _ = os::kill_hard(pid as u32);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.kill_everything();
+    }
+}
+
+/// Starts a supervisor for `rig` and waits until each station plays an engine block.
+fn start_playing(c: &mut Cleanup, rig: &Rig, ids: &[&str], extra: &[&str]) -> usize {
+    let n = c.start(rig, extra, None);
+    let ok = wait_until(Duration::from_secs(15), || ids.iter().all(|id| rig.playing_engine(id)));
+    assert!(ok, "no engine block reached the tap within 15 s\n{}", c.sup(n).describe());
+    n
+}
+
+/// Taps of `station` with wall time in `from_ns..to_ns`: every one from an engine, no block
+/// missing or repeated.
+fn assert_all_engine(rig: &Rig, station: &str, from_ns: u64, to_ns: u64) {
+    let recs: Vec<_> = rig.taps(station).into_iter().filter(|t| (from_ns..to_ns).contains(&t.2)).collect();
+    let span_blocks = (to_ns - from_ns) / 10_000_000;
+    assert!(recs.len() as u64 >= span_blocks * 9 / 10, "{} of {span_blocks} blocks in the tap", recs.len());
+    let bad: Vec<_> = recs.iter().filter(|t| t.1 != 1 && t.1 != 2).take(5).collect();
+    assert!(bad.is_empty(), "{station}: blocks not from an engine: {bad:?}");
+    let gaps: Vec<_> = recs.windows(2).filter(|w| w[1].0 != w[0].0 + 1).take(5).map(|w| (w[0].0, w[1].0)).collect();
+    assert!(gaps.is_empty(), "{station}: blocks missing or repeated: {gaps:?}");
+}
+
+// --- tests ----------------------------------------------------------------------------------------
+
+#[test]
+fn starts_everything_and_plays() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    let s = c.sup(n);
+    for kind in KINDS {
+        let started = s.of("started", "wtst", kind);
+        assert_eq!(started.len(), 1, "{kind}: {}", s.describe());
+        let pid = started[0]["pid"].as_u64().unwrap() as u32;
+        assert!(os::alive(pid), "{kind} (pid {pid}) is not running");
+    }
+    // The two programs that publish their pid nowhere else wrote pid files.
+    for kind in ["fallback", "library"] {
+        let path = aired_proc::pid_file_path(&rig.rt, "wtst", kind);
+        let ok = wait_until(Duration::from_secs(5), || {
+            aired_proc::read_pid_file(&path).map(|r| r.pid) == s.pid("wtst", kind)
+        });
+        assert!(ok, "{} does not name the {kind}'s pid", path.display());
+    }
+    // Children's output goes to files, never to the supervisor.
+    assert!(rig.rt.join("logs").join("wtst-engine-a.log").exists());
+}
+
+#[test]
+fn dead_engine_is_restarted_in_100_ms() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    let pid = c.sup(n).pid("wtst", "engine-a").unwrap();
+    os::kill_hard(pid).unwrap();
+    let s = c.sup(n);
+    let ok = wait_until(Duration::from_secs(5), || s.of("started", "wtst", "engine-a").len() == 2);
+    assert!(ok, "engine A was not restarted\n{}", s.describe());
+    let died = s.of("died", "wtst", "engine-a");
+    assert_eq!(died.len(), 1, "{}", s.describe());
+    let started = &s.of("started", "wtst", "engine-a")[1];
+    let gap = started["wall_ms"].as_u64().unwrap() - died[0]["wall_ms"].as_u64().unwrap();
+    assert!((95..=250).contains(&gap), "restarted {gap} ms after its death was seen");
+    assert_ne!(started["pid"].as_u64().unwrap() as u32, pid);
+}
+
+/// An engine that exits as soon as it starts (a stand-in program in a copy of the program
+/// folder) is restarted at the back-off steps, and the crash loop is reported.
+#[cfg(unix)]
+#[test]
+fn crash_loop_backs_off() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let bin = rig.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let real = supervisor_exe().parent().unwrap().to_path_buf();
+    fs::copy(supervisor_exe(), exe(&bin, "aired-station")).unwrap();
+    for p in ["aired-output", "aired-fallback", "aired-library"] {
+        symlink(exe(&real, p), exe(&bin, p)).unwrap();
+    }
+    let fake = exe(&bin, "aired-engine");
+    fs::write(&fake, "#!/bin/sh\nexit 3\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut c = Cleanup::default();
+    let n = c.start(&rig, &[], Some(&exe(&bin, "aired-station")));
+    let s = c.sup(n);
+    let ok = wait_until(Duration::from_secs(20), || s.of("started", "wtst", "engine-a").len() >= 7);
+    assert!(ok, "engine A was not restarted 6 times\n{}", s.describe());
+    let died = s.of("died", "wtst", "engine-a");
+    let started = s.of("started", "wtst", "engine-a");
+    assert!(died.iter().all(|d| d["code"] == 3), "{died:?}");
+    for i in 0..6 {
+        let gap = started[i + 1]["wall_ms"].as_u64().unwrap() - died[i]["wall_ms"].as_u64().unwrap();
+        let want = aired_station::procs::backoff(i as u32 + 1).as_millis() as u64;
+        assert!(
+            gap + 5 >= want && gap <= want + 200,
+            "restart {} came {gap} ms after the death, expected {want} ms\n{}",
+            i + 1,
+            s.describe()
+        );
+    }
+    let looped = s.of("crash_loop", "wtst", "engine-a");
+    assert_eq!(looped.len(), 1, "{}", s.describe());
+    // Reported at the third death in a minute.
+    assert!(looped[0]["wall_ms"].as_u64() >= died[2]["wall_ms"].as_u64());
+    assert!(looped[0]["wall_ms"].as_u64() < started[3]["wall_ms"].as_u64());
+    // The engines' fault does not touch the others.
+    assert_eq!(s.of("started", "wtst", "output-main").len(), 1);
+    assert_eq!(s.of("started", "wtst", "fallback").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn hung_engine_is_killed() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    let pid = c.sup(n).pid("wtst", "engine-a").unwrap();
+    // SAFETY: stops one process the supervisor started; Cleanup kills it (SIGKILL ends a
+    // stopped process) if the supervisor does not.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+    let frozen_at = wall_ms();
+    let s = c.sup(n);
+    let ok = wait_until(Duration::from_secs(20), || !s.of("hang_killed", "wtst", "engine-a").is_empty());
+    assert!(ok, "the stopped engine was not killed\n{}", s.describe());
+    let killed = s.of("hang_killed", "wtst", "engine-a")[0]["wall_ms"].as_u64().unwrap();
+    // 5 s without a heartbeat (the engine had been up long enough for its grace to matter
+    // only if it started under 10 s ago).
+    assert!(killed >= frozen_at + 4_800 && killed <= frozen_at + 12_000, "killed {} ms after the stop", killed - frozen_at);
+    let ok = wait_until(Duration::from_secs(5), || s.of("started", "wtst", "engine-a").len() == 2);
+    assert!(ok, "engine A was not restarted\n{}", s.describe());
+    assert!(!os::alive(pid), "the hung engine is still there");
+    // A hang kill is not marked deliberate: it counts against the file it was reading.
+    let kills = fs::read_to_string(rig.root.join("wtst/state/kills.jsonl")).unwrap_or_default();
+    assert!(!kills.contains("\"role\":\"a\""), "{kills}");
+}
+
+#[test]
+fn supervisor_death_changes_nothing() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    std::thread::sleep(Duration::from_secs(1));
+    let pids: Vec<u32> = KINDS.iter().map(|k| c.sup(n).pid("wtst", k).unwrap()).collect();
+    let s = c.sup(n);
+    s.child.kill().unwrap();
+    s.child.wait().unwrap();
+    let killed_ns = wall_ms() * 1_000_000;
+    std::thread::sleep(Duration::from_millis(5_300));
+    assert_all_engine(&rig, "wtst", killed_ns, killed_ns + 5_000_000_000);
+    for (kind, pid) in KINDS.iter().zip(&pids) {
+        assert!(os::alive(*pid), "{kind} (pid {pid}) died with the supervisor");
+    }
+}
+
+#[test]
+fn restart_adopts() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let first = start_playing(&mut c, &rig, &["wtst"], &[]);
+    // Each program has published its pid before the supervisor dies.
+    let ok = wait_until(Duration::from_secs(5), || {
+        ["fallback", "library"].iter().all(|k| aired_proc::read_pid_file(&aired_proc::pid_file_path(&rig.rt, "wtst", k)).is_some())
+    });
+    assert!(ok);
+    let pids: Vec<u32> = KINDS.iter().map(|k| c.sup(first).pid("wtst", k).unwrap()).collect();
+    c.sup(first).child.kill().unwrap();
+    c.sup(first).child.wait().unwrap();
+
+    // The second supervisor adopts everything, starts nothing; asked to stop with
+    // --leave-running, it leaves everything running.
+    let second = c.start(&rig, &["--leave-running"], None);
+    let s = c.sup(second);
+    let ok = wait_until(Duration::from_secs(5), || KINDS.iter().all(|k| !s.of("adopted", "wtst", k).is_empty()));
+    assert!(ok, "not everything was adopted\n{}", s.describe());
+    std::thread::sleep(Duration::from_secs(1));
+    for (kind, pid) in KINDS.iter().zip(&pids) {
+        assert_eq!(s.of("adopted", "wtst", kind)[0]["pid"].as_u64(), Some(u64::from(*pid)), "{kind}");
+        assert!(s.of("started", "wtst", kind).is_empty(), "{kind} was started again\n{}", s.describe());
+        assert!(os::alive(*pid), "{kind} (pid {pid})");
+    }
+    assert!(os::ask_to_stop(s.child.id()));
+    assert!(wait_until(Duration::from_secs(5), || !s.running()), "the supervisor did not stop");
+    assert!(s.child.wait().unwrap().success());
+    std::thread::sleep(Duration::from_millis(500));
+    for (kind, pid) in KINDS.iter().zip(&pids) {
+        assert!(os::alive(*pid), "--leave-running stopped {kind}");
+    }
+
+    // A third one adopts them again.
+    let third = c.start(&rig, &[], None);
+    let s = c.sup(third);
+    let ok = wait_until(Duration::from_secs(5), || KINDS.iter().all(|k| !s.of("adopted", "wtst", k).is_empty()));
+    assert!(ok, "not everything was adopted the second time\n{}", s.describe());
+    let killed_ns = wall_ms() * 1_000_000;
+    std::thread::sleep(Duration::from_millis(1_300));
+    assert_all_engine(&rig, "wtst", killed_ns, killed_ns + 1_000_000_000);
+}
+
+/// Ctrl-C (SIGTERM here) at the supervisor stops every process politely, engines marked as
+/// killed on purpose, and the supervisor exits.
+#[cfg(unix)]
+#[test]
+fn polite_stop_stops_everything() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    let pids: Vec<u32> = KINDS.iter().map(|k| c.sup(n).pid("wtst", k).unwrap()).collect();
+    let s = c.sup(n);
+    assert!(os::ask_to_stop(s.child.id()));
+    assert!(wait_until(Duration::from_secs(8), || !s.running()), "the supervisor did not stop\n{}", s.describe());
+    assert!(s.child.wait().unwrap().success(), "{}", s.describe());
+    for (kind, pid) in KINDS.iter().zip(&pids) {
+        assert!(!os::alive(*pid), "{kind} (pid {pid}) is still running");
+    }
+    let kills = fs::read_to_string(rig.root.join("wtst/state/kills.jsonl")).unwrap_or_default();
+    assert!(kills.contains("\"role\":\"a\"") && kills.contains("\"role\":\"b\""), "{kills}");
+    // Clean stops removed the pid files.
+    for kind in ["fallback", "library"] {
+        assert!(!aired_proc::pid_file_path(&rig.rt, "wtst", kind).exists(), "{kind}.pid left behind");
+    }
+}
+
+#[test]
+fn second_instance_refuses() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let first = c.start(&rig, &[], None);
+    let ok = wait_until(Duration::from_secs(10), || c.sups[first].events().iter().any(|e| e["event"] == "supervisor_started"));
+    assert!(ok, "{}", c.sup(first).describe());
+    let second = c.start(&rig, &[], None);
+    let s = c.sup(second);
+    assert!(wait_until(Duration::from_secs(5), || !s.running()), "the second supervisor kept running");
+    let status = s.child.wait().unwrap();
+    assert!(!status.success());
+    assert!(s.stderr().contains("already running"), "{}", s.stderr());
+    assert!(s.events().iter().all(|e| e["event"] != "started"), "{}", s.describe());
+    assert!(c.sup(first).running(), "the first supervisor stopped");
+}
+
+#[test]
+fn two_stations_are_separate() {
+    let _serial = serial();
+    let rig = Rig::new(&["one", "two"]);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["one", "two"], &[]);
+    std::thread::sleep(Duration::from_millis(500));
+    let s = c.sup(n);
+    let pids: Vec<u32> = KINDS.iter().map(|k| s.pid("one", k).unwrap()).collect();
+    let killed_ns = wall_ms() * 1_000_000;
+    for pid in &pids {
+        os::kill_hard(*pid).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(5_300));
+    let two: Vec<_> = rig.taps("two").into_iter().filter(|t| t.2 >= killed_ns).collect();
+    assert!(two.len() >= 450, "{} blocks", two.len());
+    assert!(two.iter().all(|t| t.1 != 3), "station two played fallback while station one was down");
+    assert_all_engine(&rig, "two", killed_ns, killed_ns + 5_000_000_000);
+    // Station one came back; station two was never touched.
+    for kind in KINDS {
+        assert_eq!(s.of("started", "one", kind).len(), 2, "one {kind}\n{}", s.describe());
+        assert_eq!(s.of("started", "two", kind).len(), 1, "two {kind}\n{}", s.describe());
+    }
+}

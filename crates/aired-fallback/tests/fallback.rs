@@ -680,3 +680,20 @@ fn crash_dumps_are_off_unless_asked_for() {
         }
     }
 }
+
+/// The pid file a restarted supervisor reads: written at start, removed on a clean stop.
+#[cfg(unix)]
+#[test]
+fn pid_file_written_at_start_and_removed_on_stop() {
+    let r = rig();
+    let mut child = spawn(&r, &[]);
+    let pid_path = aired_proc::pid_file_path(&r.runtime, "wtst", "fallback");
+    let pid = child.0.id();
+    let rec = wait_for(10, || aired_proc::read_pid_file(&pid_path).filter(|p| p.pid == pid));
+    assert!(rec.is_some(), "no pid file naming {pid} at {}", pid_path.display());
+    // SAFETY: signals our own running child.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+    let status = child.0.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    assert!(!pid_path.exists(), "the pid file outlived a clean stop");
+}

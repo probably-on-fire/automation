@@ -1,0 +1,145 @@
+//! `aired-station --settings aired.json`: the supervisor. Runs until stopped (Ctrl-C, SIGTERM,
+//! SIGHUP; on Windows Ctrl-C, Ctrl-Break, console close or shutdown), then stops every process
+//! politely and exits 0. With `--leave-running` it exits without stopping them (a supervisor
+//! started later adopts them). `--check` loads the settings, prints them in plain words (or
+//! the error) and exits.
+//!
+//! Every event is one JSON line on standard output:
+//! `{"wall_ms":…,"event":"started","station":"wxyz-fm","kind":"engine-a","pid":1234}`, with
+//! `event` one of `supervisor_started`, `adopted`, `started`, `died` (with `code`, null when
+//! not known, and `error` when the program could not be started), `hang_killed`,
+//! `crash_loop`, `supervisor_stopped`. Exit codes: 0 after a stop (or `--check` of good
+//! settings), 1 when another supervisor holds the runtime folder or the lock cannot be taken,
+//! 2 for bad arguments or settings.
+
+use aired_station::os::{self, LockError};
+use aired_station::{LOCK_FILE, Settings, Station, StationEvent, settings};
+use clap::Parser;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How often every station is looked at.
+const TICK: Duration = Duration::from_millis(20);
+
+#[derive(Parser)]
+#[command(about = "Aired supervisor: starts and watches every process of each station")]
+struct Args {
+    /// The settings file (aired.json).
+    #[arg(long)]
+    settings: PathBuf,
+    /// Load and check the settings, say what they mean, and exit.
+    #[arg(long)]
+    check: bool,
+    /// On stop, exit without stopping the stations' processes.
+    #[arg(long)]
+    leave_running: bool,
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// One event line on stdout. Not `println!`: a closed stdout must not stop the supervisor.
+fn emit(mut line: Value) {
+    line["wall_ms"] = json!(wall_ms());
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn say(text: &str) {
+    let _ = writeln!(std::io::stderr(), "aired-station: {text}");
+}
+
+fn report(station: &Station, ev: &StationEvent) {
+    let kind = ev.kind();
+    let proc = station.procs().iter().find(|p| p.kind() == kind);
+    let mut line = json!({"station": station.settings().id, "kind": kind.label()});
+    let event = match ev {
+        StationEvent::Started(_) => "started",
+        StationEvent::Adopted(_) => "adopted",
+        StationEvent::Died { code, .. } => {
+            line["code"] = json!(code);
+            if let Some(e) = proc.and_then(|p| p.last_error()) {
+                line["error"] = json!(e);
+            }
+            "died"
+        }
+        StationEvent::HangKilled(_) => "hang_killed",
+        StationEvent::CrashLoop(_) => "crash_loop",
+    };
+    line["event"] = json!(event);
+    if matches!(ev, StationEvent::Started(_) | StationEvent::Adopted(_)) {
+        line["pid"] = json!(proc.and_then(|p| p.pid()));
+    }
+    emit(line);
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let settings: Settings = match settings::load(&args.settings) {
+        Ok(s) => s,
+        Err(e) => {
+            say(&format!("{}: {e}", args.settings.display()));
+            return ExitCode::from(2);
+        }
+    };
+    if args.check {
+        let _ = write!(std::io::stdout(), "{}", settings.summary());
+        return ExitCode::SUCCESS;
+    }
+    let lock_path = settings.runtime_dir.join(LOCK_FILE);
+    let _lock = match os::lock(&lock_path) {
+        Ok(l) => l,
+        Err(LockError::Held(pid)) => {
+            let who = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+            say(&format!(
+                "another aired-station{who} is already running for {}; only one may run at a time",
+                settings.runtime_dir.display()
+            ));
+            return ExitCode::from(1);
+        }
+        Err(LockError::Io(e)) => {
+            say(&format!("cannot take the lock {}: {e}", lock_path.display()));
+            return ExitCode::from(1);
+        }
+    };
+    let stop = aired_proc::install_stop_handlers();
+    aired_proc::suppress_crash_dialogs();
+    let exe_dir = match std::env::current_exe() {
+        Ok(p) => p.parent().map(PathBuf::from).unwrap_or_default(),
+        Err(e) => {
+            say(&format!("cannot find its own program folder: {e}"));
+            return ExitCode::from(1);
+        }
+    };
+    emit(json!({"event": "supervisor_started", "pid": std::process::id(), "stations": settings.stations.len()}));
+    let mut stations: Vec<Station> =
+        settings.stations.iter().map(|s| Station::start(s, &settings, &exe_dir)).collect();
+    while !stop.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        for st in &mut stations {
+            for ev in st.tick(now) {
+                report(st, &ev);
+            }
+        }
+        std::thread::sleep(TICK);
+    }
+    if args.leave_running {
+        emit(json!({"event": "supervisor_stopped", "left_running": true}));
+    } else {
+        // Every station at once: each takes up to about 4 s.
+        std::thread::scope(|s| {
+            for st in &mut stations {
+                s.spawn(|| st.stop());
+            }
+        });
+        emit(json!({"event": "supervisor_stopped", "left_running": false}));
+    }
+    aired_proc::stop_finished();
+    ExitCode::SUCCESS
+}

@@ -6,7 +6,9 @@ use time::{Duration, Time};
 
 use crate::format::{Item, Kind, Log, LogError, Timing};
 
-fn valid_station(s: &str) -> bool {
+/// The station id rule: 1 to 32 characters, each a lowercase ASCII letter, a digit or `-`.
+/// Station ids name folders and files, so the rule also keeps them free of path characters.
+pub fn valid_station_id(s: &str) -> bool {
     (1..=32).contains(&s.len())
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
@@ -36,7 +38,7 @@ fn check_audio(item: &Item) -> Result<(), LogError> {
 }
 
 pub(crate) fn validate(log: &Log) -> Result<(), LogError> {
-    if !valid_station(&log.station) {
+    if !valid_station_id(&log.station) {
         return Err(LogError::BadStation(log.station.clone()));
     }
     if log.items.is_empty() {

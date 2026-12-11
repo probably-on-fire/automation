@@ -46,6 +46,13 @@ enum Command {
     Watch {
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
         interval_seconds: u64,
+        /// With --station: write `<runtime-dir>/<station>/library.pid` while running (removed
+        /// on a clean stop), so a restarted supervisor finds this process and adopts it.
+        #[arg(long, requires = "station")]
+        runtime_dir: Option<PathBuf>,
+        /// The station id, for the pid file (see --runtime-dir).
+        #[arg(long, requires = "runtime_dir")]
+        station: Option<String>,
     },
     /// Delete the store files of rows superseded or removed more than 48 hours ago, and files
     /// no row names that are older than that (`watch` does this once an hour).
@@ -85,7 +92,9 @@ fn main() -> ExitCode {
     let dir = &cli.station_dir;
     let result = match cli.command {
         Command::Scan { effective_ns, apply_removals } => cmd_scan(dir, effective_ns, apply_removals),
-        Command::Watch { interval_seconds } => cmd_watch(dir, interval_seconds),
+        Command::Watch { interval_seconds, runtime_dir, station } => {
+            cmd_watch(dir, interval_seconds, runtime_dir.as_deref().zip(station.as_deref()))
+        }
         Command::Sweep => cmd_sweep(dir),
         Command::List { rejected } => cmd_list(dir, rejected),
         Command::PrepareFallback { target_lufs, items } => {
@@ -147,10 +156,20 @@ fn cmd_scan(dir: &Path, effective_ns: Option<u64>, apply_removals: bool) -> Resu
 
 /// Scans every `interval_seconds` until a stop signal. Long-running, so it writes through the
 /// shared logger (stderr, never blocking, never panicking on a closed pipe), not print macros.
-fn cmd_watch(dir: &Path, interval_seconds: u64) -> Result<(), String> {
+fn cmd_watch(dir: &Path, interval_seconds: u64, pid_at: Option<(&Path, &str)>) -> Result<(), String> {
     // Panics (caught ones too) become one non-blocking log line, never a stderr write.
     aired_proc::install_panic_hook();
     let stop = aired_proc::install_stop_handlers();
+    let _pid_file = match pid_at {
+        None => None,
+        Some((_, station)) if !aired_log::valid_station_id(station) => {
+            return Err(format!("bad station id {station:?} (must match ^[a-z0-9-]{{1,32}}$)"));
+        }
+        Some((runtime_dir, station)) => {
+            let path = aired_proc::pid_file_path(runtime_dir, station, "library");
+            Some(aired_proc::PidFile::write(&path).map_err(|e| format!("cannot write {}: {e}", path.display()))?)
+        }
+    };
     let stopping = || stop.load(Ordering::SeqCst);
     let result = watch_loop(dir, interval_seconds, &stopping);
     if result.is_ok() {

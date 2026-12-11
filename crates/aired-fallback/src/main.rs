@@ -1,7 +1,8 @@
 //! `aired-fallback`: plays the station's fallback loop into the FALLBACK ring. Exit codes: 2 for
 //! bad arguments, 0 for a clean stop (Ctrl-C, SIGTERM, SIGHUP; on Windows Ctrl-C, Ctrl-Break,
 //! console close or shutdown; a user logging off does not stop it). Trouble while running is
-//! reported, never a reason to exit.
+//! reported, never a reason to exit. It writes `<runtime-dir>/<station>/fallback.pid` at start
+//! (see `aired_proc::PidFile`) and removes it on a clean stop.
 
 use aired_fallback::{Config, Timing, say, DEFAULT_LOOKAHEAD_BLOCKS, DEFAULT_RESCAN_SECONDS, MAX_LOOKAHEAD_BLOCKS, MIN_LOOKAHEAD_BLOCKS};
 use aired_ring::{Role, ring_path};
@@ -60,6 +61,15 @@ fn main() -> ExitCode {
         aired_proc::disable_crash_dumps();
     }
     let stop = aired_proc::install_stop_handlers();
+    // For a restarted supervisor to find (and adopt) this process; removed on a clean stop.
+    let pid_path = aired_proc::pid_file_path(&args.runtime_dir, &args.station, "fallback");
+    let _pid_file = match aired_proc::PidFile::write(&pid_path) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            say(format_args!("aired-fallback: cannot write {}: {e}", pid_path.display()));
+            None
+        }
+    };
     say(format_args!("aired-fallback: priority {}", aired_proc::raise_priority().describe()));
     let cfg = Config {
         runtime_dir: args.runtime_dir,

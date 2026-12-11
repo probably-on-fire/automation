@@ -1,13 +1,15 @@
 //! Process-level helpers shared by the Aired executables: priority, a non-blocking logger
 //! ([`log`]), clean-stop handlers and Windows error dialogs ([`install_stop_handlers`]), crash
-//! dumps off ([`disable_crash_dumps`]).
+//! dumps off ([`disable_crash_dumps`]), pid files ([`PidFile`]).
 
 mod dumps;
 pub mod log;
+mod pid_file;
 mod stop;
 
 pub use dumps::disable_crash_dumps;
 pub use log::{install_panic_hook, say};
+pub use pid_file::{PidFile, PidRecord, pid_file_path, read_pid_file};
 pub use stop::{install_stop_handlers, stop_finished, suppress_crash_dialogs};
 
 /// What `raise_priority` managed to do.

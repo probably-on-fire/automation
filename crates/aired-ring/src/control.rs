@@ -158,6 +158,16 @@ impl ControlBlock {
         self.map.u64_at(OFF_HEARTBEAT_MS).store(wall_ms(), Ordering::Relaxed);
     }
 
+    /// The pid the output wrote at start (0 before that): for the supervisor.
+    pub fn pid(&self) -> u32 {
+        self.map.u32_at(OFF_PID).load(Ordering::Relaxed)
+    }
+
+    /// The last heartbeat, wall-clock milliseconds (0 before the first): for the supervisor.
+    pub fn heartbeat_ms(&self) -> u64 {
+        self.map.u64_at(OFF_HEARTBEAT_MS).load(Ordering::Relaxed)
+    }
+
     /// Audio callback, once per fetched block: the block's peak absolute sample per channel
     /// and where it came from. `source` is the byte aired-output's `Source` uses: 1 engine A,
     /// 2 engine B, 3 fallback, 4 silence (0 = nothing published yet). Two relaxed stores.
@@ -276,6 +286,9 @@ pub(crate) mod tests {
         c.set_pid(42);
         c.heartbeat();
         assert_eq!(c.snapshot(), None);
+        // What the supervisor reads.
+        assert_eq!(c.pid(), 42);
+        assert!(c.heartbeat_ms() > 1_700_000_000_000);
     }
 
     #[test]

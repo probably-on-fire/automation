@@ -537,3 +537,45 @@ fn list_shows_the_store_file_and_sweep_runs() {
     assert!(list.contains("\tstore/"), "{list}");
     assert!(ok(&run(&dir, &["sweep"])).contains("deleted 0 old store file(s)"));
 }
+
+/// `watch --runtime-dir --station` writes the pid file a restarted supervisor reads, and a
+/// clean stop removes it.
+#[cfg(unix)]
+#[test]
+fn watch_writes_a_pid_file_and_removes_it_on_stop() {
+    use std::time::{Duration, Instant};
+    let (tmp, dir) = common::station();
+    let rt = tmp.path().join("run");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aired-library"))
+        .arg("--station-dir")
+        .arg(&dir)
+        .arg("watch")
+        .arg("--runtime-dir")
+        .arg(&rt)
+        .args(["--station", "test-station"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let pid_path = aired_proc::pid_file_path(&rt, "test-station", "library");
+    let end = Instant::now() + Duration::from_secs(10);
+    while aired_proc::read_pid_file(&pid_path).is_none_or(|r| r.pid != pid) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let named = aired_proc::read_pid_file(&pid_path).is_some_and(|r| r.pid == pid);
+    // SAFETY: signals our own running child.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    let status = child.wait().unwrap();
+    assert!(named, "no pid file naming {pid} at {}", pid_path.display());
+    assert!(status.success(), "{status:?}");
+    assert!(!pid_path.exists(), "the pid file outlived a clean stop");
+}
+
+#[test]
+fn watch_refuses_a_bad_station_id_for_the_pid_file() {
+    let (tmp, dir) = common::station();
+    let rt = tmp.path().join("run");
+    let out = run(&dir, &["watch", "--runtime-dir", rt.to_str().unwrap(), "--station", "../x"]);
+    assert!(failed(&out).contains("bad station id"));
+}
