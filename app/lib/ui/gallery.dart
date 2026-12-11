@@ -66,7 +66,7 @@ class _GalleryDoorState extends State<GalleryDoor> {
           bottom: 16,
           child: AiredTheme(
             look: AiredLook.of(AiredLookKind.dark),
-            child: BigButton(
+            child: BigButton(control: alwaysOn, 
               label: 'Parts gallery (debug builds only)',
               onPressed: () => setState(() => _open = true),
             ),
@@ -130,7 +130,7 @@ final Alarm sampleInfo = Alarm(
   needsPersonField: false,
 );
 
-const ControlState _on = ControlState(enabled: true);
+final ControlState _on = controlState(AiredControl.skip, Freshness.live);
 final ControlState _offNotLive = controlState(AiredControl.skip, Freshness.notLive);
 final ControlState _safeNotLive = controlState(AiredControl.stop, Freshness.notLive);
 
@@ -152,6 +152,11 @@ class GalleryActions {
   /// A fake clock for the hold-to-confirm controls in tests; the real one when null.
   final MonotonicClock? clock;
 }
+
+/// A title of 120 characters.
+const String longTitle =
+    'Symphony No. 9 in D minor, Op. 125 "Choral": IV. Presto, Allegro assai, Ode to Joy, '
+    'live at the Harbour Hall, 2019 remaster';
 
 const String stopSentence =
     'Stop the station? It will be SILENT until someone presses Back to log.';
@@ -176,31 +181,46 @@ final List<GallerySection> gallerySections = [
       children: [
         _note(context, 'On: plain, main, makes silence, safe direction'),
         _buttons(context, [
-          BigButton(
+          BigButton(control: alwaysOn, 
             label: 'SKIP THIS',
             detail: 'Blue Sky Morning',
             onPressed: () => a.say('Skip this'),
           ),
-          BigButton(
+          BigButton(control: alwaysOn, 
             label: 'START NEXT',
             detail: 'Station ID',
             kind: BigButtonKind.main,
             onPressed: () => a.say('Start next'),
           ),
-          BigButton(
+          BigButton(control: alwaysOn, 
             label: 'STOP CARTS',
             kind: BigButtonKind.danger,
             onPressed: () => a.say('Stop carts'),
           ),
-          BigButton(
+          BigButton(control: alwaysOn, 
             label: 'BACK TO LOG',
             kind: BigButtonKind.safe,
             onPressed: () => a.say('Back to log'),
           ),
         ]),
+        _note(context, 'A very long title: two lines at most, so STOP stays where it is'),
+        _buttons(context, [
+          BigButton(
+            control: _on,
+            label: 'SKIP THIS',
+            detail: longTitle,
+            onPressed: () => a.say('Skip this (long title)'),
+          ),
+          BigButton(
+            control: _on,
+            label: 'STOP CARTS',
+            kind: BigButtonKind.danger,
+            onPressed: () => a.say('Stop carts'),
+          ),
+        ]),
         _note(context, 'Sent, waiting for Aired to answer'),
         _buttons(context, [
-          BigButton(label: 'SKIP THIS', waiting: true, onPressed: () => a.say('never')),
+          BigButton(control: alwaysOn, label: 'SKIP THIS', waiting: true, onPressed: () => a.say('never')),
         ]),
         _note(context, 'Controls switched off: the display is not live'),
         _buttons(context, [
@@ -227,7 +247,7 @@ final List<GallerySection> gallerySections = [
           ),
         ]),
         _note(context, 'Pressing would do nothing'),
-        _buttons(context, [const BigButton(label: 'On the log', onPressed: null)]),
+        _buttons(context, [const BigButton(control: alwaysOn, label: 'On the log', onPressed: null)]),
       ],
     );
   }),
@@ -239,6 +259,8 @@ final List<GallerySection> gallerySections = [
         HoldToConfirmButton(
           label: 'STOP',
           sentence: stopSentence,
+          action: AiredControl.stop,
+          control: _on,
           clock: a.clock,
           onConfirmed: () => a.say('Stop (held for the full second)'),
         ),
@@ -246,6 +268,7 @@ final List<GallerySection> gallerySections = [
         HoldToConfirmButton(
           label: 'STOP',
           sentence: stopSentence,
+          action: AiredControl.stop,
           control: _safeNotLive,
           clock: a.clock,
           onConfirmed: () => a.say('Stop (not live)'),
@@ -254,6 +277,8 @@ final List<GallerySection> gallerySections = [
         HoldToConfirmButton(
           label: 'STOP',
           sentence: stopSentence,
+          action: AiredControl.stop,
+          control: _on,
           waiting: true,
           clock: a.clock,
           onConfirmed: () => a.say('never'),
@@ -263,6 +288,7 @@ final List<GallerySection> gallerySections = [
           label: 'HOLD TO GO LIVE',
           sentence: 'You will be on air on WXYZ-FM after this song.',
           kind: BigButtonKind.main,
+          action: AiredControl.liveOn,
           control: _offNotLive,
           clock: a.clock,
           onConfirmed: () => a.say('never'),
@@ -314,6 +340,10 @@ final List<GallerySection> gallerySections = [
           what: 'News at 4:00 pm',
           stoppedAsOf: '3:13:52 pm',
         ),
+        _note(context, 'At or past its time'),
+        const Countdown(remaining: Duration(seconds: -4), what: 'News at 4:00 pm'),
+        _note(context, 'A very long name: two lines at most'),
+        const Countdown(remaining: Duration(minutes: 3, seconds: 28), what: longTitle),
         _note(context, 'No timed item coming'),
         const Countdown(remaining: null),
       ],
@@ -326,6 +356,7 @@ final List<GallerySection> gallerySections = [
         AlarmCard(
           alarm: sampleUrgent,
           zone: sampleZone,
+          seenControl: _on,
           now: sampleNow,
           onSeen: () => a.say("I've seen this"),
           onAsk: () => a.say('Ask about this'),
@@ -335,14 +366,25 @@ final List<GallerySection> gallerySections = [
         AlarmCard(
           alarm: sampleWarningSeen,
           zone: sampleZone,
+          seenControl: _on,
           now: sampleNow,
           onSeen: () => a.say('never: already seen'),
           onDetails: () => a.say('Details'),
         ),
         _note(context, 'An alarm with no parts (an older Aired, or one this app does not know)'),
-        AlarmCard(alarm: sampleNoParts, zone: sampleZone, now: sampleNow),
+        AlarmCard(
+          alarm: sampleNoParts,
+          zone: sampleZone,
+          seenControl: _on,
+          now: sampleNow,
+        ),
         _gap(context),
-        AlarmCard(alarm: sampleInfo, zone: sampleZone, contact: 'Pat, 555-0142'),
+        AlarmCard(
+          alarm: sampleInfo,
+          zone: sampleZone,
+          seenControl: _on,
+          contact: 'Pat, 555-0142',
+        ),
       ],
     );
   }),
@@ -407,7 +449,7 @@ final List<GallerySection> gallerySections = [
         _gap(context),
         ControlsLine(_safeNotLive),
         _gap(context),
-        const ControlsLine(_on),
+        ControlsLine(_on),
       ],
     );
   }),
@@ -451,24 +493,24 @@ class _AiredGalleryState extends State<AiredGallery> {
                       _gap(context),
                       _buttons(context, [
                         if (widget.onClose != null)
-                          BigButton(label: 'Back', onPressed: widget.onClose),
+                          BigButton(control: alwaysOn, label: 'Back', onPressed: widget.onClose),
                         for (final k in AiredLookKind.values)
-                          BigButton(
+                          BigButton(control: alwaysOn, 
                             label: k.name,
                             shape: k == _kind ? AiredShape.tick : null,
                             onPressed: () => setState(() => _kind = k),
                           ),
-                        BigButton(
+                        BigButton(control: alwaysOn, 
                           label: 'greyscale',
                           shape: _grey ? AiredShape.tick : null,
                           onPressed: () => setState(() => _grey = !_grey),
                         ),
-                        BigButton(
+                        BigButton(control: alwaysOn, 
                           label: 'double text size',
                           shape: _double ? AiredShape.tick : null,
                           onPressed: () => setState(() => _double = !_double),
                         ),
-                        BigButton(
+                        BigButton(control: alwaysOn, 
                           label: 'phone sizes',
                           shape: _phone ? AiredShape.tick : null,
                           onPressed: () => setState(() => _phone = !_phone),

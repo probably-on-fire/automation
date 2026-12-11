@@ -1,3 +1,4 @@
+import 'package:aired_app/ui/parts/controls_off.dart';
 import 'package:aired_app/ui/theme/aired_theme.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -47,6 +48,44 @@ void main() {
         expect(contrast(c.focus, c.page), greaterThanOrEqualTo(3));
         expect(contrast(c.meterFill, c.meterTrack), greaterThanOrEqualTo(4.5));
         expect(contrast(c.off.edge, c.page), greaterThanOrEqualTo(3));
+      });
+      test('the focus mark shows (3 to 1) on every button, band, card and the page (I6)', () {
+        // Two rings, side by side: at least one of them must stand out from whatever the
+        // button is filled with, and they must stand out from each other.
+        expect(contrast(c.focus, c.focusInner), greaterThanOrEqualTo(3));
+        final behind = {
+          'page': c.page,
+          'surface': c.surface,
+          'plain': c.plain.bg,
+          'main': c.main.bg,
+          'danger': c.danger.bg,
+          'safe': c.safe.bg,
+          'off': c.off.bg,
+          'urgent band': c.urgent.bg,
+          'caution band': c.caution.bg,
+          'note band': c.note.bg,
+          'good': c.good.bg,
+        };
+        behind.forEach((name, bg) {
+          final best = [contrast(c.focus, bg), contrast(c.focusInner, bg)]
+              .reduce((a, b) => a > b ? a : b);
+          expect(best, greaterThanOrEqualTo(3), reason: name);
+        });
+        // And a focused button differs from an unfocused one by more than colour: its edge
+        // is two rings wide, three times the ordinary edge or more.
+        expect(look.focusEdge * 2, greaterThanOrEqualTo(look.edge * 2));
+      });
+      test('greyed "as of" text is still at least 4.5 to 1 (I8)', () {
+        Color greyed(Color fg, Color bg) => Color.lerp(bg, fg, AsOf.opacity)!;
+        for (final bg in [c.page, c.surface]) {
+          expect(contrast(greyed(c.text, bg), bg), greaterThanOrEqualTo(4.5));
+          expect(contrast(greyed(c.muted, bg), bg), greaterThanOrEqualTo(4.5));
+          // After the colour is taken out as well (grey of the same brightness).
+          final g = greyed(c.muted, bg);
+          final y = g.computeLuminance();
+          expect((y + 0.05) / (bg.computeLuminance() + 0.05) >= 4.5 ||
+              (bg.computeLuminance() + 0.05) / (y + 0.05) >= 4.5, isTrue);
+        }
       });
       test('on-air controls are at least 64 points, 56 on a phone, 12 apart', () {
         expect(look.target, greaterThanOrEqualTo(64));

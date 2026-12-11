@@ -1,3 +1,4 @@
+import 'package:aired_app/ui/gallery.dart' show longTitle;
 import 'package:aired_app/ui/parts/countdown.dart';
 import 'package:aired_app/words/words.dart';
 import 'package:flutter/widgets.dart';
@@ -32,9 +33,41 @@ void main() {
     expect(find.text('0:07'), findsOneWidget);
   });
 
-  testWidgets('past its time it stays at 0:00, never a minus figure', (tester) async {
-    await pumpPart(tester, const Countdown(remaining: Duration(seconds: -4)));
-    expect(find.text('0:00'), findsOneWidget);
+  for (final left in [Duration.zero, const Duration(seconds: -4), const Duration(minutes: -3)]) {
+    testWidgets('at or past its time ($left) it says DUE NOW, not 0:00 or a minus figure',
+        (tester) async {
+      await pumpPart(tester, Countdown(remaining: left, what: 'News at 4:00 pm'));
+      expect(find.text(Words.countdownDue), findsOneWidget);
+      expect(find.text('0:00'), findsNothing);
+      expect(find.textContaining('-'), findsNothing);
+      expect(tester.getSemantics(find.byType(Countdown)).getSemanticsData().value,
+          '${Words.countdownDue}, News at 4:00 pm');
+    });
+  }
+
+  testWidgets('one second before its time it still counts', (tester) async {
+    await pumpPart(tester, const Countdown(remaining: Duration(seconds: 1)));
+    expect(find.text('0:01'), findsOneWidget);
+    expect(find.text(Words.countdownDue), findsNothing);
+  });
+
+  testWidgets('a very long name takes two lines at most; a screen reader gets all of it',
+      (tester) async {
+    Future<double> heightWith(String what) async {
+      await pumpPart(
+        tester,
+        Countdown(remaining: const Duration(minutes: 3), what: what),
+        width: 320,
+        textScale: 2,
+      );
+      return tester.getSize(find.byType(Countdown)).height;
+    }
+
+    final long = await heightWith(longTitle);
+    final longer = await heightWith('$longTitle $longTitle');
+    expect(long, longer);
+    expect(tester.getSemantics(find.byType(Countdown)).getSemanticsData().value,
+        contains('$longTitle $longTitle'));
   });
 
   testWidgets('not live: stopped, and says the time it was last right', (tester) async {

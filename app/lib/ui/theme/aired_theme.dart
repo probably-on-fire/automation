@@ -26,6 +26,7 @@ class AiredColours {
     required this.muted,
     required this.line,
     required this.focus,
+    required this.focusInner,
     required this.urgent,
     required this.caution,
     required this.note,
@@ -48,8 +49,10 @@ class AiredColours {
   final Color muted;
   final Color line;
 
-  /// The keyboard focus mark.
+  /// The keyboard focus mark: two rings, one inside the other, in two colours far apart, so
+  /// one of them shows against any button, band or card it is drawn on.
   final Color focus;
+  final Color focusInner;
 
   final Tone urgent;
   final Tone caution;
@@ -81,6 +84,7 @@ class AiredColours {
     muted: Color(0xFFB8C0CC),
     line: Color(0xFF8B96A5),
     focus: Color(0xFFFFE066),
+    focusInner: Color(0xFF000000),
     urgent: Tone(Color(0xFF8E1B16), Color(0xFFFFFFFF), Color(0xFFFF8A80)),
     caution: Tone(Color(0xFFE0A100), Color(0xFF000000), Color(0xFFFFD766)),
     note: Tone(Color(0xFF1D4E9E), Color(0xFFFFFFFF), Color(0xFF9CC2FF)),
@@ -101,6 +105,7 @@ class AiredColours {
     muted: Color(0xFF3D4753),
     line: Color(0xFF5B6572),
     focus: Color(0xFF0B3D91),
+    focusInner: Color(0xFFFFFFFF),
     urgent: Tone(Color(0xFF8E1B16), Color(0xFFFFFFFF), Color(0xFF5C0F0B)),
     caution: Tone(Color(0xFFFFC533), Color(0xFF000000), Color(0xFF5C4300)),
     note: Tone(Color(0xFF1D4E9E), Color(0xFFFFFFFF), Color(0xFF0E2E63)),
@@ -121,6 +126,7 @@ class AiredColours {
     muted: Color(0xFF1A1A1A),
     line: Color(0xFF000000),
     focus: Color(0xFF0033CC),
+    focusInner: Color(0xFFFFFFFF),
     urgent: Tone(Color(0xFF6B0000), Color(0xFFFFFFFF), Color(0xFF000000)),
     caution: Tone(Color(0xFFFFD400), Color(0xFF000000), Color(0xFF000000)),
     note: Tone(Color(0xFF002A7A), Color(0xFFFFFFFF), Color(0xFF000000)),
@@ -169,7 +175,8 @@ class AiredLook {
 
   /// Edges are heavier in daylight so shapes still read in the sun.
   double get edge => kind == AiredLookKind.daylight ? 3 : 2;
-  double get focusEdge => 4;
+  /// The width of each of the focus mark's two rings.
+  double get focusEdge => 3;
 
   TextStyle get body => TextStyle(color: colours.text, fontSize: 18, height: 1.35);
   TextStyle get small => TextStyle(color: colours.muted, fontSize: 15, height: 1.3);

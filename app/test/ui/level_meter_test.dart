@@ -6,6 +6,7 @@ import 'package:aired_app/words/words.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../core/fakes.dart' show FakeClock;
 import 'support.dart';
 
 void main() {
@@ -89,4 +90,57 @@ void main() {
     expect(find.text('-16 dB'), findsNWidgets(2));
     expect(find.text(Words.levelOk), findsOneWidget);
   });
+
+  group('what a screen reader is given is paced (M3)', () {
+    String value(WidgetTester tester) =>
+        tester.getSemantics(find.byType(LevelMeter)).getSemanticsData().value;
+
+    testWidgets('ten frames a second of moving figures: the value changes at most once a '
+        'second, and not at all for small moves', (tester) async {
+      final clock = FakeClock();
+      Future<void> show(double l, double r, {bool slow = false}) => pumpPart(
+            tester,
+            LevelMeter(name: 'main', leftDb: l, rightDb: r, slow: slow, clock: clock),
+          );
+      await show(-12, -11);
+      final first = value(tester);
+      expect(first, contains('left: -12 dB'));
+
+      // Small moves for five seconds: never worth saying.
+      final seen = <String>{first};
+      for (var i = 0; i < 50; i++) {
+        clock.advanceMs(100);
+        await show(-12 + (i % 3) - 1, -11 + (i % 2));
+        seen.add(value(tester));
+      }
+      expect(seen, {first});
+
+      // Big moves ten times a second for three seconds: at most one change a second.
+      var changes = 0;
+      var last = value(tester);
+      for (var i = 0; i < 30; i++) {
+        clock.advanceMs(100);
+        await show(i.isEven ? -9 : -15, -11);
+        if (value(tester) != last) {
+          changes++;
+          last = value(tester);
+        }
+      }
+      expect(changes, inInclusiveRange(1, 3));
+      // What eyes see is never held back.
+      expect(find.text(i30Figure), findsOneWidget);
+    });
+
+    testWidgets('a change of word is said, within a second', (tester) async {
+      final clock = FakeClock();
+      await pumpPart(tester, LevelMeter(name: 'main', leftDb: -12, rightDb: -12, clock: clock));
+      clock.advanceMs(1000);
+      await pumpPart(tester, LevelMeter(name: 'main', leftDb: -2, rightDb: -2, clock: clock));
+      expect(value(tester), contains(Words.levelTooLoud));
+      expect(find.text(Words.levelTooLoud), findsOneWidget);
+    });
+  });
 }
+
+/// The figure on screen after the last frame of the fast loop above (i = 29: -15 dB).
+const String i30Figure = '-15 dB';

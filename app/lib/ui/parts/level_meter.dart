@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 
+import '../../core/time/clock.dart';
 import '../../words/words.dart';
 import '../theme/aired_theme.dart';
 import 'shape_mark.dart';
@@ -31,7 +32,12 @@ LevelWord levelWordFor(double? leftDb, double? rightDb) {
 ///
 /// It draws what it is given: the screen decides how often (ten times a second at most).
 /// [slow] is the staleness rule "meters hold their last value and say (slow)".
-class LevelMeter extends StatelessWidget {
+///
+/// **For a screen reader** the value is not the moving picture: it changes at most once in
+/// [spokenEvery], and only when something worth saying changed (the word, "(slow)", or a
+/// side by [spokenStepDb] dB or more), so a meter in focus is not read out ten times a
+/// second.
+class LevelMeter extends StatefulWidget {
   const LevelMeter({
     super.key,
     required this.name,
@@ -39,7 +45,11 @@ class LevelMeter extends StatelessWidget {
     required this.rightDb,
     this.slow = false,
     this.okWord = Words.levelOk,
+    this.clock,
   });
+
+  static const Duration spokenEvery = Duration(seconds: 1);
+  static const double spokenStepDb = 3;
 
   /// Which output or microphone this is: "main".
   final String name;
@@ -52,10 +62,61 @@ class LevelMeter extends StatelessWidget {
   /// The word for a good level: `OK` on the board, `GOOD` for a talent's microphone.
   final String okWord;
 
+  /// The steady clock the screen-reader value is paced with; tests pass a fake one.
+  final MonotonicClock? clock;
+
+  @override
+  State<LevelMeter> createState() => _LevelMeterState();
+}
+
+class _LevelMeterState extends State<LevelMeter> {
+  late final MonotonicClock _clock = widget.clock ?? StopwatchClock();
+
+  // What a screen reader was last given, and when.
+  String? _spoken;
+  Duration _spokenAt = Duration.zero;
+  LevelWord? _spokenWord;
+  double? _spokenLeft;
+  double? _spokenRight;
+  bool _spokenSlow = false;
+  String? _spokenFor;
+
+  static bool _moved(double? now, double? then) {
+    if (now == null || then == null) return now != then;
+    return (now - then).abs() >= LevelMeter.spokenStepDb;
+  }
+
+  /// The value for a screen reader: [fresh] when it is time and worth it, else the last.
+  String _paced(String fresh, LevelWord word) {
+    // Another meter altogether (its name or its good word changed) is said at once.
+    final meter = [widget.name, widget.okWord].join(Words.pause);
+    final otherMeter = _spoken == null || _spokenFor != meter;
+    final worthIt = word != _spokenWord ||
+        widget.slow != _spokenSlow ||
+        _moved(widget.leftDb, _spokenLeft) ||
+        _moved(widget.rightDb, _spokenRight);
+    final now = _clock.elapsed;
+    if (otherMeter || (worthIt && now - _spokenAt >= LevelMeter.spokenEvery)) {
+      _spoken = fresh;
+      _spokenAt = now;
+      _spokenWord = word;
+      _spokenLeft = widget.leftDb;
+      _spokenRight = widget.rightDb;
+      _spokenSlow = widget.slow;
+      _spokenFor = meter;
+    }
+    return _spoken!;
+  }
+
   @override
   Widget build(BuildContext context) {
     final look = AiredTheme.of(context);
     final c = look.colours;
+    final name = widget.name;
+    final leftDb = widget.leftDb;
+    final rightDb = widget.rightDb;
+    final slow = widget.slow;
+    final okWord = widget.okWord;
     final word = levelWordFor(leftDb, rightDb);
     final (String text, AiredShape shape) = switch (word) {
       LevelWord.unknown => (Words.levelUnknown, AiredShape.ring),
@@ -74,13 +135,18 @@ class LevelMeter extends StatelessWidget {
     return Semantics(
       container: true,
       label: Words.levelTitle(name),
-      value: spoken,
+      value: _paced(spoken, word),
       excludeSemantics: true,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(Words.levelTitle(name), style: look.heading),
+          Text(
+            Words.levelTitle(name),
+            style: look.heading,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
           SizedBox(height: look.gap * 0.5),
           _Side(letter: Words.levelLeftLetter, db: leftDb),
           SizedBox(height: look.gap * 0.5),

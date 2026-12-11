@@ -16,9 +16,23 @@ const String notShown = '// not shown';
 final RegExp _literal = RegExp(r'''r?'((?:\\.|[^'\\])*)'|r?"((?:\\.|[^"\\])*)"''');
 final RegExp _letters = RegExp(r'[A-Za-z]{2,}');
 
+final RegExp _triple = RegExp("r?'''(.*?)'''" r'|r?"""(.*?)"""', dotAll: true);
+
 /// The hard-coded words on the lines of one Dart file: (line number, literal).
-List<(int, String)> hardCodedWords(String source) {
+List<(int, String)> hardCodedWords(String all) {
   final found = <(int, String)>[];
+  // Strings in triple quotes first (they may run over many lines); each is then blanked
+  // out, keeping its line breaks, so the line-by-line pass below does not see it.
+  final source = all.replaceAllMapped(_triple, (m) {
+    final text = m.group(1) ?? m.group(2) ?? '';
+    final line = '\n'.allMatches(all.substring(0, m.start)).length + 1;
+    final lineText = all.split('\n')[line - 1];
+    final commented = lineText.trimLeft().startsWith('//');
+    if (!commented && _letters.hasMatch(text)) {
+      found.add((line, m.group(0)!.split('\n').first));
+    }
+    return commented ? m.group(0)! : '\n' * '\n'.allMatches(m.group(0)!).length;
+  });
   final lines = source.split('\n');
   var inBlockComment = false;
   for (var i = 0; i < lines.length; i++) {
@@ -55,6 +69,12 @@ void main() {
     test('finds a sentence in a widget', () {
       expect(hardCodedWords("child: Text('Skip this'),"), hasLength(1));
       expect(hardCodedWords('child: Text("Off"),'), hasLength(1));
+    });
+    test('finds a sentence in triple quotes, on one line or over several', () {
+      expect(hardCodedWords("child: Text('''Skip this'''),"), hasLength(1));
+      expect(hardCodedWords('child: Text("""Skip this"""),'), hasLength(1));
+      final found = hardCodedWords("final a = 1;\nfinal t = '''\nSkip\nthis\n''';\nText('Off');");
+      expect(found.map((f) => f.$1), [2, 6]);
     });
     test('passes words from the word list, figures, joins, comments and marked lines', () {
       const ok = '''

@@ -6,6 +6,12 @@ import '../../words/words.dart';
 import '../theme/aired_theme.dart';
 import 'shape_mark.dart';
 
+/// For a control that does not act on the station at all (a menu, **Try now**, **No**,
+/// **Details**): always on. A control that acts on the station must be given
+/// `controlState(...)` from the app core instead; there is no default, so a screen cannot
+/// forget and leave a button lit while the display is not live.
+const ControlState alwaysOn = ControlState(enabled: true);
+
 /// What a button is for; it sets the colour and, for [danger], the shape.
 enum BigButtonKind {
   plain,
@@ -23,9 +29,10 @@ enum BigButtonKind {
 /// The big button: one tap, at least 64 points square (56 on a phone).
 ///
 /// It knows nothing about Aired or the network. The screen gives it:
-/// - [control]: whether the staleness state allows this control now
-///   (`controlState(...)` from the app core). When that says off, the button shows the
-///   "switched off" look with the word **Off** and nothing can press it.
+/// - [control] (required): whether the staleness state allows this control now
+///   (`controlState(...)` from the app core, or [alwaysOn] for a control that does not act
+///   on the station). When that says off, the button shows the "switched off" look with the
+///   word **Off** and nothing can press it.
 /// - [waiting]: the press has been sent and Aired has not answered yet. The button is off
 ///   and says **Sending…**.
 /// - [onPressed]: null when pressing would do nothing (Back to log while on the log).
@@ -37,13 +44,14 @@ class BigButton extends StatefulWidget {
     super.key,
     required this.label,
     required this.onPressed,
+    required this.control,
     this.detail,
-    this.control = const ControlState(enabled: true),
     this.waiting = false,
     this.kind = BigButtonKind.plain,
     this.shape,
     this.autofocus = false,
     this.focusNode,
+    this.pointer = true,
   });
 
   /// The words on the button, exactly as the word list has them.
@@ -60,6 +68,10 @@ class BigButton extends StatefulWidget {
   final AiredShape? shape;
   final bool autofocus;
   final FocusNode? focusNode;
+
+  /// False: a finger or the mouse cannot press it; only the keyboard and a screen reader
+  /// can (the **Yes** of a hold-to-confirm's question).
+  final bool pointer;
 
   @override
   State<BigButton> createState() => _BigButtonState();
@@ -142,10 +154,10 @@ class _BigButtonState extends State<BigButton> {
           cursor: _on ? SystemMouseCursors.click : SystemMouseCursors.basic,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTapDown: _on ? (_) => setState(() => _pressed = true) : null,
+            onTapDown: _on && widget.pointer ? (_) => setState(() => _pressed = true) : null,
             onTapCancel: () => setState(() => _pressed = false),
             onTapUp: (_) => setState(() => _pressed = false),
-            onTap: _on ? _press : null,
+            onTap: _on && widget.pointer ? _press : null,
             child: ButtonBox(
               tone: tone,
               focused: _focused,
@@ -155,6 +167,7 @@ class _BigButtonState extends State<BigButton> {
                 label: widget.label,
                 detail: widget.detail,
                 stateWord: stateWord,
+                stateShape: widget.waiting ? AiredShape.dots : AiredShape.cross,
                 line: line,
                 shape: shape,
                 colour: tone.fg,
@@ -198,8 +211,11 @@ class ButtonBox extends StatelessWidget {
       child: CustomPaint(
         painter: _BoxPainter(
           bg: tone.bg,
-          edge: focused ? look.colours.focus : tone.edge,
-          edgeWidth: focused ? look.focusEdge : look.edge,
+          edge: tone.edge,
+          edgeWidth: look.edge,
+          focusOuter: focused ? look.colours.focus : null,
+          focusInner: look.colours.focusInner,
+          focusWidth: look.focusEdge,
           radius: look.radius,
           broken: off && !focused,
           fill: fill,
@@ -224,13 +240,22 @@ class ButtonWords extends StatelessWidget {
     required this.colour,
     this.detail,
     this.stateWord,
+    this.stateShape = AiredShape.cross,
     this.line,
     this.shape,
   });
 
+  /// The most lines the label and the item line may each take. A longer one ends in "…"
+  /// (a screen reader still gets all of it), so a long title can never push the controls
+  /// beside or under this one out of place.
+  static const int mostLines = 2;
+
   final String label;
   final String? detail;
   final String? stateWord;
+
+  /// The mark beside [stateWord]: a cross for Off, dots for Sending.
+  final AiredShape stateShape;
   final String? line;
   final AiredShape? shape;
   final Color colour;
@@ -253,15 +278,30 @@ class ButtonWords extends StatelessWidget {
                 ShapeMark(shape!, colour: colour, size: 16),
                 SizedBox(width: look.gap * 0.75),
               ],
-              Flexible(child: Text(label, style: big, textAlign: TextAlign.center)),
+              Flexible(
+                child: Text(
+                  label,
+                  style: big,
+                  textAlign: TextAlign.center,
+                  maxLines: mostLines,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ],
           ),
-          if (detail != null) Text(detail!, style: little, textAlign: TextAlign.center),
+          if (detail != null)
+            Text(
+              detail!,
+              style: little,
+              textAlign: TextAlign.center,
+              maxLines: mostLines,
+              overflow: TextOverflow.ellipsis,
+            ),
           if (stateWord != null)
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                ShapeMark(AiredShape.cross, colour: colour, size: 11),
+                ShapeMark(stateShape, colour: colour, size: 11),
                 SizedBox(width: look.gap * 0.5),
                 Flexible(child: Text(stateWord!, style: little)),
               ],
@@ -278,6 +318,9 @@ class _BoxPainter extends CustomPainter {
     required this.bg,
     required this.edge,
     required this.edgeWidth,
+    required this.focusOuter,
+    required this.focusInner,
+    required this.focusWidth,
     required this.radius,
     required this.broken,
     required this.fill,
@@ -289,6 +332,11 @@ class _BoxPainter extends CustomPainter {
   final Color bg;
   final Color edge;
   final double edgeWidth;
+
+  /// The focus mark, when in focus: a ring at the edge and a second ring just inside it.
+  final Color? focusOuter;
+  final Color focusInner;
+  final double focusWidth;
   final double radius;
   final bool broken;
   final double fill;
@@ -315,6 +363,19 @@ class _BoxPainter extends CustomPainter {
     if (pressed) {
       canvas.drawRRect(box, Paint()..color = pressColour.withValues(alpha: 0.18));
     }
+    final outer = focusOuter;
+    if (outer != null) {
+      final ring = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = focusWidth;
+      RRect at(double inset) => RRect.fromRectAndRadius(
+            (Offset.zero & size).deflate(inset),
+            Radius.circular((radius - inset).clamp(0, radius)),
+          );
+      canvas.drawRRect(at(focusWidth / 2), ring..color = outer);
+      canvas.drawRRect(at(focusWidth * 1.5), ring..color = focusInner);
+      return;
+    }
     final line = Paint()
       ..color = edge
       ..style = PaintingStyle.stroke
@@ -337,6 +398,7 @@ class _BoxPainter extends CustomPainter {
       old.bg != bg ||
       old.edge != edge ||
       old.edgeWidth != edgeWidth ||
+      old.focusOuter != focusOuter ||
       old.broken != broken ||
       old.fill != fill ||
       old.fillColour != fillColour ||

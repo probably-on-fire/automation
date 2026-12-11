@@ -92,7 +92,7 @@ class BandSpec {
         // The band always carries this (contract 8.2).
         Words.losingThisScreen,
         if (rules.showReason && reason != null)
-          '${reasonSentence(reason, address: address, relaySince: relaySince)}.',
+          Words.sentence(reasonSentence(reason, address: address, relaySince: relaySince)),
         if (rules.showReason && safeBoardAddress != null) Words.onStationPc(safeBoardAddress),
       ],
       actionLabel: rules.offerTryNow && onTryNow != null ? Words.tryNow : null,
@@ -107,7 +107,8 @@ class BandSpec {
   /// The band's sentences, in order. The first begins with the state in capitals.
   final List<String> sentences;
 
-  /// Tapping the band (an urgent alarm opens the alarms).
+  /// Opening what the band is about (an urgent alarm opens the alarms): tapping the band
+  /// anywhere, or the **Open the alarms** button in it, which a keyboard can reach.
   final VoidCallback? onOpen;
   final String? actionLabel;
   final VoidCallback? onAction;
@@ -167,42 +168,47 @@ class Band extends StatelessWidget {
     words = Semantics(
       container: true,
       liveRegion: true,
-      button: open != null,
       label: text,
-      hint: open != null ? Words.bandOpen : null,
-      onTap: open,
       excludeSemantics: true,
-      child: open == null
+      child: words,
+    );
+    final String? buttonLabel = open != null ? Words.bandOpen : spec.actionLabel;
+    final VoidCallback? buttonAction = open ?? spec.onAction;
+
+    Widget inside = Padding(
+      padding: EdgeInsets.symmetric(horizontal: look.pad, vertical: look.gap),
+      child: buttonLabel == null
           ? words
-          : MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: open,
-                child: words,
-              ),
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                words,
+                SizedBox(height: look.gap),
+                // Neither button acts on the station: one opens a screen, one reconnects.
+                BigButton(label: buttonLabel, control: alwaysOn, onPressed: buttonAction),
+              ],
             ),
     );
+    if (open != null) {
+      // A finger may also tap anywhere on the band; the button is the keyboard's way in.
+      inside = MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: true,
+          onTap: open,
+          child: inside,
+        ),
+      );
+    }
 
     return DecoratedBox(
       decoration: BoxDecoration(
         color: tone.bg,
         border: Border(bottom: BorderSide(color: tone.edge, width: look.edge)),
       ),
-      child: Padding(
-        padding: EdgeInsets.symmetric(horizontal: look.pad, vertical: look.gap),
-        child: spec.actionLabel == null
-            ? words
-            : Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  words,
-                  SizedBox(height: look.gap),
-                  BigButton(label: spec.actionLabel!, onPressed: spec.onAction),
-                ],
-              ),
-      ),
+      child: inside,
     );
   }
 }

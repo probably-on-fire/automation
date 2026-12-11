@@ -53,6 +53,11 @@ class AsOf extends StatelessWidget {
   final String? time;
   final Widget child;
 
+  /// How much of the greyed thing shows through. Chosen so the look's less important text
+  /// is still at least 4.5 to 1 on the page and on cards in every look
+  /// (`test/ui/theme_test.dart` works it out).
+  static const double opacity = 0.86;
+
   @override
   Widget build(BuildContext context) {
     if (!greyed) return child;
@@ -74,7 +79,7 @@ class AsOf extends StatelessWidget {
               ),
             ],
           ),
-        Greyscale(child: Opacity(opacity: 0.72, child: child)),
+        Greyscale(child: Opacity(opacity: opacity, child: child)),
       ],
     );
   }

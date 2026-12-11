@@ -1,5 +1,6 @@
 import 'package:flutter/widgets.dart';
 
+import '../../core/live/screen_rules.dart';
 import '../../core/models/alarm.dart';
 import '../../core/time/station_time.dart';
 import '../../words/words.dart';
@@ -22,6 +23,7 @@ class AlarmCard extends StatelessWidget {
     super.key,
     required this.alarm,
     required this.zone,
+    required this.seenControl,
     this.now,
     this.contact,
     this.onSeen,
@@ -45,6 +47,11 @@ class AlarmCard extends StatelessWidget {
   final VoidCallback? onSeen;
   final VoidCallback? onAsk;
   final VoidCallback? onDetails;
+
+  /// Whether the staleness state allows **I've seen this** now: it acts on the station, so
+  /// it is off while the display is not live. Required; there is no default that leaves
+  /// it lit.
+  final ControlState seenControl;
 
   /// "I've seen this" has been sent and Aired has not answered yet.
   final bool seenWaiting;
@@ -139,13 +146,22 @@ class AlarmCard extends StatelessWidget {
                           if (onSeen != null && seen == null)
                             BigButton(
                               label: Words.alarmSeenButton,
+                              control: seenControl,
                               waiting: seenWaiting,
                               onPressed: onSeen,
                             ),
                           if (onAsk != null)
-                            BigButton(label: Words.alarmAskButton, onPressed: onAsk),
+                            BigButton(
+                              label: Words.alarmAskButton,
+                              control: alwaysOn,
+                              onPressed: onAsk,
+                            ),
                           if (onDetails != null)
-                            BigButton(label: Words.alarmDetailsButton, onPressed: onDetails),
+                            BigButton(
+                              label: Words.alarmDetailsButton,
+                              control: alwaysOn,
+                              onPressed: onDetails,
+                            ),
                         ],
                       ),
                     ],

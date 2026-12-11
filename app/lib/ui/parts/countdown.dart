@@ -21,7 +21,7 @@ class Countdown extends StatelessWidget {
     this.figureSize,
   });
 
-  /// Time left; null when no timed item is coming.
+  /// Time left; null when no timed item is coming. Zero or less shows **DUE NOW**.
   final Duration? remaining;
 
   /// What it counts down to: "News at 4:00 pm".
@@ -40,12 +40,18 @@ class Countdown extends StatelessWidget {
     final c = look.colours;
     final left = remaining;
     final stopped = stoppedAsOf != null;
-    final clamped = left == null || left.isNegative ? Duration.zero : left;
-    final figures = left == null ? Words.countdownNoFigure : Words.clockDuration(clamped);
+    // At or past its time it says so in words: figures stuck at 0:00 would look the same
+    // as "starting this second".
+    final due = left != null && left <= Duration.zero;
+    final figures = left == null
+        ? Words.countdownNoFigure
+        : due
+            ? Words.countdownDue
+            : Words.clockDuration(left);
     final spoken = left == null
         ? Words.countdownNone
         : [
-            Words.countdownSpoken(clamped, what),
+            if (due) ...[Words.countdownDue, ?what] else Words.countdownSpoken(left, what),
             if (stopped) Words.countdownStopped(stoppedAsOf!),
           ].join(Words.pause);
     var figure = look.figure;
@@ -71,7 +77,7 @@ class Countdown extends StatelessWidget {
           if (left == null)
             Text(Words.countdownNone, style: look.body)
           else if (what != null)
-            Text(what!, style: look.body),
+            Text(what!, style: look.body, maxLines: 2, overflow: TextOverflow.ellipsis),
           if (stopped)
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,

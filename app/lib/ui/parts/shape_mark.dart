@@ -28,6 +28,9 @@ enum AiredShape {
 
   /// ■ stop.
   square,
+
+  /// ··· sent, waiting for an answer.
+  dots,
 }
 
 /// One shape, drawn in [colour]. It grows with the device's text size, like the words
@@ -113,6 +116,10 @@ class _ShapePainter extends CustomPainter {
         );
       case AiredShape.square:
         canvas.drawRect(Rect.fromCircle(center: c, radius: r * 0.85), fill);
+      case AiredShape.dots:
+        for (final dx in [-r * 0.72, 0.0, r * 0.72]) {
+          canvas.drawCircle(c + Offset(dx, 0), r * 0.24, fill);
+        }
     }
   }
 

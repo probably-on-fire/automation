@@ -16,25 +16,45 @@ import 'shape_mark.dart';
 /// One finger (or the mouse) held inside the button for the whole time; a bar grows along
 /// the button while it is held. Letting go early, sliding off, or a second finger cancels
 /// and nothing is done. A tap, a double tap and a key held down can never set it off. The
-/// rule itself is the app core's [HoldToConfirm]; this widget feeds it and draws it.
+/// timing rule is the app core's [HoldToConfirm]; this widget feeds it and draws it.
 ///
 /// [onConfirmed] is called exactly once per completed hold, at the moment the time is up,
-/// without waiting for the finger to lift.
+/// without waiting for the finger to lift. It is the callback the button had **when the
+/// finger went down**: a hold never fires anything else.
+///
+/// **A hold is thrown away, and nothing is done,** when:
+/// - the button changes under the finger: its [action], [label], [sentence] or [kind], or
+///   it is switched off or starts waiting;
+/// - the app or its window stops being in front, the screen is covered by another, or the
+///   button leaves the screen;
+/// - any other finger or palm is on the button, until every one has lifted.
+/// And at the moment the time is up it checks again that all of that still holds and that
+/// its one finger is still known to be down.
+///
+/// One thing it cannot see: a hold that completes in the very frame the display stops
+/// being live is confirmed before this widget is told. The app core's command sender
+/// checks the staleness state again when it sends, and refuses it.
 ///
 /// **Without a finger.** A hold cannot be made with a keyboard or a screen reader, so there
 /// the control asks instead: Enter or Space (or the screen reader's "activate") opens a
-/// question under the button with **No** first and in focus; the action needs a second,
-/// separate press on **Yes**. No single key, and no key held down, can confirm.
+/// question under the button, with what will happen read out, and **No** in focus. The
+/// action needs a second, separate press on **Yes**, by keyboard or screen reader only: a
+/// finger or the mouse on **Yes** does nothing, and must still do the full hold on the
+/// button. The question closes by itself, with nothing done, after [askFor], when the
+/// focus leaves it, when the staleness state changes, and when the button changes.
+/// No single key, and no key held down, can confirm.
 class HoldToConfirmButton extends StatefulWidget {
   const HoldToConfirmButton({
     super.key,
     required this.label,
     required this.sentence,
+    required this.action,
+    required this.control,
     required this.onConfirmed,
-    this.control = const ControlState(enabled: true),
     this.waiting = false,
     this.kind = BigButtonKind.danger,
     this.hold = const Duration(seconds: 1),
+    this.askFor = const Duration(seconds: 5),
     this.clock,
   });
 
@@ -44,16 +64,25 @@ class HoldToConfirmButton extends StatefulWidget {
   /// What will happen, shown under the button all the time: "Stop the station? It will be
   /// SILENT until someone presses Back to log."
   final String sentence;
-  final VoidCallback onConfirmed;
 
-  /// Whether the staleness state allows this control now. A control that stays on while
-  /// the display is not live carries its added line here, and it is shown.
+  /// What this button does, as something that can be compared (the core's
+  /// `AiredControl.stop`, or any value that differs between two actions). When it changes,
+  /// a hold in progress and an open question are thrown away.
+  final Object action;
+
+  /// Whether the staleness state allows this control now (`controlState(...)` from the app
+  /// core). Required: there is no default that leaves it lit. A control that stays on
+  /// while the display is not live carries its added line here, and it is shown.
   final ControlState control;
+  final VoidCallback onConfirmed;
 
   /// The command has been sent and Aired has not answered yet.
   final bool waiting;
   final BigButtonKind kind;
   final Duration hold;
+
+  /// How long the question for keyboards and screen readers stays open.
+  final Duration askFor;
 
   /// The steady clock the hold is timed with; tests pass a fake one.
   final MonotonicClock? clock;
@@ -63,7 +92,7 @@ class HoldToConfirmButton extends StatefulWidget {
 }
 
 class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late MonotonicClock _clock;
   late HoldToConfirm _hold;
   late final Ticker _ticker;
@@ -71,11 +100,24 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
   final FocusNode _focus = FocusNode();
   final FocusNode _noFocus = FocusNode();
 
+  /// Every finger now down that first touched this button.
+  final Set<int> _pointers = {};
+
+  /// More than one finger has been down together: nothing counts until all are up.
+  bool _crowded = false;
+
+  /// What a completed hold will call: the callback as it was when the finger went down.
+  VoidCallback? _armed;
+
   bool _focused = false;
   bool _keyDown = false;
 
-  /// The question for people who cannot hold is showing.
+  /// The question for people who cannot hold is showing, since [_askedAt], and will call
+  /// [_asked].
   bool _asking = false;
+  Duration _askedAt = Duration.zero;
+  VoidCallback? _asked;
+  bool _questionHadFocus = false;
 
   /// What the last try came to, said under the button until the next try.
   String? _note;
@@ -88,53 +130,113 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
     _clock = widget.clock ?? StopwatchClock();
     _hold = HoldToConfirm(_clock, hold: widget.hold);
     _ticker = createTicker(_onTick);
+    WidgetsBinding.instance.addObserver(this);
   }
 
   @override
   void didUpdateWidget(HoldToConfirmButton old) {
     super.didUpdateWidget(old);
-    if (widget.clock != old.clock || widget.hold != old.hold) {
-      _clock = widget.clock ?? _clock;
-      _abandon();
-    }
-    if (!_on && (old.control.enabled && !old.waiting)) {
-      // Switched off mid-hold or mid-question: nothing is sent, now or later (design 9.2).
-      final wasBusy = _hold.holding || _asking;
-      _abandon();
-      _asking = false;
-      if (wasBusy && !widget.control.enabled) _note = Words.notSentNotLive;
+    if (widget.clock != old.clock) _clock = widget.clock ?? _clock;
+    final wasOn = old.control.enabled && !old.waiting;
+    final buttonChanged = widget.action != old.action ||
+        widget.label != old.label ||
+        widget.sentence != old.sentence ||
+        widget.kind != old.kind ||
+        widget.hold != old.hold ||
+        widget.clock != old.clock;
+    final busy = _hold.holding || _asking;
+    if (buttonChanged || _on != wasOn) {
+      // Never fire, now or later, for a button that is not the one that was pressed.
+      _dropEverything(
+        busy
+            ? (!widget.control.enabled && old.control.enabled
+                ? Words.notSentNotLive
+                : Words.holdChanged)
+            : _note,
+      );
+    } else if (_asking && widget.control.line != old.control.line) {
+      // The staleness state changed under an open question (design 9.2).
+      _closeQuestion(Words.holdAskClosed);
     }
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Another screen has been put over this one.
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent && (_hold.holding || _asking)) {
+      _dropEverything(Words.holdAway);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The app or its window is no longer in front (another window, a system question, the
+    // phone locking). A finger "still down" can no longer be trusted.
+    if (state != AppLifecycleState.resumed) _dropEverythingIfBusy();
+  }
+
+  @override
+  void deactivate() {
+    _hold = HoldToConfirm(_clock, hold: widget.hold);
+    _armed = null;
+    _asking = false;
+    _asked = null;
+    if (_ticker.isActive) _ticker.stop();
+    super.deactivate();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
     _focus.dispose();
     _noFocus.dispose();
     super.dispose();
   }
 
-  /// Throws the hold in progress away.
-  void _abandon() {
+  /// Throws away a hold in progress and an open question; nothing is done.
+  void _dropEverything(String? note) {
     _hold = HoldToConfirm(_clock, hold: widget.hold);
+    _armed = null;
+    _asking = false;
+    _asked = null;
+    _note = note;
     if (_ticker.isActive) _ticker.stop();
   }
 
-  void _confirmed() {
-    if (_ticker.isActive) _ticker.stop();
-    setState(() {
-      _asking = false;
-      _note = null;
-    });
-    widget.onConfirmed();
+  void _dropEverythingIfBusy() {
+    if (!_hold.holding && !_asking) return;
+    if (!mounted) return;
+    setState(() => _dropEverything(Words.holdAway));
+  }
+
+  bool get _inFront {
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state != null && state != AppLifecycleState.resumed) return false;
+    final route = ModalRoute.of(context);
+    return route == null || route.isCurrent;
+  }
+
+  /// A completed hold: checked once more, then the callback from when the finger went
+  /// down is called, once.
+  void _fire() {
+    final run = _armed;
+    final ok = mounted && _on && run != null && _pointers.length == 1 && !_crowded && _inFront;
+    setState(() => _dropEverything(ok ? null : Words.holdAway));
+    if (ok) run();
   }
 
   void _onTick(Duration _) {
+    if (_asking && _clock.elapsed - _askedAt >= widget.askFor) {
+      setState(() => _closeQuestion(Words.holdAskExpired));
+    }
     if (_hold.tick()) {
-      _confirmed();
+      _fire();
       return;
     }
-    if (!_hold.holding) _ticker.stop();
+    if (!_hold.holding && !_asking && _ticker.isActive) _ticker.stop();
     setState(() {});
   }
 
@@ -145,12 +247,26 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
   }
 
   void _down(PointerDownEvent e) {
-    if (!_on || _asking) return;
-    final was = _hold.holding;
+    final others = _pointers.isNotEmpty;
+    _pointers.add(e.pointer);
+    if (!_on) return;
+    if (others || _crowded) {
+      // A second finger or a palm: whatever was running is spoiled, and nothing starts
+      // until every finger has lifted.
+      final was = _hold.holding;
+      _crowded = true;
+      _hold = HoldToConfirm(_clock, hold: widget.hold);
+      _armed = null;
+      setState(() {
+        if (was) _note = Words.holdCancelled;
+      });
+      return;
+    }
+    if (!_inFront) return;
     _hold.pointerDown(e.pointer);
-    if (_hold.holding && !_ticker.isActive) _ticker.start();
-    // A second finger or a palm spoils the hold that was running.
-    setState(() => _note = was && !_hold.holding ? Words.holdCancelled : null);
+    _armed = widget.onConfirmed;
+    if (!_ticker.isActive) _ticker.start();
+    setState(() => _note = null);
   }
 
   void _move(PointerMoveEvent e) {
@@ -160,24 +276,33 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
     if (was && !_hold.holding) setState(() => _note = Words.holdCancelled);
   }
 
+  void _lifted(int pointer) {
+    _pointers.remove(pointer);
+    if (_pointers.isEmpty) _crowded = false;
+  }
+
   void _up(PointerUpEvent e) {
-    if (!_on) return;
     final was = _hold.holding;
-    if (_hold.pointerUp(e.pointer)) {
-      _confirmed();
+    // Lifting exactly as the time is up, before a frame has ticked, still counts.
+    final done = _on && !_crowded && _hold.pointerUp(e.pointer);
+    if (done) {
+      _fire();
+      _lifted(e.pointer);
       return;
     }
-    if (_ticker.isActive && !_hold.holding) _ticker.stop();
+    _lifted(e.pointer);
+    if (!mounted) return;
     setState(() {
-      if (was) _note = Words.holdLetGo;
+      if (was && _on) _note = Words.holdLetGo;
     });
   }
 
   void _cancel(PointerCancelEvent e) {
     // The system took the touch away (a scroll, a call): never a confirmation.
     _hold.pointerUp(e.pointer);
-    if (_ticker.isActive && !_hold.holding) _ticker.stop();
-    setState(() {});
+    _armed = null;
+    _lifted(e.pointer);
+    if (mounted) setState(() {});
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
@@ -186,8 +311,7 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
         key == LogicalKeyboardKey.numpadEnter ||
         key == LogicalKeyboardKey.space;
     if (!isPressKey) return KeyEventResult.ignored;
-    // The core's rule: a key never confirms a hold. It always answers false.
-    if (_hold.key()) _confirmed();
+    // A key never confirms. Letting it go, once, only asks.
     if (event is KeyDownEvent) {
       _keyDown = true;
     } else if (event is KeyUpEvent && _keyDown) {
@@ -198,21 +322,47 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
   }
 
   void _ask() {
-    if (!_on || _asking) return;
-    _abandon();
+    if (!_on || _asking || !_inFront) return;
     setState(() {
+      _dropEverything(null);
       _asking = true;
-      _note = null;
+      _askedAt = _clock.elapsed;
+      _asked = widget.onConfirmed;
+      _questionHadFocus = false;
     });
+    if (!_ticker.isActive) _ticker.start();
     // The focus goes to No, so the key that asked cannot also answer Yes.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _asking) _noFocus.requestFocus();
     });
   }
 
+  /// Closes the question with nothing done. Call inside setState.
+  void _closeQuestion(String? note) {
+    _asking = false;
+    _asked = null;
+    _note = note;
+  }
+
   void _answerNo() {
-    setState(() => _asking = false);
+    setState(() => _closeQuestion(null));
     _focus.requestFocus();
+  }
+
+  /// Yes, from the keyboard or a screen reader only.
+  void _answerYes() {
+    final run = _asked;
+    final ok = _asking && _on && run != null && _inFront;
+    setState(() => _dropEverything(ok ? null : Words.holdAskClosed));
+    if (ok) run();
+  }
+
+  void _questionFocus(bool has) {
+    if (has) {
+      _questionHadFocus = true;
+    } else if (_asking && _questionHadFocus) {
+      setState(() => _closeQuestion(Words.holdAskClosed));
+    }
   }
 
   @override
@@ -272,6 +422,7 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
               label: widget.label,
               detail: _on ? under : null,
               stateWord: _on ? null : under,
+              stateShape: widget.waiting ? AiredShape.dots : AiredShape.cross,
               shape: widget.kind == BigButtonKind.danger ? AiredShape.square : null,
               colour: tone.fg,
             ),
@@ -297,20 +448,37 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
           SizedBox(height: look.gap),
           Semantics(
             liveRegion: true,
+            label: Words.holdAskSpoken(widget.label, widget.sentence),
+            excludeSemantics: true,
             child: Text(Words.holdAsk(widget.label), style: look.body),
           ),
           SizedBox(height: look.gap),
-          Wrap(
-            spacing: look.gap,
-            runSpacing: look.gap,
-            children: [
-              BigButton(label: Words.no, focusNode: _noFocus, onPressed: _answerNo),
-              BigButton(
-                label: Words.holdYes(widget.label),
-                kind: widget.kind,
-                onPressed: _confirmed,
-              ),
-            ],
+          Focus(
+            canRequestFocus: false,
+            skipTraversal: true,
+            onFocusChange: _questionFocus,
+            child: Wrap(
+              spacing: look.gap,
+              runSpacing: look.gap,
+              children: [
+                BigButton(
+                  label: Words.no,
+                  control: alwaysOn,
+                  focusNode: _noFocus,
+                  onPressed: _answerNo,
+                ),
+                Listener(
+                  onPointerDown: (_) => setState(() => _note = Words.holdYesNeedsHold),
+                  child: BigButton(
+                    label: Words.holdYes(widget.label),
+                    kind: widget.kind,
+                    control: widget.control,
+                    pointer: false,
+                    onPressed: _answerYes,
+                  ),
+                ),
+              ],
+            ),
           ),
         ],
       ],

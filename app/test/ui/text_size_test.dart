@@ -40,7 +40,10 @@ void main() {
           }
           // No line of text is cut off.
           for (final p in tester.renderObjectList<RenderParagraph>(find.byType(RichText))) {
-            expect(p.didExceedMaxLines, isFalse, reason: p.text.toPlainText());
+            // (A line cap that ends in "…" is the one cut that is meant.)
+            if (p.overflow != TextOverflow.ellipsis) {
+              expect(p.didExceedMaxLines, isFalse, reason: p.text.toPlainText());
+            }
             if (!p.softWrap) {
               expect(p.getMaxIntrinsicWidth(double.infinity),
                   lessThanOrEqualTo(p.size.width + 0.5),
@@ -62,7 +65,7 @@ void main() {
     Future<double> labelHeight(double scale) async {
       await pumpPart(
         tester,
-        BigButton(label: 'STOP', onPressed: () {}),
+        BigButton(control: alwaysOn, label: 'STOP', onPressed: () {}),
         textScale: scale,
       );
       return tester.getSize(find.text('STOP')).height;

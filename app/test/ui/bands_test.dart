@@ -1,11 +1,13 @@
 import 'package:aired_app/core/live/freshness.dart';
 import 'package:aired_app/core/models/status.dart';
 import 'package:aired_app/ui/parts/bands.dart';
+import 'package:aired_app/ui/parts/big_button.dart';
 import 'package:aired_app/ui/parts/controls_off.dart';
 import 'package:aired_app/ui/parts/shape_mark.dart';
 import 'package:aired_app/ui/parts/summary_line.dart';
 import 'package:aired_app/ui/theme/aired_theme.dart';
 import 'package:aired_app/words/words.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -81,11 +83,53 @@ void main() {
     );
     expect(find.text('URGENT — ${alarm.happened}'), findsOneWidget);
     expect(tester.widget<ShapeMark>(find.byType(ShapeMark)).shape, AiredShape.triangle);
-    await tester.tap(find.byType(Band));
+    await tester.tap(find.text('URGENT — ${alarm.happened}'));
+    expect(opened, 1, reason: 'a finger may tap anywhere on the band');
+  });
+
+  testWidgets('keyboard: "Open the alarms" on the urgent band can be reached and pressed',
+      (tester) async {
+    var opened = 0;
+    var other = 0;
+    final alarm = exampleAlarm('alarm.on-fallback');
+    await pumpPart(
+      tester,
+      Column(
+        children: [
+          TopBand(bands: [BandSpec.urgentAlarm(alarm, onOpen: () => opened++)]),
+          BigButton(
+            label: 'SKIP THIS',
+            control: alwaysOn,
+            autofocus: true,
+            onPressed: () => other++,
+          ),
+        ],
+      ),
+    );
+    await tester.pump();
+    // The band sits above the controls, so it comes before them: Shift+Tab goes back to it.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    final open = find.widgetWithText(BigButton, Words.bandOpen);
+    expect(open, findsOneWidget);
+    expect(
+      tester.widget<ButtonBox>(find.descendant(of: open, matching: find.byType(ButtonBox))).focused,
+      isTrue,
+      reason: 'it shows the focus mark',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     expect(opened, 1);
-    final data = tester.getSemantics(bandNode()).getSemanticsData();
+    expect(other, 0);
+    final data = tester.getSemantics(open).getSemanticsData();
     expect(data.flagsCollection.isButton, isTrue);
-    expect(data.hint, Words.bandOpen);
+    expect(data.label, Words.bandOpen);
+  });
+
+  testWidgets('an urgent band with nothing to open has no button', (tester) async {
+    await pumpPart(tester, Band(BandSpec.urgentAlarm(exampleAlarm('alarm.on-fallback'))));
+    expect(find.byType(BigButton), findsNothing);
   });
 
   testWidgets('an urgent alarm raised the old way uses its one sentence', (tester) async {

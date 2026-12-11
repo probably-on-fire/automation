@@ -14,7 +14,9 @@
 
 import 'package:aired_app/ui/gallery.dart';
 import 'package:aired_app/ui/parts/big_button.dart';
+import 'package:aired_app/ui/parts/hold_to_confirm.dart';
 import 'package:aired_app/ui/theme/aired_theme.dart';
+import 'package:aired_app/words/words.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -67,5 +69,68 @@ void main() {
         await held?.up();
       });
     }
+  }
+
+  // Two states the gallery cannot hold still by itself: a control in keyboard focus, and
+  // the question a hold-to-confirm asks a keyboard or a screen reader.
+  for (final v in variants) {
+    testWidgets('focused in ${v.name}', (tester) async {
+      await pumpPart(
+        tester,
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            BigButton(
+              label: 'STOP CARTS',
+              kind: BigButtonKind.danger,
+              control: alwaysOn,
+              autofocus: true,
+              onPressed: () {},
+            ),
+            const SizedBox(height: 12),
+            BigButton(
+              label: 'STOP CARTS',
+              kind: BigButtonKind.danger,
+              control: alwaysOn,
+              onPressed: () {},
+            ),
+          ],
+        ),
+        kind: v.kind,
+        grey: v.grey,
+        textScale: v.textScale,
+        width: 420,
+      );
+      await tester.pump();
+      expect(tester.widget<ButtonBox>(find.byType(ButtonBox).first).focused, isTrue);
+      await expectLater(find.byKey(shotKey), matchesGoldenFile('goldens/focused.${v.name}.png'));
+    });
+
+    testWidgets('hold_question in ${v.name}', (tester) async {
+      await pumpPart(
+        tester,
+        HoldToConfirmButton(
+          label: 'STOP',
+          sentence: stopSentence,
+          action: 'stop',
+          control: alwaysOn,
+          clock: FakeClock(),
+          onConfirmed: () {},
+        ),
+        kind: v.kind,
+        grey: v.grey,
+        textScale: v.textScale,
+        width: 420,
+      );
+      tester.semantics.tap(find.semantics.byLabel(RegExp('^STOP')));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(Words.no), findsOneWidget);
+      await expectLater(
+        find.byKey(shotKey),
+        matchesGoldenFile('goldens/hold_question.${v.name}.png'),
+      );
+    });
   }
 }
