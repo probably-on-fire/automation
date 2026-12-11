@@ -109,7 +109,9 @@ impl fmt::Display for IndexError {
             IndexError::OldSchema => write!(
                 f,
                 "library index: this library.sqlite was written by an older version; delete library.sqlite \
-                 (and library.sqlite-wal / library.sqlite-shm) in the station folder and rescan"
+                 (and library.sqlite-wal / library.sqlite-shm) in the station folder and rescan. Do this \
+                 only while the station is off air: every file then counts as new from that moment, so \
+                 the stretch on air would play stand-ins until its next fixed-time item"
             ),
         }
     }

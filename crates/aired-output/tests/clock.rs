@@ -45,6 +45,16 @@ struct Engine {
 
 impl Engine {
     fn start(rt: &Path) -> Engine {
+        Engine::start_following(rt, false)
+    }
+
+    /// An engine that writes ahead of the wall clock instead of this output's playhead: what
+    /// the engines do when another output, on the clock, is the furthest playhead.
+    fn start_on_clock(rt: &Path) -> Engine {
+        Engine::start_following(rt, true)
+    }
+
+    fn start_following(rt: &Path, on_clock: bool) -> Engine {
         let stop = Arc::new(AtomicBool::new(false));
         let (s, rt) = (stop.clone(), rt.to_path_buf());
         let thread = std::thread::spawn(move || {
@@ -63,7 +73,7 @@ impl Engine {
                     control = ControlBlock::open(&ctl).ok();
                 }
                 if let (Some(w), Some(p)) = (writer.as_mut(), control.as_ref().and_then(|c| c.snapshot())) {
-                    let p = p.playhead_block;
+                    let p = if on_clock { aired_ring::wall_ns() / 10_000_000 } else { p.playhead_block };
                     if next < p || next > p + 1_000 {
                         next = p; // started, or jumped
                     }
@@ -188,5 +198,37 @@ fn a_clock_stepped_six_seconds_makes_the_output_jump() {
         taps.iter().any(|t| t.block_index >= to)
     }));
     std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(details(&rt, "clock_jump").len(), 1, "one jump only");
+}
+
+/// With a second output on the clock, the engines write ahead of that one, and a ring holds
+/// 0.64 s. An output that falls a second behind (an underrun: the card played on while the
+/// process was held up) finds nothing but overwritten blocks: silence. Slewing back at 0.5 %
+/// would take over two minutes of dead air; it must jump to the clock instead, within a few
+/// seconds, and be back on the engine.
+#[test]
+fn an_output_left_behind_and_silent_jumps_to_the_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("run");
+    let _out = spawn_output(&rt, &["--test-underrun-after-ms", "6000", "--test-underrun-ms", "1000"]);
+    let _engine = Engine::start_on_clock(&rt);
+    assert!(wait_until(10, || events(&rt).iter().any(|e| e["kind"] == "first_callback")));
+    let taps = || read_taps(&std::fs::read(tap_path(&rt, STATION, "main").unwrap()).unwrap_or_default());
+    // On the engine before the underrun.
+    assert!(wait_until(5, || taps().iter().filter(|t| t.source == Source::EngineA).count() > 200));
+    let jumped = |rt: &Path| details(rt, "clock_jump").into_iter().find(|j| j["reason"] == "silent_behind");
+    assert!(wait_until(15, || jumped(&rt).is_some()), "no jump: {:?}", events(&rt));
+    let j = jumped(&rt).unwrap();
+    eprintln!("clock_jump: {j}");
+    let (from, to) = (j["from_block"].as_u64().unwrap(), j["to_block"].as_u64().unwrap());
+    assert!((80..=120).contains(&(to - from)), "jumped {} blocks for a 1 s underrun", to - from);
+    // Back on the engine, and it stays there.
+    assert!(wait_until(3, || taps().iter().any(|t| t.block_index > to + 50 && t.source == Source::EngineA)), "not back on the engine");
+    std::thread::sleep(Duration::from_secs(3));
+    let all = taps();
+    let silent = all.iter().filter(|t| t.source == Source::Silence).count();
+    eprintln!("{silent} silent blocks of {}", all.len());
+    assert!(silent < 500, "{silent} blocks of silence: it should be back within 3 s or so");
+    assert!(all.iter().rev().take(200).all(|t| t.source == Source::EngineA), "silence again after the jump");
     assert_eq!(details(&rt, "clock_jump").len(), 1, "one jump only");
 }

@@ -10,7 +10,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aired_library::{
-    Index, LibraryStatus, Row, ScanReport, Status, WatchMemory, scan_applying_removals, scan_until, sweep, wall_clock_ns,
+    Index, LibraryStatus, Row, ScanReport, Status, WatchMemory, missing_store_files, scan_applying_removals, scan_until,
+    sweep, wall_clock_ns,
     watch_pass, write_status,
 };
 use aired_log::{Item, Kind, Log, Segue, Timing};
@@ -55,7 +56,7 @@ enum Command {
         #[arg(long, requires = "runtime_dir")]
         station: Option<String>,
     },
-    /// Delete the store files of rows superseded or removed more than 48 hours ago, and files
+    /// Delete the store files of rows superseded or removed more than 8 days ago, and files
     /// no row names that are older than that (`watch` does this once an hour).
     Sweep,
     /// One line per file: its newest row.
@@ -199,6 +200,15 @@ fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) ->
                 Ok(0) => {}
                 Ok(n) => aired_proc::say(format!("sweep: deleted {n} old store file(s)")),
                 Err(e) => aired_proc::say(format!("error\tsweep: {e}")),
+            }
+            // With the hourly sweep: ok rows whose converted copy is gone are converted again.
+            match missing_store_files(dir, &ix) {
+                Ok(missing) if missing.is_empty() => {}
+                Ok(missing) => {
+                    aired_proc::say(format!("store: {} converted file(s) missing; converting again", missing.len()));
+                    memory.convert_again(missing);
+                }
+                Err(e) => aired_proc::say(format!("error\tstore check: {e}")),
             }
         }
         let r = watch_pass(dir, &mut ix, None, &mut memory, &mut aired_media::write_store_file, stopping);

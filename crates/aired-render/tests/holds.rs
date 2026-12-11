@@ -368,6 +368,44 @@ fn a_change_after_many_versions_costs_a_bounded_number_of_builds() {
     assert!(r.sounding(k1 + 150).iter().all(|(_, id)| *id != on_air), "the skip was not applied");
 }
 
+/// A station that has published one log a day for four months (each at noon the day before,
+/// a hard item every hour). The rule follows change points back for a bounded time only, so
+/// an engine started today does a bounded number of stretch builds for its first block,
+/// whatever the station's age; and the first block of the next UTC day, worked out from a
+/// base a day later, costs next to nothing (the stretches built for the old base are kept).
+#[test]
+fn a_long_history_costs_a_bounded_number_of_builds() {
+    let st = Station::new();
+    let days = 122;
+    for i in 0..days {
+        let date = DAY + time::Duration::days(i);
+        let items = (0..24u8)
+            .map(|h| {
+                let t = date.with_hms(h, 0, 0).unwrap().assume_utc();
+                item(&format!("H{h}"), if h % 2 == 0 { "music/a.wav" } else { "music/b.wav" }, t, Timing::Hard)
+            })
+            .collect();
+        let noon_before = date.previous_day().unwrap().with_hms(12, 0, 0).unwrap().assume_utc();
+        publish(&st.state(), &Log { station: "test-station".into(), date, items }, block(noon_before)).unwrap();
+    }
+    let day = |i: i64| block((DAY + time::Duration::days(i)).with_hms(10, 0, 10).unwrap().assume_utc());
+    let mut r = st.renderer();
+    render(&mut r, day(120)).unwrap();
+    let first = r.stretch_builds();
+    assert!(first >= 8, "only {first} builds: the test does not test anything");
+    assert!(first <= 20, "{first} stretch builds for the first block of a station 120 days old");
+    // The next UTC day: two new change points (yesterday's noon publish, the midnight) and
+    // the block's own stretch.
+    render(&mut r, day(121)).unwrap();
+    let next_day = r.stretch_builds() - first;
+    assert!(next_day <= 4, "{next_day} stretch builds for the first block of the next day");
+    // What is kept is right: a fresh engine renders the same.
+    let mut fresh = st.renderer();
+    for k in day(121)..day(121) + 20 {
+        assert_eq!(render(&mut r, k), render(&mut fresh, k), "block {k}");
+    }
+}
+
 #[test]
 fn refresh_state_reports_what_was_read_new() {
     let st = Station::new();

@@ -116,6 +116,7 @@ impl Backend for NullBackend {
             lose_after: self.opts.lose_device_after_ms.map(Duration::from_millis),
             lose_for: self.loss_for(),
             rate_ppm: if self.opts.rate_ppm.is_finite() { self.opts.rate_ppm.clamp(-MAX_RATE_PPM, MAX_RATE_PPM) } else { 0.0 },
+            underrun: self.opts.underrun_after_ms.map(|a| (Duration::from_millis(a), Duration::from_millis(self.opts.underrun_ms))),
             shared: self.shared.clone(),
             parts: Some((render, events)),
             stop: Arc::new((Mutex::new(false), Condvar::new())),
@@ -130,6 +131,7 @@ struct NullStream {
     lose_after: Option<Duration>,
     lose_for: Duration,
     rate_ppm: f64,
+    underrun: Option<(Duration, Duration)>,
     shared: Arc<Shared>,
     parts: Option<(RenderFn, EventFn)>,
     stop: Arc<(Mutex<bool>, Condvar)>,
@@ -154,6 +156,7 @@ impl OutputStream for NullStream {
             lose_after: self.lose_after,
             lose_for: self.lose_for,
             rate_ppm: self.rate_ppm,
+            underrun: self.underrun,
             stop: self.stop.clone(),
         };
         let t = std::thread::Builder::new()
@@ -196,6 +199,8 @@ struct Job {
     lose_for: Duration,
     /// The pretend card's clock error (0: real time exactly).
     rate_ppm: f64,
+    /// (after, for): one underrun, see [`NullOptions::underrun_after_ms`].
+    underrun: Option<(Duration, Duration)>,
     stop: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -246,7 +251,16 @@ impl Job {
         let lose_at = self.lose_after.map(|a| self.started + a);
         let mut rendered: u64 = 0;
         let mut next = 0usize;
+        let mut underrun = self.underrun;
         loop {
+            if let Some((after, length)) = underrun {
+                if start.elapsed() >= after {
+                    // The card played this much without being fed: counted as consumed, never
+                    // asked for.
+                    rendered += self.frames_after(length);
+                    underrun = None;
+                }
+            }
             if let Some(at) = lose_at {
                 let now = Instant::now();
                 // A stream started after the device came back is not lost again.

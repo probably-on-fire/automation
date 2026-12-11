@@ -12,8 +12,10 @@ use crate::index::{Index, Row, Status};
 
 /// The folder of converted files inside a station directory.
 pub const STORE_DIR: &str = "store";
-/// How long a superseded or removed row's file (and any file no row names) is kept.
-pub const KEEP_OLD_NS: u64 = 48 * 3600 * 1_000_000_000;
+/// How long a superseded or removed row's file (and any file no row names) is kept: 8 days,
+/// a day more than the longest a stretch can stay on air (the planner's 7-day look-back), so
+/// a stretch that can still be on air can open every file it resolved when it started.
+pub const KEEP_OLD_NS: u64 = 8 * 24 * 3600 * 1_000_000_000;
 /// Free space that must remain after a conversion, on top of 12 times the source's size.
 pub const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -83,6 +85,26 @@ fn files_in(store: &Path) -> io::Result<Vec<(PathBuf, String)>> {
         }
     }
     Ok(out)
+}
+
+/// The paths whose newest row is ok but whose store file is not there (lost in a power cut
+/// between the conversion's rename and the row being committed, or deleted from outside). The
+/// engines cannot play such a file; a scan told about it converts the source again as a new
+/// version ([`crate::WatchMemory::convert_again`]; a one-shot scan looks for itself).
+pub fn missing_store_files(station_dir: &Path, index: &Index) -> io::Result<Vec<String>> {
+    let store = station_dir.join(STORE_DIR);
+    let rows = index.rows(u64::MAX).map_err(io::Error::other)?;
+    let mut missing = Vec::new();
+    for row in rows {
+        let (Status::Ok, Some(file)) = (&row.status, &row.store_file) else { continue };
+        match fs::metadata(store.join(file)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(row.path),
+            // Cannot tell (a share that is away): not "missing".
+            Err(_) => {}
+        }
+    }
+    Ok(missing)
 }
 
 /// Deletes the store files of rows superseded or removed more than [`KEEP_OLD_NS`] before

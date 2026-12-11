@@ -1,4 +1,4 @@
-//! The library's own converted copies: one store file per ok row, kept 48 hours when superseded.
+//! The library's own converted copies: one store file per ok row, kept 8 days when superseded.
 
 mod common;
 
@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use aired_library::{
-    Index, IndexError, KEEP_OLD_NS, Status, WatchMemory, scan_once, scan_with_space, store_name, sweep,
+    Index, IndexError, KEEP_OLD_NS, Status, WatchMemory, missing_store_files, scan_once, scan_with_space, store_name,
+    sweep,
     wall_clock_ns, watch_pass_with_space,
 };
 use aired_media::{StoreReader, write_store_file};
@@ -75,7 +76,7 @@ fn changed_source_gets_new_store_file() {
 }
 
 #[test]
-fn sweep_keeps_48_hours() {
+fn sweep_keeps_8_days() {
     let (_tmp, dir) = common::station();
     common::write_tone(&dir, "keep/k.wav", 300);
     let path = common::write_tone(&dir, "songs/a.wav", 1_000);
@@ -88,9 +89,9 @@ fn sweep_keeps_48_hours() {
     let second = store_file_of(&ix, "songs/a.wav", u64::MAX);
 
     // The files are fresh on disk, so only the rows' time matters here.
-    assert_eq!(sweep(&dir, &ix, NOW + 10 + 47 * HOUR_NS).unwrap(), 0);
+    assert_eq!(sweep(&dir, &ix, NOW + 10 + 191 * HOUR_NS).unwrap(), 0);
     assert!(dir.join("store").join(&first).exists());
-    assert_eq!(sweep(&dir, &ix, NOW + 10 + 49 * HOUR_NS).unwrap(), 1);
+    assert_eq!(sweep(&dir, &ix, NOW + 10 + 193 * HOUR_NS).unwrap(), 1);
     assert!(!dir.join("store").join(&first).exists(), "the superseded file is gone");
     assert!(dir.join("store").join(&second).exists(), "the current file stays");
     assert!(dir.join("store").join(store_file_of(&ix, "keep/k.wav", NOW)).exists());
@@ -112,9 +113,9 @@ fn sweep_deletes_old_orphans_only() {
         fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
         p
     };
-    let old = aged("old.wav", 49);
-    let old_tmp = aged("half.wav.tmp", 49);
-    let fresh = aged("fresh.wav.tmp", 1);
+    let old = aged("old.wav", 193);
+    let old_tmp = aged("half.wav.tmp", 193);
+    let fresh = aged("fresh.wav.tmp", 49);
 
     assert_eq!(sweep(&dir, &ix, wall_clock_ns()).unwrap(), 2);
     assert!(!old.exists() && !old_tmp.exists());
@@ -133,7 +134,7 @@ fn sweep_never_deletes_a_current_ok_files_however_old() {
     fs::File::options().write(true).open(&current).unwrap().set_modified(t).unwrap();
     assert_eq!(sweep(&dir, &ix, NOW + 1000 * HOUR_NS).unwrap(), 0);
     assert!(current.exists());
-    assert_eq!(KEEP_OLD_NS, 48 * 3600 * 1_000_000_000);
+    assert_eq!(KEEP_OLD_NS, 8 * 24 * 3600 * 1_000_000_000);
 }
 
 #[test]
@@ -259,7 +260,7 @@ fn sweep_keeps_the_file_when_removed_then_restored_reusing_it() {
     let (_tmp, dir, ix, f, v3) = removed_then_back(true);
     assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().version, 3);
     assert_eq!(f, v3, "the restored file reuses the store file");
-    sweep(&dir, &ix, NOW + 20 + 49 * HOUR_NS).unwrap();
+    sweep(&dir, &ix, NOW + 20 + 193 * HOUR_NS).unwrap();
     assert!(dir.join("store").join(&f).exists());
 }
 
@@ -267,13 +268,13 @@ fn sweep_keeps_the_file_when_removed_then_restored_reusing_it() {
 fn sweep_deletes_old_file_when_removed_then_restored_with_a_different_one() {
     let (_tmp, dir, ix, f, v3) = removed_then_back(false);
     assert_ne!(f, v3);
-    assert_eq!(sweep(&dir, &ix, NOW + 20 + 49 * HOUR_NS).unwrap(), 1);
+    assert_eq!(sweep(&dir, &ix, NOW + 20 + 193 * HOUR_NS).unwrap(), 1);
     assert!(!dir.join("store").join(&f).exists());
     assert!(dir.join("store").join(&v3).exists());
 }
 
 #[test]
-fn sweep_deletes_a_removed_paths_file_after_48_hours_not_before() {
+fn sweep_deletes_a_removed_paths_file_after_8_days_not_before() {
     let (_tmp, dir) = common::station();
     common::write_tone(&dir, "keep/k.wav", 300);
     let path = common::write_tone(&dir, "songs/a.wav", 1_000);
@@ -284,8 +285,63 @@ fn sweep_deletes_a_removed_paths_file_after_48_hours_not_before() {
     scan_once(&dir, &mut ix, Some(NOW + 10));
     assert_eq!(ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap().version, 2);
 
-    assert_eq!(sweep(&dir, &ix, NOW + 10 + 47 * HOUR_NS).unwrap(), 0);
+    assert_eq!(sweep(&dir, &ix, NOW + 10 + 191 * HOUR_NS).unwrap(), 0);
     assert!(dir.join("store").join(&f).exists());
-    assert_eq!(sweep(&dir, &ix, NOW + 10 + 49 * HOUR_NS).unwrap(), 1);
+    assert_eq!(sweep(&dir, &ix, NOW + 10 + 193 * HOUR_NS).unwrap(), 1);
     assert!(!dir.join("store").join(&f).exists());
+}
+
+/// A power cut (or a hand) can leave an ok row whose store file is not there. A one-shot scan
+/// finds it and converts the source again as a new version, under a new name.
+#[test]
+fn scan_converts_again_when_a_store_file_is_missing() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 500);
+    common::write_tone(&dir, "songs/b.wav", 500);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    let first = store_file_of(&ix, "songs/a.wav", u64::MAX);
+    assert!(missing_store_files(&dir, &ix).unwrap().is_empty());
+    fs::remove_file(dir.join("store").join(&first)).unwrap();
+    assert_eq!(missing_store_files(&dir, &ix).unwrap(), vec!["songs/a.wav".to_string()]);
+
+    let report = scan_once(&dir, &mut ix, Some(NOW + 10));
+    assert_eq!((report.updated, report.converted, report.unchanged), (1, 1, 1), "{report:?}");
+    let row = ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap();
+    assert_eq!((row.version, row.status.clone()), (2, Status::Ok));
+    let second = row.store_file.unwrap();
+    assert_ne!(first, second, "never written back under the old name");
+    assert!(StoreReader::open(&dir.join("store").join(&second)).is_ok());
+    assert!(missing_store_files(&dir, &ix).unwrap().is_empty());
+    // Nothing more to do.
+    assert_eq!(scan_once(&dir, &mut ix, Some(NOW + 20)).unchanged, 2);
+}
+
+/// A watch does not look at every store file on every pass: it is told (after its hourly
+/// sweep) which are missing, and converts those again.
+#[test]
+fn watch_converts_again_what_it_is_told_is_missing() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 500);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let mut memory = WatchMemory::default();
+    let mut convert = |s: &Path, d: &Path| write_store_file(s, d);
+    let lots = |_: &Path| -> io::Result<u64> { Ok(u64::MAX) };
+    let mut go = |ix: &mut Index, memory: &mut WatchMemory, at| {
+        watch_pass_with_space(&dir, ix, Some(at), memory, &mut convert, &lots, &|| false)
+    };
+    go(&mut ix, &mut memory, NOW);
+    assert_eq!(go(&mut ix, &mut memory, NOW + 1).added, 1);
+    let first = store_file_of(&ix, "songs/a.wav", u64::MAX);
+    fs::remove_file(dir.join("store").join(&first)).unwrap();
+    // Not noticed by a pass on its own...
+    assert_eq!(go(&mut ix, &mut memory, NOW + 2).unchanged, 1);
+    // ...but converted again once told.
+    memory.convert_again(missing_store_files(&dir, &ix).unwrap());
+    let r = go(&mut ix, &mut memory, NOW + 3);
+    assert_eq!((r.updated, r.converted), (1, 1), "{r:?}");
+    let second = store_file_of(&ix, "songs/a.wav", u64::MAX);
+    assert_ne!(first, second);
+    assert!(dir.join("store").join(&second).is_file());
+    assert_eq!(go(&mut ix, &mut memory, NOW + 4).unchanged, 1, "converted once, not on every pass");
 }

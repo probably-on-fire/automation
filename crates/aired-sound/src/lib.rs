@@ -122,6 +122,13 @@ pub struct NullOptions {
     /// faster than real time, negative slower; clamped to ±100 000. 0 (the default) keeps real
     /// time exactly, with the same arithmetic as before this option existed.
     pub rate_ppm: f64,
+    /// Simulate the process being held up: this long after a stream starts, the pretend card
+    /// plays on for `underrun_ms` without asking for audio (once per stream). Afterwards the
+    /// callbacks come at the usual pace, so the programme position is that far behind the
+    /// clock, as on a real card after an underrun.
+    pub underrun_after_ms: Option<u64>,
+    /// How long that underrun is.
+    pub underrun_ms: u64,
 }
 
 /// Linux: alsa-lib prints its own error lines to stderr while cpal and PortAudio probe ALSA

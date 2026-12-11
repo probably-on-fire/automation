@@ -169,7 +169,8 @@ pub struct DriftEstimator {
     /// Smoothed offset (seconds), programme ahead positive.
     offset: f64,
     correcting: bool,
-    /// Steps of the clock seen (tests read it).
+    /// Steps of the clock seen. Tests only (it is in no event and not in the control block);
+    /// it over-counts while the system clock itself is being slewed.
     steps: u64,
     /// True once `card` is a measured value (its standard error under `CARD_SE_MAX`).
     card_known: bool,
@@ -795,6 +796,49 @@ impl Resampler {
 
 // --- callback <-> main thread --------------------------------------------------------------
 
+/// An offset this size or more (0.3 s), while nothing but silence is fetched, is jumped.
+pub const SILENT_BEHIND_MS: f64 = 300.0;
+/// Blocks that must have been fetched between two looks for them to count (half a second).
+const SILENT_BEHIND_MIN_BLOCKS: u64 = 50;
+
+/// Sees an output that is behind the clock *and* plays only silence because of it.
+///
+/// With two outputs the engines write ahead of the furthest playhead and a ring holds 64
+/// blocks, so an output more than about 0.34 s behind the furthest one finds every block it
+/// asks for overwritten in every ring: silence. An offset under [`STEP_JUMP_NS`] is normally
+/// slewed away at 0.5 %, which for such an output would be minutes of dead air (1 s behind:
+/// about 130 s). When, on two looks in a row (once a second), every block fetched since the
+/// look before was silence, at least half a second of them, and the offset is 0.3 s or more,
+/// the output jumps to the clock instead: nothing is lost by jumping while only silence
+/// plays. A station with nothing to play at all is silent too, but its offset is small, so it
+/// does not jump; if it did, nothing would be heard of it.
+#[derive(Debug, Default)]
+pub struct SilentBehind {
+    last: Option<(u64, u64)>,
+    looks: u32,
+}
+
+impl SilentBehind {
+    /// One look, with the callback's running counts and the estimator's offset. True: jump
+    /// now (the caller starts a fresh estimator; this starts counting afresh).
+    pub fn observe(&mut self, fetched: u64, silent: u64, offset_ms: f64) -> bool {
+        let Some((f0, s0)) = self.last.replace((fetched, silent)) else {
+            return false;
+        };
+        let (df, ds) = (fetched.wrapping_sub(f0), silent.wrapping_sub(s0));
+        if df >= SILENT_BEHIND_MIN_BLOCKS && ds == df {
+            self.looks += 1;
+        } else {
+            self.looks = 0;
+        }
+        if self.looks >= 2 && offset_ms.abs() >= SILENT_BEHIND_MS {
+            self.looks = 0;
+            return true;
+        }
+        false
+    }
+}
+
 /// What the audio callback and the main thread share about the clock, one per stream: the
 /// callback publishes its position (a seqlock: single writer), the main thread sets the ratio
 /// and asks for a jump. All wait-free.
@@ -804,6 +848,9 @@ pub struct ClockLink {
     frame_bits: AtomicU64,
     ratio_bits: AtomicU64,
     jump: AtomicBool,
+    /// Blocks fetched by the callback, and how many of them were silence (no ring held them).
+    fetched: AtomicU64,
+    silent: AtomicU64,
 }
 
 impl Default for ClockLink {
@@ -823,7 +870,22 @@ impl ClockLink {
             frame_bits: AtomicU64::new(0),
             ratio_bits: AtomicU64::new(1.0f64.to_bits()),
             jump: AtomicBool::new(false),
+            fetched: AtomicU64::new(0),
+            silent: AtomicU64::new(0),
         }
+    }
+
+    /// Audio thread: one block was fetched; `silent` when no ring held it. Wait-free.
+    pub fn count_fetch(&self, silent: bool) {
+        self.fetched.fetch_add(1, Ordering::Relaxed);
+        if silent {
+            self.silent.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Main thread: (blocks fetched, of them silent) since the stream started.
+    pub fn fetch_counts(&self) -> (u64, u64) {
+        (self.fetched.load(Ordering::Relaxed), self.silent.load(Ordering::Relaxed))
     }
 
     /// Audio thread: the first frame of this callback is programme frame `frame`, at `wall_ns`.
@@ -1436,6 +1498,40 @@ mod tests {
         assert_eq!(est.observe(f64::NAN, T0), Correction::None);
         assert_eq!(est.observe(-1.0, T0), Correction::None);
         assert_eq!(est.observe(f64::INFINITY, T0), Correction::None);
+    }
+
+    #[test]
+    fn silent_and_behind_jumps_after_two_looks() {
+        let mut w = SilentBehind::default();
+        // Playing: never.
+        assert!(!w.observe(100, 0, -1000.0));
+        assert!(!w.observe(200, 0, -1000.0));
+        assert!(!w.observe(300, 0, -1000.0));
+        // All silent from here: the second all-silent look jumps.
+        assert!(!w.observe(400, 100, -1000.0));
+        assert!(w.observe(500, 200, -1000.0));
+        // Counting starts afresh after a jump.
+        assert!(!w.observe(600, 300, -1000.0));
+        assert!(w.observe(700, 400, 400.0), "ahead of the clock counts too");
+    }
+
+    #[test]
+    fn silent_but_on_the_clock_never_jumps() {
+        // A station with nothing to play: silence, offset small.
+        let mut w = SilentBehind::default();
+        for k in 1..100u64 {
+            assert!(!w.observe(k * 100, k * 100, 1.5), "look {k}");
+        }
+        // Behind, but one block in the second was real audio: slewed, not jumped.
+        let mut w = SilentBehind::default();
+        for k in 1..100u64 {
+            assert!(!w.observe(k * 100, k * 99, -900.0), "look {k}");
+        }
+        // Too few blocks between looks (a stalled callback) is no evidence.
+        let mut w = SilentBehind::default();
+        for k in 1..100u64 {
+            assert!(!w.observe(k * 10, k * 10, -900.0), "look {k}");
+        }
     }
 
     #[test]

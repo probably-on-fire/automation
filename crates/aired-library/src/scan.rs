@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use aired_media::{MediaError, StoreWritten};
 
 use crate::index::{Index, Row, Status, system_time_ns, wall_clock_ns};
-use crate::store::{MIN_FREE_BYTES, STORE_DIR, free_bytes, store_name};
+use crate::store::{missing_store_files, MIN_FREE_BYTES, STORE_DIR, free_bytes, store_name};
 
 /// File extensions (compared without regard to case) the scanner treats as audio. What each
 /// may hold is in `docs/engine/formats.md`; the decoder goes by a file's content, not its name.
@@ -98,6 +98,17 @@ pub struct WatchMemory {
     confirmations: u32,
     /// Wall-clock time a held removal was last reported.
     held_reported_ns: Option<u64>,
+    /// Paths to convert again although their source is unchanged (their store file is gone).
+    again: HashSet<String>,
+}
+
+impl WatchMemory {
+    /// Has the next passes convert these paths again, as new versions, although their source
+    /// files are unchanged: their store files were found missing
+    /// ([`crate::missing_store_files`]). Each is dropped once a row was written for it.
+    pub fn convert_again(&mut self, paths: impl IntoIterator<Item = String>) {
+        self.again.extend(paths);
+    }
 }
 
 /// One scan of `<station_dir>/audio` converting with [`aired_media::write_store_file`]. Each row
@@ -219,13 +230,19 @@ fn pass(
         walk.files.iter().map(|f| (f.rel.clone(), (f.size, f.mtime_ns))).collect();
     let mut stopped = false;
     let store = station_dir.join(STORE_DIR);
+    // Ok rows whose store file is gone: a watch is told (a stat per file per pass is too much
+    // for a big library on a share); a one-shot scan looks now.
+    let mut again: HashSet<String> = match memory.as_deref_mut() {
+        Some(m) => std::mem::take(&mut m.again),
+        None => missing_store_files(station_dir, index).unwrap_or_default().into_iter().collect(),
+    };
     for file in walk.files {
         let newest_row = newest.get(&file.rel);
         let live = newest_row.filter(|r| !r.is_removed());
         let same_file = |r: &Row| r.size == file.size && r.mtime_ns == file.mtime_ns;
         // A "disk full" rejection is not final: the same file is tried again.
         let retry = newest_row.is_some_and(|r| same_file(r) && r.status == Status::Rejected(DISK_FULL.into()));
-        if live.is_some_and(same_file) && !retry {
+        if live.is_some_and(same_file) && !retry && !again.contains(&file.rel) {
             report.unchanged += 1;
             continue;
         }
@@ -317,6 +334,7 @@ fn pass(
         };
         match index.commit(&row, at) {
             Ok(_) => {
+                again.remove(&row.path);
                 if live.is_some() {
                     report.updated += 1;
                 } else {
@@ -403,6 +421,8 @@ fn pass(
         }
     }
     if let Some(m) = memory {
+        // What was not reached (stopped, not settled, a transient error) is tried again.
+        m.again.extend(again.into_iter().filter(|p| seen_now.contains_key(p)));
         m.previous = seen_now;
         if apply {
             m.held.clear();

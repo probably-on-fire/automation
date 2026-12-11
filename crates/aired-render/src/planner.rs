@@ -18,19 +18,26 @@
 //!   frames only from `T` on.
 //!
 //! So a new version is first heard at the first block after the stretch on air ends, usually
-//! at the old log's next hard item. A change point more than [`LOOK_BACK_FRAMES`] (7 days)
-//! before `f` counts as taken over at its own `from_block` (no stretch lasts that long:
-//! a log's items lie within a day of its date).
+//! at the old log's next hard item.
 //!
-//! **At a UTC midnight** the dates read change (D − 1 stops being read, D + 1 starts), and the
-//! rule is asked afresh for the first frame of the new day with those dates: the takeover rule
-//! is about newly published versions, not about this. Almost always the answer is the same
-//! stretch (no item of the date dropped or added lies in it). It can be another, taking over
-//! at the midnight itself and part-way, when an item of the date no longer read was still in
-//! the stretch on air, or when the date newly read has an item before that stretch's end.
-//! (Not when the newest change of versions among the dates read from the midnight on came
-//! into force while that stretch was on air: then the takeover rule keeps it to its end.)
-//! `tests/renderer.rs` pins this.
+//! **At a UTC midnight** the dates read change (D − 1 stops being read, D + 1 starts). That is
+//! a change point like a new version: the first block of every UTC day counts as one, so the
+//! stretch on air at a midnight plays to its end as it is, and only then do the dates read
+//! from the midnight on give the next stretch (joined part-way when its anchor is earlier).
+//! One rule: *a stretch on air never changes; a new version, or the dates moving on, takes
+//! effect when it ends*. `tests/renderer.rs` pins this.
+//!
+//! **How far back.** The change points are followed back to the first block of the UTC day
+//! [`LOOK_BACK_FRAMES`] (7 days) before the day of `f`, never further: before that *base* the
+//! stretch on air is simply the one the versions in force there give. So the work for an
+//! answer is bounded by the change points of 8 days, whatever the station's age, and the
+//! answer is a pure function of the frame and the files (the base depends only on the frame's
+//! UTC day; a takeover worked out under one base is never used under another). With stretches
+//! that start at a hard item (any that lasts under 7 days) the answers under two bases are the
+//! same. Logs with no hard item at all have no such fixed point: their stretch is anchored on
+//! "the first item of the oldest log read", so their programme shifts whenever the stretch
+//! on air ends (about once a day) and, when two bases disagree, can still shift at a UTC
+//! midnight ([`RenderEvent::NoHardAnchor`] says so, and the supervisor raises an alarm).
 //!
 //! The answer is a pure function of the list, the version files, the index, the skip list and
 //! the frame, so a planner started before a publish and one started after agree about every
@@ -50,11 +57,14 @@
 //! - entries appended to the list, the earliest in force from block `n`: a takeover for change
 //!   point `c ≤ n` depends only on entries with `from_block < c`, so it is kept; a stretch
 //!   answer whose frames all lie before block `n` is kept, and so is one holding frame
-//!   `n × 480 − 1` (the takeover at `n` keeps it on air to its end); the rest is dropped;
+//!   `n × 480 − 1` (the takeover at `n` keeps it on air to its end); a stretch built for a
+//!   frame before block `n` is kept; the rest is dropped;
 //! - skips appended, the earliest at frame `s`: a skip changes only a stretch it falls inside
 //!   (`from_frame ≤ s`, and an item still sounding at `s`, so `s ≤ to_frame`), so stretch
 //!   answers ending before `s`, and takeovers whose change point and end both lie before `s`,
 //!   are kept;
+//! - a new UTC day: takeovers worked out under a base more than a day older, and stretches
+//!   built for frames before it, are dropped (they are never asked for again);
 //! - anything else (a list or skip list that is not the old one with lines added, a version
 //!   read again after a failed read): everything is dropped.
 
@@ -75,8 +85,13 @@ const FRAMES_PER_SECOND: u64 = 48_000;
 const BLOCKS_PER_SECOND: u64 = 100;
 /// A UTC day (program frame 0 is a midnight).
 pub const FRAMES_PER_DAY: u64 = 86_400 * FRAMES_PER_SECOND;
-/// How far back a change of versions can still be waiting for the stretch on air to end.
-pub const LOOK_BACK_FRAMES: u64 = 7 * 86_400 * FRAMES_PER_SECOND;
+/// How far back a change point can still be waiting for the stretch on air to end: change
+/// points are followed back to the first block of the UTC day this long before the frame's.
+pub const LOOK_BACK_FRAMES: u64 = LOOK_BACK_DAYS * FRAMES_PER_DAY;
+const BLOCKS_PER_DAY: u64 = 86_400 * BLOCKS_PER_SECOND;
+const LOOK_BACK_DAYS: u64 = 7;
+/// Stretches built for a frame and kept (see [`Planner::plain`]); cleared when it is reached.
+const MEMO_MAX: usize = 4_096;
 /// Stretches (and frame runs without one) kept.
 const CACHED: usize = 8;
 
@@ -109,6 +124,9 @@ struct Takeover {
     at: u64,
     on_air: Option<Found>,
 }
+
+/// The stretch the versions in force at a frame give for it (None: none), without its history.
+type Plain = Option<(Arc<Timeline>, Arc<[Arc<Log>]>)>;
 
 /// One answer kept, valid for frames of `day` (the UTC date of the frame asked) in
 /// `[found.from, found.tl.to_frame)`, or with no stretch in `[lo, hi)`.
@@ -180,7 +198,13 @@ pub struct Planner {
     skips_len: Option<u64>,
     skips_failing: bool,
     cached: Vec<Cached>,
-    takeovers: HashMap<u64, Takeover>,
+    /// By (base, change point): see the module docs.
+    takeovers: HashMap<(u64, u64), Takeover>,
+    /// By frame: what [`Planner::plain`] built for it. A new day's base asks for the same
+    /// frames again, so its chain costs no stretch builds.
+    plain_memo: HashMap<u64, Plain>,
+    /// The base the last answer was worked out under (what is older is pruned when it moves).
+    pruned_for: Option<u64>,
     events: Vec<RenderEvent>,
     reported_versions: HashSet<(Date, u32)>,
     reported_unanchored: HashSet<u64>,
@@ -212,6 +236,8 @@ impl Planner {
             skips_failing: false,
             cached: Vec::new(),
             takeovers: HashMap::new(),
+            plain_memo: HashMap::new(),
+            pruned_for: None,
             events: Vec::new(),
             reported_versions: HashSet::new(),
             reported_unanchored: HashSet::new(),
@@ -249,11 +275,12 @@ impl Planner {
     /// The stretch holding program frame `frame`, with the frames of `frame`'s UTC day it
     /// holds and the versions it was built from.
     ///
-    /// The rule is asked per frame, and the dates read change at each UTC midnight, so the
-    /// answer for a frame says nothing about the frames of another day: `from_frame` is not
-    /// before that day's first frame and `to_frame` not after its last. The stretch holding
-    /// the first frame of the next day is usually the same timeline again (ask, and compare);
-    /// it is another when the dates read from then on give another, whatever was on air.
+    /// The rule is asked per frame and worked out per UTC day (see "How far back" in the
+    /// module docs), so the answer is given for the frames of that day only: `from_frame` is
+    /// not before the day's first frame and `to_frame` not after its last. A stretch on air
+    /// at a midnight plays on, so the stretch holding the first frame of the next day is the
+    /// same timeline again (ask, and compare); only a station whose logs have no hard item can
+    /// get another there.
     pub fn stretch_holding(&mut self, frame: u64) -> Result<Option<Stretch>, RenderError> {
         let day = frame - frame % FRAMES_PER_DAY;
         Ok(self.found_at(frame)?.map(|f| Stretch {
@@ -357,9 +384,10 @@ impl Planner {
         self.index.is_some()
     }
 
-    /// Whether any log version is in force for `block`'s dates.
+    /// Whether there is anything to play at `block`: a log version in force for its dates, or
+    /// a stretch still on air from dates no longer read (it plays to its end).
     pub(crate) fn has_logs(&mut self, block: u64) -> bool {
-        !self.in_force_at(block).is_empty()
+        !self.in_force_at(block).is_empty() || matches!(self.found_at(block.saturating_mul(FRAMES_PER_BLOCK)), Ok(Some(_)))
     }
 
     /// Re-reads the list when its length (`stat`) changed. True when it changed; what it can
@@ -406,9 +434,6 @@ impl Planner {
             self.new_records.extend(added.map(|p| NewRecord::at(RecordKind::Log, p.from_block)));
             self.forget();
         }
-        // Keep the versions of dates near the block in memory, not every day ever played.
-        let day = day_of(block);
-        self.loaded.retain(|(d, _), _| (*d - day).whole_days().abs() <= 8);
         true
     }
 
@@ -521,28 +546,33 @@ impl Planner {
     // --- the rule --------------------------------------------------------------------------
 
     fn rule(&mut self, f: u64) -> Result<Option<Found>, RenderError> {
+        let b = f / FRAMES_PER_BLOCK;
+        let base = (b - b % BLOCKS_PER_DAY).saturating_sub(LOOK_BACK_DAYS * BLOCKS_PER_DAY);
+        self.prune(base);
         // Walk back through the change points whose takeover is not known yet, then work
         // them out oldest first: each needs the stretch on air just before it.
         let mut chain = Vec::new();
         let mut governing: Option<Takeover> = None;
         let mut x = f;
-        while let Some(c) = self.latest_change(x) {
-            if let Some(t) = self.takeovers.get(&c) {
+        loop {
+            let c = self.change_at(x);
+            if c <= base {
+                break;
+            }
+            if let Some(t) = self.takeovers.get(&(base, c)) {
                 governing = Some(t.clone());
                 break;
             }
             chain.push(c);
-            if c == 0 {
-                break;
-            }
+            // `c > base ≥ 0`, and the change point found from here is before `c`.
             x = c.saturating_mul(FRAMES_PER_BLOCK) - 1;
         }
         for &c in chain.iter().rev() {
             let start = c.saturating_mul(FRAMES_PER_BLOCK);
-            let on_air = if c == 0 { None } else { self.governed(start - 1, governing.as_ref())? };
+            let on_air = self.governed(start - 1, governing.as_ref())?;
             let at = on_air.as_ref().map_or(start, |o| o.tl.to_frame);
             let t = Takeover { at, on_air };
-            self.takeovers.insert(c, t.clone());
+            self.takeovers.insert((base, c), t.clone());
             governing = Some(t);
         }
         self.governed(f, governing.as_ref())
@@ -557,18 +587,57 @@ impl Planner {
         }
     }
 
-    /// The latest block at or before `x`'s at which the versions in force changed: the highest
-    /// `from_block` among them. None when none is in force, or that change is too old to be
-    /// waiting still.
-    fn latest_change(&mut self, x: u64) -> Option<u64> {
-        let c = self.in_force_at(x / FRAMES_PER_BLOCK).iter().map(|(p, _)| p.from_block).max()?;
-        let too_old = c.saturating_mul(FRAMES_PER_BLOCK).saturating_add(LOOK_BACK_FRAMES) < x;
-        (!too_old).then_some(c)
+    /// The latest block at or before `x`'s at which what is read for it changed: the highest
+    /// `from_block` among the versions in force, or the first block of `x`'s UTC day (the
+    /// dates read change there), whichever is later.
+    fn change_at(&mut self, x: u64) -> u64 {
+        let b = x / FRAMES_PER_BLOCK;
+        let version = self.in_force_at(b).iter().map(|(p, _)| p.from_block).max().unwrap_or(0);
+        version.max(b - b % BLOCKS_PER_DAY)
+    }
+
+    /// Drops what an answer under `base` can no longer need: takeovers of bases more than a
+    /// day away, stretches built for frames before the base of the day before (frames either
+    /// side of a midnight are asked for in turn, so yesterday's base stays) or more than two
+    /// days after this base's day, and loaded versions of dates far from it.
+    fn prune(&mut self, base: u64) {
+        if self.pruned_for == Some(base) {
+            return;
+        }
+        self.pruned_for = Some(base);
+        let keep_from = base.saturating_sub(BLOCKS_PER_DAY);
+        let keep_to = base.saturating_add((LOOK_BACK_DAYS + 3) * BLOCKS_PER_DAY);
+        self.takeovers.retain(|&(b, _), _| b.abs_diff(base) <= BLOCKS_PER_DAY);
+        let frames = keep_from.saturating_mul(FRAMES_PER_BLOCK)..keep_to.saturating_mul(FRAMES_PER_BLOCK);
+        self.plain_memo.retain(|x, _| frames.contains(x));
+        // Keep the versions of dates the chain can read in memory, not every day ever played.
+        let day = day_of(base.saturating_add(LOOK_BACK_DAYS * BLOCKS_PER_DAY));
+        self.loaded.retain(|(d, _), _| (*d - day).whole_days().abs() <= 9);
     }
 
     /// The stretch the versions in force at `x` give for it, holding frames from `not_before`
     /// on.
+    ///
+    /// The stretch itself depends only on `x` and the files, so it is kept by `x`
+    /// (`plain_memo`): the chain of a new day's base asks for the frames just before the same
+    /// change points again.
     fn plain(&mut self, x: u64, not_before: u64) -> Result<Option<Found>, RenderError> {
+        let plain = match self.plain_memo.get(&x) {
+            Some(kept) => kept.clone(),
+            None => {
+                let built = self.build(x)?;
+                if self.plain_memo.len() >= MEMO_MAX {
+                    self.plain_memo.clear();
+                }
+                self.plain_memo.insert(x, built.clone());
+                built
+            }
+        };
+        Ok(plain.map(|(tl, logs)| Found { from: tl.from_frame.max(not_before), tl, logs }))
+    }
+
+    /// The stretch the versions in force at `x` give for it, built.
+    fn build(&mut self, x: u64) -> Result<Plain, RenderError> {
         let logs: Vec<Arc<Log>> = self.in_force_at(x / FRAMES_PER_BLOCK).into_iter().map(|(_, l)| l).collect();
         if first_frame(&logs).is_none_or(|first| x < first) {
             return Ok(None);
@@ -584,8 +653,7 @@ impl Planner {
         if !tl.hard_anchor && self.reported_unanchored.insert(tl.from_frame) {
             self.events.push(RenderEvent::NoHardAnchor { block: tl.from_frame / FRAMES_PER_BLOCK });
         }
-        let from = tl.from_frame.max(not_before);
-        Ok(Some(Found { from, tl: Arc::new(sorted(tl)), logs: logs.into() }))
+        Ok(Some((Arc::new(sorted(tl)), logs.into())))
     }
 
     /// Where a run of frames without a stretch, found at `f`, ends at the latest: the next
@@ -659,6 +727,7 @@ impl Planner {
     fn forget(&mut self) {
         self.cached.clear();
         self.takeovers.clear();
+        self.plain_memo.clear();
     }
 
     /// Drops what list entries in force from block `n` on can change (see the module docs).
@@ -667,7 +736,8 @@ impl Planner {
         // The day the stretch on air at the change point is asked for (its answer for that
         // frame is what the takeover at `n` keeps on air).
         let before = day_of(n.saturating_sub(1));
-        self.takeovers.retain(|&c, _| c <= n);
+        self.takeovers.retain(|&(_, c), _| c <= n);
+        self.plain_memo.retain(|&x, _| x < nf);
         self.cached.retain(|c| match c {
             Cached::Stretch { day, found } => {
                 found.tl.to_frame <= nf || (found.from < nf && *day == before)
@@ -678,7 +748,11 @@ impl Planner {
 
     /// Drops what skips at program frame `s` or later can change (see the module docs).
     fn forget_from_frame(&mut self, s: u64) {
-        self.takeovers.retain(|&c, t| c.saturating_mul(FRAMES_PER_BLOCK) < s && t.at < s);
+        self.takeovers.retain(|&(_, c), t| c.saturating_mul(FRAMES_PER_BLOCK) < s && t.at < s);
+        self.plain_memo.retain(|&x, kept| match kept {
+            Some((tl, _)) => tl.to_frame < s,
+            None => x < s,
+        });
         self.cached.retain(|c| match c {
             Cached::Stretch { found, .. } => found.tl.to_frame < s,
             Cached::Nothing { hi, .. } => *hi < s,

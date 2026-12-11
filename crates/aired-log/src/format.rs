@@ -117,6 +117,9 @@ pub enum LogError {
     NotFound(String),
     /// A published version's file does not hash to the fnv its list line names.
     FnvMismatch { expected: u64, found: u64 },
+    /// The log's first item has no fixed time ([`crate::check_for_air`]): not an error of
+    /// form, the log is valid.
+    FirstItemNotHard,
 }
 
 impl fmt::Display for LogError {
@@ -144,6 +147,9 @@ impl fmt::Display for LogError {
             ),
             LogError::Empty => write!(f, "log has no items"),
             LogError::Io(m) | LogError::NotFound(m) => write!(f, "{m}"),
+            LogError::FirstItemNotHard => {
+                write!(f, "the first item of the log has no fixed time (it should be hard: it anchors the day)")
+            }
             LogError::FnvMismatch { expected, found } => write!(
                 f,
                 "the file does not match its published version (fnv {found:016x}, listed as {expected:016x})"

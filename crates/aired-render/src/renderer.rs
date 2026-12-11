@@ -604,7 +604,8 @@ impl Renderer {
         }
     }
 
-    /// Whether there is anything to play from: a log version in force and the index.
+    /// Whether there is anything to play from: the index, and a log version in force or a
+    /// stretch still on air from a date no longer read.
     fn has_logs(&mut self, block: u64) -> bool {
         let has = self.planner.has_index() && self.planner.has_logs(block);
         self.events.append(&mut self.planner.take_events());

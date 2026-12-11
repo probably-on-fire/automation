@@ -309,3 +309,63 @@ fn corrupt_version_falls_back() {
         "{unreadable:?}"
     );
 }
+
+/// v3: one more set of songs at the same times.
+fn v3() -> Log {
+    log(vec![hard("C1", "music/c.wav", at(10, 0, 0)), hard("C2", "music/c.wav", at(11, 0, 0))])
+}
+
+/// What `st` renders for `checked` must be v1 before 11:00 and v3 from 11:00 on, whenever the
+/// renderer was started; `publishes` are made in order while one renderer is on air.
+fn v1_then_v3_at_eleven(publishes: &[(Log, OffsetDateTime)]) {
+    let st = Station::new();
+    let (only1, only3) = (st.copy(), st.copy());
+    only1.publish(&v1(), 0);
+    only3.publish(&v3(), 0);
+    st.publish(&v1(), 0);
+    let checked = blocks(&[at(10, 0, 0), at(10, 20, 0), at(10, 40, 0), at(11, 0, 0)]);
+    let (want1, want3) = (render_all(&only1, &checked), render_all(&only3, &checked));
+    // One engine is on air throughout: it sees each publish a little before its from_block.
+    let mut running = st.renderer();
+    let mut running_out = Vec::new();
+    let mut next = 0;
+    for &b in &checked {
+        while next < publishes.len() && b + 500 >= block(publishes[next].1) {
+            st.publish(&publishes[next].0, block(publishes[next].1));
+            next += 1;
+        }
+        running.refresh_state();
+        running_out.push(render(&mut running, b));
+    }
+    assert_eq!(next, publishes.len());
+    // The others start after everything was published; one of them is asked backwards.
+    let late_out = render_all(&st, &checked);
+    let mut backwards = st.renderer();
+    let mut back_out: Vec<_> = checked.iter().rev().map(|&b| render(&mut backwards, b)).collect();
+    back_out.reverse();
+    let eleven = block(at(11, 0, 0));
+    for (i, &b) in checked.iter().enumerate() {
+        let want = if b < eleven { &want1[i] } else { &want3[i] };
+        assert!(late_out[i] == *want, "block {b}: a late engine");
+        assert!(running_out[i] == *want, "block {b}: the engine on air throughout");
+        assert!(back_out[i] == *want, "block {b}: rendered backwards");
+    }
+    let i = checked.binary_search(&block(at(11, 0, 1))).unwrap();
+    assert!(want1[i] != want3[i] && want3[i].is_some());
+}
+
+/// A second version is published while the stretch on air is already finishing under the
+/// takeover rule (a first new version waits for its end): the stretch still plays to its end
+/// from the log it started with, and the newest version takes over there. The version in
+/// between is never heard.
+#[test]
+fn a_second_publish_inside_a_stretch_that_is_finishing_waits_too() {
+    v1_then_v3_at_eleven(&[(v2(), at(10, 20, 0)), (v3(), at(10, 40, 0))]);
+}
+
+/// Two versions in force from the same block: the higher version number is the one that takes
+/// over, and the stretch on air waits as for one.
+#[test]
+fn two_versions_with_the_same_from_block_take_over_as_the_newer() {
+    v1_then_v3_at_eleven(&[(v2(), at(10, 20, 0)), (v3(), at(10, 20, 0))]);
+}

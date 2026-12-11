@@ -10,4 +10,4 @@ pub use publish::{
     LOGS_LIST, Published, VERSIONS_DIR, in_force, load_version, publish, publish_reporting, read_published,
     version_path,
 };
-pub use validate::valid_station_id;
+pub use validate::{check_for_air, valid_station_id};

@@ -81,7 +81,7 @@
 //! It prints only through aired-proc's logger (never the std print macros, which panic on a
 //! closed pipe), and stops cleanly on the shared stop signals (a Windows log-off is ignored).
 
-use aired_output::clock::{self, ClockLink, Correction, DriftEstimator, Resampler};
+use aired_output::clock::{self, ClockLink, Correction, DriftEstimator, Resampler, SilentBehind};
 use aired_output::{
     Cursor, Live, Source, SourceChange, SourceRuns, TAP_RECORD_BYTES, TapRecord, checksum, on_clock, select_block,
     start_position,
@@ -188,6 +188,13 @@ struct Args {
     /// Null backend: refuse every channel count but this one.
     #[arg(long)]
     null_only_channels: Option<u16>,
+    /// TEST ONLY: null backend: this long after a stream starts, one underrun (the pretend
+    /// card plays on without asking for audio), of `--test-underrun-ms`.
+    #[arg(long, hide = true)]
+    test_underrun_after_ms: Option<u64>,
+    /// TEST ONLY: the length of that underrun.
+    #[arg(long, hide = true, default_value_t = 1000)]
+    test_underrun_ms: u64,
     /// Leave crash dumps on (core files, and the system's crash reporter). Off by default: a
     /// crashed process must be gone at once so it is restarted at once.
     #[arg(long)]
@@ -266,6 +273,8 @@ fn main() -> ExitCode {
     control.set_pid(std::process::id());
     // A force-fallback lease left from before this start is not this supervisor's: cleared.
     control.set_force_fallback_until(0);
+    // No stream yet: no correction in force, whatever a process before this one left here.
+    control.publish_clock(0, 0.0);
     control.heartbeat();
 
     let geometry = Geometry::program(args.sample_rate);
@@ -281,6 +290,8 @@ fn main() -> ExitCode {
             lose_device_for_ms: args.null_lose_device_for_ms,
             only_channels: args.null_only_channels,
             rate_ppm: args.test_rate_ppm.unwrap_or(0.0),
+            underrun_after_ms: args.test_underrun_after_ms,
+            underrun_ms: args.test_underrun_ms,
         },
         args,
         geometry,
@@ -1021,6 +1032,7 @@ impl Render {
         let mut next = |index: u64, block: &mut [f32]| {
             let force = control.force_fallback(now_ms);
             let sel = select_block(index, a, b, fallback, live_src, force, block, scratch);
+            link.count_fetch(sel.source == Source::Silence);
             let now = clock::now_ns();
             control.publish_levels(sel.peak_l, sel.peak_r, sel.source as u8);
             sources.fetched(index, sel.source);
@@ -1105,6 +1117,9 @@ struct StreamClock {
     last_seq: u64,
     observed_at: Instant,
     reported_at: Instant,
+    sample_rate: u32,
+    /// Whether this output is playing nothing but silence while it is behind the clock.
+    behind: SilentBehind,
 }
 
 impl StreamClock {
@@ -1115,6 +1130,8 @@ impl StreamClock {
             last_seq: 0,
             observed_at: Instant::now(),
             reported_at: Instant::now(),
+            sample_rate,
+            behind: SilentBehind::default(),
         }
     }
 }
@@ -1340,6 +1357,7 @@ impl Output {
                 self.events.log("device_lost", "stalled: no audio callbacks for 3 s");
                 stream.stop();
                 drop(stream);
+                self.stream_ended();
                 self.housekeeping();
                 return Ended::Lost;
             }
@@ -1365,6 +1383,7 @@ impl Output {
                 self.events.log("device_lost", &lost);
                 stream.stop();
                 drop(stream);
+                self.stream_ended();
                 self.housekeeping();
                 return Ended::Lost;
             }
@@ -1373,6 +1392,14 @@ impl Output {
 
     fn playhead(&self) -> Option<u64> {
         self.live.control().snapshot().map(|s| s.playhead_block)
+    }
+
+    /// The stream is gone: its clock goes with it, and the correction published for a live
+    /// view is taken back (a correction left at the limit would read as a card that cannot
+    /// be held, next to the alarm for the lost device).
+    fn stream_ended(&mut self) {
+        self.clock = None;
+        self.live.control().publish_clock(0, 0.0);
     }
 
     /// Waits `d` in small slices, doing housekeeping; returns early on stop.
@@ -1439,7 +1466,26 @@ impl Output {
             return;
         }
         c.last_seq = seq;
-        match c.estimator.observe(frame, wall) {
+        let correction = c.estimator.observe(frame, wall);
+        let (fetched, silent) = c.link.fetch_counts();
+        if c.behind.observe(fetched, silent, c.estimator.offset_ms()) {
+            // Too far behind the other outputs for any ring to hold its blocks still: slewing
+            // back would be minutes of dead air, and a jump loses nothing but silence.
+            c.link.set_ratio(1.0);
+            c.link.request_jump();
+            let from_block = (frame / block_frames) as u64;
+            let detail = serde_json::json!({
+                "from_block": from_block,
+                "to_block": wall / clock::BLOCK_NS,
+                "reason": "silent_behind",
+                "offset_ms": (c.estimator.offset_ms() * 1000.0).round() / 1000.0,
+            });
+            events.log("clock_jump", &detail.to_string());
+            c.estimator = DriftEstimator::for_rate(c.sample_rate);
+            live.control().publish_clock(0, 0.0);
+            return;
+        }
+        match correction {
             Correction::None => c.link.set_ratio(1.0),
             Correction::Ratio(r) => c.link.set_ratio(r),
             Correction::Jump { to_block } => {
@@ -1478,6 +1524,7 @@ impl Output {
                 Ok(c) => {
                     c.set_pid(std::process::id());
                     c.set_force_fallback_until(0);
+                    c.publish_clock(0, 0.0);
                     // Carry the playhead over, so readers of the new file see it at once.
                     if let Some(s) = self.live.control().snapshot() {
                         c.publish(s.playhead_block, s.playhead_wall_ns);

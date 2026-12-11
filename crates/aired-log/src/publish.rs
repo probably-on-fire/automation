@@ -50,9 +50,17 @@ pub fn version_path(state_dir: &Path, date: Date, version: u32) -> PathBuf {
 }
 
 /// Validates `log`, writes `state/logs/<date>.v<N>.json` (N = last + 1) with a temporary file,
-/// sync and rename, then appends the list line (one `write` on a file opened for appending,
-/// then sync). Publishing a log identical (fnv) to the newest version of its date is a no-op
-/// returning that version.
+/// sync and rename (and, where the system can, a sync of the folder, so the rename survives a
+/// power cut), then appends the list line (one `write` on a file opened for appending, then
+/// sync). Publishing a log identical (fnv) to the newest version of its date is a no-op
+/// returning that version, provided that version's file can be loaded: when it cannot (lost or
+/// emptied by a power cut between the rename and the list line becoming durable, or damaged
+/// since), the log is published again as a new version, so handing the same log in again
+/// repairs it.
+///
+/// `from_block` is the caller's business: it must lie ahead of anything the engines have
+/// already rendered (the supervisor uses the playhead plus the look-ahead plus a margin).
+/// Nothing here can check it.
 ///
 /// Several writers may publish at once: N is taken by creating the version file with
 /// `create_new`, counting up past any that exist, so no version file is ever overwritten. A
@@ -72,7 +80,7 @@ pub fn publish_reporting(state_dir: &Path, log: &Log, from_block: u64) -> io::Re
     let list = read_published(state_dir)?;
     let same_date = || list.iter().filter(|p| p.date == log.date);
     if let Some(newest) = same_date().max_by_key(|p| p.version) {
-        if newest.fnv == fnv {
+        if newest.fnv == fnv && load_version(state_dir, newest).is_ok() {
             return Ok((newest.clone(), false));
         }
     }
@@ -104,8 +112,26 @@ fn write_version(path: &Path, log: &Log) -> io::Result<()> {
     file.write_all(to_json(log).as_bytes())?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&tmp, path)
+    fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir);
+    }
+    Ok(())
 }
+
+/// Makes a rename or a new file in `dir` durable: without it a power cut can leave the list
+/// (synced) naming a version file whose rename never reached the disk. Best effort: Windows
+/// has no folder sync (the self-repair in [`publish_reporting`] covers what is left), and a
+/// failure here does not undo a publish whose files are in place.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
 
 /// Appends one line with a single `write` call, so a concurrent reader sees either nothing or
 /// the whole line. A last line left unfinished by a writer that died is ended first (in the
@@ -119,8 +145,9 @@ fn append_line(state_dir: &Path, p: &Published) -> io::Result<()> {
     };
     let mut line = serde_json::to_vec(&raw).map_err(io::Error::other)?;
     line.push(b'\n');
-    let mut file =
-        OpenOptions::new().create(true).append(true).read(true).open(state_dir.join(LOGS_LIST))?;
+    let path = state_dir.join(LOGS_LIST);
+    let created = !path.exists();
+    let mut file = OpenOptions::new().create(true).append(true).read(true).open(&path)?;
     if ends_unfinished(&mut file)? {
         line.insert(0, b'\n');
     }
@@ -128,7 +155,11 @@ fn append_line(state_dir: &Path, p: &Published) -> io::Result<()> {
     if written != line.len() {
         return Err(io::Error::new(io::ErrorKind::WriteZero, "list line written only in part"));
     }
-    file.sync_all()
+    file.sync_all()?;
+    if created {
+        sync_dir(state_dir);
+    }
+    Ok(())
 }
 
 /// True when the file is not empty and its last byte is not a newline.

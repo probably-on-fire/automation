@@ -1489,11 +1489,9 @@ fn segment_without_a_hard_anchor_is_reported_once() {
 // ---------------------------------------------------------------------------------------------
 // What the engines do at a UTC midnight. The dates read for a block are D − 1, D and D + 1 of
 // its own UTC date, so at each midnight the oldest date stops being read and a further one
-// starts being read. The planner asks its rule afresh for the first frame of the new day; the
-// takeover rule (a stretch on air plays to its end) covers newly published versions, not this
-// change of dates. These tests pin what is rendered; the record of what aired
-// (aired-station) follows it. The `#[ignore]`d ones say what should happen instead: they are
-// findings for a later task, not fixed here.
+// starts being read. The planner treats the midnight like a newly published version: the
+// stretch on air plays to its end, and only then do the dates read from the midnight on take
+// over. These tests pin what is rendered; the record of what aired (aired-station) follows it.
 
 /// A log of DAY whose last stretch is on air over the midnight (X3 sounds from 23:59:50 to
 /// 00:00:10), and a log of two days on, published long before, with a hard item at 00:00:05:
@@ -1513,52 +1511,44 @@ fn midnight_with_a_further_dates_hard_item() -> (Station, Date, Date) {
     (st, day2, day3)
 }
 
-/// ACTUAL BEHAVIOUR (a finding, see above). Before the midnight the stretch is built from the
-/// logs of 05-31 to 06-02: X1, X2, X3 back to back, X3 on air over the midnight. From the
-/// midnight's first block it is built again from 06-01 to 06-03, where H (00:00:05) closes it:
-/// landing on H drops X2 and adds fill, so by that plan X3 played at 23:59:30 and fill is on
-/// air at the midnight. The engines switch plans at the midnight block: X3 stops mid-file
-/// with no fade and a fill file starts mid-file. X2 and the first half of X3 were heard; the
-/// second half of X3 never is.
+/// The stretch on air at the midnight (built from the logs of 05-31 to 06-02: X1, X2, X3 back
+/// to back) plays to its own end, exactly as when a log is published while a stretch is on
+/// air: X3 plays to its natural end, and H (00:00:05, in a log read only from the midnight
+/// on) is joined part-way there. Nothing is planned again at the midnight: X2 is not dropped
+/// after it has played, and nothing stops or starts mid-file.
 #[test]
-fn at_a_utc_midnight_the_stretch_on_air_is_planned_again_from_the_dates_then_read() {
+fn at_a_utc_midnight_the_stretch_on_air_plays_on_to_its_end() {
     let (st, day2, day3) = midnight_with_a_further_dates_hard_item();
     let midnight = block(on(day2, 0, 0, 0));
     let mut r = st.renderer();
-    assert_eq!(r.sounding(midnight - 2_500), vec![(DAY, "X2".to_string())], "X2 was not dropped before the midnight");
-    for k in midnight - 500..midnight {
+    assert_eq!(r.sounding(midnight - 2_500), vec![(DAY, "X2".to_string())], "X2 was dropped");
+    for k in midnight - 500..midnight + 900 {
         assert!(render(&mut r, k).is_some(), "block {k}");
         assert_eq!(r.sounding(k), vec![(DAY, "X3".to_string())], "block {k}");
     }
-    for k in midnight..midnight + 500 {
-        assert!(render(&mut r, k).is_some(), "block {k}");
-        // Fill, then (the last fill file ending within the tolerance of H) a little silence.
-        let on_air = r.sounding(k);
-        assert!(on_air.iter().all(|(d, id)| *d == DAY && id.contains("+fill")), "block {k}: {on_air:?}");
-        assert!(k >= midnight + 300 || !on_air.is_empty(), "block {k}");
-    }
-    assert_eq!(r.sounding(midnight + 600), vec![(day3, "H".to_string())]);
+    assert_eq!(r.sounding(midnight + 1_200), vec![(day3, "H".to_string())]);
     // A renderer started after the midnight plays the same.
     let mut late = st.renderer();
     let mut first = st.renderer();
-    for k in midnight..midnight + 700 {
-        assert_eq!(render(&mut late, k), render(&mut first, k), "block {k}");
+    for k in midnight - 3..midnight + 1_300 {
+        assert_eq!(render(&mut first, k), render(&mut late, k), "block {k}");
     }
-    // The planner says so too: two different stretches with the same anchor either side.
+    let mut after = st.renderer();
+    for k in (midnight..midnight + 1_300).step_by(7) {
+        assert_eq!(render(&mut after, k), render(&mut first, k), "block {k}, started after the midnight");
+    }
+    // The planner says so too: one stretch either side.
     let mut p = Planner::open(&st.dir, Settings::default()).unwrap();
     let before = p.stretch_at(midnight - 1).unwrap().unwrap();
     let after = p.stretch_at(midnight).unwrap().unwrap();
-    assert_eq!(before.from_frame, after.from_frame);
-    assert!(before.to_frame > frame(on(day2, 0, 0, 8)), "to X3's natural end");
-    assert_eq!(after.to_frame, frame(on(day2, 0, 0, 5)));
-    assert!(before.dropped.is_empty() && after.dropped.iter().any(|d| d.item_id == "X2"));
+    assert_eq!(*before, *after);
+    assert!(before.dropped.is_empty(), "{:?}", before.dropped);
 }
 
-/// ACTUAL BEHAVIOUR. The same logs, but the further date's log is published while the stretch
-/// is on air (in force from 23:59:40) instead of long before: then it is the newest change of
-/// versions among the dates read after the midnight, the takeover rule keeps the stretch on
-/// air to its natural end, and H is joined part-way there. So what plays over the midnight
-/// depends on when the further date's log was published.
+/// The same logs, but the further date's log is published while the stretch is on air (in
+/// force from 23:59:40) instead of long before. What plays is the same as above: the stretch
+/// on air keeps to its natural end and H is joined part-way there, whenever the further
+/// date's log was published.
 #[test]
 fn at_a_utc_midnight_a_log_published_during_the_stretch_waits_for_its_end() {
     let (st, day2, day3) = midnight_with_a_further_dates_hard_item();
@@ -1580,20 +1570,6 @@ fn at_a_utc_midnight_a_log_published_during_the_stretch_waits_for_its_end() {
     assert_eq!(r.sounding(midnight + 1_200), vec![(day3, "H".to_string())]);
 }
 
-/// WANTED (not what happens): what is on air at the midnight plays on; the further date's
-/// hard item cuts it at its own time.
-#[test]
-#[ignore = "finding: the stretch on air is planned again at a UTC midnight (station runtime task 9 report, fix round 4)"]
-fn wanted_at_a_utc_midnight_the_stretch_on_air_plays_on_to_the_next_hard_item() {
-    let (st, day2, day3) = midnight_with_a_further_dates_hard_item();
-    let midnight = block(on(day2, 0, 0, 0));
-    let mut r = st.renderer();
-    for k in midnight - 500..midnight + 500 {
-        assert_eq!(r.sounding(k), vec![(DAY, "X3".to_string())], "block {k}");
-    }
-    assert_eq!(r.sounding(midnight + 600), vec![(day3, "H".to_string())]);
-}
-
 /// An item of the log of 05-31, scheduled at 23:59:50 on 06-01 (a log's items may lie up to
 /// the end of the day after its date), 20 s long.
 fn midnight_with_an_item_of_the_date_that_drops_out() -> (Station, u64) {
@@ -1604,39 +1580,122 @@ fn midnight_with_an_item_of_the_date_that_drops_out() -> (Station, u64) {
     (st, block(on(DAY.next_day().unwrap(), 0, 0, 0)))
 }
 
-/// ACTUAL BEHAVIOUR (a finding, see above). The log of 05-31 is read up to the last block of
-/// 06-01. Y, on air over the midnight, is cut off at the midnight's first block with no fade:
-/// from there no log read holds it, the engines write nothing (the output goes to the
-/// fallback) and report `no_log`.
+/// The log of 05-31 is read up to the last block of 06-01 only, but Y, on air over the
+/// midnight, plays to its end (19.8 s: its lead and tail silence are not played).
 #[test]
-fn at_a_utc_midnight_an_item_of_the_date_no_longer_read_is_cut_off() {
+fn at_a_utc_midnight_an_item_on_air_plays_to_its_end() {
     let (st, midnight) = midnight_with_an_item_of_the_date_that_drops_out();
     let y = vec![(DAY.previous_day().unwrap(), "Y".to_string())];
     let mut r = st.renderer();
-    for k in midnight - 1_000..midnight {
+    for k in midnight - 1_000..midnight + 950 {
+        r.prepare(k, 30);
         assert!(render(&mut r, k).is_some(), "block {k}");
         assert_eq!(r.sounding(k), y, "block {k}");
+    }
+    // After its end nothing is read that holds anything: no log.
+    assert!(render(&mut r, midnight + 1_100).is_none());
+    let events = r.take_events();
+    assert!(!events.iter().any(|e| matches!(e, RenderEvent::NoLog { block } if *block < midnight + 950)), "{events:?}");
+    // A renderer started after the midnight plays the same.
+    let (mut early, mut late) = (st.renderer(), st.renderer());
+    for k in midnight - 5..midnight {
+        render(&mut early, k);
     }
     for k in midnight..midnight + 1_100 {
-        assert!(render(&mut r, k).is_none(), "block {k}");
-        assert!(r.sounding(k).is_empty(), "block {k}");
+        assert_eq!(render(&mut early, k), render(&mut late, k), "block {k}");
     }
-    let events = r.take_events();
-    assert!(events.iter().any(|e| matches!(e, RenderEvent::NoLog { block } if *block == midnight)), "{events:?}");
-    let mut p = Planner::open(&st.dir, Settings::default()).unwrap();
-    assert!(p.stretch_at(midnight - 1).unwrap().is_some());
-    assert!(p.stretch_at(midnight).unwrap().is_none());
 }
 
-/// WANTED (not what happens): the item plays to its end.
+/// The everyday shape of the finding, compressed into two minutes: the log of 06-01 has its
+/// last hard item (H1) late in its day, with untimed items after it; the log of 06-02 has no
+/// hard item before the UTC midnight that starts 06-03 (west of UTC that midnight is in the
+/// afternoon: a log with no fixed-time item before mid-afternoon). Before the midnight the
+/// stretch is anchored on H1; from the midnight on the log of 06-01 is no longer read. The
+/// stretch on air must not be planned again from the first item of the log of 06-02.
+fn midnight_with_the_anchor_in_a_date_no_longer_read() -> (Station, u64) {
+    let st = Station::new();
+    for (name, hz) in [("a", 300.0), ("b", 400.0)] {
+        st.tone(&format!("music/{name}.wav"), 19_600, hz);
+    }
+    st.scan();
+    let (day2, day3) = (DAY.next_day().unwrap(), DAY.next_day().unwrap().next_day().unwrap());
+    st.write_log(vec![hard("H1", "music/a.wav", on(day2, 23, 59, 0)), none("N1", "music/b.wav", on(day2, 23, 59, 20))]);
+    // Scheduled times that the chain does not keep to the second (it never does): planned
+    // from this log's own first item, everything would sit some seconds elsewhere.
+    st.write_log_for(
+        day2,
+        vec![
+            none("M1", "music/a.wav", on(day2, 23, 59, 47)),
+            none("M2", "music/b.wav", on(day3, 0, 0, 7)),
+            none("M3", "music/a.wav", on(day3, 0, 0, 27)),
+        ],
+    );
+    (st, block(on(day3, 0, 0, 0)))
+}
+
 #[test]
-#[ignore = "finding: an item of the date that drops out of the dates read is cut off at a UTC midnight (station runtime task 9 report, fix round 4)"]
-fn wanted_at_a_utc_midnight_an_item_on_air_plays_to_its_end() {
-    let (st, midnight) = midnight_with_an_item_of_the_date_that_drops_out();
-    let y = vec![(DAY.previous_day().unwrap(), "Y".to_string())];
+fn at_a_utc_midnight_a_stretch_anchored_in_a_date_no_longer_read_stays_as_it_is() {
+    let (st, midnight) = midnight_with_the_anchor_in_a_date_no_longer_read();
+    let mut p = Planner::open(&st.dir, Settings::default()).unwrap();
+    let before = p.stretch_at_frame(midnight * FPB - 1).unwrap().unwrap();
+    let after = p.stretch_at_frame(midnight * FPB).unwrap().unwrap();
+    assert!(before.hard_anchor);
+    assert_eq!(*before, *after, "the stretch on air was planned again at the midnight");
+    assert!(before.to_frame > (midnight + 2_000) * FPB, "the test's stretch ends too early: {}", before.to_frame);
+    // A planner that never saw the day before answers alike.
+    let mut fresh = Planner::open(&st.dir, Settings::default()).unwrap();
+    assert_eq!(*fresh.stretch_at_frame(midnight * FPB).unwrap().unwrap(), *before);
+
+    // Block for block: an engine started before the midnight and one started after it.
+    let mut early = st.renderer();
+    let before_midnight: Vec<_> = (midnight - 500..midnight).map(|k| render(&mut early, k)).collect();
+    assert!(before_midnight.iter().all(Option::is_some));
+    let mut late = st.renderer();
+    for k in midnight..midnight + 500 {
+        let (e, l) = (render(&mut early, k), render(&mut late, k));
+        assert!(e.is_some(), "block {k}");
+        assert_eq!(e, l, "block {k}");
+    }
+    // And one continuous item across it: no jump inside the file.
+    let (a, b) = (early.sounding(midnight - 1), early.sounding(midnight));
+    assert_eq!(a, b);
+    let events = early.take_events();
+    assert!(!events.iter().any(|e| matches!(e, RenderEvent::NoHardAnchor { .. })), "{events:?}");
+}
+
+/// A day with no log: the last stretch of the log before is bridged with fill to the first
+/// hard item of the next log there is. The fill plays on over the midnight at which its
+/// anchor's log stops being read, up to that hard item.
+#[test]
+fn at_a_utc_midnight_fill_bridging_a_missing_day_plays_on() {
+    let st = Station::new();
+    st.tone("music/x.wav", 9_600, 300.0);
+    st.tone("music/h.wav", 9_600, 800.0);
+    st.tone("fill/f1.wav", 4_600, 600.0);
+    st.tone("fill/f2.wav", 6_600, 700.0);
+    st.scan();
+    let (day2, day3) = (DAY.next_day().unwrap(), DAY.next_day().unwrap().next_day().unwrap());
+    // The log of 06-01 ends late on 06-02; there is no log of 06-02; the log of 06-03 starts
+    // with a hard item half a minute into its day.
+    st.write_log(vec![hard("X", "music/x.wav", on(day2, 23, 59, 30))]);
+    st.write_log_for(day3, vec![hard("H", "music/h.wav", on(day3, 0, 0, 30))]);
+    let midnight = block(on(day3, 0, 0, 0));
+    let h = block(on(day3, 0, 0, 30));
     let mut r = st.renderer();
-    for k in midnight - 1_000..midnight + 1_000 {
-        assert!(render(&mut r, k).is_some(), "block {k}");
-        assert_eq!(r.sounding(k), y, "block {k}");
+    assert_eq!(r.sounding(midnight - 2_900), vec![(DAY, "X".to_string())]);
+    let mut silent = 0;
+    for k in midnight - 500..h {
+        r.prepare(k, 30);
+        assert!(render(&mut r, k).is_some(), "block {k}: not written");
+        let on_air = r.sounding(k);
+        assert!(on_air.iter().all(|(d, id)| *d == DAY && id.contains("+fill")), "block {k}: {on_air:?}");
+        silent += usize::from(on_air.is_empty());
+    }
+    // (The last fill file may end within the tolerance of H.)
+    assert!(silent <= 200, "{silent} blocks with nothing on air");
+    assert_eq!(r.sounding(h + 100), vec![(day3, "H".to_string())]);
+    let mut late = st.renderer();
+    for k in midnight..h + 200 {
+        assert_eq!(render(&mut late, k), render(&mut r, k), "block {k}");
     }
 }

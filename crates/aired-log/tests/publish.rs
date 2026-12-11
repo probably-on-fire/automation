@@ -154,3 +154,49 @@ fn publish_reporting_says_whether_a_version_was_written() {
     assert_eq!((p2.version, p2.from_block), (2, 100));
     assert_eq!(read_published(&state).unwrap().len(), 2);
 }
+
+/// A power cut can leave the list naming a version whose file is empty or missing (the list
+/// line was synced, the rename was not). Handing the same log in again must repair it, not
+/// answer "unchanged".
+#[test]
+fn publish_repairs_a_lost_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let a = log(DAY, &["a", "b"]);
+    let p1 = publish(&state, &a, 100).unwrap();
+    // Emptied: what the placeholder looks like when the rename was lost.
+    fs::write(version_path(&state, DAY, 1), b"").unwrap();
+    assert!(load_version(&state, &p1).is_err());
+    let (p2, wrote) = publish_reporting(&state, &a, 300).unwrap();
+    assert!(wrote, "the same log was taken for unchanged although its version cannot be read");
+    assert_eq!((p2.version, p2.from_block, p2.fnv), (2, 300, a.fnv()));
+    assert_eq!(load_version(&state, &p2).unwrap(), a);
+    // Now it is whole: again a no-op.
+    assert_eq!(publish_reporting(&state, &a, 500).unwrap(), (p2.clone(), false));
+
+    // Missing altogether: the same.
+    fs::remove_file(version_path(&state, DAY, 2)).unwrap();
+    let (p3, wrote) = publish_reporting(&state, &a, 700).unwrap();
+    assert!(wrote);
+    assert_eq!(p3.version, 3);
+    assert_eq!(load_version(&state, &p3).unwrap(), a);
+}
+
+/// `check_for_air`: a log whose first item has no fixed time is valid (it publishes) but is
+/// not fit to be played cleanly.
+#[test]
+fn check_for_air_wants_a_hard_first_item() {
+    let good = log(DAY, &["a", "b"]);
+    assert!(aired_log::check_for_air(&good).is_ok());
+    let mut soft = good.clone();
+    soft.items[0].timing = Timing::Soft;
+    assert!(matches!(aired_log::check_for_air(&soft), Err(LogError::FirstItemNotHard)));
+    let mut none = good.clone();
+    none.items[0].timing = Timing::None;
+    none.items[1].timing = Timing::Hard;
+    let e = aired_log::check_for_air(&none).unwrap_err();
+    assert!(e.to_string().contains("no fixed time"), "{e}");
+    // Still a valid log: it can be published.
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(publish(&tmp.path().join("state"), &none, 1).is_ok());
+}

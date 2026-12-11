@@ -78,8 +78,24 @@ pub fn write_store_file(source: &Path, dest: &Path) -> Result<StoreWritten, Medi
     let written = write_pass(source, &tmp, scale)?;
     std::fs::rename(&tmp, dest)?;
     guard.keep = true;
+    // So the rename survives a power cut: the caller records the file as playable right after.
+    if let Some(dir) = dest.parent() {
+        sync_dir(dir);
+    }
     Ok(written)
 }
+
+/// Best effort: Windows has no folder sync, and a failure does not undo a file in place (the
+/// library looks for store files gone missing and converts them again).
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
 
 /// Pass one: the gain that keeps the decoded peak inside full scale.
 fn pass_one_scale(source: &Path) -> Result<f32, MediaError> {

@@ -37,6 +37,18 @@ fn check_audio(item: &Item) -> Result<(), LogError> {
     }
 }
 
+/// What a log needs, beyond being valid, to be played cleanly: its first item must be hard
+/// (have a fixed time). That item anchors the day: without one the programme is timed from
+/// "the first item of the oldest log the engines read", which moves as days pass, so what is
+/// on air can shift (see `docs/engine/log-format.md`). A valid log that fails this is still
+/// accepted and played; callers that take logs in (the supervisor) warn about it.
+pub fn check_for_air(log: &Log) -> Result<(), LogError> {
+    match log.items.first() {
+        Some(first) if first.timing != Timing::Hard => Err(LogError::FirstItemNotHard),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn validate(log: &Log) -> Result<(), LogError> {
     if !valid_station_id(&log.station) {
         return Err(LogError::BadStation(log.station.clone()));
