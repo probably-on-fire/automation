@@ -85,13 +85,23 @@ be replaced while the station is on air.)
   N of that date: 1, 2, 3 ..., never rewritten) and appends one line to `state/logs.jsonl`:
   `{"date":"2026-12-05","version":2,"from_block":B,"fnv":"<16 hex digits>"}`. The version is
   in force from block `B` (10 ms blocks since the Unix epoch). Publishing a log identical to
-  the newest version of its date does nothing. `aired-library import-playlist` writes
+  the newest version of its date does nothing, unless that version's file cannot be read
+  (lost or emptied by a power cut): then it is published again as a new version, which
+  repairs it. `aired-library import-playlist` writes
   `logs/` and publishes at once, in force 2 s from now (`--replace` overwrites the file in
   `logs/`; publishing a new version is always allowed). Until the supervisor's log watcher
   arrives, something must publish a log for engines to see it.
 - **Which logs are read.** For each block the engine uses, for the dates the day before, the
   day of, and the day after the block's UTC date, the newest version of each in force at
   that block. That is why item times must lie within a day of their log's date.
+- **At a UTC midnight nothing changes on air.** The dates read move on by a day there, but
+  the stretch on air plays to its end as it is, exactly as when a new version is published
+  (the rule below): the newly read dates take over when it ends. One rule covers both: *a
+  stretch on air never changes; a new version, or the dates moving on, takes effect when it
+  ends.* (Before 2026-12-11 the stretch on air was planned again at each UTC midnight from
+  the dates then read. A station whose log had no hard item between its local midnight and
+  the next UTC midnight, which is 14:00 to 20:00 local time in the Americas, lost its
+  anchor at that moment and jumped part-way through a file, every day.)
 - **A bad version is skipped.** A version whose file is missing, unreadable, or does not
   match the fnv in its list line counts as absent: the version before it is used, and the
   engine reports it once (`log_unreadable`, with the date and version).
@@ -103,7 +113,9 @@ be replaced while the station is on air.)
   the stretch ends. Every engine applies the same rule to the same list, so engines started
   before and after a publish play the same blocks, as long as the publish's `from_block` is
   later than anything already rendered (which is why publishing tools set it ahead of now).
-  A change more than 7 days old counts as having taken over at its own `from_block`.
+  The engines follow these changes back for 7 days and no further (a stretch that has been
+  on air for longer than that is not kept), so what an engine does at its start does not
+  grow with the station's age.
 - **Overlapping logs interleave.** When two logs (for example the end of one local day and the
   start of the next, near midnight UTC) have items in the same stretch of time, they are merged
   by time into one running order. The merge sorts by time, so the merged order can never go
@@ -111,6 +123,13 @@ be replaced while the station is on air.)
 - **Hard items anchor segments.** Each stretch from one `hard` item to the next is planned as a
   unit. A segment with no hard item at its start is reported once (`no_hard_anchor`) and
   anchored on its first item. `import-playlist` makes the first item of every day's log hard.
+- **Make the first item of every log hard.** A log is valid without it, and is loaded and
+  played, but the supervisor warns (`log-first-item-not-hard:<date>`): a stretch with no hard
+  item is timed from the first item of the oldest log the engines still read, and that
+  moves on as days pass. A station whose logs have no hard item at all has its programme
+  shift or jump whenever the stretch on air ends (about once a day), and possibly at a UTC
+  midnight. `aired_log::check_for_air` is the check; whether to refuse such logs outright
+  is an open decision.
 - **`command` items do nothing yet.** They take no time in the running order and are otherwise
   ignored. What commands mean comes with the station runtime (Plan 3).
 

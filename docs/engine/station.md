@@ -100,7 +100,7 @@ list is an error (so a misspelt name is caught rather than ignored).
 | `runtime_dir` | (required) | A folder for the files the processes share while they run: the audio hand-over between them, their pid files, the supervisor's lock and the processes' own log files. It can be emptied whenever nothing is running. |
 | `api.listen` | `"127.0.0.1"` | The address the control API listens on. `127.0.0.1` means only this PC can reach it. Any other address is refused at start (the supervisor runs on without the API) unless `api.allow_lan` is `true`. |
 | `api.port` | `8787` | The control API's port. `0` takes any free port; the one taken is written to `<runtime dir>/api-port`. |
-| `api.allow_lan` | `false` | `true` lets the API listen on an address other computers can reach (such as `0.0.0.0`). Anyone who has the token can then control the stations from the network, over plain HTTP: use it only on a network you trust. |
+| `api.allow_lan` | `false` | `true` lets the API listen on an address other computers can reach: the PC's own network address (such as `192.168.1.5`), or `0.0.0.0` for every address it has. Anyone who has the token can then control the stations from the network, over plain HTTP: use it only on a network you trust. |
 | `crash_dumps` | `false` | Leave crash dumps on in the output, engines and fallback player. Off, a crashed process is gone at once and restarted at once; on, the system may spend seconds writing a dump first. Turn it on only to collect a dump for a bug report. |
 | `stations` | (required) | One to eight stations. |
 
@@ -111,7 +111,7 @@ list is an error (so a misspelt name is caught rather than ignored).
 | `id` | (required) | The station's id: 1 to 32 lowercase letters, digits or `-`. The same id the station's logs carry. No two stations may share one. |
 | `dir` | (required) | The station's folder (see "Folders" below). No two stations may share one, one may not be inside another, and none may be the runtime folder, inside it or contain it. |
 | `target_lufs` | `-18.0` | How loud every file is made, in LUFS (between -70 and 0). |
-| `lookahead_blocks` | `30` | How far ahead of air the engines keep audio ready, in 10 ms steps: 10 to 50 (0.1 to 0.5 s). More is safer on a busy PC; less makes commands take effect sooner. |
+| `lookahead_blocks` | `30` | How far ahead of air the engines keep audio ready, in 10 ms steps: 10 to 50 (0.1 to 0.5 s). More is safer on a busy PC; less makes commands take effect sooner: a command is heard within this plus 0.2 s (0.5 s at the default, 0.7 s at 50). |
 | `silence_seconds` | `20` | How many seconds of silence on air raise the silence alarm and switch to the fallback audio (see "Alarms"). `0` turns the silence watch off. |
 | `silence_dbfs` | `-60.0` | What counts as silence: everything quieter than this, in dBFS (0 or below). |
 | `outputs` | (required) | At least one output. The **first is the main output**: what aired is taken from it. |
@@ -209,7 +209,12 @@ process that is still running and healthy, and starts only what is missing.
 - **A process that hangs is killed and started again.** The output, the engines and the
   fallback player each keep a heartbeat; one that has not moved for 5 seconds is a hang. A
   process just started gets time to start first (15 s for an output, 10 s for an engine or
-  the fallback player). The library is never killed for a hang: converting a long file can
+  the fallback player). One exception: an output that is still playing (its position in the
+  programme keeps moving) while its heartbeat stands still is left alone for 60 seconds, not
+  5. Its heartbeat is written by the part of it that also writes its files, so a disk that
+  stalls for a few seconds stops the heartbeat while the sound goes on undisturbed; killing
+  it then would be a certain break on air, and its replacement would wait on the same disk.
+  The `output-down` alarm is raised meanwhile (its heartbeat is over 2 s old). The library is never killed for a hang: converting a long file can
   take a while. An engine killed for a hang counts as a crash against the file it was
   playing (twice on the same file and that file is skipped); every other stop of an engine
   by the supervisor is recorded as deliberate and never counts.
@@ -250,6 +255,16 @@ process that is still running and healthy, and starts only what is missing.
   the processes' shared files (control files, rings, status records) read-only; it never
   creates, clears or changes them, and no look at them waits. It keeps them open and opens
   them again when a process has replaced its file.
+- **A fault inside the supervisor does not end it.** If one look at a station's processes, or
+  carrying out one command, fails inside the supervisor (a programming error), that look or
+  command is given up, the `supervisor-error` alarm is raised and the supervisor carries on.
+- **The event lines never hold it up.** They are written by a thread of their own from a
+  queue of 1,024 lines. If whatever reads the supervisor's output stops reading (on Windows,
+  one click in the console window selects text and holds every write until Enter or Esc is
+  pressed), the supervisor goes on watching and taking commands; lines that do not fit in
+  the queue are dropped, and once the output is read again one line says how many
+  (`{"event":"events_dropped","count":N}`). The alarms, the audit and the record of what
+  aired are files and lose nothing.
 - **A frozen PC is not a hang.** If the supervisor itself was held up for over a second (the
   PC slept, or was frozen), it times every heartbeat afresh from that moment and moves every
   hang check (and what was left of a start-up grace) on by the time it lost, rather than
@@ -264,7 +279,10 @@ The supervisor writes one JSON line per event to its standard output, for exampl
 `supervisor_started`, `adopted` and `started` (with the pid), `unknown` (with the pid),
 `record_failed` (with the pid and `error`), `watch_gap` (with `ms`, no `kind`), `died` (with the exit code when it is known, and
 an `error` when a program could not be started), `hang_killed`, `crash_loop`, `restarted`
-(an engine killed on purpose for a late command), `late_command_gave_up` and `clock_moved_back` (no `kind`),
+(an engine killed on purpose for a late command), `late_command_gave_up` and `clock_moved_back` (no `kind`), `log_loaded` (a reload loaded a
+log: with `date` and `fixed_start`, false when its first item has no fixed time),
+`supervisor_error` (with `error`: what failed inside the supervisor and was given up),
+`events_dropped` (with `count`),
 `api_started` (with `address` and `port`) or `api_refused` (with `error`),
 `supervisor_stopped`; from the record of what aired: `aired_gap` (with `from_block` and
 `to_block`), `aired_error` (with `error`, once until it works again), `aired_recovered` (it
@@ -278,12 +296,24 @@ loaded by itself: once the file has stayed the same size and time for 5 seconds 
 still being copied is never read half-way), the supervisor reads it and checks that it is a
 valid log, that it is this station's (its `station` is the station's id) and that its date is
 the one in the file name. A valid log is published for the engines, taking effect 2 s after
-everything they may already have prepared (the furthest playhead of the station's outputs,
-plus the look-ahead, plus 200 blocks); a log that is exactly the newest version already
-published for its date changes nothing. As with any reload, a stretch already on air
+everything they may already have prepared (the furthest playhead of the station's outputs
+that are playing, read once the file has been read and checked, plus the look-ahead, plus
+200 blocks; several files dropped at once each get their own); a log that is exactly the
+newest version already published for its date changes nothing, unless that version's file
+was lost or damaged (a power cut at the wrong moment): then the log is published again as
+a new version, so saving the file again, or pressing Reload, repairs it. As with any reload, a stretch already on air
 finishes under the log it started with. A file that is not valid raises the `log-invalid`
 alarm, once (again only if the file changes), and is not loaded; a file larger than 20 MB is
-not even read ("too large to be a log"). Deleting or renaming a bad file clears its alarm
+not even read ("too large to be a log").
+
+**A log should start with a fixed-time item.** A log whose first item is not `"timing":
+"hard"` is still loaded and played, but the supervisor raises the warning
+`log-first-item-not-hard:<date>`: with nothing to pin its day to the clock, the timing of
+what is on air can shift or jump (usually once a day; see `log-format.md`). The alarm clears
+when a version of that date's log whose first item has a fixed time is loaded. (Whether such
+a log should be refused instead is an open decision for the owner.)
+
+Deleting or renaming a bad file clears its alarm
 (a renamed file is a new file, checked once it has settled). A folder that cannot be read
 for a moment changes nothing (it is read again a second later). The supervisor only reads
 the files in `logs/`: it never changes, moves or deletes them.
@@ -327,27 +357,34 @@ delay alarms, never the switch.
 | `no-log` | critical | an engine reports there is no log for the moment it plays | an item starts |
 | `on-fallback` | critical | the main output plays the fallback (or silence) for over 1 s, not counting the fallback the silence watch forced, nor the first 15 s after the station starts | it plays an engine again for 2 s |
 | `silence` | critical | the silence watch switched the station to its fallback (below); if no output's control file could be opened the text says the fallback could NOT be switched in | the engines are heard again for 2 s, the station is stopped, the main output is no longer seen playing, or the engines' level cannot be read for 10 s |
-| `output-down:<name>` | critical for the main output, else warning | an output's heartbeat is older than 2 s, or it lost its sound device (not in the first 15 s) | it runs and plays again |
+| `output-down:<name>` | critical for the main output, else warning | an output is not running (its heartbeat is older than 2 s), or it is running but not playing: its position in the programme has not moved for 3 s (it cannot open its sound device, or lost it; the text says which, with the output's own reason when it gave one). Not in the first 15 s. Judged by the position itself, so it holds after a supervisor restart too | it runs and plays again |
 | `engine-down:<a\|b>` | warning | an engine's heartbeat is older than 2 s (not in the first 15 s) | it runs again |
 | `crash-loop:<process>` | critical | a process died for the third time within a minute | a minute without a death |
 | `unknown-process:<process>` | critical | a copy of a process runs that this supervisor cannot vouch for, so nothing is started in its place (see "Adopting") | that process is started or adopted |
 | `item-skipped:<id>` | warning | the engines decided to skip an item (its file made them crash twice) | an hour later |
 | `file-rejected:<path>` | warning | the library cannot use a file in `audio/` (the reason is in the text; at most the 200 newest; a file not converted for lack of room is `disk-low` instead) | the file is taken in, or removed (an index that cannot be read keeps it) |
-| `file-missing:<id>` | warning | an item's file is not in the library (a fill file stood in, the item was left out) or is not the one the library knows | an hour later |
+| `file-missing:<id>` | warning | an item's file is not in the library (a fill file stood in, the item was left out), or the library's converted copy of it is missing or cannot be read (the fallback played; the library converts it again within the hour) | an hour later |
+| `file-failed:<id>` | warning | the library's converted copy of an item's file could not be read to its end; the fallback played for the rest of the item | an hour later |
+| `log-first-item-not-hard:<date>` | warning | a log was loaded whose first item has no fixed time: it plays, but its timing can shift or jump (not raised for logs dated more than two days back) | a version of that date whose first item has a fixed time is loaded |
+| `log-no-fixed-time` | warning | the engines are playing a part of the log that has no fixed-time item to start from (the same cause, as the engines see it) | an hour later |
+| `log-unreadable:<date>` | critical | the engines cannot read a published version of that date's log (lost or damaged); the version before it plays | that date's log is loaded again (Reload, or save its file again), or an hour later |
+| `state-unreadable:<list>` | critical | an engine cannot read the list of loaded logs, of skips or of stops; it plays by the one it read before, so a new log, a skip or a stop may not be heard | an hour later |
+| `render-error` | warning | the engines could not look audio up in the library index; the fallback plays for those moments | an hour later |
+| `watch-stalled` | warning | the supervisor's file reader has delivered nothing for 10 s (a slow or failing disk): alarms may be late, and the silence watch does not switch to the fallback meanwhile | it reads again |
 | `log-invalid:<file>` | warning | a log in `logs/` is not valid, not this station's, not the date of its name, or over 20 MB | a valid one of that name is loaded, or the file is deleted or renamed |
 | `disk-low` | critical | the disk of the station's audio store has under 2 GB free, or the library could not convert a file for lack of room | over 3 GB free (however many failed reads came between) |
 | `disk-unreadable` | warning | the free space of the store's disk cannot be read (so a full disk would not be noticed) | it can be read again |
 | `clock-jump` | warning | an output jumped because the computer's clock changed by more than 5 s | an hour later |
-| `clock-drift:<name>` | warning | an output's sound card needs the largest correction allowed (0.5 %) for a minute | the correction is below it |
+| `clock-drift:<name>` | warning | an output's sound card needs the largest correction allowed (0.5 %) for a minute without getting closer to the clock. (An output catching up after the computer's clock was stepped also runs at 0.5 % for a while, but gets 0.3 s closer every minute: that is not this alarm.) | the correction is below it |
 | `late-state` | warning | a change (log, skip, stop or resume) arrived after the engines had prepared that moment | an hour later |
 | `library-held-removals` | warning | many audio files vanished at once (or the audio folder is missing) and the library holds their removal back | the next pass without it |
 | `record-held` | warning | the record of what aired cannot be written (the reason is in the text) | it works again |
-| `record-gap` | warning | the record of what aired had to leave a gap | a day later |
+| `record-gap` | warning | the record of what aired had to leave a gap (it was too far behind, or the computer's clock was set back behind what was already recorded) | a day later |
 | `record-failed:<process>` | warning | the supervisor could not write a process's child record | that process is next started with one |
 | `supervisor-stalled` | warning | the supervisor itself was held up for over 5 s | 10 minutes later |
 | `clock-moved-back` | warning | a command found the computer's clock had moved back more than 2 s; commands sent just before it moved may take effect later than ones sent after it | an hour later |
 | `late-command` | warning | a command came too late for what the engines had rendered, and they could not be restarted safely within 30 s (see *The control API*) | 30 minutes later |
-| `supervisor-error` | critical | a part of the supervisor (the record of what aired, a watcher) failed and was restarted | an hour later |
+| `supervisor-error` | critical | a part of the supervisor (the record of what aired, a watcher, a look at the processes, a command) failed and was restarted or given up | an hour later |
 
 Where the alarms come from: the station's processes as the supervisor sees them; each
 output's and engine's events file (`<runtime dir>/<station>/output-<name>.events.jsonl`,
@@ -365,6 +402,12 @@ to the fallback audio and raises `silence`. While the fallback plays, it reads t
 own level from the audio they prepare (engine A's, or B's when A is not running), and once
 that has been above `silence_dbfs` for 2 s it switches back and clears the alarm. A stopped
 station is silent on purpose: a stop suspends the watch (and switches back at once). The
+list of stops is read from disk by another part of the supervisor once a second; the watch
+begins a switch only while that list was checked in the last 3 seconds. On a disk too slow
+for that (a Stop may have been written that has not been read yet) the silence is still
+counted but nothing is switched, the `watch-stalled` alarm says the watch is blind, and the
+switch is made at once when the list can be read again and the station is not stopped. A
+switch already in place is not ended by this. The
 main output is judged only while it is seen playing: its heartbeat under 1 s old and its
 playhead moving. An output that stopped or lost its sound device keeps its last level in its
 control file; that is never taken for silence, the count starts again, and a switch in
@@ -404,9 +447,19 @@ item, for example:
   (older than anything the output's events files still hold), `replayed N ms`
   (a clock stepped back played part of it twice; it counts once), `dropped: <reason>`.
 
-A row is written a few seconds after its item ends, never changed afterwards. The record
+A row is written a few seconds after its item ends, once, and never changed afterwards
+(when saving the record's place fails after a row went into the file, as when another
+program holds the file for a moment, the row is not written a second time). The record
 claims nothing it cannot back: up to 5 s that the output played just before it was killed
-hard is not credited. `state/aired/cursor.json` says how far the record is complete; a
+hard is not credited.
+
+If the computer's clock was ahead and is set back (a wrong clock at start-up, a clock set
+by hand), the rows for the time in between were written while it was ahead, mostly as not
+aired, and what plays over that time again is **not recorded**: rows are never rewritten.
+The record says so with one line `{"gap":true,"from_block":<now>,"to_block":<where the
+record had got to>,"clock_moved_back":true,"reason":"the clock moved back: …"}` and the
+`record-gap` alarm, and goes on when the clock passes that point. (Recording that time
+properly needs a rule for replacing rows: Plan 4.) `state/aired/cursor.json` says how far the record is complete; a
 supervisor that was not running fills in the time it was away when it starts again (from
 the output's events file, which holds about two days). A record left more than 49 hours
 behind restarts 48 hours back with a line `{"gap":true,"from_block":...,"to_block":...,
@@ -425,28 +478,35 @@ hour, each starting where the one before it ended, until the cause is gone; then
 from the end of the last gap. The output's events are read all the while, so a rotation of
 its events file during the wait loses nothing.
 
-At each UTC midnight the engines work out what is on air afresh, from the logs of the dates
-they read from then on (the day before, the day, the day after). Nearly always that is the
-same programme going on, and an item on air over the midnight has one row as anywhere else.
-When it is not (see the known limits), the record follows what the engines played: an item
-they stopped at the midnight has a row that ends there (`ended` is `cut`), and whatever they
-went on with has its row from the midnight.
+At each UTC midnight the dates whose logs the engines read move on by a day (the day before,
+the day, the day after). What is on air does not change there: the part of the log on air
+plays to its end (its next fixed-time item) as it was, and only then do the newly read logs
+take over, exactly as when a log is reloaded. An item on air over a UTC midnight has one row,
+as anywhere else.
 
 ### Known limits
 
-- What is on air can change at a UTC midnight without a log asking for it, in two rare
-  cases. (1) An item of the log dated two days before the new day (a log may hold items up
-  to the end of the day after its date) that is still on air at the midnight is cut off
-  there with no fade, and the engines go on with whatever the remaining logs give for that
-  moment (nothing, if they give nothing: the fallback plays). (2) When the log dated the day
-  after the new day has an item before the end of the stretch on air (a log may hold items
-  from the day before its date), the stretch is planned again from its start with that item
-  in it; if that plan differs from what was playing (items dropped or fill added to land on
-  a hard item, say), the programme jumps to the new plan at the midnight, part-way through
-  files. This does not happen when that log was published while the stretch was already on
-  air. Logs whose items all lie within their own UTC date, or within a day's usual offset
-  of it with hard items every hour, are not affected. The record of what aired says what
-  was really played in both cases.
+- A log with no fixed-time item at all has nothing to pin it to the clock: its timing is
+  counted from the first item of the oldest log the engines still read, which moves on as
+  days pass. Such a station's programme shifts or jumps when the part on air ends (about
+  once a day) and can do so at a UTC midnight. The supervisor warns
+  (`log-first-item-not-hard:<date>`, `log-no-fixed-time`); the cure is a fixed-time first
+  item in every day's log. (Until the final review of this plan, *any* station whose log
+  had no fixed-time item between its local midnight and the next UTC midnight, which is
+  mid-afternoon to early evening in the Americas, jumped at that moment every day. That is
+  fixed: the part of the log on air now plays on over a UTC midnight to its own end.)
+- With two or more outputs on one station, an output that falls more than about a third of
+  a second behind the others (its process was held up) has nothing to play until it is back
+  in step: it now jumps back to the clock within about 3 seconds (a `clock_jump` event with
+  `"reason":"silent_behind"`) instead of creeping back for minutes. Not yet tried on real
+  sound cards.
+- A second sign of life keeps a playing output from being killed for a stalled heartbeat
+  (above), but only for 60 seconds: an output whose housekeeping is stuck for longer than
+  that is restarted even though it plays.
+- A published log version whose file is damaged and then repaired *by hand* (not by loading
+  the log again) can leave the two engines on different versions until both have been
+  restarted: an engine that found it damaged does not look at it again. Load the log again
+  instead (Reload, or save its file again): that makes a new version both engines read.
 - Rebuilding or replacing a station's `library.sqlite` while the station runs makes the record
   of earlier stretches read `dropped: missing` if the supervisor restarts before they are
   written (the files they were built from are no longer in the index as it was then).
@@ -477,7 +537,9 @@ on either way. `GET /` is the status page (below).
 `Bearer` in any case, then one or more spaces); the live status route also takes it as the
 `token` query parameter (below), and no other route does. The token
 is in `<runtime dir>/api-token`: 64 hex characters (32 random bytes), made at the first start
-and kept. On Mac and Linux the file is readable by its user only (mode 0600). On Windows it
+and kept. On Mac and Linux the file is readable by its user only (mode 0600), and a token
+file found there that belongs to another user, or that others can read or write, is not
+trusted: it is replaced by a new token. On Windows it
 has the runtime folder's permissions: put the runtime folder where only the station's user
 (and administrators) can read, such as under that user's profile or `C:\ProgramData\Aired`
 with its permissions narrowed by the installer. Delete the file and restart the supervisor
@@ -489,13 +551,16 @@ the API from a browser.
 `[::1]` or the address the API listens on (each with no port or the API's own port) is
 refused with 421, the page included, before the token is looked at: a web page that reaches
 the API through a name of its own (DNS rebinding) cannot use it. A request with no `Host`
-(HTTP/1.0, simple scripts) is taken.
+(HTTP/1.0, simple scripts) is taken. When the API listens on every address of the PC
+(`0.0.0.0`, with `allow_lan`), a `Host` that is an IP address is taken too, whichever of the
+PC's addresses it is (an IP address is not a name anyone else can point elsewhere); a name
+other than `localhost` still is not: open the page by the PC's IP address.
 
 | Route | Answers |
 |---|---|
 | `GET /api/v1/stations` | `{"stations": ["wxyz-fm", …]}` |
-| `GET /api/v1/stations/<id>/status` | What is on air now (`now`: item id, kind, title, artist, `started`, `ends` with the log's offset, `progress_ms`), what comes `next`, `next_hard` (the next hard item's time and how far off), `stopped`, the `outputs` (name, device, running, playing from `a`, `b`, `fallback` or `silence`, peaks in dBFS, clock offset and ppm), the `engines` (role, running, pid, restarts), `fallback_ready`, the active `alarms`, `disk_free_bytes`, and `age_ms` (how old this snapshot is). Made four times a second; 503 until the first is ready, and 503 "status not available" when the newest is over 3 s old (its maker is stuck) rather than an old one served as current. |
-| `GET /api/v1/stations/<id>/log?date=YYYY-MM-DD` | The log of that date in force now, every item with where the engines will play it (`planned_start`, `planned_end`, `outcome`, or `dropped` with why) and the `fill` added. 404 when no log of that date is in force. |
+| `GET /api/v1/stations/<id>/status` | What is on air now (`now`: item id, kind, title, artist, `started`, `ends` with the log's offset, `progress_ms`), what comes `next`, `next_hard` (the next hard item's time and how far off), `stopped`, the `outputs` (name, device, `running`, `playing` (its position in the programme moved in the last 3 s: it has a sound device open), `source`: `a`, `b`, `fallback` or `silence`, peaks in dBFS, clock offset and ppm), the `engines` (role, running, pid, restarts), `fallback_ready`, the active `alarms`, `disk_free_bytes`, and `age_ms` (how old this snapshot is). Made four times a second; 503 until the first is ready, and 503 "status not available" when the newest is over 3 s old (its maker is stuck) rather than an old one served as current. |
+| `GET /api/v1/stations/<id>/log?date=YYYY-MM-DD` | The log of that date in force now, every item with where the engines will play it (`planned_start`, `planned_end`, `outcome`, or `dropped` with why) and the `fill` added. It is the newest version that can be read (the one the engines play: a version whose file is lost or damaged is passed over, as they pass it over). While the part of the log on air is still an older version's (a new version takes over at its end), items that part does not hold come back with `planned_start` null until then. 404 when no log of that date is in force. |
 | `GET /api/v1/stations/<id>/aired?date=YYYY-MM-DD` | `{"date": …, "rows": [...]}`: that day's record of what aired (see *What aired*). Without `date`: the station's current log date (the rule of a `reload_log` without a date, below). 404 when there is none (or no log was ever published); 413 when the day's file is over 50 MB. |
 | `GET /api/v1/stations/<id>/alarms` | `{"alarms": [...]}`: the active alarms. With `?history=1`, `{"history": [...]}`: the last 500 lines of `alarms.jsonl` (and `alarms.jsonl.1` before it). |
 | `GET /api/v1/stations/<id>/audit` | `{"audit": [...]}`: the last 500 commands received (`audit.jsonl` and `.1`). |
@@ -508,7 +573,8 @@ token, 403 for a live status request from another site's page (its `Origin`), 42
 request to the live status route, 404 for an unknown route, station, item or log, 405 for the wrong method (with
 `Allow`), 408 when the request line and headers do not arrive within 2 seconds of connecting
 or the whole request within 5, 409 when the command does not
-fit the state (nothing is playing, already stopped, not stopped), 411 for a body without a
+fit the state (nothing is playing, already stopped, not stopped, a skip whose named item is
+no longer the one on air), 411 for a body without a
 `Content-Length`, 413 for a body over 64 KB, 422 for a log file that cannot be played, 431
 for headers over 16 KB, 421 for another `Host`, 500 when something failed inside, 503 when
 the server is busy (below) or a command was not taken within 2 seconds (it is then not
@@ -522,6 +588,7 @@ in a path or query is decoded.
 
 ```text
 {"command": "skip", "reason": "wrong song", "who": "Sam"}
+{"command": "skip", "item_id": "i004", "log_date": "2026-12-11", "reason": "wrong song"}
 {"command": "stop", "reason": "emergency"}
 {"command": "resume", "reason": "all clear"}
 {"command": "play_now", "item_id": "i004", "log_date": "2026-12-11", "reason": "requested"}
@@ -535,8 +602,10 @@ status page sends it) or `"api"` (when left out); it is written to the audit. `s
 label the client gives about itself, not proof of where a command came from: anyone with the
 token can send `"page"`. The answer is
 `{"from_block": …, "heard_at": "<RFC 3339>", "detail": "<what was done>", "duplicate": false,
-"unchanged": false}`; `unchanged` is true only for a `reload_log` of a file identical to the
-version already in use (nothing was changed).
+"unchanged": false, "date": null}`; `unchanged` is true only for a `reload_log` of a file
+identical to the version already in use (nothing was changed; `from_block` and `heard_at`
+are then the block that version has been in use from, which is in the past); `date` is the
+date of the log a `reload_log` loaded (null for every other command).
 
 **Sending again safely.** A 503 for a command means it was not carried out and never will be
 (the supervisor's main loop did not take it within 2 seconds; one atomic step decides between
@@ -544,23 +613,44 @@ version already in use (nothing was changed).
 - or +>"`: the same id again within 10 minutes is answered with the first answer (the same
 `from_block`, `"duplicate": true`; a refusal is answered with the same refusal) and not
 carried out again. A refusal answered for an id is answered again for that id for 10 minutes,
-even if the station has changed since: to try again, use a new id. The ids are kept in memory:
-a restarted supervisor forgets them. Once the main loop has taken a command, the API waits
-for its result without a time limit (carrying one out takes milliseconds).
+even if the station has changed since: to try again, use a new id. A supervisor that starts
+reads the ids of the commands *done* in the last 10 minutes back from the audit, so the same
+id sent again after a supervisor restart is not carried out a second time either (refusals
+are not read back: refusing again is harmless). Once the main loop has taken a command, the
+API waits for its result without a time limit (carrying one out takes milliseconds). If the
+supervisor fails inside while carrying a command out, the answer is 500 "the supervisor
+failed while carrying this out; it may or may not have been done: check the status before
+sending it again", and the same id sent again gets that answer again, never a second go.
 
 **When a command is heard.** A command takes effect at `from_block`: the furthest playhead of
-the station's outputs, plus the engines' lookahead (30 blocks), plus 10 blocks of margin.
-With the usual lookahead that is about 0.4 s after the command arrives, whatever the engines
-had already rendered. It is never earlier than the station's previous command's
-`from_block` while that is at most 2 s later than this one would be; when it is further ahead,
-the computer's clock moved back, so the command takes effect from now rather than waiting the
-step out: its `detail` says so, and the station raises the `clock-moved-back` alarm. The playhead is read again just before the record is written (the command
-planned again if it moved on), so the time spent planning never eats the margin. With no
-output playing, a command is refused ("nothing is playing"), except `reload_log`, which then
-counts from the clock (as a log dropped in the folder does).
+the station's outputs, plus the engines' look-ahead (`lookahead_blocks`, 30 unless the
+settings say otherwise), plus 10 blocks of margin, whatever the engines had already
+rendered. **The promise: a command is heard within the look-ahead plus 200 ms of the moment
+it is sent**: 500 ms with the usual look-ahead of 300 ms, 700 ms with the largest (500 ms).
+Of the 200 ms, 100 are the margin and 100 are allowed for the supervisor to take the command,
+plan it and write it; it takes a command the moment it arrives (it does not wait for its
+next look at the processes) and plans with a planner it keeps open, so that time does not
+grow with the size of the library or the age of the station. `heard_at` in the answer is the
+exact moment. (The plan promised 500 ms outright; that cannot hold at a larger look-ahead,
+so the promise is stated in terms of it.)
 
-If an output's playhead has moved on so far while the command was written that the engines
-may already have rendered past it, the supervisor restarts the engines one at a time, and
+It is never earlier than the `from_block` of the station's previous skip, stop, resume or
+play-now while that is at most 2 s later than this one would be; when it is further ahead,
+the computer's clock moved back, so the command takes effect from now rather than waiting the
+step out: its `detail` says so, and the station raises the `clock-moved-back` alarm (only
+when the command is carried out, not when it is refused). A reload does not hold later
+commands back: a Stop sent a moment after a reload is heard as quickly as any other. The
+playhead is read again after the command is planned (and the command planned again if it
+moved on, up to three times), so the time spent planning does not eat the margin; if a
+fourth plan were needed its time would, and the check in the next paragraph is the backstop.
+With no output playing, a command is refused ("nothing is playing"), except `reload_log`,
+which then counts from the clock (as a log dropped in the folder does).
+
+Right after the command's record is appended (the engines can read it from that moment; the
+sync to disk that follows only makes it safe against a power cut, and its time is not
+counted, so a slow disk does not matter here) the playhead is read once more. If it has
+moved on so far that the engines
+may already have rendered past the command, the supervisor restarts the engines one at a time, and
 only ever kills one while the *other* is rendering (its status fresh and past the playhead):
 engine A first, then engine B once A renders again. An engine with no status record of its
 own yet is never killed, only waited for. The answer's `detail` says a restart was started.
@@ -574,6 +664,13 @@ record was written can differ, and the engines' own `late-state` alarm reports t
   that moment and still sounding there. An item already past its segue point when the skip
   takes effect (its tail sounding under the next item) is not the one skipped: the next item
   is. A skip of an item cuts it with a 20 ms fade and the log goes on from the next item.
+  A skip may say which item it means, with `item_id` and `log_date` (both, or neither): it
+  is then carried out only if that item is the one on air at `from_block`. If another is by
+  then (the item ended while the operator was typing a reason, or a fixed-time item took
+  over), nothing is skipped and the answer is 409, such as "item i004 (Song) is no longer
+  the item on air (it is now item i005 (Other)), so nothing was skipped". The status page
+  always sends the item it showed when Skip was pressed. A skip that names nothing skips
+  whatever is on air when it lands.
 - **stop** fills the air with silence played by the engines (not the fallback) from
   `from_block` (it fades over the 5 blocks before); the log moves on underneath. **resume**
   brings the programme back where the log is by then. A second stop is refused (409), as is a
@@ -586,9 +683,12 @@ record was written can differ, and the engines' own `late-state` alarm reports t
   dropped in the folder; a log that cannot be played is refused with 422 and why). A file
   identical to the version in use changes nothing: the answer says "that log is already the
   one in use" with its version, `"unchanged": true`, and `from_block` is the block that
-  version has been in use from. **Without a `date`** the station's current log date is
+  version has been in use from (if that version's file was lost or damaged, the log is
+  loaded as a new version instead, which repairs it). A log whose first item has no fixed
+  time is loaded with the `log-first-item-not-hard:<date>` warning. The answer's `date` says
+  which date was loaded. **Without a `date`** the station's current log date is
   reloaded, decided by Aired (not by the clock of whoever sends it): of the log versions in
-  force, the date of the item on air (the item that started last at or before now), so that
+  force for yesterday, today and tomorrow (by UTC), the date of the item on air (the item that started last at or before now), so that
   just before local midnight it is still the day on air even when the next day's first item
   is nearer; when none has started yet, the date of the item scheduled nearest to now; if no
   version is in force, today's
@@ -680,8 +780,13 @@ With more than one station, a button per station at the top shows that station. 
 - **Aired is not sending live status** (amber band): connected, but the status that comes is
   over 3 seconds old (or has stopped coming): Aired's status maker is stuck.
 - **Stopped** (red): the station was stopped and is silent until **Back to log** is pressed.
-- **ON AIR**: the title and artist of what is on air, a bar of how much of it has played,
-  and the time played and left.
+- **The headline** says what is really going to the main sound output, never just where the
+  log is: **ON AIR** with the title and artist, a bar of how much has played and the time
+  played and left, only while that output plays the station's programme. Otherwise:
+  **NOT PLAYING** ("The sound output is not running", or "…is not playing (no sound device
+  open)"), **STOPPED** ("Silent (stopped)"), **FALLBACK** ("Fallback audio is on air") or
+  **SILENCE** ("Nothing is reaching the output"), each with "The log is at: <title>" under
+  it and no progress bar.
 - **Next**: the next three items with the time each starts, as the log writes times (the
   station's own time zone), and **Next timed item**: the countdown to the next item that
   must start on time, and its time.
@@ -695,7 +800,10 @@ With more than one station, a button per station at the top shows that station. 
   **Back to log**), **Back to log** (play again from where the log is now), **Reload today's
   log** (read today's log file again and use it from now). Each asks for a reason (required,
   1 to 200 characters) and your name (remembered for the browser session), then "are you
-  sure"; **Stop** asks a second time. Each command is sent with a new random `request_id`, so
+  sure"; **Stop** asks a second time. **Skip** names the item in its question
+  ("Skip "<title>"?"): that item is the one meant, and if another is on air by the time the
+  question is answered nothing is skipped and the page shows Aired's sentence saying so.
+  With no log item on air, Skip is off. Each command is sent with a new random `request_id`, so
   a double click or a **Try again** after a lost answer is never carried out twice. A button
   is off while its command is being sent. **Reload today's log** sends no date: Aired reloads
   the station's own current log (see *reload_log* above).
@@ -715,14 +823,21 @@ With more than one station, a button per station at the top shows that station. 
   The result shows under the button and says whether Aired answered: "Aired answered:
   Skipped. You will hear the next item in under a second.", "Aired answered: Stopped. The
   station is silent until you press Back to log.", "Aired answered: Back on the log.",
-  "Aired answered: Log reloaded: it takes over at the next timed item." (or "That log is
-  already the one in use."), or "Aired answered: " and the reason it was refused. When no
+  "Aired answered: The log for 2026-12-11 was reloaded: it takes over at the next timed
+  item." (or "The log for 2026-12-11 is already the one in use."; the date is the one Aired
+  chose, which just after midnight can still be yesterday's), or "Aired answered: " and the
+  reason it was refused. When no
   answer came (every call to Aired is given up after 10 seconds, so a button never stays
   off waiting): "Aired did not answer, so it may not have been done.", with **Try again**,
   which sends the same `request_id` again, so a command that did get through is answered
   "(This had been done already.)" and not carried out twice. After a 503 (not carried out),
   **Try again** sends a new `request_id`.
   Commands from the page are audited with `source` `page`.
+
+  **If the token changes** under an open page (Aired makes a new one when its runtime folder
+  was emptied, as at a reboot), Aired answers 401 and the page goes back to the token
+  question, saying "The token has changed (Aired was started afresh). Copy it again from
+  the api-token file." A slow first answer does not make the page forget a token.
 - **What aired (last 20)**: the record of the log date on air (before the first status, the
   date Aired gives as the station's current one, never the browser's), newest first: time, title, how it ended (played in
   full, cut short, skipped, dropped, did not air); an item that did not air is in red and
@@ -741,4 +856,12 @@ have text alternatives.
   every station process with it. The supervisor stops the stations itself when asked to.
 - **The runtime folder** should be on a tmpfs (or another folder emptied at boot), so that
   child records, pid files and rings from before a reboot are never found by the first
-  supervisor after it.
+  supervisor after it. It must not be under a folder that a temp-file cleaner empties while
+  the station runs (the lock and the child records live there). Emptying it at boot also
+  makes a new API token (open pages ask for it again); whether the token should live
+  elsewhere is a Plan 4 question.
+- **The station's `state/` folder** belongs on a local disk: the engines look at small files
+  there before every 10 ms of audio.
+- **Windows:** the installer must narrow the permissions of the runtime folder so that only
+  the station's user (and administrators) can read `api-token`; nothing in Aired enforces
+  that on Windows.

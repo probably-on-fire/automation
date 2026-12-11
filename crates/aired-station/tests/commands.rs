@@ -798,10 +798,10 @@ fn a_planner_kept_between_commands_stays_up_to_date() {
     assert!(done.detail.contains("New i006"), "the kept planner did not see the new version: {}", done.detail);
     let kept = fake.planner.as_ref().unwrap().as_ref().unwrap();
     assert!(kept.stretch_builds() > builds);
-    // A command that fails in planning drops it; the next opens one afresh.
-    fake.playheads.push_back(Some(later + 100_000));
-    assert!(commands::run(&mut fake, &req(Command::Skip)).is_err());
-    assert!(fake.planner.as_ref().unwrap().is_none());
+    // A command refused for what is on air (nothing, an hour on) keeps it.
+    fake.playheads.push_back(Some(later + 360_000));
+    assert!(matches!(commands::run(&mut fake, &req(Command::Skip)), Err(CommandError::UnknownItem(_))));
+    assert!(fake.planner.as_ref().unwrap().is_some());
 }
 
 /// The ids of commands done are read back from the audit when a supervisor starts: the same

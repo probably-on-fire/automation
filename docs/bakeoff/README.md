@@ -246,8 +246,10 @@ Every run writes a new file; nothing is overwritten.
     resume and play-now through the control API, drops a changed log, a broken log and an
     overwritten song, and steps station one's clock (+0.5 s, then −8 s). Station two plays a
     file with 12 seconds of silence in it. Then it checks every block against a reference
-    render, every command's timing, the what-aired record, the alarms and the clock, and prints
-    each check as pass or fail. About 2 minutes more for a second, short run (Unix only) in
+    render, every command's timing (each must be heard within the station's look-ahead plus
+    200 ms of the moment it was sent: 500 ms with the usual 300 ms look-ahead; the figure is
+    worked out from the settings the run wrote), the what-aired record, the alarms and the
+    clock, and prints each check as pass or fail. About 2 minutes more for a second, short run (Unix only) in
     which a file crashes both engines.
     ```
     $BIN station-run --backend $BACKEND --host-api $HOSTAPI --device "$DEVICE" --no-crash-run

@@ -105,7 +105,9 @@ until Chris overrules it:
 
 - **Library and audio.** The library converts every file to its own store (48 kHz, stereo,
   16-bit WAV with a cart chunk); engines play only store files and contain no codec. An old
-  store file is deleted 48 hours after a newer version replaced it.
+  store file is deleted 8 days after a newer version replaced it (48 hours until the final
+  review: a stretch on air can need its files for up to 7 days). A converted copy that
+  goes missing (a power cut) is made again within the hour.
 - **Faults both engines share.** Engines now read only files the library has already decoded
   in full and written itself, so a file that does not decode never reaches an engine (the MP3
   caveat under defence 1 still applies to what the library accepts). A hung engine (5 s without a heartbeat) is killed and that
@@ -122,7 +124,9 @@ until Chris overrules it:
 - **Silence.** 20 seconds of silence (below −60 dBFS) on air raises an alarm and puts the
   fallback audio on until the engines have been audible for 2 seconds; both are settings.
 - **Control API and status page.** Commands are heard about 0.4 s after the press (the
-  look-ahead plus 0.1 s). Stop is silence with the log still moving; Back to the log rejoins
+  look-ahead plus 0.1 s); the promise is "within the look-ahead plus 0.2 s of the press":
+  0.5 s at the default look-ahead, 0.7 s at the largest. A skip from the page names the
+  item the operator saw and does nothing if another is on air by then. Stop is silence with the log still moving; Back to the log rejoins
   where the clock says. One token with full access, on 127.0.0.1 port 8787 by default; the
   three access levels and "no LLM can stop a station" come with the MCP server. The HTTP
   server is Aired's own small, bounded one (the planned `tiny_http` was not used: it can abort
@@ -139,11 +143,25 @@ until Chris overrules it:
   - After a silent stretch, the fallback audio keeps playing for about 2 s over the start of
     the next real item. That item is then recorded "not aired" however long it is, because
     the record allows at most 500 ms missing.
-  - A clock step of about half a second or more, corrected gradually, raises the
-    `clock-drift` warning, which blames the sound card although the card is fine.
-- **Not yet true:** at a UTC midnight, a log with items far outside its own local day can make
-  the engines cut an item without a fade or jump mid-file (both engines agree). Normal logs
-  cannot reach it; see the write-up's open decisions.
+  - (Fixed in the final review: a clock step corrected gradually no longer raises the
+    `clock-drift` warning; that alarm now needs a minute at the limit *without getting
+    closer to the clock*.)
+- **UTC midnight (corrected 2026-12-11, final review).** These notes said that at a UTC
+  midnight only a log with items far outside its own local day could make the engines cut
+  an item or jump mid-file. That was wrong. It hit ordinary logs: any station whose log had
+  no fixed-time item between its local midnight and the next UTC midnight (mid-afternoon to
+  early evening in the Americas), every day, and any log with no fixed-time item at all.
+  It is fixed: the stretch on air now plays on over a UTC midnight to its own end, by the
+  same rule as a newly published log. A log whose first item has no fixed time is still
+  accepted, with a warning alarm, and can still shift when its stretch ends; whether to
+  refuse such logs is an open decision in the write-up.
+- **Also changed by the final review** (2026-12-11; details in `docs/engine/station.md`): an
+  output that runs but cannot open its sound device now raises `output-down`; the
+  supervisor's event lines can no longer block it; a row of what aired is never written
+  twice; the silence watch does not act on a stop list it could not read in the last 3 s; a
+  playing output is not killed for a stalled heartbeat for 60 s; a published log or a
+  converted file lost in a power cut repairs itself; with two outputs, one left behind and
+  silent jumps back to the clock.
 
 ## Goals
 

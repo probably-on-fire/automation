@@ -515,7 +515,7 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
                 _ => None,
             };
             let mut planner = warm_planner(station, &settings)?;
-            let (item, stretch) = planned(station, &mut from, at, |from| {
+            let planning = planned(station, &mut from, at, |from| {
                 let stretch = stretch_at(&mut planner, from)?;
                 let item = stretch.as_ref().and_then(|s| item_on_air(s, from * FRAMES_PER_BLOCK)).cloned();
                 if let Some((id, date)) = expect {
@@ -532,8 +532,9 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
                     CommandError::UnknownItem("nothing is on air to skip at that moment (no log item is playing)".to_owned())
                 })?;
                 Ok((item, stretch))
-            })?;
-            keep_planner(station, planner);
+            });
+            keep_planner_unless_broken(station, planner, &planning);
+            let (item, stretch) = planning?;
             append_skips(&state, &[skip(&item, from)])?;
             after_append = station.playhead();
             sync(&state.join(aired_render::SKIPS_FILE))?;
@@ -541,14 +542,15 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
         }
         Command::PlayNow { item_id, log_date } => {
             let mut planner = warm_planner(station, &settings)?;
-            let (skips, stretch) = planned(station, &mut from, at, |from| {
+            let planning = planned(station, &mut from, at, |from| {
                 let stretch = stretch_at(&mut planner, from)?.ok_or_else(|| {
                     CommandError::UnknownItem("nothing is on air, so there is nothing to play an item instead of".to_owned())
                 })?;
                 let skips: Vec<Skip> = play_now_skips(&stretch, item_id, *log_date, from)?.iter().map(|p| skip(p, from)).collect();
                 Ok((skips, stretch))
-            })?;
-            keep_planner(station, planner);
+            });
+            keep_planner_unless_broken(station, planner, &planning);
+            let (skips, stretch) = planning?;
             append_skips(&state, &skips)?;
             after_append = station.playhead();
             sync(&state.join(aired_render::SKIPS_FILE))?;
@@ -628,8 +630,8 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
 }
 
 /// The station's planner for a command: the one it keeps open, brought up to date, or a new
-/// one. Handed back with [`keep_planner`] when the command's planning went well; after an
-/// error it is dropped, and the next command opens one afresh.
+/// one. Handed back with [`keep_planner_unless_broken`] after planning; when the planner
+/// itself failed it is dropped, and the next command opens one afresh.
 fn warm_planner<S: OnAir + ?Sized>(station: &mut S, settings: &StationSettings) -> Result<Planner, CommandError> {
     match station.planner_slot().and_then(Option::take) {
         Some(mut p) => {
@@ -643,7 +645,13 @@ fn warm_planner<S: OnAir + ?Sized>(station: &mut S, settings: &StationSettings) 
     }
 }
 
-fn keep_planner<S: OnAir + ?Sized>(station: &mut S, planner: Planner) {
+/// Hands the planner back to the station unless the planning failed on the planner itself
+/// (it could not read the index or the log: [`CommandError::Io`]). A command refused for what
+/// is on air (nothing to skip, another item) leaves the planner as good as before.
+fn keep_planner_unless_broken<S: OnAir + ?Sized, T>(station: &mut S, planner: Planner, planning: &Result<T, CommandError>) {
+    if matches!(planning, Err(CommandError::Io(_))) {
+        return;
+    }
     if let Some(slot) = station.planner_slot() {
         *slot = Some(planner);
     }

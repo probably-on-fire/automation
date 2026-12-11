@@ -377,11 +377,6 @@ impl Station {
         self.queued.push(StationEvent::LogStart { date: crate::commands::date_text(date), fixed });
     }
 
-    /// Part of the main loop failed and carried on: reported by the next tick.
-    pub fn note_supervisor_error(&mut self, what: &str) {
-        self.queued.push(StationEvent::SupervisorError(what.to_owned()));
-    }
-
     /// Whether a deliberate engine restart is under way.
     pub fn restarting_engines(&self) -> bool {
         self.restart.busy()

@@ -13,7 +13,10 @@
 //! record could not be written), `died` (with `code`, null when not known, and `error` when
 //! the program could not be started), `hang_killed`, `crash_loop`, `watch_gap` (with `ms`
 //! and no `kind`: the supervisor was held up; at most one a minute per station),
-//! `supervisor_stopped`. The record of what aired (one thread per station, see
+//! `supervisor_stopped`, `log_loaded` (with `date` and `fixed_start`: a reload loaded a log),
+//! `supervisor_error` (with `error`: a look at a station or a command failed inside the
+//! supervisor and was given up) and `events_dropped` (with `count`: lines not written because
+//! standard output was not being read; see [`aired_station::emit`]). The record of what aired (one thread per station, see
 //! [`aired_station::aired`]) adds `aired_gap` (with `from_block`, `to_block`: the record was
 //! too old and restarts 48 h back), `aired_error` (with `error`; once until it works again),
 //! `aired_recovered` (it works again after an `aired_error`), `aired_missing` (with `item_id`
@@ -295,15 +298,39 @@ fn main() -> ExitCode {
         .iter()
         .map(|st| RecentIds::from_audit(st.state_dir(), time::OffsetDateTime::now_utc(), Instant::now()))
         .collect();
+    // After a look at a station panicked: when it is next looked at (a second later, so a
+    // fault that repeats does not spin), and when the fault was last reported.
+    let mut look_after: Vec<Option<Instant>> = stations.iter().map(|_| None).collect();
+    let mut fault_reported: Vec<Option<Instant>> = stations.iter().map(|_| None).collect();
+    // Reports a fault inside the supervisor at once (event line and alarm), at most every 10 s
+    // per station: not through the station's next look, which may fail the same way.
+    let fault = |st: &Station, w: &Watch, reported: &mut Option<Instant>, what: &str| {
+        let now = Instant::now();
+        if reported.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10)) {
+            return;
+        }
+        *reported = Some(now);
+        let ev = StationEvent::SupervisorError(what.to_owned());
+        report(st, &ev);
+        w.station_events(&[ev]);
+    };
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
-        for ((st, w), sh) in stations.iter_mut().zip(&watches).zip(&shared) {
+        for (i, ((st, w), sh)) in stations.iter_mut().zip(&watches).zip(&shared).enumerate() {
+            if look_after[i].is_some_and(|t| now < t) {
+                continue;
+            }
             // A panic in one look must not end the supervisor (the processes on air would
-            // play on unwatched): it is reported and the next look goes ahead.
+            // play on unwatched): it is reported and the station is looked at again a second
+            // later.
             let events = match catch_unwind(AssertUnwindSafe(|| st.tick(now))) {
-                Ok(events) => events,
+                Ok(events) => {
+                    look_after[i] = None;
+                    events
+                }
                 Err(_) => {
-                    st.note_supervisor_error("watching the station's processes");
+                    look_after[i] = Some(now + Duration::from_secs(1));
+                    fault(st, w, &mut fault_reported[i], "watching the station's processes");
                     Vec::new()
                 }
             };
@@ -340,7 +367,9 @@ fn main() -> ExitCode {
                     ids.insert(&id, Instant::now(), Err(commands::failed_part_way()));
                 }
                 *st.command_planner() = None;
-                st.note_supervisor_error("carrying out a command");
+                if let Some(w) = watches.get(i) {
+                    fault(st, w, &mut fault_reported[i], "carrying out a command");
+                }
             }
         }
     }

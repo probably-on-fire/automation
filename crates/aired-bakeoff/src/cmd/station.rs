@@ -76,6 +76,7 @@ const CRASH_CHECK: &str = "crash item skipped under the supervisor after two cra
 const SILENCE_RELEASE_BLOCKS: u64 = 250;
 /// Whether engine `role`'s status record in `state_dir` has a heartbeat under 2 s old at
 /// `wall_ms`.
+#[cfg(unix)]
 fn aired_engine_status_fresh(state_dir: &Path, role: &str, wall_ms: u64) -> bool {
     aired_station::status::engine_heartbeat_ms(state_dir, role).is_some_and(|hb| wall_ms.abs_diff(hb) <= 2_000)
 }
