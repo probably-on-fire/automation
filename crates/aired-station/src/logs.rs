@@ -72,8 +72,8 @@ pub struct Loaded {
     pub published: Published,
     /// Whether a new version was written and listed.
     pub new: bool,
-    /// Whether its first item has a fixed time ([`aired_log::check_for_air`]). A log without
-    /// is loaded and played all the same, with the `log-first-item-not-hard:<date>` alarm.
+    /// Whether its first item is marked as having a fixed time ([`aired_log::check_for_air`]).
+    /// Information only: a log with no fixed-time item starts at its first item's time.
     pub fixed_start: bool,
 }
 

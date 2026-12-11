@@ -15,43 +15,58 @@
 //! next local day's log, so a day's log was not cut by the next day's first hard item.) What
 //! started before the frame's UTC day is carried by the midnight rule below.
 //!
-//! **The takeover rule.** A newly published version never changes a stretch already on air.
-//! Let `c` be the latest block at or before frame `f`'s block at which the versions in force
-//! changed (the highest `from_block` among them). The stretch on air just before `c` (the one
-//! the rule gives for frame `c × 480 − 1`) plays to its end `T`; nothing on air there gives
-//! `T = c × 480`. Then:
+//! **Hard items.** A log with no hard item at all is read as if its first item were hard
+//! ([`aired_log::Log::fixed_start`]): it starts at that item's time. "Hard item" below
+//! includes such a first item. So every log anchors itself, and a station whose logs have no
+//! fixed time plays each day's log from its first item's time, cutting what is left of the day
+//! before, exactly like a log whose first item is marked hard.
 //!
-//! - `f < T`: `f` is in that stretch, built from the versions it started with;
-//! - `f ≥ T`: `f` is in the stretch the versions in force at `f` give for it. When its anchor
-//!   is before `T` (the new log moved a timed event earlier), it is joined part-way: it holds
-//!   frames only from `T` on.
+//! **The takeover rule.** What has been rendered never changes, and an item on air is never
+//! jumped: it ends by itself, by a skip, or by a hard item's cut. A *change point* is a block
+//! at which what is read changes: the `from_block` of a version in force, or the first block
+//! of a UTC day (the dates read move on: D − 1 stops being read, D + 3 starts). Let `c` be
+//! the latest change point at or before frame `f`'s block, `S` the stretch on air just before
+//! it (the one the rule gives for frame `c × 480 − 1`), and `N` the stretch the versions in
+//! force at `c` give for frame `c × 480`.
 //!
-//! So a new version is first heard at the first block after the stretch on air ends, usually
-//! at the old log's next hard item.
+//! 1. **Nothing on air at `c`:** the versions in force take over at `c`. A stretch whose
+//!    anchor is earlier is joined part-way.
+//! 2. **`N` plays alike:** `N` has `S`'s anchor frame and places the same items before `c`,
+//!    each identical or differing only in how it ends at or after `c`
+//!    ([`crate::timeline::plays_alike`]). Then `N` takes over at `c`, with nothing to hear at
+//!    the change: the new version is on air at once, as if it had been published before the
+//!    stretch began. (A log handed in for tomorrow closes today's stretch at tomorrow's first
+//!    hard item, with the fill and the cut it would have had; an edit further down today's
+//!    log is played.)
+//! 3. **Otherwise** `S` plays on, as it is, to its end, or to the first hard item at or after
+//!    `c` in the versions in force at `c` if that comes first: `S` is then cut there with the
+//!    hard fade ([`crate::timeline::cut_short`]; the fade never starts before `c`), and what
+//!    it would have played after is dropped. So a hard item always starts on time when its
+//!    version is in force at or before its block. After `S`, the versions in force give the
+//!    stretch (joined part-way when its anchor is earlier than `S`'s end). A cut made this
+//!    way is taken back by a later change point whose versions no longer hold that hard
+//!    item, unless its fade has begun.
 //!
-//! **At a UTC midnight** the dates read change (D − 1 stops being read, D + 3 starts). That is
-//! a change point like a new version: the first block of every UTC day counts as one, so the
-//! stretch on air at a midnight plays to its end as it is, and only then do the dates read
-//! from the midnight on give the next stretch (joined part-way when its anchor is earlier).
-//! One rule: *a stretch on air never changes; a new version, or the dates moving on, takes
-//! effect when it ends*. So a stretch anchored in a log that is no longer read (west of UTC:
-//! the day's only hard item was yesterday evening) keeps its anchor. `tests/midnight_sweep.rs`
-//! checks the two rules together for every whole-hour UTC offset and several shapes of log;
-//! `tests/renderer.rs` pins single cases.
+//! One rule for a publish and for a midnight: *what is on air plays on; what is new takes
+//! over where it plays alike, and otherwise at the stretch's end or at a hard item*. So a
+//! stretch anchored in a log that is no longer read (west of UTC: the day's only hard item
+//! was yesterday evening) keeps its anchor. `tests/midnight_sweep.rs` checks all of this for
+//! every whole-hour UTC offset, half- and quarter-hour offsets, daylight-saving change days
+//! and several shapes of log, and hands logs in at several moments of the day before;
+//! `tests/renderer.rs` and `tests/published.rs` pin single cases.
+//!
+//! **Too late for a hard item.** A version whose `from_block` is after one of its hard items
+//! (it was handed in with that item already inside the look-ahead) cannot start it on time:
+//! rule 3 lets the stretch on air end by itself, and the new stretch is joined part-way.
 //!
 //! **How far back.** The change points are followed back to the first block of the UTC day
 //! [`LOOK_BACK_FRAMES`] (7 days) before the day of `f`, never further: before that *base* the
 //! stretch on air is simply the one the versions in force there give. So the work for an
 //! answer is bounded by the change points of 8 days, whatever the station's age, and the
 //! answer is a pure function of the frame and the files (the base depends only on the frame's
-//! UTC day; a takeover worked out under one base is never used under another). With stretches
-//! that start at a hard item (any that lasts under 7 days) the answers under two bases are the
-//! same. Logs with no hard item at all have no such fixed point: their stretch is anchored on
-//! "the first item of the oldest log read", and the chains of two consecutive bases stay out
-//! of step for good. On a station older than the look-back, **what is on air then changes at
-//! every UTC midnight, in every time zone** (the sweep records this as the actual behaviour).
-//! [`RenderEvent::NoHardAnchor`] says so, and the supervisor raises an alarm when such a log
-//! is loaded.
+//! UTC day; a takeover worked out under one base is never used under another). Every stretch
+//! starts at a hard item or at the first item of a log, so the answers under two bases are
+//! the same for any stretch that lasts under 7 days.
 //!
 //! The answer is a pure function of the list, the version files, the index, the skip list and
 //! the frame, so a planner started before a publish and one started after agree about every
@@ -69,14 +84,13 @@
 //! publish costs a few stretch builds, not the whole chain of change points of the last week:
 //!
 //! - entries appended to the list, the earliest in force from block `n`: a takeover for change
-//!   point `c ≤ n` depends only on entries with `from_block < c`, so it is kept; a stretch
-//!   answer whose frames all lie before block `n` is kept, and so is one holding frame
-//!   `n × 480 − 1` (the takeover at `n` keeps it on air to its end); a stretch built for a
-//!   frame before block `n` is kept; the rest is dropped;
+//!   point `c < n` depends only on entries with `from_block ≤ c`, so it is kept; an answer is
+//!   kept for its frames before block `n`; a stretch built for a frame before block `n` is
+//!   kept; the rest is dropped;
 //! - skips appended, the earliest at frame `s`: a skip changes only a stretch it falls inside
 //!   (`from_frame ≤ s`, and an item still sounding at `s`, so `s ≤ to_frame`), so stretch
-//!   answers ending before `s`, and takeovers whose change point and end both lie before `s`,
-//!   are kept;
+//!   answers ending before `s`, and takeovers decided from stretches that end before `s`, are
+//!   kept;
 //! - a new UTC day: takeovers worked out under a base more than a day older, and stretches
 //!   built for frames before it, are dropped (they are never asked for again);
 //! - anything else (a list or skip list that is not the old one with lines added, a version
@@ -93,7 +107,7 @@ use time::{Date, OffsetDateTime};
 
 use crate::RenderEvent;
 use crate::skips::{SKIPS_FILE, Skip, read_skips};
-use crate::timeline::{FRAMES_PER_BLOCK, RenderError, Settings, Timeline, segment_in};
+use crate::timeline::{FRAMES_PER_BLOCK, RenderError, Settings, Timeline, cut_short, plays_alike, segment_in};
 
 const FRAMES_PER_SECOND: u64 = 48_000;
 const BLOCKS_PER_SECOND: u64 = 100;
@@ -116,13 +130,16 @@ pub(crate) struct Found {
     pub(crate) from: u64,
     pub(crate) tl: Arc<Timeline>,
     pub(crate) logs: Arc<[Arc<Log>]>,
+    /// When `tl` was cut short at a hard item of a later version (rule 3): the stretch as its
+    /// own versions planned it.
+    uncut: Option<Arc<Timeline>>,
 }
 
 /// A stretch as it is on air: `timeline` holds frames `[from_frame, to_frame)`.
 /// `from_frame` is later than `timeline.from_frame` for a stretch joined part-way (the frames
-/// before it belong to the stretch on air before). `to_frame` is earlier than
-/// `timeline.to_frame` when the frames after it are asked about afresh (see
-/// [`Planner::stretch_holding`]). `logs` are the versions it was built from, so its items can
+/// before it belong to the stretch on air before) and where the frames before it are another
+/// question (a change point). `to_frame` is earlier than `timeline.to_frame` when the frames
+/// after it are asked about afresh (see [`Planner::stretch_holding`]). `logs` are the versions it was built from, so its items can
 /// be looked up by id.
 #[derive(Clone)]
 pub struct Stretch {
@@ -132,21 +149,35 @@ pub struct Stretch {
     pub logs: Vec<Arc<Log>>,
 }
 
-/// What happens at a change point: the stretch on air just before it, and where it ends.
+/// What happens at a change point: the stretch on air from it (the one on air just before,
+/// perhaps cut short) up to frame `at`, and from `at` on the stretch the versions in force
+/// give, holding frames from `join` on (`at`, or earlier when it took over by playing alike).
 #[derive(Clone)]
 struct Takeover {
     at: u64,
     on_air: Option<Found>,
+    join: u64,
+    /// The last frame of the stretches this was decided from: a skip at or before it can
+    /// change the decision.
+    settled: u64,
 }
 
 /// The stretch the versions in force at a frame give for it (None: none), without its history.
 type Plain = Option<(Arc<Timeline>, Arc<[Arc<Log>]>)>;
 
-/// One answer kept, valid for frames of `day` (the UTC date of the frame asked) in
-/// `[found.from, found.tl.to_frame)`, or with no stretch in `[lo, hi)`.
+/// One answer kept, valid for frames `[lo, hi)`: the stretch holding them, or none. The run
+/// never crosses a change point (a version's `from_block`, a UTC midnight).
 enum Cached {
-    Stretch { day: Date, found: Found },
-    Nothing { day: Date, lo: u64, hi: u64 },
+    Stretch { lo: u64, hi: u64, found: Found },
+    Nothing { lo: u64, hi: u64 },
+}
+
+impl Cached {
+    fn range(&self) -> (u64, u64) {
+        match self {
+            Cached::Stretch { lo, hi, .. } | Cached::Nothing { lo, hi } => (*lo, *hi),
+        }
+    }
 }
 
 /// What a state record that appeared since the last look is.
@@ -217,6 +248,9 @@ pub struct Planner {
     /// By frame: what [`Planner::plain`] built for it. A new day's base asks for the same
     /// frames again, so its chain costs no stretch builds.
     plain_memo: HashMap<u64, Plain>,
+    /// By change point: the stretches built from what is read from it on. Any frame of one
+    /// that has the same latest change point gets the same stretch, without building it again.
+    built: HashMap<u64, Vec<(Arc<Timeline>, Arc<[Arc<Log>]>)>>,
     /// The base the last answer was worked out under (what is older is pruned when it moves).
     pruned_for: Option<u64>,
     events: Vec<RenderEvent>,
@@ -251,6 +285,7 @@ impl Planner {
             cached: Vec::new(),
             takeovers: HashMap::new(),
             plain_memo: HashMap::new(),
+            built: HashMap::new(),
             pruned_for: None,
             events: Vec::new(),
             reported_versions: HashSet::new(),
@@ -286,23 +321,17 @@ impl Planner {
         Ok(self.found_at(frame)?.map(|f| f.tl))
     }
 
-    /// The stretch holding program frame `frame`, with the frames of `frame`'s UTC day it
-    /// holds and the versions it was built from.
+    /// The stretch holding program frame `frame`, with the frames around `frame` it is the
+    /// answer for, and the versions it was built from.
     ///
-    /// The rule is asked per frame and worked out per UTC day (see "How far back" in the
-    /// module docs), so the answer is given for the frames of that day only: `from_frame` is
-    /// not before the day's first frame and `to_frame` not after its last. A stretch on air
-    /// at a midnight plays on, so the stretch holding the first frame of the next day is the
-    /// same timeline again (ask, and compare); only a station whose logs have no hard item can
-    /// get another there.
+    /// The rule is asked per frame and worked out per change point (a version coming into
+    /// force, a UTC midnight: see the module docs), so the answer is given for the frames up
+    /// to the next change point only, and from the last one: `from_frame` is not before it
+    /// and `to_frame` not after the next. A stretch on air at a change point usually plays
+    /// on, so the stretch holding `to_frame` is then the same timeline again, or one that
+    /// places the items on air alike (ask, and compare).
     pub fn stretch_holding(&mut self, frame: u64) -> Result<Option<Stretch>, RenderError> {
-        let day = frame - frame % FRAMES_PER_DAY;
-        Ok(self.found_at(frame)?.map(|f| Stretch {
-            from_frame: f.from.max(day),
-            to_frame: f.tl.to_frame.min(day.saturating_add(FRAMES_PER_DAY)),
-            timeline: f.tl,
-            logs: f.logs.to_vec(),
-        }))
+        Ok(self.held_at(frame)?.map(|(f, lo, hi)| Stretch { from_frame: lo, to_frame: hi, timeline: f.tl, logs: f.logs.to_vec() }))
     }
 
     /// When no stretch holds `frame`: a later frame such that none holds the frames between
@@ -311,9 +340,8 @@ impl Planner {
         if self.found_at(frame)?.is_some() {
             return Ok(None);
         }
-        let day = day_of(frame / FRAMES_PER_BLOCK);
         let hi = self.cached.iter().find_map(|c| match c {
-            Cached::Nothing { day: d, lo, hi } if *d == day && *lo <= frame && frame < *hi => Some(*hi),
+            Cached::Nothing { lo, hi } if *lo <= frame && frame < *hi => Some(*hi),
             _ => None,
         });
         Ok(Some(hi.unwrap_or(0).max(frame.saturating_add(1))))
@@ -533,16 +561,20 @@ impl Planner {
 
     /// The stretch holding frame `f` by the rule, from the cache when it holds the answer.
     pub(crate) fn found_at(&mut self, f: u64) -> Result<Option<Found>, RenderError> {
+        Ok(self.held_at(f)?.map(|(found, _, _)| found))
+    }
+
+    /// [`Planner::found_at`], with the frames `[lo, hi)` around `f` the answer holds for.
+    fn held_at(&mut self, f: u64) -> Result<Option<(Found, u64, u64)>, RenderError> {
         self.at_block = f / FRAMES_PER_BLOCK;
-        let day = day_of(f / FRAMES_PER_BLOCK);
-        let hit = self.cached.iter().position(|c| match c {
-            Cached::Stretch { day: d, found } => *d == day && found.from <= f && f < found.tl.to_frame,
-            Cached::Nothing { day: d, lo, hi } => *d == day && *lo <= f && f < *hi,
+        let hit = self.cached.iter().position(|c| {
+            let (lo, hi) = c.range();
+            lo <= f && f < hi
         });
         if let Some(i) = hit {
             let c = self.cached.remove(i);
             let answer = match &c {
-                Cached::Stretch { found, .. } => Some(found.clone()),
+                Cached::Stretch { lo, hi, found } => Some((found.clone(), *lo, *hi)),
                 Cached::Nothing { .. } => None,
             };
             self.cached.push(c);
@@ -552,15 +584,23 @@ impl Planner {
             return Ok(None);
         }
         let answer = self.rule(f)?;
+        let since = self.change_at(f).saturating_mul(FRAMES_PER_BLOCK);
+        let until = self.next_change_after(f);
         let entry = match &answer {
-            Some(found) => Cached::Stretch { day, found: found.clone() },
-            None => Cached::Nothing { day, lo: f, hi: self.nothing_until(f) },
+            Some(found) => {
+                if !found.tl.hard_anchor && self.reported_unanchored.insert(found.tl.from_frame) {
+                    self.events.push(RenderEvent::NoHardAnchor { block: found.tl.from_frame / FRAMES_PER_BLOCK });
+                }
+                Cached::Stretch { lo: found.from.max(since), hi: found.tl.to_frame.min(until), found: found.clone() }
+            }
+            None => Cached::Nothing { lo: f, hi: self.nothing_until(f).min(until) },
         };
+        let (lo, hi) = entry.range();
         if self.cached.len() == CACHED {
             self.cached.remove(0);
         }
         self.cached.push(entry);
-        Ok(answer)
+        Ok(answer.map(|found| (found, lo, hi)))
     }
 
     // --- the rule --------------------------------------------------------------------------
@@ -590,8 +630,7 @@ impl Planner {
         for &c in chain.iter().rev() {
             let start = c.saturating_mul(FRAMES_PER_BLOCK);
             let on_air = self.governed(start - 1, governing.as_ref())?;
-            let at = on_air.as_ref().map_or(start, |o| o.tl.to_frame);
-            let t = Takeover { at, on_air };
+            let t = self.take_over(start, on_air)?;
             self.takeovers.insert((base, c), t.clone());
             governing = Some(t);
         }
@@ -602,9 +641,55 @@ impl Planner {
     fn governed(&mut self, x: u64, t: Option<&Takeover>) -> Result<Option<Found>, RenderError> {
         match t {
             Some(t) if x < t.at => Ok(t.on_air.clone()),
-            Some(t) => self.plain(x, t.at),
+            Some(t) => self.plain(x, t.join),
             None => self.plain(x, 0),
         }
+    }
+
+    /// What happens at the change point whose first frame is `start`, given the stretch on
+    /// air just before it: rules 1 to 3 of the module docs.
+    fn take_over(&mut self, start: u64, on_air: Option<Found>) -> Result<Takeover, RenderError> {
+        let Some(s) = on_air else {
+            return Ok(Takeover { at: start, on_air: None, join: start, settled: start });
+        };
+        if s.tl.to_frame <= start {
+            // It ends here by itself: nothing to decide.
+            return Ok(Takeover { at: start, on_air: Some(s), join: start, settled: start });
+        }
+        let next = self.plain(start, 0)?;
+        let settled = s.uncut.as_ref().unwrap_or(&s.tl).to_frame.max(next.as_ref().map_or(0, |n| n.tl.to_frame));
+        if next.as_ref().is_some_and(|n| plays_alike(&s.tl, &n.tl, start)) {
+            return Ok(Takeover { at: start, join: s.from, on_air: Some(s), settled });
+        }
+        let fade = u64::from(self.settings.hard_fade_ms) * (FRAMES_PER_SECOND / 1_000);
+        if s.uncut.is_some() && s.tl.to_frame.saturating_sub(fade) < start {
+            // Cut by an earlier change point, and the fade has begun: it ends as it is.
+            let at = s.tl.to_frame;
+            return Ok(Takeover { at, join: at, on_air: Some(s), settled });
+        }
+        let whole = s.uncut.clone().unwrap_or_else(|| s.tl.clone());
+        let hard = self.next_hard(start).filter(|h| *h < whole.to_frame);
+        let s = match hard {
+            Some(h) => Found { tl: Arc::new(cut_short(&whole, h, start, &self.settings)), uncut: Some(whole), ..s },
+            None => Found { tl: whole, uncut: None, ..s },
+        };
+        let at = s.tl.to_frame;
+        Ok(Takeover { at, join: at, on_air: Some(s), settled })
+    }
+
+    /// The frame of the first hard item (or first item of a log with none) at or after frame
+    /// `start`, in the versions in force at its block.
+    fn next_hard(&mut self, start: u64) -> Option<u64> {
+        let logs = self.in_force_at(start / FRAMES_PER_BLOCK);
+        logs.iter().flat_map(|(_, l)| l.fixed_starts()).map(|i| time_frame(i.time)).filter(|h| *h >= start).min()
+    }
+
+    /// The first frame after `f` at which what is read changes: the next UTC midnight, or the
+    /// `from_block` of a listed version (of any date), whichever is first.
+    fn next_change_after(&self, f: u64) -> u64 {
+        let midnight = (f - f % FRAMES_PER_DAY).saturating_add(FRAMES_PER_DAY);
+        let listed = self.list.iter().map(|p| p.from_block.saturating_mul(FRAMES_PER_BLOCK)).filter(|c| *c > f).min();
+        listed.map_or(midnight, |c| c.min(midnight))
     }
 
     /// The latest block at or before `x`'s at which what is read for it changed: the highest
@@ -630,6 +715,7 @@ impl Planner {
         self.takeovers.retain(|&(b, _), _| b.abs_diff(base) <= BLOCKS_PER_DAY);
         let frames = keep_from.saturating_mul(FRAMES_PER_BLOCK)..keep_to.saturating_mul(FRAMES_PER_BLOCK);
         self.plain_memo.retain(|x, _| frames.contains(x));
+        self.built.retain(|c, _| (keep_from..keep_to).contains(c));
         // Keep the versions of dates the chain can read in memory, not every day ever played.
         let day = day_of(base.saturating_add(LOOK_BACK_DAYS * BLOCKS_PER_DAY));
         self.loaded.retain(|(d, _), _| (*d - day).whole_days().abs() <= 9);
@@ -645,15 +731,27 @@ impl Planner {
         let plain = match self.plain_memo.get(&x) {
             Some(kept) => kept.clone(),
             None => {
-                let built = self.build(x)?;
+                let c = self.change_at(x);
+                let holds = |(tl, _): &&(Arc<Timeline>, Arc<[Arc<Log>]>)| tl.from_frame <= x && x < tl.to_frame;
+                let built = match self.built.get(&c).and_then(|v| v.iter().find(holds)) {
+                    Some(kept) => Some(kept.clone()),
+                    None => {
+                        let built = self.build(x)?;
+                        if let Some(b) = &built {
+                            self.built.entry(c).or_default().push(b.clone());
+                        }
+                        built
+                    }
+                };
                 if self.plain_memo.len() >= MEMO_MAX {
                     self.plain_memo.clear();
+                    self.built.clear();
                 }
                 self.plain_memo.insert(x, built.clone());
                 built
             }
         };
-        Ok(plain.map(|(tl, logs)| Found { from: tl.from_frame.max(not_before), tl, logs }))
+        Ok(plain.map(|(tl, logs)| Found { from: tl.from_frame.max(not_before), tl, logs, uncut: None }))
     }
 
     /// The stretch the versions in force at `x` give for it, built.
@@ -670,9 +768,6 @@ impl Planner {
         let Some(tl) = segment_in(x, &refs, index, &self.skips, &self.settings)? else {
             return Ok(None);
         };
-        if !tl.hard_anchor && self.reported_unanchored.insert(tl.from_frame) {
-            self.events.push(RenderEvent::NoHardAnchor { block: tl.from_frame / FRAMES_PER_BLOCK });
-        }
         Ok(Some((Arc::new(sorted(tl)), logs.into())))
     }
 
@@ -748,33 +843,35 @@ impl Planner {
         self.cached.clear();
         self.takeovers.clear();
         self.plain_memo.clear();
+        self.built.clear();
     }
 
     /// Drops what list entries in force from block `n` on can change (see the module docs).
     fn forget_from_list(&mut self, n: u64) {
         let nf = n.saturating_mul(FRAMES_PER_BLOCK);
-        // The day the stretch on air at the change point is asked for (its answer for that
-        // frame is what the takeover at `n` keeps on air).
-        let before = day_of(n.saturating_sub(1));
-        self.takeovers.retain(|&(_, c), _| c <= n);
+        self.takeovers.retain(|&(_, c), _| c < n);
         self.plain_memo.retain(|&x, _| x < nf);
-        self.cached.retain(|c| match c {
-            Cached::Stretch { day, found } => {
-                found.tl.to_frame <= nf || (found.from < nf && *day == before)
+        self.built.retain(|&c, _| c < n);
+        self.cached.retain_mut(|c| match c {
+            Cached::Stretch { lo, hi, .. } | Cached::Nothing { lo, hi } => {
+                *hi = (*hi).min(nf);
+                *lo < *hi
             }
-            Cached::Nothing { hi, .. } => *hi <= nf,
         });
     }
 
     /// Drops what skips at program frame `s` or later can change (see the module docs).
     fn forget_from_frame(&mut self, s: u64) {
-        self.takeovers.retain(|&(_, c), t| c.saturating_mul(FRAMES_PER_BLOCK) < s && t.at < s);
+        self.takeovers.retain(|_, t| t.settled < s);
         self.plain_memo.retain(|&x, kept| match kept {
             Some((tl, _)) => tl.to_frame < s,
             None => x < s,
         });
+        for v in self.built.values_mut() {
+            v.retain(|(tl, _)| tl.to_frame < s);
+        }
         self.cached.retain(|c| match c {
-            Cached::Stretch { found, .. } => found.tl.to_frame < s,
+            Cached::Stretch { found, .. } => found.uncut.as_ref().unwrap_or(&found.tl).to_frame < s,
             Cached::Nothing { hi, .. } => *hi < s,
         });
     }

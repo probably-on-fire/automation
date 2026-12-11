@@ -1324,7 +1324,12 @@ pub fn planned_log(station: &StationSettings, date: Date) -> Result<Value, (u16,
         }
         match planner.stretch_holding(f) {
             Ok(Some(s)) => {
-                for p in s.timeline.placed.iter().filter(|p| p.log_date == date) {
+                // A stretch is asked for piece by piece (a UTC midnight, or a version coming
+                // into force, ends a piece, and the next may be planned differently): an item
+                // counts where it starts, and what a stretch dropped counts once the stretch
+                // has played to its own end.
+                let starts_here = |p: &&aired_render::Placed| p.start_frame < s.to_frame && (p.start_frame >= s.from_frame || f == first);
+                for p in s.timeline.placed.iter().filter(|p| p.log_date == date).filter(starts_here) {
                     if p.role == Outcome::Fill {
                         if !fill.iter().any(|x| x.0 == p.item_id) {
                             fill.push((p.item_id.clone(), p.start_frame, p.end_frame()));
@@ -1339,8 +1344,10 @@ pub fn planned_log(station: &StationSettings, date: Date) -> Result<Value, (u16,
                         placed.entry(p.item_id.clone()).or_insert((p.start_frame, p.end_frame(), outcome));
                     }
                 }
-                for d in s.timeline.dropped.iter().filter(|d| d.log_date == date) {
-                    dropped.entry(d.item_id.clone()).or_insert_with(|| drop_reason(&d.reason).to_owned());
+                if s.to_frame >= s.timeline.to_frame {
+                    for d in s.timeline.dropped.iter().filter(|d| d.log_date == date && !placed.contains_key(&d.item_id)) {
+                        dropped.entry(d.item_id.clone()).or_insert_with(|| drop_reason(&d.reason).to_owned());
+                    }
                 }
                 f = s.to_frame.max(f + FRAMES_PER_BLOCK);
             }

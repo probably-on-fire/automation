@@ -21,7 +21,7 @@ use crate::commands::{date_text, item_on_air};
 use crate::procs::{Kind, ProcState};
 use crate::settings::StationSettings;
 use crate::Station;
-use aired_log::{Log, Timing};
+use aired_log::Log;
 use aired_render::{FRAMES_PER_BLOCK, HoldRecord, Outcome, Placed, Planner, Settings as RenderSettings, read_holds, stopped_at};
 use aired_ring::{ControlView, Role, RingView, ctl_path, ring_path};
 use serde_json::{Value, json};
@@ -371,17 +371,23 @@ fn on_air(planner: &mut Planner, block: u64) -> (Option<NowItem>, Vec<NowItem>, 
     if let Ok(Some(stretch)) = planner.stretch_holding(frame) {
         now = item_on_air(&stretch, frame).map(|p| now_item(p, &stretch.logs, frame));
         add_coming(&mut next, &stretch, frame);
-        if next.len() < NEXT_ITEMS {
-            if let Ok(Some(after)) = planner.stretch_holding(stretch.to_frame) {
-                add_coming(&mut next, &after, frame);
+        // The answer is given piece by piece (to the next UTC midnight, or to where a version
+        // comes into force): a few pieces on, for the items coming.
+        let mut to = stretch.to_frame;
+        for _ in 0..4 {
+            if next.len() >= NEXT_ITEMS {
+                break;
             }
+            let Ok(Some(after)) = planner.stretch_holding(to) else { break };
+            add_coming(&mut next, &after, frame);
+            to = after.to_frame.max(to + 1);
         }
     }
     let hard = planner
         .logs_at(block)
         .iter()
-        .flat_map(|l| l.items.iter())
-        .filter(|i| i.timing == Timing::Hard && i.start_block() > block)
+        .flat_map(|l| l.fixed_starts())
+        .filter(|i| i.start_block() > block)
         .min_by_key(|i| i.time)
         .map(|i| {
             let ms = (i.time.unix_timestamp_nanos() / 1_000_000) - i128::from(block) * 10;

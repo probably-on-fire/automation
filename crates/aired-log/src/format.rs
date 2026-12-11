@@ -81,6 +81,31 @@ impl Item {
 }
 
 impl Log {
+    /// Whether item `index` starts at its scheduled time, cutting whatever is still playing:
+    /// a hard item, or the first item of a log that has no hard item at all.
+    ///
+    /// The second half is what keeps a log without any fixed time on the clock: such a log is
+    /// started at its first item's time exactly as if that item were hard, so every day has
+    /// an anchor that depends on nothing but the log itself.
+    pub fn fixed_start(&self, index: usize) -> bool {
+        match self.items.get(index) {
+            Some(item) if item.timing == Timing::Hard => true,
+            Some(_) => index == 0 && !self.has_hard_item(),
+            None => false,
+        }
+    }
+
+    /// Whether any item is hard.
+    pub fn has_hard_item(&self) -> bool {
+        self.items.iter().any(|i| i.timing == Timing::Hard)
+    }
+
+    /// The items that start at their scheduled time ([`Log::fixed_start`]), in log order.
+    pub fn fixed_starts(&self) -> impl Iterator<Item = &Item> {
+        let first_stands_in = !self.has_hard_item();
+        self.items.iter().enumerate().filter(move |(i, item)| item.timing == Timing::Hard || (*i == 0 && first_stands_in)).map(|(_, item)| item)
+    }
+
     /// FNV-1a 64 of the canonical JSON.
     pub fn fnv(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -117,8 +142,8 @@ pub enum LogError {
     NotFound(String),
     /// A published version's file does not hash to the fnv its list line names.
     FnvMismatch { expected: u64, found: u64 },
-    /// The log's first item has no fixed time ([`crate::check_for_air`]): not an error of
-    /// form, the log is valid.
+    /// The log's first item is not marked hard ([`crate::check_for_air`]): not an error of
+    /// form, the log is valid and is played.
     FirstItemNotHard,
 }
 

@@ -226,11 +226,27 @@ fn two_engines_agree_across_a_publish() {
     assert_eq!(early.sounding(block(at(10, 0, 1))), vec![(DAY, "A1".to_string())]);
 }
 
+/// Compares a station that got a second version while the first was on air with one that
+/// only ever had the first and one that only ever had the second: before block `change` it
+/// must sound as the first, from it on as the second.
+fn takes_over_at(st: &Station, only1: &Station, only2: &Station, change: u64, dense: &[OffsetDateTime]) {
+    let checked = blocks(dense);
+    let (got, want1, want2) = (render_all(st, &checked), render_all(only1, &checked), render_all(only2, &checked));
+    for (i, &b) in checked.iter().enumerate() {
+        if b < change {
+            assert!(got[i] == want1[i], "block {b} ({} blocks before the change)", change - b);
+        } else {
+            assert!(got[i] == want2[i], "block {b} ({} blocks after the change)", b - change);
+        }
+    }
+}
+
+/// A version handed in at 10:20 that adds a hard item at 10:30: the hard item starts on
+/// time, cutting the stretch on air, exactly as if its log had been there all along.
 #[test]
-fn moved_hard_event_waits() {
+fn a_hard_item_added_ahead_starts_on_time() {
     let st = Station::new();
     let (only1, only2) = (st.copy(), st.copy());
-    // v2 adds a hard item at 10:30, and plays B2 at 11:00.
     let moved = log(vec![
         hard("A1", "music/a1.wav", at(10, 0, 0)),
         hard("C", "music/c.wav", at(10, 30, 0)),
@@ -240,48 +256,161 @@ fn moved_hard_event_waits() {
     only2.publish(&moved, 0);
     st.publish(&v1(), 0);
     st.publish(&moved, block(at(10, 20, 0)));
-    let checked = blocks(&[at(10, 30, 0), at(11, 0, 0)]);
-    let (got, want1, want2) = (render_all(&st, &checked), render_all(&only1, &checked), render_all(&only2, &checked));
-    let eleven = block(at(11, 0, 0));
-    for (i, &b) in checked.iter().enumerate() {
-        let want = if b < eleven { &want1[i] } else { &want2[i] };
-        assert!(got[i] == *want, "block {b}");
-    }
-    // C would have been heard at 10:30 under the new log alone.
-    let i = checked.binary_search(&block(at(10, 30, 1))).unwrap();
-    assert!(want2[i] != want1[i]);
+    // (What v1 and v2 play up to 10:20 is the same, so v2 takes over at once.)
+    takes_over_at(&st, &only1, &only2, block(at(10, 20, 0)), &[at(10, 20, 0), at(10, 30, 0), at(11, 0, 0)]);
     // Asked about 10:30 first (nothing cached from earlier blocks), the planner agrees.
     let mut planner = Planner::open(&st.dir, Settings::default()).unwrap();
-    let on_air = planner.stretch_at(block(at(10, 30, 1))).unwrap().unwrap();
-    assert_eq!((on_air.from_frame, on_air.to_frame), (frame(at(10, 0, 0)), frame(at(11, 0, 0))));
-    let mut late = st.renderer();
-    // So does a renderer started at 10:30:01.
-    assert!(render(&mut late, block(at(10, 30, 1))) == want1[i]);
+    let c = planner.stretch_at(block(at(10, 30, 1))).unwrap().unwrap();
+    assert_eq!((c.from_frame, c.to_frame), (frame(at(10, 30, 0)), frame(at(11, 0, 0))));
+    assert_eq!((c.placed[0].item_id.as_str(), c.placed[0].start_frame, c.placed[0].file_from), ("C", frame(at(10, 30, 0)), c.placed[0].file_from));
+    let before = planner.stretch_holding(frame(at(10, 30, 0)) - 1).unwrap().unwrap();
+    assert_eq!(before.to_frame, frame(at(10, 30, 0)));
+    assert!(before.timeline.placed.iter().all(|p| p.end_frame() <= frame(at(10, 30, 0))), "something runs on through the hard item");
 }
 
+/// A version that moves the 11:00 hard item to 10:59:55: it starts at 10:59:55, from its
+/// beginning, and the stretch on air is cut there.
 #[test]
-fn moved_earlier_hard_event_is_joined_at_the_old_one() {
+fn a_hard_item_moved_earlier_starts_at_its_new_time() {
     let st = Station::new();
     let (only1, only2) = (st.copy(), st.copy());
-    // v2 moves the 11:00 event to 10:59:55: the v1 stretch runs to 11:00, then v2's stretch
-    // from 10:59:55 is joined 5 s in.
     let moved = log(vec![hard("A1", "music/a1.wav", at(10, 0, 0)), hard("B2", "music/b2.wav", at(10, 59, 55))]);
     only1.publish(&v1(), 0);
     only2.publish(&moved, 0);
     st.publish(&v1(), 0);
     st.publish(&moved, block(at(10, 20, 0)));
-    let checked = blocks(&[at(11, 0, 0)]);
-    let (got, want1, want2) = (render_all(&st, &checked), render_all(&only1, &checked), render_all(&only2, &checked));
-    let eleven = block(at(11, 0, 0));
-    for (i, &b) in checked.iter().enumerate() {
-        let want = if b < eleven { &want1[i] } else { &want2[i] };
-        assert!(got[i] == *want, "block {b}");
-    }
+    takes_over_at(&st, &only1, &only2, block(at(10, 20, 0)), &[at(10, 20, 0), at(10, 59, 55), at(11, 0, 0)]);
     let mut planner = Planner::open(&st.dir, Settings::default()).unwrap();
-    let joined = planner.stretch_at(eleven).unwrap().unwrap();
-    assert_eq!(joined.from_frame, frame(at(10, 59, 55)));
-    let before = planner.stretch_at(eleven - 1).unwrap().unwrap();
-    assert_eq!((before.from_frame, before.to_frame), (frame(at(10, 0, 0)), frame(at(11, 0, 0))));
+    let b2 = planner.stretch_holding(frame(at(10, 59, 55))).unwrap().unwrap();
+    assert_eq!(b2.from_frame, frame(at(10, 59, 55)), "joined part-way");
+    assert_eq!(b2.timeline.placed[0].item_id, "B2");
+}
+
+/// A hard item added ahead and taken out again before it is due: the cut is taken back, and
+/// the station sounds as if neither version had been handed in.
+#[test]
+fn a_hard_item_added_and_removed_again_cuts_nothing() {
+    let st = Station::new();
+    let only1 = st.copy();
+    let added = log(vec![
+        hard("A1", "music/a1.wav", at(10, 0, 0)),
+        hard("C", "music/c.wav", at(10, 30, 0)),
+        hard("A2", "music/a2.wav", at(11, 0, 0)),
+    ]);
+    only1.publish(&v1(), 0);
+    st.publish(&v1(), 0);
+    st.publish(&added, block(at(10, 20, 0)));
+    st.publish(&v1(), block(at(10, 25, 0)));
+    let checked = blocks(&[at(10, 20, 0), at(10, 25, 0), at(10, 30, 0), at(11, 0, 0)]);
+    let (got, want) = (render_all(&st, &checked), render_all(&only1, &checked));
+    for (i, &b) in checked.iter().enumerate() {
+        assert!(got[i] == want[i], "block {b}");
+    }
+}
+
+/// A version handed in too late for its hard item (in force from 200 ms after it): nothing
+/// already rendered changes, the stretch on air is not cut, and the new log is heard from
+/// the old stretch's end.
+#[test]
+fn a_version_too_late_for_its_hard_item_waits_for_the_stretch_to_end() {
+    let st = Station::new();
+    let (only1, only2) = (st.copy(), st.copy());
+    let moved = log(vec![
+        hard("A1", "music/a1.wav", at(10, 0, 0)),
+        hard("C", "music/c.wav", at(10, 30, 0)),
+        hard("B2", "music/b2.wav", at(11, 0, 0)),
+    ]);
+    only1.publish(&v1(), 0);
+    only2.publish(&moved, 0);
+    st.publish(&v1(), 0);
+    st.publish(&moved, block(at(10, 30, 0)) + 20);
+    takes_over_at(&st, &only1, &only2, block(at(11, 0, 0)), &[at(10, 30, 0), at(11, 0, 0)]);
+}
+
+fn untimed(id: &str, audio: &str, time: OffsetDateTime) -> Item {
+    Item { timing: Timing::None, ..hard(id, audio, time) }
+}
+
+/// An edit further down the stretch on air (the song after next is replaced), handed in
+/// while the first song plays: it is played, with nothing to hear at the hand-in, exactly as
+/// if the new version had been there from the start.
+#[test]
+fn an_edit_ahead_in_the_stretch_on_air_is_played() {
+    let st = Station::new();
+    let (only1, only2) = (st.copy(), st.copy());
+    let day = |third: &str| {
+        log(vec![
+            hard("A1", "music/a1.wav", at(10, 0, 0)),
+            untimed("N2", "music/a2.wav", at(10, 0, 10)),
+            untimed("N3", third, at(10, 0, 20)),
+            hard("B2", "music/b2.wav", at(11, 0, 0)),
+        ])
+    };
+    only1.publish(&day("music/b1.wav"), 0);
+    only2.publish(&day("music/c.wav"), 0);
+    st.publish(&day("music/b1.wav"), 0);
+    let change = block(at(10, 0, 5));
+    st.publish(&day("music/c.wav"), change);
+    let checked = blocks(&[at(10, 0, 0), at(10, 0, 20), at(11, 0, 0)]);
+    let (got, want1, want2) = (render_all(&st, &checked), render_all(&only1, &checked), render_all(&only2, &checked));
+    for (i, &b) in checked.iter().enumerate() {
+        assert!(got[i] == want2[i], "block {b}: not as the new version");
+        if b < change {
+            assert!(got[i] == want1[i], "block {b}: changed before the version was in force");
+        }
+    }
+    let i = checked.binary_search(&block(at(10, 0, 22))).unwrap();
+    assert!(want1[i] != want2[i], "the two versions do not differ where the edit is");
+    // An edit of the song on air itself is not: the stretch plays on as it was to 11:00.
+    let st2 = Station::new();
+    st2.publish(&day("music/b1.wav"), 0);
+    let mut other = day("music/b1.wav");
+    other.items[0].audio = Some("music/c.wav".into());
+    st2.publish(&other, change);
+    let got2 = render_all(&st2, &checked);
+    for (i, &b) in checked.iter().enumerate().filter(|(_, b)| **b < block(at(11, 0, 0))) {
+        assert!(got2[i] == want1[i], "block {b}: the song on air was changed");
+    }
+}
+
+/// Tomorrow's log handed in while today's under-running, playlist-style log is on air: the
+/// fill that bridges to tomorrow's first item is planned as if the log had been there all
+/// along (it starts from its beginning under the last song's tail, not part-way).
+#[test]
+fn the_next_days_log_handed_in_today_closes_today_with_fill() {
+    let st = Station::new();
+    let (only1, only2) = (st.copy(), st.copy());
+    let today = log(vec![hard("A1", "music/a1.wav", at(10, 0, 0)), untimed("N2", "music/a2.wav", at(10, 0, 10))]);
+    let tomorrow = DAY.next_day().unwrap();
+    let t0 = at(10, 1, 0);
+    let next = Log { station: "test-station".into(), date: tomorrow, items: vec![hard("T1", "music/b1.wav", t0), untimed("T2", "music/b2.wav", t0 + time::Duration::seconds(10))] };
+    only1.publish(&today, 0);
+    only2.publish(&today, 0);
+    only2.publish(&next, 0);
+    st.publish(&today, 0);
+    let change = block(at(10, 0, 5));
+    let checked = blocks(&[at(10, 0, 0), at(10, 0, 20), t0]);
+    // An engine on air before the hand-in renders its way through it.
+    let mut through = st.renderer();
+    let split = checked.partition_point(|&b| b < change - 40);
+    let mut through_out: Vec<Option<Vec<f32>>> = checked[..split].iter().map(|&b| render(&mut through, b)).collect();
+    st.publish(&next, change);
+    through.refresh_state();
+    through_out.extend(checked[split..].iter().map(|&b| render(&mut through, b)));
+    let (got, want1, want2) = (render_all(&st, &checked), render_all(&only1, &checked), render_all(&only2, &checked));
+    for (i, &b) in checked.iter().enumerate() {
+        assert!(through_out[i] == got[i], "block {b}: an engine that rendered through the hand-in differs from one started after it");
+    }
+    for (i, &b) in checked.iter().enumerate() {
+        assert!(got[i] == want2[i], "block {b}: not as if tomorrow's log had been there all along");
+        if b < change {
+            assert!(got[i] == want1[i], "block {b}: changed before the version was in force");
+        }
+    }
+    // Fill is on air between today's last song and tomorrow's first item, and T1 starts on time.
+    let mut r = st.renderer();
+    assert!(r.sounding(block(at(10, 0, 40))).iter().any(|(_, id)| id.contains("+fill")));
+    assert_eq!(r.sounding(block(t0) + 10), vec![(tomorrow, "T1".to_string())]);
 }
 
 #[test]

@@ -169,8 +169,9 @@ pub struct Timeline {
     /// The closing item's scheduled frame; without one, the latest end of a placed item (the
     /// anchor's frame if nothing is placed).
     pub to_frame: u64,
-    /// Whether the anchor is a hard item. When it is not (the first item of the loaded logs
-    /// stands in), the anchor moves with the set of loaded logs: a scheduling error.
+    /// Whether the anchor is a hard item, or the first item of a log with no hard item (which
+    /// counts as one). False only for what plays before the first such item of the logs read:
+    /// the first item of the oldest log stands in.
     pub hard_anchor: bool,
 }
 
@@ -226,6 +227,9 @@ pub fn segment_for(
 /// ignored; on disk there is one file per date). Their items are merged into one sequence
 /// ordered by (scheduled program frame, log date, position in its log), so logs that overlap
 /// interleave by time and hard items' frames never decrease along it.
+/// A log with no hard item at all is read as if its first item were hard ([`Log::fixed_start`]):
+/// it starts at that item's time, so each day is anchored by its own log and by nothing else.
+/// "Hard item" below includes such a first item.
 /// The segment's anchor is the last hard item in that sequence whose scheduled frame is at or
 /// before `frame`; when there is none, the first item of the sequence if its frame is at or
 /// before `frame`. The segment ends at the next hard item after the anchor (`to_frame` is its
@@ -261,28 +265,84 @@ pub(crate) fn segment_in(
     let mut ordered: Vec<&Log> = logs.to_vec();
     ordered.sort_by_cached_key(|l| (l.date, l.fnv()));
     ordered.dedup_by_key(|l| l.date);
-    let mut flat: Vec<(Date, &Item)> =
-        ordered.iter().flat_map(|l| l.items.iter().map(move |i| (l.date, i))).collect();
+    // (log date, item, whether it starts at its time: hard, or first of a log with no hard item)
+    let mut flat: Vec<(Date, &Item, bool)> = Vec::new();
+    for l in &ordered {
+        let first_stands_in = !l.has_hard_item();
+        flat.extend(l.items.iter().enumerate().map(|(i, item)| (l.date, item, item.timing == Timing::Hard || (i == 0 && first_stands_in))));
+    }
     // A stable sort: ties keep (log date, position in its log).
-    flat.sort_by_key(|&(date, i)| (item_frame(i), date));
-    let Some(&(_, first)) = flat.first() else {
+    flat.sort_by_key(|&(date, i, _)| (item_frame(i), date));
+    let Some(&(_, first, _)) = flat.first() else {
         return Ok(None);
     };
-    let is_hard = |i: &Item| i.timing == Timing::Hard;
-    let anchor = match flat.iter().rposition(|(_, i)| is_hard(i) && item_frame(i) <= frame) {
+    let anchor = match flat.iter().rposition(|(_, i, fixed)| *fixed && item_frame(i) <= frame) {
         Some(a) => a,
         None if item_frame(first) <= frame => 0,
         None => return Ok(None),
     };
-    let closing = flat[anchor + 1..].iter().position(|(_, i)| is_hard(i)).map(|j| anchor + 1 + j);
-    let items = &flat[anchor..closing.unwrap_or(flat.len())];
-    let seg = Segment::resolve(items, closing.map(|j| flat[j].1), index, settings)?;
+    let closing = flat[anchor + 1..].iter().position(|(_, _, fixed)| *fixed).map(|j| anchor + 1 + j);
+    let items: Vec<(Date, &Item)> = flat[anchor..closing.unwrap_or(flat.len())].iter().map(|&(d, i, _)| (d, i)).collect();
+    let seg = Segment::resolve(&items, closing.map(|j| flat[j].1), index, settings)?;
     let mut tl = seg.build(skips);
-    tl.hard_anchor = is_hard(flat[anchor].1);
+    tl.hard_anchor = flat[anchor].2;
     if closing.is_none() && frame >= tl.to_frame {
         return Ok(None);
     }
     Ok(Some(tl))
+}
+
+/// `tl` ended at frame `at` by a hard item its own logs did not hold: what would only start
+/// at or after `at` is dropped (`HardOverrun`), and what is still sounding there is cut with
+/// the hard fade. The fade never starts before `not_before` (frames before it may have been
+/// rendered already): it is shortened instead, and an item already fading out before
+/// `not_before` keeps its fade and simply ends at `at`.
+pub(crate) fn cut_short(tl: &Timeline, at: u64, not_before: u64, settings: &Settings) -> Timeline {
+    let hard_fade = u64::from(settings.hard_fade_ms) * FRAMES_PER_MS;
+    let mut out = Timeline { placed: Vec::with_capacity(tl.placed.len()), dropped: tl.dropped.clone(), from_frame: tl.from_frame, to_frame: at.min(tl.to_frame), hard_anchor: tl.hard_anchor };
+    for p in &tl.placed {
+        if p.start_frame >= at {
+            out.dropped.push(Dropped { item_id: p.item_id.clone(), log_date: p.log_date, reason: DropReason::HardOverrun });
+            continue;
+        }
+        let mut p = p.clone();
+        if p.end_frame() > at {
+            p.file_to = p.file_to.min(p.file_from.saturating_add(at - p.start_frame));
+            p.outcome = Outcome::Cut;
+            if !p.fade_out.is_some_and(|(f0, _)| f0 < not_before) {
+                let f0 = at.saturating_sub(hard_fade).max(not_before).min(at);
+                p.fade_out = (at > f0).then(|| (f0, (at - f0) as u32));
+            }
+        }
+        out.placed.push(p);
+    }
+    out
+}
+
+/// Whether timeline `n` plays exactly what `s` plays in every frame before `start`, and can
+/// take over from it at `start` without anything on air changing: the same anchor frame, and
+/// the same items placed before `start`, each either identical or differing only in how it
+/// ends at or after `start`.
+pub(crate) fn plays_alike(s: &Timeline, n: &Timeline, start: u64) -> bool {
+    if s.from_frame != n.from_frame {
+        return false;
+    }
+    let mut a = s.placed.iter().filter(|p| p.start_frame < start);
+    let mut b = n.placed.iter().filter(|p| p.start_frame < start);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(p), Some(q)) if same_until(p, q, start) => {}
+            _ => return false,
+        }
+    }
+}
+
+fn same_until(p: &Placed, q: &Placed, start: u64) -> bool {
+    let fades_later = |x: &Placed| x.end_frame() >= start && x.fade_out.is_none_or(|(f0, _)| f0 >= start);
+    (&p.item_id, p.log_date, &p.path, p.version, &p.store_file) == (&q.item_id, q.log_date, &q.path, q.version, &q.store_file)
+        && (p.start_frame, p.file_from, p.gain.to_bits(), &p.role) == (q.start_frame, q.file_from, q.gain.to_bits(), &q.role)
+        && ((p.file_to, p.fade_out) == (q.file_to, q.fade_out) || (fades_later(p) && fades_later(q)))
 }
 
 /// The program frame of an item's scheduled time (frames before 1970 are 0).

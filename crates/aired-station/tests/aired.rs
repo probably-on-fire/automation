@@ -1011,6 +1011,52 @@ fn an_item_on_air_over_a_midnight_the_engines_play_through_has_one_whole_row() {
     assert_eq!(got, want);
 }
 
+/// A version handed in while an item is on air, which changes only what comes later (x3 is
+/// replaced by h): the engines play the new version from its first block with nothing to hear
+/// (aired-render's tests pin this). The item on air over the hand-in has one row, whole,
+/// whichever side of it the recorder was started on, and the record names h, not x3.
+#[test]
+fn an_item_on_air_while_a_version_takes_over_has_one_whole_row() {
+    let (s, midnight) = midnight_station(&["x1", "x2", "x3", "h"]);
+    let day = at_block(midnight - 1).date();
+    let (t1, t2, t3) = (midnight - 9_000, midnight - 7_000, midnight - 5_000);
+    publish_log(&s, day, vec![hard("x1", t1), item("x2", t2, Kind::Song), item("x3", t3, Kind::Song)]);
+    let change = t2 + 1_000;
+    let v2 = Log { station: "wtst".into(), date: day, items: vec![hard("x1", t1), item("x2", t2, Kind::Song), item("h", t3, Kind::Song)] };
+    publish(&s.dir.join("state"), &v2, change).unwrap();
+    let s = Station { l0: t1 - 1_000, ..s };
+    write_events(&s.events, s.l0 - 1_000, midnight + 6_000);
+    record_each_way(&s, change);
+    assert_record_is_what_the_engines_played(&s, s.l0, change + 4_500);
+    let rows = sounded(&s);
+    let got: Vec<_> = rows.iter().map(|r| (r.1.as_str(), r.2, r.3, r.4.as_str())).collect();
+    assert_eq!(got, [("x1", t1, t2, "complete"), ("x2", t2 - 1, t3, "complete"), ("h", t3 - 1, t3 + 2_000, "complete")]);
+}
+
+/// A version handed in while an item is on air whose hard item cannot be planned for as if
+/// it had been there (that would drop x2, which is playing): the stretch plays on and is cut
+/// at the hard item, which starts on time. The record says so: x2 whole, x3 cut at h, h from
+/// its time, whichever side of the hand-in the recorder was started on.
+#[test]
+fn a_hard_item_handed_in_during_a_stretch_cuts_it_in_the_record_too() {
+    let (s, midnight) = midnight_station(&["x1", "x2", "x3", "h"]);
+    let day = at_block(midnight - 1).date();
+    let (t1, t2, t3) = (midnight - 9_000, midnight - 7_000, midnight - 5_000);
+    let mut x2 = item("x2", t2, Kind::Song);
+    x2.droppable = true;
+    publish_log(&s, day, vec![hard("x1", t1), x2, item("x3", t3, Kind::Song)]);
+    let (change, th) = (t2 + 1_000, t3 + 500);
+    let next = Log { station: "wtst".into(), date: day.next_day().unwrap(), items: vec![hard("h", th)] };
+    publish(&s.dir.join("state"), &next, change).unwrap();
+    let s = Station { l0: t1 - 1_000, ..s };
+    write_events(&s.events, s.l0 - 1_000, midnight + 6_000);
+    record_each_way(&s, change);
+    assert_record_is_what_the_engines_played(&s, s.l0, change + 4_500);
+    let rows = sounded(&s);
+    let got: Vec<_> = rows.iter().map(|r| (r.1.as_str(), r.2, r.3, r.4.as_str())).collect();
+    assert_eq!(got, [("x1", t1, t2, "complete"), ("x2", t2 - 1, t3, "complete"), ("x3", t3 - 1, th, "cut"), ("h", th, th + 2_000, "complete")]);
+}
+
 /// A stretch the engines play through a midnight is one stretch to the record too: the items
 /// it dropped are written when it ends (until then a skip can bring one back), not at the
 /// midnight.

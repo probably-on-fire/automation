@@ -1460,7 +1460,9 @@ fn segment_without_a_hard_anchor_is_reported_once() {
     st.tone("music/a.wav", 3_000, 440.0);
     st.tone("music/b.wav", 3_000, 660.0);
     st.scan();
-    st.write_log(vec![none("A", "music/a.wav", at(10, 0, 0)), none("B", "music/b.wav", at(10, 0, 3))]);
+    // The first item is not hard and a later one is: what plays before that one has no anchor
+    // of its own (the first item of the oldest log read stands in).
+    st.write_log(vec![none("A", "music/a.wav", at(10, 0, 0)), hard("B", "music/b.wav", at(10, 0, 3))]);
     let b0 = block(at(10, 0, 0));
     let mut r = st.renderer();
     for k in b0..b0 + 500 {
@@ -1484,6 +1486,16 @@ fn segment_without_a_hard_anchor_is_reported_once() {
         render(&mut r, k);
     }
     assert!(!r.take_events().iter().any(|e| matches!(e, RenderEvent::NoHardAnchor { .. })));
+
+    // With no hard item at all the first item stands in for one: nothing to report, and it
+    // starts at its time.
+    st.write_log(vec![none("A", "music/a.wav", at(10, 0, 0)), none("B", "music/b.wav", at(10, 0, 3))]);
+    let mut r = st.renderer();
+    for k in b0..b0 + 500 {
+        render(&mut r, k);
+    }
+    assert!(!r.take_events().iter().any(|e| matches!(e, RenderEvent::NoHardAnchor { .. })));
+    assert_eq!(r.sounding(b0 + 1), vec![(DAY, "A".to_string())]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1549,11 +1561,11 @@ fn a_hard_item_just_after_a_utc_midnight_closes_the_stretch_from_its_start() {
 }
 
 /// The same logs, but the further date's log is published while the stretch is on air (in
-/// force from 23:59:40) instead of long before. Then the takeover rule applies: the stretch
-/// on air keeps to its natural end (X2 has played and is not dropped) and H, which came too
-/// late to cut it, is joined part-way there.
+/// force from 23:59:40) instead of long before. X2 has played by then, so the stretch cannot
+/// be planned again as if the log had been there (that would drop X2): it plays on as it is,
+/// and H, in force before its time, cuts it there and starts on time, from its beginning.
 #[test]
-fn at_a_utc_midnight_a_log_published_during_the_stretch_waits_for_its_end() {
+fn at_a_utc_midnight_a_log_published_during_the_stretch_is_cut_by_its_hard_item() {
     let (st, day2, day3) = midnight_with_a_further_dates_hard_item();
     let state = st.dir.join("state");
     let h = load_version(&state, &in_force(&read_published(&state).unwrap(), u64::MAX).into_iter().find(|p| p.date == day3).unwrap()).unwrap();
@@ -1565,12 +1577,28 @@ fn at_a_utc_midnight_a_log_published_during_the_stretch_waits_for_its_end() {
     ]);
     publish(&state, &h, block(at(23, 59, 40))).unwrap();
     let midnight = block(on(day2, 0, 0, 0));
+    let hard_at = block(on(day2, 0, 0, 5));
     let mut r = st.renderer();
-    for k in midnight - 500..midnight + 900 {
+    assert!(r.sounding(block(at(23, 59, 35))).contains(&(DAY, "X2".to_string())), "X2 was dropped though it had played");
+    for k in midnight - 500..hard_at {
         assert!(render(&mut r, k).is_some(), "block {k}");
         assert_eq!(r.sounding(k), vec![(DAY, "X3".to_string())], "block {k}");
     }
-    assert_eq!(r.sounding(midnight + 1_200), vec![(day3, "H".to_string())]);
+    for k in hard_at..hard_at + 300 {
+        assert!(render(&mut r, k).is_some(), "block {k}");
+        assert_eq!(r.sounding(k), vec![(day3, "H".to_string())], "block {k}");
+    }
+    let mut p = Planner::open(&st.dir, Settings::default()).unwrap();
+    let hs = p.stretch_holding(hard_at * FPB).unwrap().unwrap();
+    assert_eq!((hs.from_frame, hs.timeline.placed[0].start_frame), (hard_at * FPB, hard_at * FPB), "H is joined part-way");
+    // A renderer started after the publish, and one after the midnight, play the same.
+    let (mut first, mut late) = (st.renderer(), st.renderer());
+    for k in midnight - 3..midnight {
+        render(&mut first, k);
+    }
+    for k in midnight..midnight + 900 {
+        assert_eq!(render(&mut first, k), render(&mut late, k), "block {k}");
+    }
 }
 
 /// An item of the log of 05-31, scheduled at 23:59:50 on 06-01 (a log's items may lie up to

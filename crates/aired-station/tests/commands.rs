@@ -689,7 +689,7 @@ fn a_stop_right_after_a_reload_is_not_delayed() {
 }
 
 /// A reload of a log whose first item has no fixed time is carried out (the log plays), and
-/// the station is told, for the `log-first-item-not-hard:<date>` alarm.
+/// the station is told (the `log_loaded` event line says so).
 #[test]
 fn a_reload_of_a_log_without_a_fixed_start_is_done_and_reported() {
     let tmp = tempfile::tempdir().unwrap();
@@ -792,7 +792,7 @@ fn a_planner_kept_between_commands_stays_up_to_date() {
         i.title = Some(format!("New {}", i.id));
     }
     publish(&st.dir.join("state"), &changed, from + 100).unwrap();
-    let later = first_stretch(&st).to_frame / FRAMES_PER_BLOCK + 150;
+    let later = first_stretch(&st).timeline.to_frame / FRAMES_PER_BLOCK + 150;
     fake.playheads.push_back(Some(later - LOOKAHEAD - commands::COMMAND_MARGIN_BLOCKS));
     let done = commands::run(&mut fake, &req(Command::Skip)).unwrap();
     assert!(done.detail.contains("New i006"), "the kept planner did not see the new version: {}", done.detail);

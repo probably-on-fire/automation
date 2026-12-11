@@ -1,19 +1,26 @@
 //! The planner over days and time zones: a sweep.
 //!
-//! Two hand-made rules for "which logs does a frame read, and what happens at a UTC midnight"
+//! Hand-made rules for "which logs does a frame read, and what happens at a UTC midnight"
 //! have each been right for one half of the world and wrong for the other. So this does not
-//! test one shape: for every whole-hour UTC offset from −12 to +14 and for each of several
-//! log shapes over six consecutive local dates, it checks, across every UTC midnight and
-//! every local midnight of the four middle days:
+//! test one shape: for every whole-hour UTC offset from −12 to +14, a set of half- and
+//! quarter-hour offsets, and zones whose offset changes by an hour on one of the judged days
+//! (a daylight-saving change, both ways), and for each of several log shapes over fourteen
+//! consecutive local dates, it checks, across every UTC midnight and every local midnight of
+//! the four judged days:
 //!
 //! 1. every hard item starts exactly at its time: the stretch before it ends there (nothing
 //!    runs on through it) and the hard item's own stretch starts there, from the beginning of
-//!    its file (it is not joined part-way);
+//!    its file (it is not joined part-way). A log with no hard item at all is started at its
+//!    first item's time as if that item were hard, so its first item is checked the same way;
 //! 2. nothing on air is cut or jumped at a UTC midnight, nor at a local midnight where no
 //!    hard item is due: the item on air in the last frame before is the same item, placed at
 //!    the same frame, in the first frame after;
 //! 3. a planner made fresh just after the midnight, and one whose cache was dropped, give the
 //!    same answers as one that was asked its way through the days, around the midnight.
+//!
+//! A second sweep (`publish_*`) hands the next day's log in while a day is on air, at several
+//! moments, and checks that its first hard item still starts on time, that nothing before the
+//! version's `from_block` changes, that no item is jumped, and that planners agree.
 //!
 //! The library is made of index rows only (an "hour" file, a ten-minute file, fill), so that
 //! a day is 30 items and the whole sweep takes seconds. Blocks rendered from real audio are
@@ -47,14 +54,63 @@ const JUDGED_FROM: i64 = 9;
 const JUDGED_TO: i64 = 13;
 /// The date that has no log in the missing-day shape.
 const MISSING: i64 = 10;
-/// How far a day's log runs over its 24 hours.
+/// The date whose length is 23 or 25 hours in a zone with a daylight-saving change.
+const DST_DAY: i64 = 11;
+/// How far a day's log runs over its day.
 const OVER_S: i64 = 40;
+/// How far short of its day an under-running log ends (fill bridges the rest).
+const UNDER_S: i64 = 300;
 /// The "hour" file is 37 s short of an hour, so that no item of a day begins or ends on a
-/// whole hour but the first: a UTC midnight (a whole hour in every zone here) then falls
-/// inside an item, never between two.
+/// whole, half or quarter hour but the first: a UTC midnight then falls inside an item,
+/// never between two.
 const HOUR_FILE_S: u64 = 3_563;
-/// The day's last file makes 23 "hours" and five ten-minute files up to 24 h and 40 s.
-const LAST_FILE_S: u64 = 86_400 + OVER_S as u64 - 23 * HOUR_FILE_S - 5 * 600;
+
+/// A time zone: minutes east of UTC, and for a zone with a daylight-saving change the
+/// minutes added from the date after `DST_DAY` on (so that day is an hour short or long).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Zone {
+    base_min: i64,
+    dst_min: i64,
+}
+
+impl Zone {
+    const fn fixed(base_min: i64) -> Zone {
+        Zone { base_min, dst_min: 0 }
+    }
+
+    fn offset_min(self, day: i64) -> i64 {
+        self.base_min + if day > DST_DAY { self.dst_min } else { 0 }
+    }
+
+    /// Local midnight of the date `day` days after `FIRST`, as a UTC instant.
+    fn midnight(self, day: i64) -> OffsetDateTime {
+        (FIRST + Duration::days(day)).midnight().assume_utc() - Duration::minutes(self.offset_min(day))
+    }
+
+    /// The length of that local date in seconds (24 hours, or 23 or 25).
+    fn day_len(self, day: i64) -> i64 {
+        (self.midnight(day + 1) - self.midnight(day)).whole_seconds()
+    }
+
+    fn name(self) -> String {
+        let (h, m) = (self.base_min.abs() / 60, self.base_min.abs() % 60);
+        let sign = if self.base_min < 0 { '-' } else { '+' };
+        let dst = match self.dst_min {
+            0 => String::new(),
+            d => format!(" (clocks {} an hour)", if d > 0 { "forward" } else { "back" }),
+        };
+        format!("UTC{sign}{h}:{m:02}{dst}")
+    }
+}
+
+/// Every zone swept: the 27 whole hours, the half and quarter hours in use (Newfoundland,
+/// India, Nepal, central Australia, Chatham), and six with a daylight-saving change.
+fn zones() -> Vec<Zone> {
+    let mut out: Vec<Zone> = (-12..=14).map(|h| Zone::fixed(h * 60)).collect();
+    out.extend([-210, 330, 345, 570, 765].map(Zone::fixed));
+    out.extend([(-300, 60), (60, 60), (600, 60), (-240, -60), (120, -60), (-210, 60)].map(|(base_min, dst_min)| Zone { base_min, dst_min }));
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape_ {
@@ -65,10 +121,20 @@ enum Shape_ {
     Hourly,
     /// One hard item a day, at this local hour; untimed items before and after it.
     OneHardAt(u8),
-    /// As `FirstItemHard`, with no log at all for the third date: fill bridges the day.
+    /// As `FirstItemHard`, with no log at all for one date: fill bridges the day.
     MissingDay,
-    /// No hard item at all.
+    /// No hard item at all; each day runs 40 s over.
     NoHard,
+    /// As `FirstItemHard`, each day five minutes short: fill bridges to the next day.
+    UnderRun,
+    /// No hard item at all, each day five minutes short.
+    NoHardUnderRun,
+}
+
+impl Shape_ {
+    fn under(self) -> bool {
+        matches!(self, Shape_::UnderRun | Shape_::NoHardUnderRun)
+    }
 }
 
 fn frame(t: OffsetDateTime) -> u64 {
@@ -76,7 +142,7 @@ fn frame(t: OffsetDateTime) -> u64 {
 }
 
 /// Local midnight of local date `d` at UTC offset `offset_h` hours, as a UTC instant.
-fn local_midnight(d: Date, offset_h: i64) -> OffsetDateTime {
+fn local_midnight_h(d: Date, offset_h: i64) -> OffsetDateTime {
     d.midnight().assume_utc() - Duration::hours(offset_h)
 }
 
@@ -97,35 +163,56 @@ fn item(id: String, audio: &str, time: OffsetDateTime, timing: Timing) -> Item {
     }
 }
 
-/// The log of local date `d`: 24 hours of items from local midnight plus 40 s.
-fn log_of(shape: Shape_, d: Date, offset_h: i64) -> Log {
-    let t0 = local_midnight(d, offset_h);
+/// The seconds of the file that ends a day of `day_len` seconds, `over` seconds over it
+/// (negative: short of it).
+fn last_file_s(day_len: i64, over: i64) -> u64 {
+    let hours = day_len / 3_600 - 1;
+    (day_len + over - hours * HOUR_FILE_S as i64 - 5 * 600) as u64
+}
+
+/// The log of the date `day` days after `FIRST`: items from local midnight for the whole
+/// local day, plus 40 s (or less five minutes).
+fn log_of(shape: Shape_, zone: Zone, day: i64) -> Log {
+    let t0 = zone.midnight(day);
+    let len = zone.day_len(day);
+    let hours = len / 3_600;
     let mut items = Vec::new();
     match shape {
         Shape_::Hourly => {
-            for h in 0..24i64 {
+            for h in 0..hours {
                 let th = t0 + Duration::hours(h);
-                items.push(item(format!("h{h:02}"), "music/m30.wav", th, Timing::Hard));
-                items.push(item(format!("h{h:02}n"), "music/m30over.wav", th + Duration::minutes(30), Timing::None));
+                items.push(item(format!("h{h:02}"), "music/m29.wav", th, Timing::Hard));
+                items.push(item(format!("h{h:02}n"), "music/m31over.wav", th + Duration::minutes(29), Timing::None));
             }
         }
         _ => {
             let hard_at = match shape {
-                Shape_::FirstItemHard | Shape_::MissingDay => Some(0),
+                Shape_::FirstItemHard | Shape_::MissingDay | Shape_::UnderRun => Some(0),
                 Shape_::OneHardAt(h) => Some(i64::from(h)),
                 _ => None,
             };
-            for h in 0..23i64 {
+            for h in 0..hours - 1 {
                 let timing = if hard_at == Some(h) { Timing::Hard } else { Timing::None };
                 items.push(item(format!("i{h:02}"), "music/hour.wav", t0 + Duration::hours(h), timing));
             }
+            let t = t0 + Duration::hours(hours - 1);
             for k in 0..5i64 {
-                items.push(item(format!("m{k}"), "music/m10.wav", t0 + Duration::hours(23) + Duration::minutes(10 * k), Timing::None));
+                items.push(item(format!("m{k}"), "music/m10.wav", t + Duration::minutes(10 * k), Timing::None));
             }
-            items.push(item("last".into(), "music/last.wav", t0 + Duration::hours(23) + Duration::minutes(50), Timing::None));
+            let over = if shape.under() { -UNDER_S } else { OVER_S };
+            let last = format!("music/last{}.wav", last_file_s(len, over));
+            items.push(item("last".into(), &last, t + Duration::minutes(50), Timing::None));
         }
     }
-    Log { station: "sweep".into(), date: d, items }
+    Log { station: "sweep".into(), date: FIRST + Duration::days(day), items }
+}
+
+/// The items of `log` that start a stretch at their time: its hard items, or, when it has
+/// none, its first item.
+fn hard_items(log: &Log) -> Vec<(String, Date, OffsetDateTime)> {
+    let real: Vec<_> = log.items.iter().filter(|x| x.timing == Timing::Hard).collect();
+    let all = if real.is_empty() { log.items.iter().take(1).collect() } else { real };
+    all.into_iter().map(|x| (x.id.clone(), log.date, x.time)).collect()
 }
 
 /// A row for a "file" that sounds for `seconds` and lets the next item start exactly at its
@@ -167,32 +254,41 @@ impl Lib {
         let dir = tmp.path().join("sweep");
         fs::create_dir_all(&dir).unwrap();
         let mut ix = Index::open_rw(&dir).unwrap();
-        let rows = [
+        let mut rows: Vec<(String, u64)> = [
             ("music/hour.wav", HOUR_FILE_S),
             ("music/m10.wav", 600),
-            ("music/m30.wav", 1_800),
-            ("music/m30over.wav", 1_800 + OVER_S as u64),
-            ("music/last.wav", LAST_FILE_S),
+            // (Not on a half or quarter hour: a UTC midnight in such a zone falls inside an item.)
+            ("music/m29.wav", 1_741),
+            ("music/m31over.wav", 3_600 - 1_741 + OVER_S as u64),
             ("fill/f600.wav", 600),
             ("fill/f60.wav", 60),
             ("fill/f7.wav", 7),
             ("fill/f1.wav", 1),
-        ];
+        ]
+        .map(|(p, s)| (p.to_string(), s))
+        .to_vec();
+        for len in [82_800, 86_400, 90_000] {
+            for over in [OVER_S, -UNDER_S] {
+                let s = last_file_s(len, over);
+                rows.push((format!("music/last{s}.wav"), s));
+            }
+        }
         for (i, (path, seconds)) in rows.iter().enumerate() {
             ix.commit(&row(path, *seconds), Some(EARLY_NS + i as u64)).unwrap();
         }
         Lib { _tmp: tmp, dir }
     }
 
-    /// Publishes the logs of `shape` at `offset_h` (replacing whatever was published).
-    fn publish(&self, shape: Shape_, offset_h: i64) {
+    /// Publishes the logs of `shape` in `zone` for the first `days` dates (replacing whatever
+    /// was published).
+    fn publish(&self, shape: Shape_, zone: Zone, days: i64) {
         let state = self.dir.join("state");
         let _ = fs::remove_dir_all(&state);
-        for i in 0..DAYS {
+        for i in 0..days {
             if shape == Shape_::MissingDay && i == MISSING {
                 continue;
             }
-            publish(&state, &log_of(shape, FIRST + Duration::days(i), offset_h), 0).unwrap();
+            publish(&state, &log_of(shape, zone, i), 0).unwrap();
         }
     }
 
@@ -229,37 +325,65 @@ fn same(a: &Option<(u64, u64, Arc<aired_render::Timeline>)>, b: &Option<(u64, u6
 /// What a zone showed for a shape.
 #[derive(Default)]
 struct Seen {
-    /// Checks 1 to 3 that failed, in words.
+    /// Checks that failed, in words.
     failures: Vec<String>,
-    /// UTC and local midnights at which what is on air changed (recorded for `NoHard`).
-    jumps_at_utc_midnight: u32,
-    jumps_at_local_midnight: u32,
     utc_midnights: u32,
     local_midnights: u32,
+    hard_items: u32,
+}
+
+/// Check 1 for one hard item (`id` of log `d`, due at `t`), into `failures`.
+///
+/// `known_before`: the item's version was in force before its block, so the stretch before it
+/// was planned to end there. (A version in force only from the item's own block cuts what is
+/// on air there without a fade, and there may be nothing on air before it.)
+fn check_hard_start(p: &mut Planner, id: &str, d: Date, t: OffsetDateTime, known_before: bool, failures: &mut Vec<String>) {
+    let hf = frame(t);
+    match p.stretch_at_frame(hf).unwrap() {
+        Some(tl) => {
+            let first = tl.placed.iter().find(|x| x.item_id == *id && x.log_date == d);
+            if tl.from_frame != hf || !first.is_some_and(|x| x.start_frame == hf && x.file_from == 0) {
+                failures.push(format!("hard item {id} of {d} ({t}) does not start a stretch at its time: stretch from {}, placed {first:?}", tl.from_frame));
+            }
+        }
+        None => failures.push(format!("nothing on air at hard item {id} of {d} ({t})")),
+    }
+    match p.stretch_holding(hf).unwrap() {
+        Some(s) if s.from_frame == hf => {}
+        other => failures.push(format!("hard item {id} of {d} ({t}) is joined part-way: {:?}", other.map(|s| s.from_frame))),
+    }
+    match p.stretch_holding(hf - 1).unwrap() {
+        Some(s) if s.to_frame == hf && (!known_before || (s.timeline.to_frame == hf && s.timeline.placed.iter().all(|x| x.end_frame() <= hf))) => {}
+        Some(s) => failures.push(format!(
+            "the stretch before hard item {id} of {d} ({t}) runs on through it, to frame {} (planned to {}, {} s late)",
+            s.to_frame,
+            s.timeline.to_frame,
+            (s.timeline.to_frame.saturating_sub(hf)) / FPS
+        )),
+        None if !known_before => {}
+        // Allowed only where the logs leave nothing before it; they never do here.
+        None => failures.push(format!("nothing on air just before hard item {id} of {d} ({t})")),
+    }
 }
 
 /// Runs the checks for one shape in one zone.
-fn check(lib: &Lib, shape: Shape_, offset_h: i64) -> Seen {
-    lib.publish(shape, offset_h);
+fn check(lib: &Lib, shape: Shape_, zone: Zone) -> Seen {
+    lib.publish(shape, zone, DAYS);
     let mut seen = Seen::default();
-    let from = local_midnight(FIRST + Duration::days(JUDGED_FROM), offset_h);
-    let to = local_midnight(FIRST + Duration::days(JUDGED_TO), offset_h);
+    let from = zone.midnight(JUDGED_FROM);
+    let to = zone.midnight(JUDGED_TO);
     let hards: Vec<(String, Date, OffsetDateTime)> = (0..DAYS)
         .filter(|i| !(shape == Shape_::MissingDay && *i == MISSING))
-        .flat_map(|i| {
-            let l = log_of(shape, FIRST + Duration::days(i), offset_h);
-            let d = l.date;
-            l.items.into_iter().filter(|x| x.timing == Timing::Hard).map(move |x| (x.id, d, x.time))
-        })
+        .flat_map(|i| hard_items(&log_of(shape, zone, i)))
         .filter(|(_, _, t)| *t > from && *t <= to)
         .collect();
     let is_hard_time = |t: OffsetDateTime| hards.iter().any(|(_, _, h)| *h == t);
     let utc_midnights: Vec<OffsetDateTime> =
         (0..=DAYS + 1).map(|i| (FIRST + Duration::days(i)).midnight().assume_utc()).filter(|t| *t > from && *t < to).collect();
     let local_midnights: Vec<OffsetDateTime> =
-        (JUDGED_FROM + 1..JUDGED_TO).map(|i| local_midnight(FIRST + Duration::days(i), offset_h)).filter(|t| !utc_midnights.contains(t)).collect();
+        (JUDGED_FROM + 1..JUDGED_TO).map(|i| zone.midnight(i)).filter(|t| !utc_midnights.contains(t)).collect();
 
-    // The planner that runs through: asked in order of time, every 10 minutes and around
+    // The planner that runs through: asked in order of time, every 30 minutes and around
     // every instant that matters, as an engine on air asks.
     let mut ran = lib.planner();
     let mut instants: Vec<u64> = Vec::new();
@@ -281,29 +405,9 @@ fn check(lib: &Lib, shape: Shape_, offset_h: i64) -> Seen {
     let at = |f: u64| answers.iter().find(|a| a.0 == f).map(|a| a.1.clone()).unwrap_or(None);
 
     // 1. Hard items start exactly at their time.
-    if shape != Shape_::NoHard {
-        for (id, d, t) in &hards {
-            let hf = frame(*t);
-            match ran.stretch_at_frame(hf).unwrap() {
-                Some(tl) => {
-                    let first = tl.placed.iter().find(|x| x.item_id == *id && x.log_date == *d);
-                    if tl.from_frame != hf || !first.is_some_and(|x| x.start_frame == hf && x.file_from == 0) {
-                        seen.failures.push(format!("hard item {id} of {d} ({t}) does not start a stretch at its time: stretch from {}, placed {first:?}", tl.from_frame));
-                    }
-                }
-                None => seen.failures.push(format!("nothing on air at hard item {id} of {d} ({t})")),
-            }
-            match ran.stretch_holding(hf).unwrap() {
-                Some(s) if s.from_frame == hf => {}
-                other => seen.failures.push(format!("hard item {id} of {d} ({t}) is joined part-way: {:?}", other.map(|s| s.from_frame))),
-            }
-            match ran.stretch_at_frame(hf - 1).unwrap() {
-                Some(tl) if tl.to_frame == hf && tl.placed.iter().all(|x| x.end_frame() <= hf) => {}
-                Some(tl) => seen.failures.push(format!("the stretch before hard item {id} of {d} ({t}) runs on through it, to frame {} ({} s late)", tl.to_frame, (tl.to_frame.saturating_sub(hf)) / FPS)),
-                // Allowed only where the logs leave nothing before it; they never do here.
-                None => seen.failures.push(format!("nothing on air just before hard item {id} of {d} ({t})")),
-            }
-        }
+    for (id, d, t) in &hards {
+        seen.hard_items += 1;
+        check_hard_start(&mut ran, id, *d, *t, true, &mut seen.failures);
     }
 
     // 2. Nothing is cut or jumped at a midnight where no hard item is due.
@@ -323,15 +427,8 @@ fn check(lib: &Lib, shape: Shape_, offset_h: i64) -> Seen {
             _ => false,
         };
         if !same_item {
-            if utc {
-                seen.jumps_at_utc_midnight += 1;
-            } else {
-                seen.jumps_at_local_midnight += 1;
-            }
-            if shape != Shape_::NoHard {
-                let which = if utc { "UTC" } else { "local" };
-                seen.failures.push(format!("at the {which} midnight {m}: on air before {a:?}, after {b:?}"));
-            }
+            let which = if utc { "UTC" } else { "local" };
+            seen.failures.push(format!("at the {which} midnight {m}: on air before {a:?}, after {b:?}"));
         }
     };
     for m in &utc_midnights {
@@ -378,30 +475,27 @@ fn check(lib: &Lib, shape: Shape_, offset_h: i64) -> Seen {
 }
 
 /// Every zone for one shape; prints one line per zone and fails if any zone failed.
-fn sweep(shape: Shape_) -> Vec<(i64, Seen)> {
+fn assert_clean(shape: Shape_) {
     let lib = Lib::new();
-    let mut out = Vec::new();
-    for offset in -12..=14i64 {
-        let seen = check(&lib, shape, offset);
+    let mut failed = Vec::new();
+    for zone in zones() {
+        let seen = check(&lib, shape, zone);
         eprintln!(
-            "SWEEP {shape:?} UTC{offset:+}: {} ({} UTC midnights, {} jumps; {} local midnights, {} jumps)",
+            "SWEEP {shape:?} {}: {} ({} hard starts, {} UTC midnights, {} local midnights)",
+            zone.name(),
             if seen.failures.is_empty() { "pass" } else { "FAIL" },
+            seen.hard_items,
             seen.utc_midnights,
-            seen.jumps_at_utc_midnight,
             seen.local_midnights,
-            seen.jumps_at_local_midnight
         );
         for f in seen.failures.iter().take(3) {
             eprintln!("    {f}");
         }
-        out.push((offset, seen));
+        if !seen.failures.is_empty() {
+            failed.push(zone.name());
+        }
     }
-    out
-}
-
-fn assert_clean(shape: Shape_) {
-    let failed: Vec<i64> = sweep(shape).into_iter().filter(|(_, s)| !s.failures.is_empty()).map(|(o, _)| o).collect();
-    assert!(failed.is_empty(), "{shape:?} fails at UTC offsets {failed:?} (see the SWEEP lines)");
+    assert!(failed.is_empty(), "{shape:?} fails in {failed:?} (see the SWEEP lines)");
 }
 
 #[test]
@@ -429,24 +523,225 @@ fn a_missing_day_bridged_by_fill_every_zone() {
     assert_clean(Shape_::MissingDay);
 }
 
-/// Logs with no hard item at all: NOT clean, and not required to be. This records what they
-/// do, so that the documents can say it exactly.
-///
-/// A stretch with no hard item is timed from the first item of the oldest log read, and the
-/// planner follows changes back from a base that moves on by a day at each UTC midnight; with
-/// nothing fixed to converge on, the answers of two days' bases are out of step for good.
-/// So, on a station older than the 7-day look-back, **at every UTC midnight, in every zone,
-/// what is on air changes** (another item, or the same item at another position). The other
-/// checks (a fresh planner and a dropped cache agree with one that ran through) hold: both
-/// engines do the same, so no alarm is raised by the engines disagreeing. The supervisor
-/// warns about such logs (`log-first-item-not-hard`).
+/// Logs with no hard item at all: each is started at its first item's time, as if that item
+/// were hard, so the station plays on across every UTC and local midnight like any other.
 #[test]
-fn no_hard_item_at_all_jumps_at_every_utc_midnight_in_every_zone() {
-    for (offset, seen) in sweep(Shape_::NoHard) {
-        assert!(seen.failures.is_empty(), "UTC{offset:+}: planners disagree: {:?}", seen.failures);
-        assert_eq!(seen.jumps_at_utc_midnight, seen.utc_midnights, "UTC{offset:+}: the recorded behaviour changed (fewer jumps is better: update this test and the documents)");
-        assert_eq!(seen.jumps_at_local_midnight, 0, "UTC{offset:+}");
+fn no_hard_item_at_all_every_zone() {
+    assert_clean(Shape_::NoHard);
+}
+
+#[test]
+fn an_under_running_day_every_zone() {
+    assert_clean(Shape_::UnderRun);
+}
+
+#[test]
+fn an_under_running_day_with_no_hard_item_every_zone() {
+    assert_clean(Shape_::NoHardUnderRun);
+}
+
+// --- a log handed in while the day before it is on air --------------------------------------
+
+/// The day on air when the next day's log is handed in.
+const ON_AIR_DAY: i64 = 10;
+
+/// When the next day's log is published, relative to its first hard item at time H.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum When {
+    /// In force from 23 hours before H.
+    Early,
+    /// From 12 hours before.
+    MidDay,
+    /// From one minute before.
+    MinuteBefore,
+    /// From 20 ms before: inside the fade that ends the day.
+    InsideTheFade,
+    /// From the block of H itself.
+    AtIt,
+    /// From 200 ms after H: the log was handed in with H already inside the look-ahead, so
+    /// H's audio was rendered before the version could be in force.
+    TooLate,
+}
+
+impl When {
+    fn from_block(self, h: OffsetDateTime) -> u64 {
+        let hb = frame(h) / FPB;
+        match self {
+            When::Early => hb - 23 * 360_000,
+            When::MidDay => hb - 12 * 360_000,
+            When::MinuteBefore => hb - 6_000,
+            When::InsideTheFade => hb - 2,
+            When::AtIt => hb,
+            When::TooLate => hb + 20,
+        }
     }
+}
+
+/// Everything sounding at `f` as the renderer mixes it: (item, date, file, the frame it was
+/// placed at, the first file frame, the gain's bits, and how far into its fade-out `f` is).
+type Sounding = Vec<(String, Date, String, u64, u64, u32, Option<(u64, u32)>)>;
+
+fn sounding(p: &mut Planner, f: u64) -> Sounding {
+    let Some(st) = p.stretch_holding(f).unwrap() else { return Vec::new() };
+    let mut out: Sounding = st
+        .timeline
+        .placed
+        .iter()
+        .filter(|x| x.start_frame <= f && f < x.end_frame())
+        .map(|x| {
+            let fade = x.fade_out.filter(|(at, _)| f >= *at).map(|(at, len)| (f - at, len));
+            (x.item_id.clone(), x.log_date, x.store_file.clone(), x.start_frame, x.file_from, x.gain.to_bits(), fade)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Hands the log of the day after `ON_AIR_DAY` in at `when`; returns what failed.
+fn check_publish(lib: &Lib, shape: Shape_, zone: Zone, when: When) -> Vec<String> {
+    let mut failures = Vec::new();
+    lib.publish(shape, zone, ON_AIR_DAY + 1);
+    let next = log_of(shape, zone, ON_AIR_DAY + 1);
+    let (hard_id, hard_date, h) = hard_items(&next).remove(0);
+    let midnight = zone.midnight(ON_AIR_DAY + 1);
+    let from_block = when.from_block(h);
+    let pf = from_block * FPB;
+    let hf = frame(h);
+
+    // The frames asked: every 10 minutes from 26 hours before the next local midnight to
+    // 3 hours after the hard item, and around the instants that matter.
+    let mut frames: Vec<u64> = Vec::new();
+    let mut t = midnight - Duration::hours(26);
+    while t < h + Duration::hours(3) {
+        frames.push(frame(t));
+        t += Duration::minutes(10);
+    }
+    for f in [pf, hf, frame(midnight)] {
+        frames.extend([f - 2_400, f - 480, f - 1, f, f + 1, f + 479, f + 480]);
+    }
+    frames.sort_unstable();
+    frames.dedup();
+
+    // A planner on air before the log is handed in: what it said about the frames before
+    // the version is in force must stay true (those blocks may have been rendered).
+    let mut ran = lib.planner();
+    let before: Vec<(u64, Sounding)> = frames.iter().filter(|f| **f < pf).map(|&f| (f, sounding(&mut ran, f))).collect();
+    publish(&lib.dir.join("state"), &next, from_block).unwrap();
+    assert!(ran.refresh());
+    for (f, was) in &before {
+        let now = sounding(&mut ran, *f);
+        if now != *was {
+            failures.push(format!("frame {f} ({} frames before the version is in force) changed: was {was:?}, now {now:?}", pf - f));
+            break;
+        }
+    }
+    let mut through = Vec::new();
+    for &f in &frames {
+        through.push((sounding(&mut ran, f), key(ran.stretch_holding(f).unwrap())));
+    }
+
+    // A planner started after, asked first past the publish, and the first with its cache
+    // dropped, agree with the one that ran through.
+    let mut fresh = lib.planner();
+    let _ = fresh.stretch_holding(pf + 1).unwrap();
+    ran.drop_cache();
+    for (i, &f) in frames.iter().enumerate() {
+        let a = (sounding(&mut fresh, f), key(fresh.stretch_holding(f).unwrap()));
+        let b = (sounding(&mut ran, f), key(ran.stretch_holding(f).unwrap()));
+        let d = |k: &Option<(u64, u64, Arc<aired_render::Timeline>)>| k.as_ref().map(|k| (k.0, k.1, k.2.from_frame, k.2.to_frame));
+        if a.0 != b.0 || !same(&a.1, &b.1) {
+            failures.push(format!("frame {f} ({:+} from the publish): fresh {:?}, after a dropped cache {:?}", f as i64 - pf as i64, d(&a.1), d(&b.1)));
+            break;
+        }
+        if a.0 != through[i].0 || !same(&a.1, &through[i].1) {
+            failures.push(format!("frame {f} ({:+} from the publish): fresh {:?}, ran through {:?}", f as i64 - pf as i64, d(&a.1), d(&through[i].1)));
+            break;
+        }
+    }
+
+    // Nothing is jumped: from the first frame of the version to an hour past the hard item,
+    // wherever one stretch hands over to the next, whatever is sounding plays on or ended
+    // there by itself, and whatever is new starts from its beginning. (A hard item cuts, and
+    // after silence a stretch may be joined part-way; a log handed in too late for its hard
+    // item is joined part-way by its nature, and is not judged here.)
+    let hard_frames: Vec<u64> =
+        (ON_AIR_DAY..=ON_AIR_DAY + 1).flat_map(|i| hard_items(&log_of(shape, zone, i))).map(|x| frame(x.2)).collect();
+    let end = frame(h + Duration::hours(1));
+    let mut b = pf;
+    while b < end && when != When::TooLate {
+        if let Some(tl) = ran.stretch_at_frame(b - 1).unwrap().filter(|_| !hard_frames.contains(&b)) {
+            let now = sounding(&mut ran, b);
+            let was: Vec<_> = tl.placed.iter().filter(|x| x.start_frame < b && b - 1 < x.end_frame()).collect();
+            let plays_on = |x: &aired_render::Placed| now.iter().any(|n| (&n.0, n.1, n.3, n.4) == (&x.item_id, x.log_date, x.start_frame, x.file_from));
+            let cut = was.iter().find(|x| x.end_frame() > b && !plays_on(x));
+            let joined = now.iter().find(|n| n.3 != b && !was.iter().any(|x| (&n.0, n.1, n.3, n.4) == (&x.item_id, x.log_date, x.start_frame, x.file_from)));
+            if cut.is_some() || joined.is_some() {
+                let s = (b as i64 - hf as i64) / FPS as i64;
+                failures.push(format!("a jump at frame {b} ({s:+} s from the hard item): cut off {:?}, joined part-way {:?}", cut.map(|x| &x.item_id), joined.map(|n| &n.0)));
+                break;
+            }
+        }
+        b = match ran.stretch_holding(b).unwrap() {
+            Some(st) => st.to_frame.max(b + 1),
+            None => ran.no_stretch_until(b).unwrap().unwrap_or(b + 1),
+        };
+    }
+
+    // The hard item starts on time, whenever its log was handed in before it.
+    if when != When::TooLate {
+        check_hard_start(&mut ran, &hard_id, hard_date, h, when != When::AtIt, &mut failures);
+    }
+    failures
+}
+
+fn assert_publish_clean(shape: Shape_) {
+    let lib = Lib::new();
+    let zones = [-480, -300, -210, 0, 60, 330, 600, 840].map(Zone::fixed);
+    let whens = [When::Early, When::MidDay, When::MinuteBefore, When::InsideTheFade, When::AtIt, When::TooLate];
+    let mut failed = Vec::new();
+    for zone in zones {
+        for when in whens {
+            let failures = check_publish(&lib, shape, zone, when);
+            eprintln!("PUBLISH {shape:?} {} {when:?}: {}", zone.name(), if failures.is_empty() { "pass" } else { "FAIL" });
+            for f in failures.iter().take(3) {
+                eprintln!("    {f}");
+            }
+            if !failures.is_empty() {
+                failed.push((zone.name(), when));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{shape:?}: handing the next day's log in fails for {failed:?} (see the PUBLISH lines)");
+}
+
+#[test]
+fn publish_next_day_first_item_hard() {
+    assert_publish_clean(Shape_::FirstItemHard);
+}
+
+#[test]
+fn publish_next_day_no_hard_item() {
+    assert_publish_clean(Shape_::NoHard);
+}
+
+#[test]
+fn publish_next_day_hard_item_every_hour() {
+    assert_publish_clean(Shape_::Hourly);
+}
+
+#[test]
+fn publish_next_day_one_hard_item_at_18() {
+    assert_publish_clean(Shape_::OneHardAt(18));
+}
+
+#[test]
+fn publish_next_day_under_running() {
+    assert_publish_clean(Shape_::UnderRun);
+}
+
+#[test]
+fn publish_next_day_under_running_no_hard_item() {
+    assert_publish_clean(Shape_::NoHardUnderRun);
 }
 
 // --- rendered blocks, from real audio, for a sample of zones --------------------------------
@@ -476,6 +771,16 @@ fn real_station() -> (TempDir, PathBuf) {
 /// hard item cuts the day before exactly at local midnight.
 #[test]
 fn rendered_blocks_agree_across_midnights() {
+    rendered_blocks_agree(Timing::Hard);
+}
+
+/// The same with no hard item at all: each day's first item stands in for one.
+#[test]
+fn rendered_blocks_agree_across_midnights_with_no_hard_item() {
+    rendered_blocks_agree(Timing::None);
+}
+
+fn rendered_blocks_agree(first: Timing) {
     let (_tmp, dir) = real_station();
     let adv = {
         let ix = Index::open_ro(&dir).unwrap();
@@ -488,18 +793,18 @@ fn rendered_blocks_agree_across_midnights() {
         let _ = fs::remove_dir_all(&state);
         for i in 0..5i64 {
             let d = FIRST + Duration::days(i);
-            let t0 = local_midnight(d, offset);
+            let t0 = local_midnight_h(d, offset);
             let items = (0..per_day)
                 .map(|k| {
                     // Scheduled where the chain puts it, kept inside the day for the log's rules.
                     let t = t0 + Duration::seconds((k * 86_399 / per_day).min(86_399));
-                    item(format!("s{k:04}"), if k % 2 == 0 { "music/a.wav" } else { "music/b.wav" }, t, if k == 0 { Timing::Hard } else { Timing::None })
+                    item(format!("s{k:04}"), if k % 2 == 0 { "music/a.wav" } else { "music/b.wav" }, t, if k == 0 { first } else { Timing::None })
                 })
                 .collect();
             publish(&state, &Log { station: "sweep".into(), date: d, items }, 0).unwrap();
         }
         let utc_midnight = frame((FIRST + Duration::days(2)).midnight().assume_utc()) / FPB;
-        let local = frame(local_midnight(FIRST + Duration::days(2), offset)) / FPB;
+        let local = frame(local_midnight_h(FIRST + Duration::days(2), offset)) / FPB;
         for (what, m) in [("UTC", utc_midnight), ("local", local)] {
             let mut through = Renderer::new(&dir, Settings::default()).unwrap();
             let mut out = vec![0.0f32; 960];

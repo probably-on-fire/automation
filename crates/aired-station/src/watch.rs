@@ -454,11 +454,10 @@ impl Reader {
     /// steps back they carry times older than the start), in the order they happened.
     fn read_events(&mut self) -> Vec<(Option<usize>, Value)> {
         // Most lines are of other kinds: only these are parsed.
-        const WANTED: [&str; 17] = [
+        const WANTED: [&str; 16] = [
             "device_lost",
             "open_failed",
             "log_unreadable",
-            "no_hard_anchor",
             "decode_failed",
             "log_list_unreadable",
             "skips_unreadable",
@@ -1109,7 +1108,7 @@ impl<'c> Live<'c> {
                 "The computer's clock moved back. Commands sent just before it moved may take effect later than ones sent after it.",
                 Duration::from_secs(3600),
             ),
-            StationEvent::LogStart { date, fixed } => log_start_alarm(a, date, *fixed),
+            StationEvent::LogStart { date, .. } => log_start_alarm(a, date),
             StationEvent::SupervisorError(what) => {
                 let text = format!("Part of the supervisor ({what}) failed and carried on.");
                 a.raise_for("supervisor-error", Severity::Critical, &text, HOUR);
@@ -1119,22 +1118,12 @@ impl<'c> Live<'c> {
     }
 }
 
-/// A log was taken in (dropped in the folder or reloaded): `log-first-item-not-hard:<date>`
-/// is held while its first item has no fixed time, and cleared by a version that has one. The
-/// log is loaded and played either way. Not raised for a date more than two days past (such
-/// a log no longer plays). A version taken in can be read, so `log-unreadable:<date>` goes.
-fn log_start_alarm(a: &mut impl AlarmSink, date: &str, fixed: bool) {
+/// A log was taken in (dropped in the folder or reloaded): a version taken in can be read, so
+/// `log-unreadable:<date>` goes. (A log whose first item has no fixed time needs no alarm: a
+/// log with no fixed-time item at all starts at its first item's time, see
+/// `docs/engine/log-format.md`.)
+fn log_start_alarm(a: &mut impl AlarmSink, date: &str) {
     a.clear(&format!("log-unreadable:{date}"));
-    let key = format!("log-first-item-not-hard:{date}");
-    let old = crate::commands::parse_date(date).is_some_and(|d| (OffsetDateTime::now_utc().date() - d).whole_days() > 2);
-    if fixed || old {
-        a.clear(&key);
-    } else {
-        let text = format!(
-            "The log for {date} has no fixed start: its first item has no fixed time. It was loaded and will play, but nothing pins its day to the clock, so what is on air can shift or jump (usually once a day). Give its first item a fixed time (\"timing\": \"hard\") and load the log again."
-        );
-        a.hold(&key, Severity::Warning, &text);
-    }
 }
 
 fn capitalised(s: &str) -> String {
@@ -1181,10 +1170,6 @@ fn engine_line(a: &mut impl AlarmSink, kind: &str, v: &Value) {
                 "Version {version} of the {date} log cannot be read; the version before it (if there is one) is playing instead. Load the log again (Reload, or save its file again) to repair it."
             );
             a.hold_for(&format!("log-unreadable:{date}"), Severity::Critical, &text, HOUR);
-        }
-        "no_hard_anchor" => {
-            let text = "A part of the log on air has no fixed-time item to start from, so its timing is not pinned to the clock and what is on air can shift or jump. Give the first item of each day's log a fixed time.";
-            a.hold_for("log-no-fixed-time", Severity::Warning, text, HOUR);
         }
         "log_list_unreadable" | "skips_unreadable" | "commands_unreadable" => {
             let (which, effect) = match kind {
@@ -1345,8 +1330,8 @@ impl Slow {
             return;
         }
         let mut a = lock(alarms);
-        for (date, fixed) in starts {
-            log_start_alarm(&mut *a, &crate::commands::date_text(date), fixed);
+        for (date, _) in starts {
+            log_start_alarm(&mut *a, &crate::commands::date_text(date));
         }
         for ev in events {
             let key = format!("log-invalid:{}", ev.file());
@@ -2260,26 +2245,22 @@ mod tests {
         assert!(snap.holds.is_none());
     }
 
+    /// A log with no fixed start raises no alarm (it starts at its first item's time), and a
+    /// version taken in clears `log-unreadable` for its date.
     #[test]
-    fn a_log_without_a_fixed_start_is_warned_about_until_one_with_it_is_loaded() {
+    fn a_log_taken_in_clears_log_unreadable_and_raises_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = Alarms::open(dir.path(), None);
         let today = crate::commands::date_text(OffsetDateTime::now_utc().date());
-        log_start_alarm(&mut a, &today, false);
-        let active = a.active();
-        assert_eq!(active[0].key, format!("log-first-item-not-hard:{today}"));
-        assert_eq!(active[0].severity, Severity::Warning);
-        assert!(active[0].text.contains("no fixed start") && active[0].text.contains("was loaded and will play"), "{}", active[0].text);
-        log_start_alarm(&mut a, &today, true);
+        log_start_alarm(&mut a, &today);
         assert!(a.active().is_empty());
-        // A log of long ago is not warned about (the folder is read whole at every start).
-        log_start_alarm(&mut a, "2020-01-01", false);
-        assert!(a.active().is_empty());
-        // A version taken in can be read: `log-unreadable` for its date goes.
         engine_line(&mut a, "log_unreadable", &serde_json::json!({"log_date": today, "version": 3, "reason": "empty"}));
         assert!(a.active()[0].text.contains("Version 3"), "{}", a.active()[0].text);
         assert_eq!(a.active()[0].severity, Severity::Critical);
-        log_start_alarm(&mut a, &today, true);
+        log_start_alarm(&mut a, &today);
+        assert!(a.active().is_empty());
+        // The engines' note that a stretch starts at a log's first item is not an alarm.
+        engine_line(&mut a, "no_hard_anchor", &serde_json::json!({}));
         assert!(a.active().is_empty());
     }
 
@@ -2290,7 +2271,6 @@ mod tests {
         let line = |kind: &str| serde_json::json!({"kind": kind, "item_id": "i7", "path": "music/a.wav", "reason": "access denied", "error": "database is locked"});
         for (kind, key, severity) in [
             ("decode_failed", "file-failed:i7", Severity::Warning),
-            ("no_hard_anchor", "log-no-fixed-time", Severity::Warning),
             ("log_list_unreadable", "state-unreadable:log_list_unreadable", Severity::Critical),
             ("skips_unreadable", "state-unreadable:skips_unreadable", Severity::Critical),
             ("commands_unreadable", "state-unreadable:commands_unreadable", Severity::Critical),

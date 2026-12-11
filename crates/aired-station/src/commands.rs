@@ -227,7 +227,7 @@ pub trait OnAir {
     /// `clock-moved-back` alarm.
     fn clock_moved_back(&mut self);
     /// A reload loaded the log for `date`; `fixed` is whether its first item has a fixed time
-    /// (for the `log-first-item-not-hard:<date>` alarm).
+    /// (for the supervisor's `log_loaded` event line).
     fn log_start(&mut self, _date: Date, _fixed: bool) {}
     /// Where the station keeps a planner open between commands, so that a command does not
     /// pay for opening one (the library index, the lists, the chain of the last days): None
@@ -743,7 +743,9 @@ pub fn play_now_skips<'a>(stretch: &'a Stretch, item_id: &str, log_date: Date, f
     if chosen.start_frame <= frame {
         return Err(CommandError::UnknownItem(format!("item {item_id} has already started")));
     }
-    if chosen.start_frame >= stretch.to_frame {
+    // (The stretch's own end, not `stretch.to_frame`: that is only how far this answer was
+    // given for, and stops at a UTC midnight or where a version comes into force.)
+    if chosen.start_frame >= stretch.timeline.to_frame {
         return Err(CommandError::UnknownItem(format!("item {item_id} is not in the part of the log on air now")));
     }
     Ok(placed

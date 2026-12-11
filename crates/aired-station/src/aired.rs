@@ -47,7 +47,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aired_log::{Item, Kind, Log};
 use aired_render::{
-    COMMANDS_FILE, DropReason, FRAMES_PER_BLOCK, FRAMES_PER_DAY, HoldRecord, Outcome, Placed, Planner,
+    COMMANDS_FILE, DropReason, FRAMES_PER_BLOCK, HoldRecord, Outcome, Placed, Planner,
     Settings as RenderSettings, Stretch, read_holds, stopped_at,
 };
 use aired_ring::{Source, SourceRun, events_path, source_runs};
@@ -885,12 +885,13 @@ impl Recorder {
     /// What was on air from block `from − 1` up to block `to`, in air order: each stretch with
     /// the frames the engines played it over, as [`rows`] wants them.
     ///
-    /// The engines ask the planner per frame, and at each UTC midnight the answer is worked
-    /// out afresh from the dates read from then on ([`Planner::stretch_holding`] answers for
-    /// one day). So the walk asks again at each midnight. The same timeline again is the same
-    /// stretch going on; another one took over there, and the one before it ends there. The
-    /// first stretch is followed back over the midnights before it in the same way, so that an
-    /// item on air over a midnight is seen whole from whichever side the walk starts.
+    /// The engines ask the planner per frame, and at each change point (a UTC midnight, a
+    /// version coming into force) the answer is worked out afresh
+    /// ([`Planner::stretch_holding`] answers up to the next one). So the walk asks again at
+    /// each. The same timeline again is the same stretch going on; another one took over
+    /// there, and the one before it ends there. The first stretch is followed back over the
+    /// change points before it in the same way, so that an item on air over one is seen whole
+    /// from whichever side the walk starts.
     fn stretches(&mut self, from: u64, to: u64) -> io::Result<Vec<Stretch>> {
         let mut out: Vec<Stretch> = Vec::new();
         let end = to.saturating_mul(FRAMES_PER_BLOCK);
@@ -914,15 +915,18 @@ impl Recorder {
                 None => f = self.planner.no_stretch_until(f).map_err(io::Error::other)?.unwrap_or(f + 1),
             }
         }
-        // No stretch lasts longer than the planner looks back (7 days).
-        for _ in 0..8 {
+        // The first piece may begin where the engines planned afresh (a UTC midnight, or a
+        // version coming into force) rather than where its stretch began: the pieces before
+        // it are fetched too, back to one that begins a stretch. No stretch lasts longer than
+        // the planner looks back (7 days); the bound allows a publish every few hours as well.
+        for _ in 0..64 {
             let Some(first) = out.first_mut() else { break };
-            if first.from_frame == 0 || first.from_frame % FRAMES_PER_DAY != 0 {
+            if first.from_frame == 0 || first.from_frame <= first.timeline.from_frame {
                 break;
             }
             let Some(mut before) = self.planner.stretch_holding(first.from_frame - 1).map_err(io::Error::other)? else { break };
             if before.to_frame != first.from_frame || before.to_frame >= before.timeline.to_frame {
-                // It ended at the midnight by its own plan: nothing of it goes on.
+                // It ended there by its own plan: nothing of it goes on.
                 break;
             }
             if goes_on(&before, first) {

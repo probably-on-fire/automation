@@ -110,7 +110,7 @@ pub enum StationEvent {
     /// command's from_block) and took effect from now ([`crate::commands`]).
     ClockMovedBack,
     /// A log for `date` (YYYY-MM-DD) was loaded by a reload command; `fixed` is whether its
-    /// first item has a fixed time (the `log-first-item-not-hard:<date>` alarm).
+    /// first item is marked as having a fixed time (information for the event line).
     LogStart { date: String, fixed: bool },
     /// Part of the supervisor's main loop (named) panicked and carried on.
     SupervisorError(String),
