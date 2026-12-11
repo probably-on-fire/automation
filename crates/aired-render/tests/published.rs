@@ -262,7 +262,11 @@ fn a_hard_item_added_ahead_starts_on_time() {
     let mut planner = Planner::open(&st.dir, Settings::default()).unwrap();
     let c = planner.stretch_at(block(at(10, 30, 1))).unwrap().unwrap();
     assert_eq!((c.from_frame, c.to_frame), (frame(at(10, 30, 0)), frame(at(11, 0, 0))));
-    assert_eq!((c.placed[0].item_id.as_str(), c.placed[0].start_frame, c.placed[0].file_from), ("C", frame(at(10, 30, 0)), c.placed[0].file_from));
+    // From its beginning: where a station that had this log all along starts the file.
+    let mut all_along = Planner::open(&only2.dir, Settings::default()).unwrap();
+    let want = all_along.stretch_at(block(at(10, 30, 1))).unwrap().unwrap();
+    assert_eq!(want.placed[0].item_id, "C");
+    assert_eq!((c.placed[0].item_id.as_str(), c.placed[0].start_frame, c.placed[0].file_from), ("C", frame(at(10, 30, 0)), want.placed[0].file_from));
     let before = planner.stretch_holding(frame(at(10, 30, 0)) - 1).unwrap().unwrap();
     assert_eq!(before.to_frame, frame(at(10, 30, 0)));
     assert!(before.timeline.placed.iter().all(|p| p.end_frame() <= frame(at(10, 30, 0))), "something runs on through the hard item");
@@ -286,26 +290,155 @@ fn a_hard_item_moved_earlier_starts_at_its_new_time() {
     assert_eq!(b2.timeline.placed[0].item_id, "B2");
 }
 
-/// A hard item added ahead and taken out again before it is due: the cut is taken back, and
-/// the station sounds as if neither version had been handed in.
+/// v1 with the song on air's audio changed (so that it does not play as v1 did: the stretch
+/// on air plays on, rule 3) and whatever hard items are given between A1 and A2.
+fn edited(a1_audio: &str, between: &[(&str, &str, OffsetDateTime)]) -> Log {
+    let mut items = vec![hard("A1", a1_audio, at(10, 0, 0))];
+    items.extend(between.iter().map(|(id, audio, t)| hard(id, audio, *t)));
+    items.push(hard("A2", "music/a2.wav", at(11, 0, 0)));
+    log(items)
+}
+
+/// The default hard fade, in blocks (50 ms).
+const FADE_BLOCKS: u64 = 5;
+
+/// Three renderers of `st` (one in order, one started late, one asked backwards) agree on
+/// every block of `checked`; what they render.
+fn agreed(st: &Station, checked: &[u64]) -> Vec<Option<Vec<f32>>> {
+    let got = render_all(st, checked);
+    let mut late = st.renderer();
+    let from = checked.len() / 2;
+    for (i, &b) in checked.iter().enumerate().skip(from) {
+        assert!(render(&mut late, b) == got[i], "block {b}: a renderer started later disagrees");
+    }
+    let mut backwards = st.renderer();
+    for (i, &b) in checked.iter().enumerate().rev() {
+        assert!(render(&mut backwards, b) == got[i], "block {b}: a renderer asked backwards disagrees");
+    }
+    got
+}
+
+/// A hard item added ahead by a version that cuts the stretch on air for it, and taken out
+/// again before it is due: the cut is taken back, and the station sounds as if neither
+/// version had been handed in.
 #[test]
 fn a_hard_item_added_and_removed_again_cuts_nothing() {
     let st = Station::new();
-    let only1 = st.copy();
-    let added = log(vec![
-        hard("A1", "music/a1.wav", at(10, 0, 0)),
-        hard("C", "music/c.wav", at(10, 30, 0)),
-        hard("A2", "music/a2.wav", at(11, 0, 0)),
-    ]);
+    let (only1, cut) = (st.copy(), st.copy());
+    let h = at(10, 30, 0);
+    // Not as v1 plays (the song that started the stretch is another file), so the stretch on
+    // air plays on and is cut at the new hard item.
+    let added = edited("music/c.wav", &[("C", "music/b1.wav", h)]);
+    // The hard item is gone again; still not as v1 plays (so this is not rule 2 either).
+    let removed = edited("music/b2.wav", &[]);
     only1.publish(&v1(), 0);
-    st.publish(&v1(), 0);
-    st.publish(&added, block(at(10, 20, 0)));
-    st.publish(&v1(), block(at(10, 25, 0)));
-    let checked = blocks(&[at(10, 20, 0), at(10, 25, 0), at(10, 30, 0), at(11, 0, 0)]);
-    let (got, want) = (render_all(&st, &checked), render_all(&only1, &checked));
-    for (i, &b) in checked.iter().enumerate() {
-        assert!(got[i] == want[i], "block {b}");
+    for s in [&st, &cut] {
+        s.publish(&v1(), 0);
+        s.publish(&added, block(at(10, 20, 0)));
     }
+    let checked = blocks(&[at(10, 20, 0), at(10, 25, 0), h, at(11, 0, 0)]);
+    let want = render_all(&only1, &checked);
+    // The cut was really made: without the third version the stretch on air fades out into
+    // the hard item and the hard item plays.
+    let was_cut = agreed(&cut, &checked);
+    let i = |b: u64| checked.binary_search(&b).unwrap();
+    assert!(was_cut[i(block(h) - 2)] != want[i(block(h) - 2)], "no fade into the hard item: nothing was cut");
+    assert!(was_cut[i(block(h) + 100)] != want[i(block(h) + 100)], "the hard item does not play");
+    for &b in checked.iter().filter(|b| **b < block(h) - FADE_BLOCKS) {
+        assert!(was_cut[i(b)] == want[i(b)], "block {b}: changed before the fade");
+    }
+    let mut planner = Planner::open(&cut.dir, Settings::default()).unwrap();
+    assert_eq!(planner.stretch_holding(frame(h) - 1).unwrap().unwrap().to_frame, frame(h));
+    // Taken out again five minutes before it is due.
+    st.publish(&removed, block(at(10, 25, 0)));
+    let got = agreed(&st, &checked);
+    for (n, &b) in checked.iter().enumerate().filter(|(_, b)| **b < block(at(11, 0, 0))) {
+        assert!(got[n] == want[n], "block {b}: not as if neither version had been handed in");
+    }
+    let mut planner = Planner::open(&st.dir, Settings::default()).unwrap();
+    let s = planner.stretch_holding(frame(h) - 1).unwrap().unwrap();
+    assert_eq!((s.timeline.from_frame, s.to_frame), (frame(at(10, 0, 0)), frame(at(11, 0, 0))), "the cut was not taken back");
+    // Taken out one block before the fade begins: still taken back.
+    let last = st.copy();
+    last.publish(&v1(), 0);
+    last.publish(&added, block(at(10, 20, 0)));
+    last.publish(&removed, block(h) - FADE_BLOCKS - 1);
+    let got = agreed(&last, &checked);
+    for (n, &b) in checked.iter().enumerate().filter(|(_, b)| **b < block(at(11, 0, 0))) {
+        assert!(got[n] == want[n], "block {b}: taken out before the fade, but not as v1");
+    }
+}
+
+/// The same, but the version that takes the hard item out is in force only 20 ms before it
+/// is due: the fade into it has begun (and may be on air), so the cut is kept. Nothing
+/// rendered before that version came into force changes, and the stretch on air ends at the
+/// hard item's time for every renderer.
+#[test]
+fn a_cut_whose_fade_has_begun_is_kept() {
+    let st = Station::new();
+    let (only1, cut) = (st.copy(), st.copy());
+    let h = at(10, 30, 0);
+    let added = edited("music/c.wav", &[("C", "music/b1.wav", h)]);
+    let removed = edited("music/b2.wav", &[]);
+    only1.publish(&v1(), 0);
+    for s in [&st, &cut] {
+        s.publish(&v1(), 0);
+        s.publish(&added, block(at(10, 20, 0)));
+    }
+    st.publish(&removed, block(h) - 2);
+    let checked = blocks(&[at(10, 20, 0), h, at(11, 0, 0)]);
+    let (got, was_cut, uncut) = (agreed(&st, &checked), render_all(&cut, &checked), render_all(&only1, &checked));
+    let i = |b: u64| checked.binary_search(&b).unwrap();
+    // Up to the hard item's time: exactly as cut (the fade included, which v1 does not have).
+    for &b in checked.iter().filter(|b| **b < block(h)) {
+        assert!(got[i(b)] == was_cut[i(b)], "block {b} ({} blocks before the hard item): the cut changed", block(h) - b);
+    }
+    assert!(got[i(block(h) - 1)] != uncut[i(block(h) - 1)], "the fade is not there");
+    let mut planner = Planner::open(&st.dir, Settings::default()).unwrap();
+    let s = planner.stretch_holding(frame(h) - 1).unwrap().unwrap();
+    assert_eq!(s.to_frame, frame(h), "the cut was taken back after its fade began");
+    // After it the newest version plays (its hard item is gone: not what the cut was for).
+    assert!(got[i(block(h) + 100)] != was_cut[i(block(h) + 100)], "the hard item that was taken out plays");
+    assert_eq!(*planner.logs_at(block(h) + 1)[0], removed);
+}
+
+/// A cut already made that a later version moves: to a later time (the stretch on air plays
+/// on to the new time), and to an earlier one (it is cut there instead). Each time the
+/// station sounds as v1 up to the fade into the hard item where it finally is, and from
+/// there as a station that had the last version all along.
+#[test]
+fn a_cut_already_made_moves_with_its_hard_item() {
+    let st0 = Station::new();
+    let h = at(10, 30, 0);
+    for (moved_to, handed_in) in [(at(10, 40, 0), at(10, 25, 0)), (at(10, 27, 0), at(10, 25, 0)), (at(10, 30, 1), block_time(block(h) - FADE_BLOCKS - 1))] {
+        let (st, only1, only3) = (st0.copy(), st0.copy(), st0.copy());
+        let added = edited("music/c.wav", &[("C", "music/b1.wav", h)]);
+        let moved = edited("music/b2.wav", &[("C", "music/b1.wav", moved_to)]);
+        only1.publish(&v1(), 0);
+        only3.publish(&moved, 0);
+        st.publish(&v1(), 0);
+        st.publish(&added, block(at(10, 20, 0)));
+        st.publish(&moved, block(handed_in));
+        let checked = blocks(&[at(10, 20, 0), at(10, 25, 0), h, moved_to, at(11, 0, 0)]);
+        let (got, want1, want3) = (agreed(&st, &checked), render_all(&only1, &checked), render_all(&only3, &checked));
+        let at_new = block(moved_to);
+        for (n, &b) in checked.iter().enumerate() {
+            if b < at_new - FADE_BLOCKS {
+                assert!(got[n] == want1[n], "hard item moved to {moved_to}: block {b} is not as v1");
+            } else if b >= at_new {
+                assert!(got[n] == want3[n], "hard item moved to {moved_to}: block {b} is not as the last version");
+            }
+        }
+        let mut planner = Planner::open(&st.dir, Settings::default()).unwrap();
+        let s = planner.stretch_holding(frame(moved_to) - 1).unwrap().unwrap();
+        assert_eq!((s.timeline.from_frame, s.to_frame), (frame(at(10, 0, 0)), frame(moved_to)), "hard item moved to {moved_to}");
+        let c = planner.stretch_holding(frame(moved_to)).unwrap().unwrap();
+        assert_eq!((c.from_frame, c.timeline.placed[0].item_id.as_str()), (frame(moved_to), "C"));
+    }
+}
+
+fn block_time(b: u64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(b) * 10_000_000).unwrap()
 }
 
 /// A version handed in too late for its hard item (in force from 200 ms after it): nothing
@@ -371,6 +504,14 @@ fn an_edit_ahead_in_the_stretch_on_air_is_played() {
     for (i, &b) in checked.iter().enumerate().filter(|(_, b)| **b < block(at(11, 0, 0))) {
         assert!(got2[i] == want1[i], "block {b}: the song on air was changed");
     }
+    // The planner says which of the two waits, and until when: the same whenever it is asked.
+    let mut planner = Planner::open(&st.dir, Settings::default()).unwrap();
+    assert_eq!(planner.edit_waits_until(change).unwrap(), None, "an edit that is played is said to wait");
+    let mut planner = Planner::open(&st2.dir, Settings::default()).unwrap();
+    assert_eq!(planner.edit_waits_until(change).unwrap(), Some(frame(at(11, 0, 0))));
+    let _ = planner.stretch_at(block(at(11, 30, 0))).unwrap();
+    assert_eq!(planner.edit_waits_until(change).unwrap(), Some(frame(at(11, 0, 0))));
+    assert_eq!(planner.edit_waits_until(change + 1).unwrap(), None, "not a version's first block");
 }
 
 /// Tomorrow's log handed in while today's under-running, playlist-style log is on air: the

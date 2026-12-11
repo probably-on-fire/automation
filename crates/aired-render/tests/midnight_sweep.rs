@@ -22,6 +22,12 @@
 //! moments, and checks that its first hard item still starts on time, that nothing before the
 //! version's `from_block` changes, that no item is jumped, and that planners agree.
 //!
+//! A third (`second_version_over_a_cut_*`) hands in a version that cuts the stretch on air
+//! for a new hard item and then a second one that takes the hard item out again, or moves
+//! it, before the fade into it and inside it: the cut is taken back, kept or moved, nothing
+//! said before the second version changes, and planners (fresh, ran through, asked
+//! backwards, cache dropped) agree.
+//!
 //! The library is made of index rows only (an "hour" file, a ten-minute file, fill), so that
 //! a day is 30 items and the whole sweep takes seconds. Blocks rendered from real audio are
 //! compared in `rendered_blocks_agree_across_midnights` for a sample of zones.
@@ -273,6 +279,11 @@ impl Lib {
                 rows.push((format!("music/last{s}.wav"), s));
             }
         }
+        // A twin of every music file under `alt/`: the same length, another file (for a
+        // version that edits what is on air without moving anything).
+        let twins: Vec<(String, u64)> =
+            rows.iter().filter_map(|(p, s)| p.strip_prefix("music/").map(|name| (format!("alt/{name}"), *s))).collect();
+        rows.extend(twins);
         for (i, (path, seconds)) in rows.iter().enumerate() {
             ix.commit(&row(path, *seconds), Some(EARLY_NS + i as u64)).unwrap();
         }
@@ -494,6 +505,11 @@ fn assert_clean(shape: Shape_) {
         if !seen.failures.is_empty() {
             failed.push(zone.name());
         }
+        // A zone that judged nothing has not passed. (At UTC itself every local midnight is a
+        // UTC one, and is counted there.)
+        assert!(seen.hard_items > 0, "{shape:?} {}: no hard start was judged", zone.name());
+        assert!(seen.utc_midnights > 0, "{shape:?} {}: no UTC midnight was judged", zone.name());
+        assert!(seen.local_midnights > 0 || zone == Zone::fixed(0), "{shape:?} {}: no local midnight was judged", zone.name());
     }
     assert!(failed.is_empty(), "{shape:?} fails in {failed:?} (see the SWEEP lines)");
 }
@@ -628,8 +644,11 @@ fn check_publish(lib: &Lib, shape: Shape_, zone: Zone, when: When) -> Vec<String
     let before: Vec<(u64, Sounding)> = frames.iter().filter(|f| **f < pf).map(|&f| (f, sounding(&mut ran, f))).collect();
     publish(&lib.dir.join("state"), &next, from_block).unwrap();
     assert!(ran.refresh());
+    // (Judged against a planner that never saw the station without the new version: the one
+    // that ran through would only repeat what it remembers.)
+    let mut after = lib.planner();
     for (f, was) in &before {
-        let now = sounding(&mut ran, *f);
+        let now = sounding(&mut after, *f);
         if now != *was {
             failures.push(format!("frame {f} ({} frames before the version is in force) changed: was {was:?}, now {now:?}", pf - f));
             break;
@@ -747,6 +766,198 @@ fn publish_next_day_under_running_no_hard_item() {
 // --- rendered blocks, from real audio, for a sample of zones --------------------------------
 
 /// A station with real (tone) audio, scanned: two songs of about 20 s and fill.
+// --- a second version while a stretch cut by the first is on air ------------------------------
+
+/// What the second version does with the hard item the first one added at time H.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Second {
+    /// Takes it out, ten minutes before H: the cut is taken back.
+    Removed,
+    /// Takes it out, in force 20 ms before H: the fade has begun, the cut is kept.
+    RemovedInsideTheFade,
+    /// Moves it 20 minutes later, ten minutes before H: the cut moves with it.
+    MovedLater,
+    /// Moves it 5 minutes earlier, ten minutes before H.
+    MovedEarlier,
+}
+
+/// The on-air day's log as edited: every music file replaced by its twin (so nothing placed
+/// before the edit plays alike, and the stretch on air plays on), and a hard item at `hard`.
+fn edited_log(shape: Shape_, zone: Zone, hard: Option<OffsetDateTime>) -> Log {
+    let mut log = log_of(shape, zone, ON_AIR_DAY);
+    for it in &mut log.items {
+        it.audio = it.audio.as_ref().map(|a| a.replacen("music/", "alt/", 1));
+    }
+    if let Some(h) = hard {
+        let i = log.items.partition_point(|x| x.time <= h);
+        log.items.insert(i, item("added".into(), "alt/m10.wav", h, Timing::Hard));
+    }
+    log
+}
+
+/// Day `ON_AIR_DAY` is on air; at 12:07 local a version edits it and adds a hard item at
+/// 12:22 (H), which cuts the stretch on air; then a second version does `second`. Returns
+/// what failed.
+fn check_second_publish(lib: &Lib, reference: &Lib, shape: Shape_, zone: Zone, second: Second) -> Vec<String> {
+    let mut failures = Vec::new();
+    let state = lib.dir.join("state");
+    let p1 = zone.midnight(ON_AIR_DAY) + Duration::hours(12) + Duration::minutes(7);
+    let h = p1 + Duration::minutes(15);
+    let (hf, fade) = (frame(h), 50 * FPS / 1_000);
+    let b1 = frame(p1) / FPB;
+    let (b2, new_h) = match second {
+        Second::Removed => (hf / FPB - 60_000, None),
+        Second::RemovedInsideTheFade => (hf / FPB - 2, None),
+        Second::MovedLater => (hf / FPB - 60_000, Some(h + Duration::minutes(20))),
+        Second::MovedEarlier => (hf / FPB - 60_000, Some(h - Duration::minutes(5))),
+    };
+    let (v2, v3) = (edited_log(shape, zone, Some(h)), edited_log(shape, zone, new_h));
+
+    // The station that only ever had the first logs: what is on air, and to when.
+    reference.publish(shape, zone, ON_AIR_DAY + 1);
+    let mut only1 = reference.planner();
+    let whole = only1.stretch_at_frame(hf).unwrap().expect("nothing on air at noon");
+    assert!(whole.from_frame < frame(p1) && whole.to_frame > frame(h + Duration::minutes(30)), "the stretch on air is too short for this check");
+
+    // The frames asked: every minute from 12:00 to 13:10 local, and around every instant.
+    let mut frames: Vec<u64> = (0..70).map(|m| frame(p1 - Duration::minutes(7) + Duration::minutes(m))).collect();
+    for f in [b1 * FPB, b2 * FPB, hf, new_h.map_or(hf, frame), whole.to_frame] {
+        frames.extend([f - 2 * fade, f - fade, f - 480, f - 1, f, f + 1, f + 480, f + 2 * fade]);
+    }
+    frames.sort_unstable();
+    frames.dedup();
+    let want1: Vec<Sounding> = frames.iter().map(|&f| sounding(&mut only1, f)).collect();
+
+    // The station on air: the first version is handed in, and cuts.
+    lib.publish(shape, zone, ON_AIR_DAY + 1);
+    let mut ran = lib.planner();
+    let _ = sounding(&mut ran, frame(p1) - 1);
+    publish(&state, &v2, b1).unwrap();
+    assert!(ran.refresh());
+    let cut = ran.stretch_holding(hf - 1).unwrap();
+    if cut.as_ref().map(|s| (s.to_frame, s.timeline.to_frame)) != Some((hf, hf)) {
+        failures.push(format!("the first version did not cut the stretch on air at its hard item: {:?}", cut.map(|s| (s.to_frame, s.timeline.to_frame))));
+        return failures;
+    }
+    // What it said while only that version was known, for the frames before the second.
+    let before: Vec<(u64, Sounding)> = frames.iter().filter(|f| **f < b2 * FPB).map(|&f| (f, sounding(&mut ran, f))).collect();
+    let cut_sounding: Vec<Sounding> = frames.iter().map(|&f| sounding(&mut ran, f)).collect();
+
+    // The second version.
+    publish(&state, &v3, b2).unwrap();
+    assert!(ran.refresh());
+    let through: Vec<(Sounding, _)> = frames.iter().map(|&f| (sounding(&mut ran, f), key(ran.stretch_holding(f).unwrap()))).collect();
+    let mut fresh = lib.planner();
+    let _ = fresh.stretch_holding(b2 * FPB + 1).unwrap();
+    let mut backwards = lib.planner();
+    let mut back: Vec<Sounding> = frames.iter().rev().map(|&f| sounding(&mut backwards, f)).collect();
+    back.reverse();
+    ran.drop_cache();
+    for (i, &f) in frames.iter().enumerate() {
+        let a = (sounding(&mut fresh, f), key(fresh.stretch_holding(f).unwrap()));
+        let b = (sounding(&mut ran, f), key(ran.stretch_holding(f).unwrap()));
+        if a.0 != b.0 || !same(&a.1, &b.1) || a.0 != through[i].0 || !same(&a.1, &through[i].1) || a.0 != back[i] {
+            failures.push(format!("frame {f} ({:+} from the hard item): planners disagree: fresh {:?}, dropped cache {:?}, ran through {:?}, backwards {:?}", f as i64 - hf as i64, a.0, b.0, through[i].0, back[i]));
+            break;
+        }
+    }
+    // Nothing said before the second version was in force changed.
+    for (f, was) in &before {
+        let now = sounding(&mut fresh, *f);
+        if now != *was {
+            failures.push(format!("frame {f} ({} frames before the second version) changed: was {was:?}, now {now:?}", b2 * FPB - f));
+            break;
+        }
+    }
+    // Up to where the stretch on air ends now, it plays as it always did (but for the fade).
+    let ends = match second {
+        Second::Removed => whole.to_frame,
+        Second::RemovedInsideTheFade => hf,
+        Second::MovedLater | Second::MovedEarlier => new_h.map_or(hf, frame),
+    };
+    let holding = fresh.stretch_holding(ends - 1).unwrap();
+    if holding.as_ref().map(|s| (s.to_frame, s.timeline.from_frame)) != Some((ends, whole.from_frame)) {
+        failures.push(format!("the stretch on air should end at frame {ends} ({:+} from the hard item): {:?}", ends as i64 - hf as i64, holding.map(|s| (s.to_frame, s.timeline.from_frame))));
+    }
+    let faded = if second == Second::Removed { 0 } else { fade };
+    for (i, &f) in frames.iter().enumerate().filter(|(_, f)| **f < ends) {
+        let got = sounding(&mut fresh, f);
+        let ok = if f < ends - faded {
+            got == want1[i]
+        } else {
+            // In the fade: the same items from the same file frames, fading.
+            let bare = |s: &Sounding| s.iter().map(|x| (x.0.clone(), x.1, x.2.clone(), x.3, x.4, x.5)).collect::<Vec<_>>();
+            bare(&got) == bare(&want1[i]) && got.iter().all(|x| x.6.is_some())
+        };
+        if !ok {
+            failures.push(format!("frame {f} ({:+} from the hard item): on air {got:?}, the first log alone plays {:?}", f as i64 - hf as i64, want1[i]));
+            break;
+        }
+        if second == Second::RemovedInsideTheFade && got != cut_sounding[i] {
+            failures.push(format!("frame {f} ({:+} from the hard item): the cut changed after its fade began", f as i64 - hf as i64));
+            break;
+        }
+    }
+    // A hard item moved starts on time where it now is, from its beginning.
+    if let Some(t) = new_h {
+        check_hard_start(&mut fresh, "added", v3.date, t, true, &mut failures);
+    }
+    failures
+}
+
+fn assert_second_publish_clean(shape: Shape_) {
+    let (lib, reference) = (Lib::new(), Lib::new());
+    let zones = [-480, -300, -210, 0, 60, 330, 600, 840].map(Zone::fixed);
+    let seconds = [Second::Removed, Second::RemovedInsideTheFade, Second::MovedLater, Second::MovedEarlier];
+    let mut failed = Vec::new();
+    let mut judged = 0;
+    for zone in zones {
+        for second in seconds {
+            let failures = check_second_publish(&lib, &reference, shape, zone, second);
+            judged += 1;
+            eprintln!("SECOND {shape:?} {} {second:?}: {}", zone.name(), if failures.is_empty() { "pass" } else { "FAIL" });
+            for f in failures.iter().take(3) {
+                eprintln!("    {f}");
+            }
+            if !failures.is_empty() {
+                failed.push((zone.name(), second));
+            }
+        }
+    }
+    assert_eq!(judged, 32);
+    assert!(failed.is_empty(), "{shape:?}: a second version over a cut stretch fails for {failed:?} (see the SECOND lines)");
+}
+
+#[test]
+fn second_version_over_a_cut_first_item_hard() {
+    assert_second_publish_clean(Shape_::FirstItemHard);
+}
+
+#[test]
+fn second_version_over_a_cut_no_hard_item() {
+    assert_second_publish_clean(Shape_::NoHard);
+}
+
+#[test]
+fn second_version_over_a_cut_hard_item_every_hour() {
+    assert_second_publish_clean(Shape_::Hourly);
+}
+
+#[test]
+fn second_version_over_a_cut_one_hard_item_at_18() {
+    assert_second_publish_clean(Shape_::OneHardAt(18));
+}
+
+#[test]
+fn second_version_over_a_cut_under_running() {
+    assert_second_publish_clean(Shape_::UnderRun);
+}
+
+#[test]
+fn second_version_over_a_cut_under_running_no_hard_item() {
+    assert_second_publish_clean(Shape_::NoHardUnderRun);
+}
+
 fn real_station() -> (TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("sweep");

@@ -402,6 +402,44 @@ impl Planner {
         }
     }
 
+    /// Whether the edit that came into force at block `c` (the `from_block` of a listed
+    /// version) waits: `Some(frame)` when the versions in force at `c` are not on air until
+    /// `frame` (rule 3 of the module docs: the stretch on air does not play alike, and plays
+    /// on to its end or to the next hard item) **and** they schedule something else than the
+    /// versions before them did between the start of the stretch on air and `frame`. So an
+    /// operator's change in that span is not heard where the log shows it; `frame` is where
+    /// the new versions take over.
+    ///
+    /// None when the versions take over at `c` (nothing on air, or they play alike), when
+    /// what they change lies after the takeover anyway, and when `c` is not a version's
+    /// `from_block` in force. A pure function of the files and `c`, like every answer here.
+    pub fn edit_waits_until(&mut self, c: u64) -> Result<Option<u64>, RenderError> {
+        let start = c.saturating_mul(FRAMES_PER_BLOCK);
+        if c == 0 || self.index.is_none() || !self.in_force_at(c).iter().any(|(p, _)| p.from_block == c) {
+            return Ok(None);
+        }
+        self.rule(start)?;
+        let base = (c - c % BLOCKS_PER_DAY).saturating_sub(LOOK_BACK_DAYS * BLOCKS_PER_DAY);
+        let Some((at, from)) = self.takeovers.get(&(base, c)).and_then(|t| {
+            let s = t.on_air.as_ref()?;
+            (t.at > start).then_some((t.at, s.tl.from_frame))
+        }) else {
+            return Ok(None);
+        };
+        let mut scheduled = |block: u64| -> Vec<(Date, aired_log::Item)> {
+            let mut items: Vec<(Date, aired_log::Item)> = self
+                .in_force_at(block)
+                .iter()
+                .flat_map(|(p, log)| log.items.iter().map(|i| (p.date, i.clone())))
+                .filter(|(_, i)| (from..at).contains(&time_frame(i.time)))
+                .collect();
+            items.sort_by(|a, b| (a.0, a.1.time, &a.1.id).cmp(&(b.0, b.1.time, &b.1.id)));
+            items
+        };
+        let (was, now) = (scheduled(c - 1), scheduled(c));
+        Ok((was != now).then_some(at))
+    }
+
     /// Events since the last call, oldest first.
     pub fn take_events(&mut self) -> Vec<RenderEvent> {
         std::mem::take(&mut self.events)

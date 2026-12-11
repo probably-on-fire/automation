@@ -222,7 +222,8 @@ pub fn segment_for(
 
 /// The timeline segment `[from_frame, to_frame)` that holds program frame `frame`.
 ///
-/// The logs are yesterday's, today's and tomorrow's where they exist. Only one log per date is
+/// The logs are the ones the caller reads for the frame (the planner: the versions in force
+/// for the four dates from the day before the frame's UTC day to two days after). Only one log per date is
 /// used: of several with the same date, the one with the lowest [`Log::fnv`] (the others are
 /// ignored; on disk there is one file per date). Their items are merged into one sequence
 /// ordered by (scheduled program frame, log date, position in its log), so logs that overlap

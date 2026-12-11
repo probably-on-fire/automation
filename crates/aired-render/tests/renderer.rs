@@ -1503,8 +1503,10 @@ fn segment_without_a_hard_anchor_is_reported_once() {
 // its own UTC date, so at each midnight the oldest date stops being read and a further one
 // starts being read (the dates are D − 1 to D + 2: every log that can hold an item of the
 // frame's UTC day or the next). The planner treats the midnight like a newly published
-// version: the stretch on air plays to its end, and only then do the dates read from the
-// midnight on take over. These tests pin what is rendered; the record of what aired
+// version (the takeover rule in planner.rs): where the dates read from the midnight on play
+// what is on air alike, they take over at the midnight with nothing to hear; otherwise the
+// stretch on air plays on to its end, or to the first hard item they hold if that is
+// earlier. These tests pin what is rendered; the record of what aired
 // (aired-station) follows it. `tests/midnight_sweep.rs` checks every time zone.
 
 /// A log of DAY whose last stretch is on air over the midnight (X3 sounds from 23:59:50 to

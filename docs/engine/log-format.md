@@ -98,43 +98,88 @@ be replaced while the station is on air.)
   that ends the stretch on air is known from the stretch's first block, in every time zone.
   **A log published while a stretch is on air** (the stretch being what plays from one hard
   item to the next) is treated as if it had been there all along wherever that can be done
-  without changing what is already playing:
-  - if the new version plays the same as the old up to the block it comes into force (same
-    start, same items so far), it takes over at that block with nothing to hear: an edit
-    further down the log is played, and a hard item it adds closes the stretch on time, with
-    fill before it if there is room;
-  - if it does not (it would have dropped or moved something that has already played or is
-    playing), the stretch on air plays on as it is and is cut, with the hard fade, at the new
-    version's first hard item, which starts on time;
-  - only a version that comes into force after its own hard item's time is too late: the
-    stretch ends by itself and the new one is joined part-way.
-  Nothing inside the engines' look-ahead ever changes, the item on air is never jumped
-  mid-file, and the answer does not depend on when an engine was started. So tomorrow's log
-  can be handed in at any time today, playlist-style logs included.
+  without changing what is already playing. The engines decide at each *change point* (the
+  block a version comes into force, and every UTC midnight, where the dates read move on):
+  1. **Nothing is on air there:** the new version plays from that block (a stretch that
+     began earlier is joined part-way).
+  2. **The new version plays alike:** it gives a stretch with the same start that places
+     the same items, the same way, up to that block. Then it takes over at that block with
+     nothing to hear: an edit further down the log is played, and a hard item it adds closes
+     the stretch on time, with fill before it if there is room.
+  3. **Otherwise** (it would have dropped, moved or replaced something that has already
+     played or is playing, or it would have started the stretch somewhere else) the stretch
+     on air plays on **as it was**, to its end, or to the first hard item of the versions
+     now in force if that comes first: there it is cut with the hard fade and the hard item
+     starts on time. The new version is heard from that moment. **Its changes to items
+     before that moment are not heard** (see "An edit that waits" below).
+  Nothing inside the engines' look-ahead ever changes, and the answer does not depend on
+  when an engine was started. So tomorrow's log can be handed in at any time today,
+  playlist-style logs included.
+  What the rule does *not* promise:
+  - **Joined part-way.** After rule 3 the new version's stretch is entered where the old
+    one ended, which can be part-way through a file. That happens when a version comes into
+    force after its own hard item's time (too late: the stretch on air ends by itself), and
+    also when the new version no longer has the hard item the old stretch was planned to
+    end at (say it changes the item on air and moves the 11:00 hard item to 11:05: the old
+    stretch still ends at 11:00, with the ending it had planned, and the new log is joined
+    there, mid-item, until 11:05 starts on time). An item on air is never jumped *within*
+    a stretch; a join part-way happens only at such a boundary.
+  - **A cut already under way is finished.** When rule 3 has cut the stretch on air for a
+    hard item and a later version takes that hard item out or moves it, the cut is taken
+    back or moved with it, unless its 50 ms fade has already begun (the faded audio may be
+    on air): then the stretch ends where it was cut. For the same reason a version that
+    comes into force inside those 50 ms with a hard item *before* the cut does not get that
+    item on time. A hard item always starts on time when its version is in force more than
+    50 ms (the hard fade) before it.
   (Until the second review of 2026-12-11 only three dates were read, and east of UTC the
   evening did not yet read the next local day's log.)
-- **At a UTC midnight nothing changes on air.** The dates read move on by a day there, but
-  the stretch on air plays to its end as it is, exactly as when a new version is published
-  (the rule below): the newly read dates take over when it ends. One rule covers both: *a
-  stretch on air never changes; a new version, or the dates moving on, takes effect when it
-  ends.* (Before 2026-12-11 the stretch on air was planned again at each UTC midnight from
-  the dates then read. A station whose log had no hard item between its local midnight and
-  the next UTC midnight, which is 14:00 to 20:00 local time in the Americas, lost its
-  anchor at that moment and jumped part-way through a file, every day.) Proven by a sweep
-  test over every whole-hour UTC offset from −12 to +14 and five shapes of log with at
-  least one hard item a day (`crates/aired-render/tests/midnight_sweep.rs`): hard items
-  start exactly on time and nothing is cut or jumped at a UTC or local midnight.
+- **An edit that waits.** Rule 3 means some edits are not heard where the log shows them.
+  The ordinary cases:
+  - the edit changes an item that has already played or is playing in the stretch on air
+    (the rest of that version waits with it);
+  - **the stretch on air started in a log that is no longer read.** Only four dates are
+    read, so a stretch that began the evening before last UTC midnight in a log now outside
+    them cannot be planned again from its start, and no new version can "play alike". For a
+    station at UTC−8 with one hard item a day at 18:00, that is every edit of today's log
+    handed in between 16:00 (UTC midnight) and 18:00 local: the old version plays to 18:00.
+    The same edit handed in at 15:55 is played. (At UTC−5 with a 23:00 hard item: 19:00 to
+    23:00.) Logs whose first item is hard, and logs with no hard item, are not affected;
+  - **the edit gives a log with no hard item its first one, or takes its only one away.**
+    A log with no hard item starts at its first item; with a hard item it starts at that
+    item instead. Either way the stretch the new version gives starts somewhere else, so it
+    cannot play alike: a playlist-style log on air at noon, edited to add a hard item at
+    15:00 and to change the 13:00 song, plays as it was until 15:00; the 13:00 change is
+    not heard, and the 15:00 item starts on time.
+  In all of these both engines agree, and the supervisor **says so**: when a version is
+  handed in that is not on air from its first block and changes anything before the moment
+  it takes over, it raises the alarm `log-edit-waits` (a warning, one line in the alarms
+  file and on the status page) naming that moment, and clears it when the moment comes or
+  a newer version is on air at once. An edit never waits silently.
+  (`Planner::edit_waits_until`, a pure function of the published files.)
+- **At a UTC midnight** the dates read move on by a day, and the same rule applies as for a
+  new version: where the dates now read play what is on air alike (nearly always: the
+  stretch's own logs are still among them) nothing changes; otherwise the stretch on air
+  plays on to its end, or to the next hard item. One rule covers both: *what is on air
+  plays on; what is new takes over where it plays alike, and otherwise at the stretch's end
+  or at a hard item.* (Before 2026-12-11 the stretch on air was planned again at each UTC
+  midnight from the dates then read. A station whose log had no hard item between its local
+  midnight and the next UTC midnight, which is 14:00 to 20:00 local time in the Americas,
+  lost its anchor at that moment and jumped part-way through a file, every day.) Proven by
+  a sweep test (`crates/aired-render/tests/midnight_sweep.rs`) over 38 time zones (every
+  whole-hour UTC offset from −12 to +14, five half- and quarter-hour offsets, six with a
+  daylight-saving change on a judged day) and 8 shapes of log (first item hard; a hard item
+  every hour; one hard item at 18:00 or at 06:00 local; a missing day; a day that runs
+  short; and two with no hard item at all, one of them running short): hard items start
+  exactly on time, nothing is cut or jumped at a UTC or local midnight, and planners
+  started at different moments agree. A second sweep hands the next day's log in at six
+  moments of the day before; a third hands in a version that cuts the stretch on air and
+  then one that takes the cut back, keeps it (inside its fade) or moves it.
 - **A bad version is skipped.** A version whose file is missing, unreadable, or does not
   match the fnv in its list line counts as absent: the version before it is used, and the
   engine reports it once (`log_unreadable`, with the date and version).
-- **The takeover rule.** A stretch already on air finishes under the log it started with. The
-  new version takes over at the end of that stretch, usually at the old log's next hard
-  item (the top of the hour). From there the stretch the new log gives for that moment plays;
-  if the new log moved a timed event earlier than the old one's, that stretch is joined
-  part-way through. A hard item the new log adds inside the stretch on air is ignored until
-  the stretch ends. Every engine applies the same rule to the same list, so engines started
-  before and after a publish play the same blocks, as long as the publish's `from_block` is
-  later than anything already rendered (which is why publishing tools set it ahead of now).
+- **Every engine applies the same rule to the same list**, so engines started before and
+  after a publish play the same blocks, as long as the publish's `from_block` is later than
+  anything already rendered (which is why publishing tools set it ahead of now).
   The engines follow these changes back for 7 days and no further (a stretch that has been
   on air for longer than that is not kept), so what an engine does at its start does not
   grow with the station's age.
