@@ -96,6 +96,11 @@ be replaced while the station is on air.)
   block. Item times must lie within a day of their log's date, so these four are exactly the
   logs that can hold an item scheduled for the block's UTC day or the next: the hard item
   that ends the stretch on air is known from the stretch's first block, in every time zone.
+  This holds only for a log that was published before that stretch began. A log published
+  while a stretch is on air takes over when the stretch ends by itself, so its first hard item
+  does not cut the stretch short and may be joined part-way. For a log whose only hard item is
+  its first (the import-playlist shape) the stretch is the whole day: publish day N+1's log
+  before day N's first hard item, or day N over-runs into day N+1.
   (Until the second review of 2026-12-11 only three dates were read, and east of UTC the
   evening did not yet read the next local day's log.)
 - **At a UTC midnight nothing changes on air.** The dates read move on by a day there, but

@@ -764,6 +764,15 @@ planning warm, so the time does not grow with the library or the station's age.
   is down the stations play on, but nothing restarts a dead process and no alarm is raised.
 - **Two sound outputs on one station** have been tried only with pretend cards, in one test.
 
+- **Tomorrow's log must be in before today's starts, for playlist-style logs.** A log that
+  arrives while a run of items is on air takes over when that run ends by itself. For a log
+  whose only fixed-time item is its first (what the playlist importer makes), the run is the
+  whole day. So if tomorrow's log is handed in during today, today is not cut at midnight: it
+  plays to its own end and tomorrow's first item is joined part-way. Logs with a fixed-time
+  item every hour are not affected (the wait is at most an hour). Found by the last check of
+  the midnight repair; the zone sweep does not cover it, because it publishes every log in
+  advance. Not changed in this plan.
+
 ## Carried to Plan 4
 
 Everything the reviewers judged real but not needed before the first test on your PC, and
