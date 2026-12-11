@@ -64,14 +64,32 @@ Sample rates from 8 000 to 384 000 Hz are taken; anything else is refused as uns
 | Ogg Vorbis | `.ogg`, `.oga` | Symphonia | from the granule positions | Vorbis comments | none |
 | Ogg Opus, mono or stereo (channel mapping family 0) | `.opus`, `.ogg` | Symphonia's Ogg reader, then libopus 1.3.1 (vendored, built from source, linked statically) | the `OpusHead` pre-skip; the end from the last page's granule position; the header's output gain is applied | Vorbis comments (`OpusTags`) | none |
 
-### Cart chunk timers
+### Cue points a file carries
 
-`AUDs` (audio start), `SEGs` (segue), `AUDe` or `EOD ` (audio end) and `INTe` (intro end) are
-read from an AES46 `cart` chunk in any WAV file, PCM, ADPCM or MPEG. They count frames at the
-file's own rate (the `fmt` chunk's), and are scaled to 48 kHz. A timer that is out of range or
-out of order falls back to the detected point; see `crates/aired-media/src/analyze.rs`. Other
-broadcast chunks (`bext`, `mext`, `LIST`, ...) are passed over. No other cue markers are read
-yet: WAV `cue ` chunks, AIFF `MARK` chunks and cue points in tags are not.
+A file's own cue points are read from three places, trusted in this order; the first that
+gives a usable set is used alone (the points it does not give are detected from the audio,
+and the other places are not mixed in). The index records which one was used
+(`cue_source`: `cart`, `cue`, `tags` or `detected`).
+
+1. **Cart chunk timers.** `AUDs` (audio start), `SEGs` (segue), `AUDe` or `EOD ` (audio end)
+   and `INTe` (intro end), read from an AES46 `cart` chunk in any WAV file, PCM, ADPCM or
+   MPEG. They count frames at the file's own rate (the `fmt` chunk's), and are scaled to
+   48 kHz.
+2. **A WAV `cue ` chunk** whose points are labelled (`labl`, in a `LIST` chunk of type
+   `adtl`) with the same names: `AUDs`, `SEGs`, `AUDe`, `EOD`, `INTe` (case, and trailing
+   spaces or NULs, do not matter; the first point of each name counts; other labels are
+   passed over). A point's position is its sample offset (`dwSampleOffset`), in frames at the
+   file's own rate, scaled to 48 kHz. At most 4096 points and a 1 MiB label list are read.
+3. **Tags** `CUE_IN`, `CUE_OUT`, `SEGUE` and `INTRO` (intro end), each a time in seconds
+   from the start of the audio (a decimal number, at least 0): ID3v2 `TXXX` frames, Vorbis
+   comments (Ogg, Opus, FLAC) and MP4 free-form tags (`----:…:CUE_IN`). A value that is not
+   such a number is passed over.
+
+Within the set used, a point that is out of range or out of order falls back to the detected
+point; a set that cannot be used at all (say, its start after its end, or nothing in it in
+range) gives way to the next place. See `crates/aired-media/src/analyze.rs`. Other broadcast
+chunks (`bext`, `mext`, `LIST` of other types, ...) are passed over. AIFF `MARK` chunks are
+not read.
 
 ### Details by format
 

@@ -194,6 +194,8 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     let (status, analysis) = if status == "ok" {
         let cue_source = match r.get::<_, String>(13)?.as_str() {
             "cart" => CueSource::Cart,
+            "cue" => CueSource::CueChunk,
+            "tags" => CueSource::Tags,
             "detected" => CueSource::Detected,
             other => {
                 return Err(rusqlite::Error::InvalidColumnType(
@@ -323,6 +325,25 @@ impl Index {
              AND f.version = (SELECT MAX(g.version) FROM files g WHERE g.path = f.path)";
         let count: i64 = self.conn.prepare_cached(sql)?.query_row(params![reason], |r| r.get(0))?;
         Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Calls `f(path, store file)` for every path whose newest row is ok and names a store
+    /// file, in path order, until `f` returns false. Rows are read one at a time, so a caller
+    /// that stops early (the store check, at the first file it finds) reads a few rows, not the
+    /// whole library.
+    pub fn each_store_file(&self, mut f: impl FnMut(&str, &str) -> bool) -> Result<(), IndexError> {
+        let sql = "SELECT f.path, f.store_file FROM files f WHERE f.status = 'ok' AND f.store_file IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM files g WHERE g.path = f.path AND g.version > f.version) ORDER BY f.path";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let path: String = r.get(0)?;
+            let file: String = r.get(1)?;
+            if !f(&path, &file) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The newest row of every path as of `as_of_ns`, whatever its status, sorted by path.
@@ -473,6 +494,8 @@ fn insert(
             opt("intro_end", a.and_then(|a| a.intro_end))?,
             a.map(|a| match a.cue_source {
                 CueSource::Cart => "cart",
+                CueSource::CueChunk => "cue",
+                CueSource::Tags => "tags",
                 CueSource::Detected => "detected",
             }),
             a.map(|a| a.loudness_lufs),

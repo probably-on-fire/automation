@@ -9,6 +9,7 @@ publish = false
 aired-log = { path = "../aired-log" }
 aired-proc = { path = "../aired-proc" }
 aired-media = { path = "../aired-media" }
+aired-ring = { path = "../aired-ring" }
 clap = { workspace = true, features = ["derive"] }
 rusqlite.workspace = true
 serde = { workspace = true, features = ["derive"] }

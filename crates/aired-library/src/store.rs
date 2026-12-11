@@ -99,22 +99,23 @@ struct StoreLook {
 
 fn look_at_store(station_dir: &Path, index: &Index, stop_at_first_present: bool) -> io::Result<StoreLook> {
     let store = station_dir.join(STORE_DIR);
-    let rows = index.rows(u64::MAX).map_err(io::Error::other)?;
     let mut look = StoreLook { missing: Vec::new(), present: 0, unknown: 0 };
-    for row in rows {
-        let (Status::Ok, Some(file)) = (&row.status, &row.store_file) else { continue };
-        match fs::metadata(store.join(file)) {
-            Ok(_) => {
-                look.present += 1;
-                if stop_at_first_present {
-                    break;
+    index
+        .each_store_file(|path, file| {
+            match fs::metadata(store.join(file)) {
+                Ok(_) => {
+                    look.present += 1;
+                    if stop_at_first_present {
+                        return false;
+                    }
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => look.missing.push(path.to_string()),
+                // Cannot tell (a share that is away): not "missing".
+                Err(_) => look.unknown += 1,
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => look.missing.push(row.path),
-            // Cannot tell (a share that is away): not "missing".
-            Err(_) => look.unknown += 1,
-        }
-    }
+            true
+        })
+        .map_err(io::Error::other)?;
     Ok(look)
 }
 
@@ -132,7 +133,10 @@ fn look_at_store(station_dir: &Path, index: &Index, stop_at_first_present: bool)
 /// afresh: the supervisor's `store-away` alarm says so.)
 ///
 /// A library of fewer than [`crate::MASS_REMOVAL_MIN`] converted files is never "away": its
-/// lost files are converted again, as before. Costs one `stat` when the store is there.
+/// lost files are converted again, as before. Cheap enough for every pass of a watch over a
+/// large library: when the store is there it reads index rows one at a time and stops at the
+/// first file it finds (usually the first row: one row and one `stat`). Only while the store
+/// is away (or nearly all its files are lost) does it look at every row.
 pub fn store_is_away(station_dir: &Path, index: &Index) -> io::Result<bool> {
     let look = look_at_store(station_dir, index, true)?;
     Ok(look.present == 0 && look.missing.len() + look.unknown >= crate::MASS_REMOVAL_MIN)

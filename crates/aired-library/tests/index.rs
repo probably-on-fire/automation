@@ -125,6 +125,51 @@ fn analysis_round_trips_exactly() {
     assert_eq!(back.category, "");
 }
 
+/// Every place cue points can come from is kept as such.
+#[test]
+fn every_cue_source_round_trips() {
+    let (_tmp, dir) = common::station();
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let sources = [CueSource::Cart, CueSource::CueChunk, CueSource::Tags, CueSource::Detected];
+    for (i, source) in sources.into_iter().enumerate() {
+        let path = format!("s{i}.wav");
+        let mut row = ok_row(&path, 1, 10 + i as u64, 96_000);
+        row.analysis.as_mut().unwrap().cue_source = source;
+        ix.append(&row).unwrap();
+        assert_eq!(ix.lookup(&path, u64::MAX).unwrap(), Some(row));
+    }
+}
+
+/// The store check reads the index a row at a time and can stop early: when the store is
+/// there it reads one row, however large the library (it runs on every pass of a watch).
+#[test]
+fn the_store_files_can_be_read_one_row_at_a_time() {
+    let (_tmp, dir) = common::station();
+    let mut ix = Index::open_rw(&dir).unwrap();
+    for i in 0..50u64 {
+        ix.append(&ok_row(&format!("songs/{i:02}.wav"), 1, 10 + i, 96_000)).unwrap();
+    }
+    // A newer version of one path names another file; a removed path names none.
+    ix.append(&ok_row("songs/07.wav", 2, 100, 96_000)).unwrap();
+    ix.append(&rejected_row("songs/08.wav", 2, 101, aired_library::REMOVED)).unwrap();
+    let mut seen = Vec::new();
+    ix.each_store_file(|path, file| {
+        seen.push((path.to_string(), file.to_string()));
+        true
+    })
+    .unwrap();
+    assert_eq!(seen.len(), 49);
+    assert!(seen.contains(&("songs/07.wav".to_string(), format!("ab/{:016x}.wav", 2))));
+    assert!(!seen.iter().any(|(p, _)| p == "songs/08.wav"));
+    let mut calls = 0;
+    ix.each_store_file(|_, _| {
+        calls += 1;
+        false
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+}
+
 #[test]
 fn read_only_open_cannot_write() {
     let (_tmp, dir) = common::station();

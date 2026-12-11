@@ -1,5 +1,8 @@
-//! One pass over `<station-dir>/audio`: new and changed files are converted to the station's
-//! store (see [`crate::store`]) and appended to the index, vanished files get a "removed" row. One bad file or folder never stops the pass.
+//! One pass over the station's audio folder (`<station-dir>/audio` unless another is given,
+//! see [`Folders`]): new and changed files are converted to the station's store (see
+//! [`crate::store`]) and appended to the index, vanished files get a "removed" row. Paths in
+//! the index are relative to the audio folder, wherever it is. One bad file or folder never
+//! stops the pass.
 //!
 //! A one-shot [`scan_once`] analyses a file at once unless it was modified in the last
 //! [`SETTLE_NS`]. A long-running watch ([`watch_pass`]) instead analyses a file only once a pass
@@ -83,6 +86,43 @@ pub struct ScanReport {
     pub store_away: u32,
 }
 
+/// Where a station's library lives: the station folder (the index, the store of converted
+/// audio, `state/`) and the audio folder it indexes. The audio folder may be anywhere; the
+/// index records paths relative to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folders {
+    pub station: PathBuf,
+    pub audio: PathBuf,
+}
+
+impl Folders {
+    /// The usual layout: the audio folder is `<station>/audio`.
+    pub fn of(station: &Path) -> Folders {
+        Folders { station: station.to_path_buf(), audio: station.join(AUDIO_DIR) }
+    }
+
+    /// The audio folder `audio`, or `<station>/audio` when None.
+    pub fn with_audio(station: &Path, audio: Option<&Path>) -> Folders {
+        let mut f = Folders::of(station);
+        if let Some(a) = audio {
+            f.audio = a.to_path_buf();
+        }
+        f
+    }
+}
+
+/// The audio folder's name inside the station folder, when no other is given.
+pub const AUDIO_DIR: &str = "audio";
+
+/// How far a pass has got: audio files handled so far, out of those it found. Given to the
+/// pass's `progress` callback after each file (see [`run_pass`]), so a long first import
+/// can show it is still working.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
+}
+
 /// Passes in a row, after the one that first held them back, that must find the same files
 /// gone (with audio files still in the folder) before a watch applies a mass removal.
 pub const MASS_REMOVAL_CONFIRMATIONS: u32 = 2;
@@ -143,7 +183,7 @@ pub fn scan_until(
     convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
     stop: &dyn Fn() -> bool,
 ) -> ScanReport {
-    pass(station_dir, index, at, convert, &free_bytes, stop, None, false)
+    pass(&Folders::of(station_dir), index, at, convert, &free_bytes, stop, None, false, &mut |_| {})
 }
 
 /// [`scan_once_with`] taking the free space of the store volume from `free` instead of the real
@@ -155,7 +195,7 @@ pub fn scan_with_space(
     convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
     free: &dyn Fn(&Path) -> io::Result<u64>,
 ) -> ScanReport {
-    pass(station_dir, index, at, convert, free, &|| false, None, false)
+    pass(&Folders::of(station_dir), index, at, convert, free, &|| false, None, false, &mut |_| {})
 }
 
 /// [`scan_until`] that applies a mass removal it would hold back (`aired-library scan
@@ -169,7 +209,7 @@ pub fn scan_applying_removals(
     convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
     stop: &dyn Fn() -> bool,
 ) -> ScanReport {
-    pass(station_dir, index, at, convert, &free_bytes, stop, None, true)
+    pass(&Folders::of(station_dir), index, at, convert, &free_bytes, stop, None, true, &mut |_| {})
 }
 
 /// One pass of a long-running watch: as [`scan_until`], except that a new or changed file is
@@ -198,12 +238,30 @@ pub fn watch_pass_with_space(
     free: &dyn Fn(&Path) -> io::Result<u64>,
     stop: &dyn Fn() -> bool,
 ) -> ScanReport {
-    pass(station_dir, index, at, convert, free, stop, Some(memory), false)
+    pass(&Folders::of(station_dir), index, at, convert, free, stop, Some(memory), false, &mut |_| {})
+}
+
+/// The pass behind every function above, for an audio folder anywhere ([`Folders`]): a watch
+/// pass when `memory` is given, else a one-shot scan (`apply_removals` as
+/// [`scan_applying_removals`]). `progress` is called after each audio file found is handled
+/// (whether it was converted, left unchanged, or left for later), and once before the first.
+#[allow(clippy::too_many_arguments)]
+pub fn run_pass(
+    folders: &Folders,
+    index: &mut Index,
+    at: Option<u64>,
+    memory: Option<&mut WatchMemory>,
+    convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
+    stop: &dyn Fn() -> bool,
+    apply_removals: bool,
+    progress: &mut dyn FnMut(Progress),
+) -> ScanReport {
+    pass(folders, index, at, convert, &free_bytes, stop, memory, apply_removals, progress)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn pass(
-    station_dir: &Path,
+    folders: &Folders,
     index: &mut Index,
     at: Option<u64>,
     convert: &mut dyn FnMut(&Path, &Path) -> Result<StoreWritten, MediaError>,
@@ -211,9 +269,11 @@ fn pass(
     stop: &dyn Fn() -> bool,
     mut memory: Option<&mut WatchMemory>,
     apply_removals: bool,
+    progress: &mut dyn FnMut(Progress),
 ) -> ScanReport {
+    let station_dir = folders.station.as_path();
     let mut walk = Walk::default();
-    walk.dir(&station_dir.join("audio"), "");
+    walk.dir(&folders.audio, "");
     let mut report = ScanReport {
         rejected: std::mem::take(&mut walk.bad_names),
         errors: std::mem::take(&mut walk.errors),
@@ -243,7 +303,15 @@ fn pass(
         Some(m) => std::mem::take(&mut m.again),
         None => missing_store_files(station_dir, index).unwrap_or_default().into_iter().collect(),
     };
+    let mut handled = Progress { done: 0, total: walk.files.len() as u64 };
+    progress(handled);
     for file in walk.files {
+        // Counted (and told) at the top of the next turn or after the loop, whichever way
+        // this turn ends.
+        if handled.done > 0 {
+            progress(handled);
+        }
+        handled.done += 1;
         let newest_row = newest.get(&file.rel);
         let live = newest_row.filter(|r| !r.is_removed());
         let same_file = |r: &Row| r.size == file.size && r.mtime_ns == file.mtime_ns;
@@ -389,6 +457,10 @@ fn pass(
                 report.errors.push(format!("{}: {e}", row.path));
             }
         }
+    }
+
+    if handled.done > 0 {
+        progress(handled);
     }
 
     let live_before = newest.values().filter(|r| !r.is_removed()).count();

@@ -86,6 +86,7 @@ dependencies = [
  "aired-log",
  "aired-media",
  "aired-proc",
+ "aired-ring",
  "clap",
  "libc",
  "rusqlite",

@@ -7,9 +7,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::analyze::{Analysis, StreamAnalyzer};
+use crate::analyze::{Analysis, StreamAnalyzer, read_file_cues};
 use crate::cart::{CartTimers, read_cart_timers};
-use crate::decode::{Decoder, MediaError, PROGRAM_RATE, read_tags};
+use crate::decode::{Decoder, MediaError, PROGRAM_RATE};
 use crate::wav_write::wav_header;
 
 /// The stored sample rate, in Hz. Stored files are always stereo, 16-bit.
@@ -69,13 +69,20 @@ impl Drop for TmpGuard {
 /// The source is decoded twice: the first pass finds the peak, the second applies the scale,
 /// rounds (half away from zero, no dither), writes and measures the stored samples.
 pub fn write_store_file(source: &Path, dest: &Path) -> Result<StoreWritten, MediaError> {
-    let scale = pass_one_scale(source)?;
+    write_store_file_with(source, dest, &mut || {})
+}
+
+/// [`write_store_file`], calling `working` after each chunk of about 100 ms of audio it reads
+/// in either pass: a long file can take a minute or more to convert, and the caller (the
+/// library's watch) uses this to show it is still alive. `working` must be cheap.
+pub fn write_store_file_with(source: &Path, dest: &Path, working: &mut dyn FnMut()) -> Result<StoreWritten, MediaError> {
+    let (scale, source_frames) = pass_one_scale(source, working)?;
 
     let mut tmp_name: OsString = dest.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
     let mut guard = TmpGuard { path: tmp.clone(), keep: false };
-    let written = write_pass(source, &tmp, scale)?;
+    let written = write_pass(source, &tmp, scale, source_frames, working)?;
     std::fs::rename(&tmp, dest)?;
     guard.keep = true;
     // So the rename survives a power cut: the caller records the file as playable right after.
@@ -97,16 +104,20 @@ fn sync_dir(dir: &Path) {
 #[cfg(not(unix))]
 fn sync_dir(_dir: &Path) {}
 
-/// Pass one: the gain that keeps the decoded peak inside full scale.
-fn pass_one_scale(source: &Path) -> Result<f32, MediaError> {
+/// Pass one: the gain that keeps the decoded peak inside full scale, and the frames decoded.
+fn pass_one_scale(source: &Path, working: &mut dyn FnMut()) -> Result<(f32, u64), MediaError> {
     let mut decoder = Decoder::open(source)?;
     let mut buf: Vec<f32> = Vec::with_capacity(STORE_CHUNK_FRAMES * 2);
     let mut peak = 0f32;
+    let mut frames = 0u64;
     loop {
         buf.clear();
-        if decoder.read(&mut buf, STORE_CHUNK_FRAMES).map_err(reject_decode_error)? == 0 {
+        let n = decoder.read(&mut buf, STORE_CHUNK_FRAMES).map_err(reject_decode_error)?;
+        if n == 0 {
             break;
         }
+        frames += n as u64;
+        working();
         if buf.iter().any(|s| !s.is_finite()) {
             return Err(MediaError::Rejected("non-finite sample".into()));
         }
@@ -115,7 +126,7 @@ fn pass_one_scale(source: &Path) -> Result<f32, MediaError> {
     if let Some(reason) = decoder.incomplete() {
         return Err(MediaError::Rejected(format!("decode error: {reason}")));
     }
-    Ok(if peak > 1.0 { 1.0 / peak } else { 1.0 })
+    Ok((if peak > 1.0 { 1.0 / peak } else { 1.0 }, frames))
 }
 
 fn reject_decode_error(e: MediaError) -> MediaError {
@@ -125,8 +136,16 @@ fn reject_decode_error(e: MediaError) -> MediaError {
     }
 }
 
-/// Pass two: writes `tmp` and measures what it stores.
-fn write_pass(source: &Path, tmp: &Path, scale: f32) -> Result<StoreWritten, MediaError> {
+/// Pass two: writes `tmp` and measures what it stores. `pass_one_frames` is what pass one
+/// decoded: a different count means the source changed between the passes (it is being
+/// replaced as we read it), which is not the file's fault: an I/O error, tried again later.
+fn write_pass(
+    source: &Path,
+    tmp: &Path,
+    scale: f32,
+    pass_one_frames: u64,
+    working: &mut dyn FnMut(),
+) -> Result<StoreWritten, MediaError> {
     let mut decoder = Decoder::open(source)?;
     let source_rate = decoder.source_rate();
     let mut file = File::create(tmp)?;
@@ -158,12 +177,18 @@ fn write_pass(source: &Path, tmp: &Path, scale: f32) -> Result<StoreWritten, Med
         frames += (buf.len() / 2) as u64;
         file.write_all(&bytes)?;
         analyzer.push(&stored)?;
+        working();
     }
     if let Some(reason) = decoder.incomplete() {
         return Err(MediaError::Rejected(format!("decode error: {reason}")));
     }
-    let source_cart = read_cart_timers(source).unwrap_or_default();
-    let analysis = analyzer.finish(&source_cart, source_rate, read_tags(source))?;
+    if frames != pass_one_frames {
+        return Err(MediaError::Io(std::io::Error::other(format!(
+            "the file changed while it was being converted ({pass_one_frames} then {frames} frames); it is tried again"
+        ))));
+    }
+    let (source_cues, tags) = read_file_cues(source);
+    let analysis = analyzer.finish(&source_cues, source_rate, tags)?;
     debug_assert_eq!(analysis.frames, frames);
 
     let data_len = u32::try_from(frames * BYTES_PER_FRAME)
@@ -514,6 +539,57 @@ mod tests {
         // A source that is not there.
         assert!(write_store_file(&dir.path().join("none.wav"), &dest).is_err());
         assert!(!dest.exists() && !tmp.exists());
+    }
+
+    /// The converter's error paths after pass one has gone well: each leaves neither the file
+    /// nor its temporary file, and says whether it is the file's fault.
+    #[test]
+    fn errors_after_pass_one_leave_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.wav");
+        write_wav_i16(&src, 48_000, 2, &tone(48_000, 2, SHAPE)).unwrap();
+        // Pass two cannot create its temporary file (the folder is not there): an I/O error.
+        let nowhere = dir.path().join("no-such-folder").join("out.wav");
+        assert!(matches!(write_store_file(&src, &nowhere), Err(MediaError::Io(_))));
+        assert!(!nowhere.exists() && !dir.path().join("no-such-folder").exists());
+        // The rename fails (a folder stands where the file goes): the temporary file is gone.
+        let blocked = dir.path().join("blocked.wav");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), b"x").unwrap();
+        assert!(matches!(write_store_file(&src, &blocked), Err(MediaError::Io(_))));
+        assert!(blocked.join("keep").exists());
+        assert!(!dir.path().join("blocked.wav.tmp").exists());
+    }
+
+    /// A source that comes out a different length in pass two than in pass one was being
+    /// replaced while it was read: not the file's fault (an I/O error, tried again later),
+    /// never a stored file of the wrong length.
+    #[test]
+    fn a_source_that_changes_between_the_passes_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.wav");
+        write_wav_i16(&src, 48_000, 2, &tone(48_000, 2, SHAPE)).unwrap();
+        let (scale, frames) = pass_one_scale(&src, &mut || {}).unwrap();
+        let tmp = dir.path().join("out.wav.tmp");
+        match write_pass(&src, &tmp, scale, frames + 1, &mut || {}) {
+            Err(MediaError::Io(e)) => assert!(e.to_string().contains("changed while it was being converted"), "{e}"),
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        // The same counts go through.
+        assert!(write_pass(&src, &tmp, scale, frames, &mut || {}).is_ok());
+    }
+
+    /// The converter says it is working while it works: once per chunk of each pass.
+    #[test]
+    fn the_converter_says_it_is_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.wav");
+        let samples = tone(48_000, 2, SHAPE);
+        write_wav_i16(&src, 48_000, 2, &samples).unwrap();
+        let mut calls = 0u64;
+        let w = write_store_file_with(&src, &dir.path().join("out.wav"), &mut || calls += 1).unwrap();
+        let chunks = w.frames.div_ceil(STORE_CHUNK_FRAMES as u64);
+        assert!(calls >= 2 * chunks - 2 && calls <= 2 * chunks + 2, "{calls} calls for {chunks} chunks a pass");
     }
 
     #[test]

@@ -6,7 +6,8 @@ use std::fs;
 use std::path::Path;
 
 use aired_library::{
-    Index, MASS_REMOVAL_MIN, Status, WatchMemory, scan_applying_removals, scan_once, scan_once_with, watch_pass,
+    Folders, Index, MASS_REMOVAL_MIN, Status, WatchMemory, run_pass, scan_applying_removals, scan_once, scan_once_with,
+    watch_pass,
 };
 use aired_media::MediaError;
 
@@ -625,4 +626,59 @@ fn file_back_unchanged_reuses_its_last_analysis() {
     common::write_tone(&dir, "songs/a.wav", 1_200);
     let r = scan_once_with(&dir, &mut ix, Some(NOW + 4), &mut counting);
     assert_eq!((r.added, calls.get()), (1, 1));
+}
+
+/// The audio folder may be anywhere (another disk, a share): the index names files by their
+/// path inside it, the store and the index stay in the station folder, and a watch over it
+/// behaves as over `<station>/audio`.
+#[test]
+fn a_watch_reads_an_audio_folder_elsewhere() {
+    let (tmp, dir) = common::station();
+    // `write_tone` writes under `<folder>/audio`: the share's audio folder is
+    // `<tmp>/music-share/audio`, outside the station folder.
+    let share = tmp.path().join("music-share");
+    let elsewhere = share.join("audio");
+    common::write_tone(&share, "songs/a.wav", 300);
+    let folders = Folders::with_audio(&dir, Some(&elsewhere));
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let mut memory = WatchMemory::default();
+    let pass = |ix: &mut Index, memory: &mut WatchMemory, at: u64| {
+        run_pass(&folders, ix, Some(at), Some(memory), &mut aired_media::write_store_file, &|| false, false, &mut |_| {})
+    };
+    assert_eq!(pass(&mut ix, &mut memory, NOW).waiting, 1);
+    let r = pass(&mut ix, &mut memory, NOW + 1);
+    assert_eq!((r.added, r.errors.len()), (1, 0), "{r:?}");
+    let row = ix.lookup("songs/a.wav", u64::MAX).unwrap().unwrap();
+    assert_eq!((row.status, row.category.as_str()), (Status::Ok, "songs"));
+    assert!(dir.join("store").join(row.store_file.unwrap()).is_file());
+    // `<station>/audio` (empty here) is not looked at: nothing is removed.
+    let r = pass(&mut ix, &mut memory, NOW + 2);
+    assert_eq!((r.unchanged, r.removed), (1, 0));
+    // Gone from the folder elsewhere: removed.
+    fs::remove_file(elsewhere.join("songs/a.wav")).unwrap();
+    common::write_tone(&share, "songs/keep.wav", 300);
+    let r = pass(&mut ix, &mut memory, NOW + 3);
+    assert_eq!(r.removed, 1, "{r:?}");
+}
+
+/// A pass says how far it has got after each audio file it handles, so a pass that runs for
+/// hours (a first import) can show it is alive.
+#[test]
+fn a_pass_tells_its_progress_file_by_file() {
+    let (_tmp, dir) = common::station();
+    for i in 0..5 {
+        common::write_tone(&dir, &format!("songs/s{i}.wav"), 200);
+    }
+    let mut ix = Index::open_rw(&dir).unwrap();
+    let mut seen = Vec::new();
+    let mut convert = |s: &Path, d: &Path| aired_media::write_store_file(s, d);
+    let folders = Folders::of(&dir);
+    let r = run_pass(&folders, &mut ix, Some(NOW), None, &mut convert, &|| false, false, &mut |p| seen.push((p.done, p.total)));
+    assert_eq!(r.added, 5);
+    assert_eq!(seen, [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
+    // Unchanged files count too.
+    seen.clear();
+    run_pass(&folders, &mut ix, Some(NOW + 1), None, &mut convert, &|| false, false, &mut |p| seen.push((p.done, p.total)));
+    assert_eq!(seen.last(), Some(&(5, 5)));
+    assert_eq!(seen.len(), 6);
 }

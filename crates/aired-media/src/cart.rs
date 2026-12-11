@@ -1,8 +1,12 @@
-//! Reading the post timers of a Broadcast Wave `cart` chunk (AES46-2002).
+//! Reading a WAV file's own cue points: the post timers of a Broadcast Wave `cart` chunk
+//! (AES46-2002), and the `cue ` chunk's points whose labels (`labl`, in a `LIST` chunk of type
+//! `adtl`) are named as the cart timers are (`AUDs`, `SEGs`, `AUDe`, `EOD`, `INTe`; case and
+//! trailing spaces or NULs do not matter).
 //!
 //! The RIFF chunk list is walked with seeks, never read whole, and every step is bounds- and
 //! overflow-checked and moves strictly forward. Anything malformed — a chunk running past the
-//! end of the file, a cart chunk too short to hold its timers — reads as "no cart chunk".
+//! end of the file, a cart chunk too short to hold its timers — ends the walk: what was found
+//! before it counts, the rest reads as absent.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -12,6 +16,13 @@ use std::path::Path;
 const POST_TIMER_OFFSET: u64 = 684;
 /// Eight entries of a four-byte ASCII usage id and a little-endian `u32`.
 const POST_TIMER_BYTES: usize = 8 * 8;
+/// One cue point in a `cue ` chunk: id, position, chunk id, chunk start, block start, sample
+/// offset.
+const CUE_POINT_BYTES: usize = 24;
+/// Cue points read from a `cue ` chunk, at most (the rest are passed over).
+const MAX_CUE_POINTS: usize = 4096;
+/// A `LIST` `adtl` chunk larger than this is passed over (its labels are not read).
+const MAX_ADTL_BYTES: u64 = 1 << 20;
 
 /// The post timers Aired uses, in sample frames at the file's own rate. `None` when absent.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -26,15 +37,54 @@ pub(crate) struct CartTimers {
     pub intro_end: Option<u32>,
 }
 
+/// A WAV file's own cue points, in sample frames at the file's own rate.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct WavCues {
+    /// The cart chunk's timers; `None` when there is no (well-formed) cart chunk.
+    pub cart: Option<CartTimers>,
+    /// The labelled points of the `cue ` chunk; `None` when no point carries a timer's label.
+    pub cue: Option<CartTimers>,
+}
+
 /// The cart timers of the WAV file at `path`; `None` when it is not a RIFF/WAVE file, has no
 /// cart chunk, or its chunk list is malformed before the cart chunk.
 pub(crate) fn read_cart_timers(path: &Path) -> Option<CartTimers> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    find_timers(&mut file, len)
+    read_wav_cues(path).cart
 }
 
+/// The cart timers and labelled cue points of the WAV file at `path` (both absent when it is
+/// not a RIFF/WAVE file).
+pub(crate) fn read_wav_cues(path: &Path) -> WavCues {
+    let Ok(mut file) = File::open(path) else { return WavCues::default() };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return WavCues::default() };
+    walk(&mut file, len)
+}
+
+#[cfg(test)]
 fn find_timers<R: Read + Seek>(r: &mut R, len: u64) -> Option<CartTimers> {
+    walk(r, len).cart
+}
+
+/// Walks the chunk list once, keeping the first `cart`, `cue ` and `LIST`/`adtl` chunks.
+fn walk<R: Read + Seek>(r: &mut R, len: u64) -> WavCues {
+    let mut found = Found::default();
+    let _ = walk_into(r, len, &mut found);
+    WavCues { cart: found.cart, cue: labelled(&found.points, &found.labels) }
+}
+
+#[derive(Default)]
+struct Found {
+    cart: Option<CartTimers>,
+    /// (cue id, sample offset), in the order of the `cue ` chunk.
+    points: Vec<(u32, u32)>,
+    /// (cue id, label text).
+    labels: Vec<(u32, Vec<u8>)>,
+    cue_seen: bool,
+    adtl_seen: bool,
+}
+
+/// None where the walk stops early (anything malformed); what was found so far is kept.
+fn walk_into<R: Read + Seek>(r: &mut R, len: u64, found: &mut Found) -> Option<()> {
     let mut header = [0u8; 12];
     r.seek(SeekFrom::Start(0)).ok()?;
     r.read_exact(&mut header).ok()?;
@@ -56,19 +106,92 @@ fn find_timers<R: Read + Seek>(r: &mut R, len: u64) -> Option<CartTimers> {
         if data_end > len {
             return None;
         }
-        if &chunk[..4] == b"cart" {
-            if size < POST_TIMER_OFFSET + POST_TIMER_BYTES as u64 {
-                return None;
+        match &chunk[..4] {
+            b"cart" if found.cart.is_none() => {
+                if size < POST_TIMER_OFFSET + POST_TIMER_BYTES as u64 {
+                    return None;
+                }
+                let mut timers = [0u8; POST_TIMER_BYTES];
+                r.seek(SeekFrom::Start(data_start.checked_add(POST_TIMER_OFFSET)?)).ok()?;
+                r.read_exact(&mut timers).ok()?;
+                found.cart = Some(parse_post_timers(&timers));
             }
-            let mut timers = [0u8; POST_TIMER_BYTES];
-            r.seek(SeekFrom::Start(data_start.checked_add(POST_TIMER_OFFSET)?)).ok()?;
-            r.read_exact(&mut timers).ok()?;
-            return Some(parse_post_timers(&timers));
+            b"cue " if !found.cue_seen => {
+                found.cue_seen = true;
+                found.points = read_cue_points(r, data_start, size)?;
+            }
+            b"LIST" if !found.adtl_seen && (4..=MAX_ADTL_BYTES).contains(&size) => {
+                let mut body = vec![0u8; usize::try_from(size).ok()?];
+                r.seek(SeekFrom::Start(data_start)).ok()?;
+                r.read_exact(&mut body).ok()?;
+                if &body[..4] == b"adtl" {
+                    found.adtl_seen = true;
+                    found.labels = parse_labels(&body[4..]);
+                }
+            }
+            _ => {}
         }
         // Chunks are word aligned: an odd-sized chunk is followed by a pad byte. The next
         // position is at least 8 bytes on, so the walk always ends.
         pos = data_end.checked_add(size & 1)?;
     }
+}
+
+/// (cue id, sample offset) of each point of a `cue ` chunk of `size` bytes at `at`: a count,
+/// then 24 bytes a point. A count the chunk cannot hold is cut to what it holds.
+fn read_cue_points<R: Read + Seek>(r: &mut R, at: u64, size: u64) -> Option<Vec<(u32, u32)>> {
+    if size < 4 {
+        return None;
+    }
+    let mut count = [0u8; 4];
+    r.seek(SeekFrom::Start(at)).ok()?;
+    r.read_exact(&mut count).ok()?;
+    let fits = usize::try_from((size - 4) / CUE_POINT_BYTES as u64).unwrap_or(usize::MAX);
+    let n = usize::try_from(u32::from_le_bytes(count)).unwrap_or(usize::MAX).min(fits).min(MAX_CUE_POINTS);
+    let mut raw = vec![0u8; n * CUE_POINT_BYTES];
+    r.read_exact(&mut raw).ok()?;
+    let word = |p: &[u8], at: usize| u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
+    Some(raw.chunks_exact(CUE_POINT_BYTES).map(|p| (word(p, 0), word(p, 20))).collect())
+}
+
+/// The `labl` sub-chunks of an `adtl` list (after its type): (cue id, text).
+fn parse_labels(mut body: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let mut labels = Vec::new();
+    while body.len() >= 8 {
+        let size = u32::from_le_bytes([body[4], body[5], body[6], body[7]]) as usize;
+        let Some(data) = body.get(8..8usize.saturating_add(size)) else { break };
+        if &body[..4] == b"labl" && data.len() >= 4 {
+            labels.push((u32::from_le_bytes([data[0], data[1], data[2], data[3]]), data[4..].to_vec()));
+        }
+        let next = 8usize.saturating_add(size).saturating_add(size & 1);
+        body = body.get(next..).unwrap_or(&[]);
+    }
+    labels
+}
+
+/// The timers named by the labels of the cue points, the first point of each name counting.
+/// None when no point carries a timer's name.
+fn labelled(points: &[(u32, u32)], labels: &[(u32, Vec<u8>)]) -> Option<CartTimers> {
+    let mut t = CartTimers::default();
+    let mut eod = None;
+    let mut any = false;
+    for &(id, offset) in points {
+        let Some((_, text)) = labels.iter().find(|(l, _)| *l == id) else { continue };
+        let name = String::from_utf8_lossy(text);
+        let name = name.trim_end_matches(|c: char| c == '\0' || c.is_whitespace()).trim_start();
+        let slot = match name.to_ascii_uppercase().as_str() {
+            "AUDS" => &mut t.start,
+            "SEGS" => &mut t.segue,
+            "AUDE" => &mut t.end,
+            "EOD" => &mut eod,
+            "INTE" => &mut t.intro_end,
+            _ => continue,
+        };
+        any = true;
+        slot.get_or_insert(offset);
+    }
+    t.end = t.end.or(eod);
+    any.then_some(t)
 }
 
 fn parse_post_timers(bytes: &[u8; POST_TIMER_BYTES]) -> CartTimers {

@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use crate::cart::{CartTimers, read_cart_timers};
+use crate::cart::{CartTimers, read_wav_cues};
 use crate::cue::{CueDetector, SILENCE_DBFS};
-use crate::decode::{Decoder, MediaError, PROGRAM_RATE, Tags, read_tags};
+use crate::decode::{Decoder, MediaError, PROGRAM_RATE, Tags, read_tags_and_cues};
 use crate::loudness::LoudnessMeter;
 
 /// Frames read per step; fixed so the floating-point work is always done in the same order.
@@ -12,13 +12,38 @@ const CHUNK_FRAMES: usize = 4800;
 /// Under 100 ms of sound, a file is not fit to play.
 const MIN_SOUND_FRAMES: u64 = PROGRAM_RATE as u64 / 10;
 
-/// Where the cue points came from.
+/// Where the cue points came from. A file's own points are trusted in this order: its cart
+/// chunk, its `cue ` chunk (points labelled as the cart timers are), its tags (`CUE_IN`,
+/// `CUE_OUT`, `SEGUE`, `INTRO`, in seconds). The first of these that gives a usable set of
+/// points is used alone (points it does not give are detected); the others are not mixed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CueSource {
     /// At least one point is the file's own cart-chunk timer; the rest are detected.
     Cart,
+    /// At least one point is a labelled point of the file's `cue ` chunk; the rest are detected.
+    CueChunk,
+    /// At least one point is from the file's tags; the rest are detected.
+    Tags,
     /// All points were detected from the audio.
     Detected,
+}
+
+/// A file's own cue points, by where they are kept (see [`CueSource`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct FileCues {
+    /// Cart timers, in frames at the file's own rate.
+    pub cart: Option<CartTimers>,
+    /// Labelled `cue ` chunk points, in frames at the file's own rate.
+    pub cue_chunk: Option<CartTimers>,
+    /// Tag cue points, in 48 kHz frames.
+    pub tags: Option<CartTimers>,
+}
+
+/// The file's own cue points and its title and artist.
+pub(crate) fn read_file_cues(path: &Path) -> (FileCues, Tags) {
+    let wav = read_wav_cues(path);
+    let (tags, tag_cues) = read_tags_and_cues(path);
+    (FileCues { cart: wav.cart, cue_chunk: wav.cue, tags: tag_cues }, tags)
 }
 
 /// What [`analyze`] measured. Positions are 48 kHz frames counted from the start of the
@@ -65,8 +90,8 @@ pub fn analyze(path: &Path) -> Result<Analysis, MediaError> {
     if let Some(reason) = decoder.incomplete() {
         return Err(MediaError::Rejected(format!("decode error: {reason}")));
     }
-    let cart = read_cart_timers(path).unwrap_or_default();
-    stream.finish(&cart, source_rate, read_tags(path))
+    let (cues, tags) = read_file_cues(path);
+    stream.finish(&cues, source_rate, tags)
 }
 
 /// The measurement behind [`analyze`], fed 48 kHz stereo frames in order, so the same code
@@ -95,8 +120,9 @@ impl StreamAnalyzer {
         Ok(())
     }
 
-    /// Ends the stream. `cart` holds the source file's cart timers in frames at `source_rate`.
-    pub fn finish(self, cart: &CartTimers, source_rate: u32, tags: Tags) -> Result<Analysis, MediaError> {
+    /// Ends the stream. `cues` holds the source file's own cue points ([`read_file_cues`]),
+    /// cart and `cue ` chunk points in frames at `source_rate`.
+    pub fn finish(self, cues_given: &FileCues, source_rate: u32, tags: Tags) -> Result<Analysis, MediaError> {
         let StreamAnalyzer { meter, cues, frames, peak } = self;
         let span = cues
             .span()
@@ -114,7 +140,7 @@ impl StreamAnalyzer {
             cue_out: span.cue_out,
             intro_end: None,
         };
-        let (cues, cue_source) = resolve(detected, cart, source_rate, frames);
+        let (cues, cue_source) = resolve_all(detected, cues_given, source_rate, frames);
         Ok(Analysis {
             frames,
             cue_in: cues.cue_in,
@@ -148,6 +174,25 @@ struct Cues {
 fn to_program_rate(position: u32, rate: u32) -> u64 {
     let rate = u64::from(rate.max(1));
     (u64::from(position) * u64::from(PROGRAM_RATE) + rate / 2) / rate
+}
+
+/// The cue points of the most trusted of the file's own sets that gives a usable one
+/// ([`CueSource`]), else the detected ones.
+fn resolve_all(detected: Cues, given: &FileCues, source_rate: u32, frames: u64) -> (Cues, CueSource) {
+    let sets = [
+        (given.cart, source_rate, CueSource::Cart),
+        (given.cue_chunk, source_rate, CueSource::CueChunk),
+        (given.tags, PROGRAM_RATE, CueSource::Tags),
+    ];
+    for (timers, rate, source) in sets {
+        if let Some(t) = timers {
+            let (c, s) = resolve(detected, &t, rate, frames);
+            if s != CueSource::Detected {
+                return (c, source);
+            }
+        }
+    }
+    (detected, CueSource::Detected)
 }
 
 /// Takes each cart timer that is present and in order; every other point keeps its detected
@@ -332,6 +377,32 @@ mod tests {
         assert_eq!(resolved(c), (DETECTED, CueSource::Detected));
         let c = cart(Some(110_000), None, Some(110_000 + MIN_SOUND_FRAMES as u32), None);
         assert_eq!(resolved(c).1, CueSource::Cart);
+    }
+
+    #[test]
+    fn cart_chunk_beats_cue_chunk_beats_tags() {
+        // Each set names a different cue-in; tags are in 48 kHz frames, the others at 24 kHz.
+        let all = FileCues {
+            cart: Some(cart(Some(6_000), None, None, None)),
+            cue_chunk: Some(cart(Some(7_000), None, None, None)),
+            tags: Some(cart(Some(16_000), None, None, None)),
+        };
+        let at = |given: FileCues| {
+            let (c, source) = resolve_all(DETECTED, &given, 24_000, FRAMES);
+            (c.cue_in, source)
+        };
+        assert_eq!(at(all), (12_000, CueSource::Cart));
+        assert_eq!(at(FileCues { cart: None, ..all }), (14_000, CueSource::CueChunk));
+        assert_eq!(at(FileCues { cart: None, cue_chunk: None, ..all }), (16_000, CueSource::Tags));
+        assert_eq!(at(FileCues::default()), (DETECTED.cue_in, CueSource::Detected));
+        // A set that cannot be used (its start after its end) gives way to the next; the sets
+        // are never mixed: the cue chunk's end does not join the cart's start.
+        let unusable = Some(cart(Some(50_000), None, Some(20_000), None));
+        assert_eq!(at(FileCues { cart: unusable, ..all }), (14_000, CueSource::CueChunk));
+        assert_eq!(at(FileCues { cart: unusable, cue_chunk: unusable, ..all }), (16_000, CueSource::Tags));
+        let with_end = FileCues { cue_chunk: Some(cart(None, None, Some(45_000), None)), ..all };
+        let (c, source) = resolve_all(DETECTED, &with_end, 24_000, FRAMES);
+        assert_eq!((c.cue_in, c.cue_out, source), (12_000, DETECTED.cue_out, CueSource::Cart));
     }
 
     #[test]

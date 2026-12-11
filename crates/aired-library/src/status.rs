@@ -1,7 +1,17 @@
 //! `<station-dir>/state/library-status.json`: what the last pass of a watch found that the
-//! index itself does not record, for the supervisor's alarms:
-//! `{"held_removals":N,"disk_full":N,"store_away":N,"store_is_away":bool,"last_pass_wall_ms":N}`. Written by `aired-library watch`
-//! after every pass (temporary file, sync, rename), so a reader sees a whole file or none.
+//! index itself does not record, for the supervisor's alarms, and whether the watch is alive:
+//! `{"held_removals":N,"disk_full":N,"store_away":N,"store_is_away":bool,"last_pass_wall_ms":N,
+//! "alive_wall_ms":N,"pass_files_done":N,"pass_files_total":N}`.
+//!
+//! Written by `aired-library watch` (temporary file, sync, rename, so a reader sees a whole
+//! file or none) when it starts, after every pass, and **during a pass at least every
+//! [`ALIVE_EVERY_MS`]** while it is getting on with files. A first import of a large library
+//! can take hours; `last_pass_wall_ms` stays where it was all that time, but `alive_wall_ms`
+//! keeps moving, and `pass_files_done` of `pass_files_total` says how far the pass has got.
+//! A reader that wants to know whether the watch is alive and working looks at
+//! `alive_wall_ms` (falling back to `last_pass_wall_ms` for a file written before it existed):
+//! it moves at least every [`ALIVE_EVERY_MS`], except while one single file is being converted,
+//! which for a file of several hours on a slow PC can take a minute or two.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -12,7 +22,10 @@ use serde::{Deserialize, Serialize};
 /// The status file's name, in `<station-dir>/state`.
 pub const STATUS_FILE: &str = "library-status.json";
 
-/// What the last watch pass found.
+/// How often, at least, a watch that is getting on with a pass says so (`alive_wall_ms`).
+pub const ALIVE_EVERY_MS: u64 = 10_000;
+
+/// What the last watch pass found, and how far the pass under way has got.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryStatus {
     /// Vanished files whose removal the pass held back (a mass removal, or an audio folder
@@ -28,8 +41,27 @@ pub struct LibraryStatus {
     /// a file is waiting for it. Absent in an older file: false.
     #[serde(default)]
     pub store_is_away: bool,
-    /// When the pass ended, Unix ms.
+    /// When the last pass ended, Unix ms (0 before the first has).
     pub last_pass_wall_ms: u64,
+    /// The last sign of life, Unix ms: the watch's start, the end of a pass, or progress
+    /// during one (written at least every [`ALIVE_EVERY_MS`] while files are being handled).
+    /// Absent in an older file: 0 (use `last_pass_wall_ms`).
+    #[serde(default)]
+    pub alive_wall_ms: u64,
+    /// Audio files the pass under way has handled so far; 0 between passes.
+    #[serde(default)]
+    pub pass_files_done: u64,
+    /// Audio files the pass under way found; 0 between passes.
+    #[serde(default)]
+    pub pass_files_total: u64,
+}
+
+impl LibraryStatus {
+    /// When the watch last showed it was alive: `alive_wall_ms`, or for a file written before
+    /// that field existed, `last_pass_wall_ms`.
+    pub fn alive_at_wall_ms(&self) -> u64 {
+        self.alive_wall_ms.max(self.last_pass_wall_ms)
+    }
 }
 
 /// `<station_dir>/state/library-status.json`
@@ -69,7 +101,16 @@ mod tests {
     fn status_round_trips_and_a_missing_one_is_none() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read_status(dir.path()).unwrap(), None);
-        let s = LibraryStatus { held_removals: 12, disk_full: 1, store_away: 3, store_is_away: true, last_pass_wall_ms: 1_800_000_000_000 };
+        let s = LibraryStatus {
+            held_removals: 12,
+            disk_full: 1,
+            store_away: 3,
+            store_is_away: true,
+            last_pass_wall_ms: 1_800_000_000_000,
+            alive_wall_ms: 1_800_000_009_000,
+            pass_files_done: 7,
+            pass_files_total: 40,
+        };
         write_status(dir.path(), &s).unwrap();
         assert_eq!(read_status(dir.path()).unwrap(), Some(s));
         let text = fs::read_to_string(status_path(dir.path())).unwrap();
@@ -79,5 +120,6 @@ mod tests {
         fs::write(status_path(dir.path()), r#"{"held_removals":1,"disk_full":0,"last_pass_wall_ms":5}"#).unwrap();
         let old = read_status(dir.path()).unwrap().unwrap();
         assert_eq!((old.held_removals, old.store_away, old.store_is_away, old.last_pass_wall_ms), (1, 0, false, 5));
+        assert_eq!((old.alive_wall_ms, old.pass_files_done, old.pass_files_total, old.alive_at_wall_ms()), (0, 0, 0, 5));
     }
 }

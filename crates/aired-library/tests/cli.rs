@@ -224,8 +224,9 @@ fn import_publishes_and_replace_works_on_air() {
     assert_eq!(published.len(), 1);
     let v1 = &published[0];
     assert_eq!((v1.date, v1.version), (today, 1));
-    // In force 2 s from now: past anything an engine has rendered.
-    assert!((before + 200..=after + 200).contains(&v1.from_block), "{} not in {before}+200..={after}+200", v1.from_block);
+    // With no playhead to read, in force 8 s past the PC clock: past anything an engine has
+    // rendered, even while an output catches up a clock step.
+    assert!((before + 800..=after + 800).contains(&v1.from_block), "{} not in {before}+800..={after}+800", v1.from_block);
     assert_eq!(aired_log::load_version(&state, v1).unwrap(), read_log(&dir, today));
 
     // Today's log is replaced while engines may be playing it: a new version is published.
@@ -384,7 +385,7 @@ fn prepare_fallback_writes_pcm16_48k() {
     assert_eq!(names(&fb), ["0001.wav"]);
     let mut top = names(&dir);
     top.retain(|n| n != "library.sqlite-wal" && n != "library.sqlite-shm");
-    assert_eq!(top, ["audio", "fallback", "library.sqlite", "store"]);
+    assert_eq!(top, ["audio", "fallback", "library.lock", "library.sqlite", "store"]);
 
     let err = failed(&run(&dir, &["prepare-fallback", "nothing-here"]));
     assert!(err.contains("nothing-here"), "{err}");
@@ -578,4 +579,231 @@ fn watch_refuses_a_bad_station_id_for_the_pid_file() {
     let rt = tmp.path().join("run");
     let out = run(&dir, &["watch", "--runtime-dir", rt.to_str().unwrap(), "--station", "../x"]);
     assert!(failed(&out).contains("bad station id"));
+}
+
+/// The audio folder can be anywhere (`--audio-dir`, before or after the command): the index
+/// names files by their path inside it, and every command that reads audio reads it there.
+#[test]
+fn audio_dir_elsewhere_is_scanned_with_relative_paths() {
+    let (tmp, dir) = common::station();
+    fs::remove_dir(dir.join("audio")).unwrap();
+    // `write_tone` writes under `<folder>/audio`.
+    let share = tmp.path().join("share");
+    common::write_tone(&share, "songs/a.wav", 1_000);
+    common::write_tone(&share, "ids/z.wav", 400);
+    let audio = share.join("audio");
+    let audio_arg = audio.to_str().unwrap();
+    ok(&run(&dir, &["--audio-dir", audio_arg, "scan", "--effective-ns", "1000"]));
+    let list = ok(&run(&dir, &["list", "--audio-dir", audio_arg]));
+    assert!(list.contains("ids/z.wav\tv1\tok") && list.contains("songs/a.wav\tv1\tok"), "{list}");
+    assert!(!list.contains(audio_arg), "paths are relative to the audio folder: {list}");
+    assert!(!dir.join("audio").exists(), "the station's own audio folder was made");
+    // A scan without --audio-dir looks at <station>/audio, which is not there: it removes
+    // nothing (a missing folder is never a reason to).
+    let out = run(&dir, &["scan"]);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("removed 1"));
+    // The playlist and fallback commands read the files there too.
+    fs::write(dir.join("p.m3u"), "songs/a.wav\nids/z.wav\n").unwrap();
+    ok(&run(&dir, &["--audio-dir", audio_arg, "import-playlist", "p.m3u", "--start", "2030-01-01T10:00:00Z"]));
+    let log = read_log(&dir, date!(2030 - 01 - 01));
+    assert_eq!(log.items.iter().map(|i| i.audio.clone().unwrap()).collect::<Vec<_>>(), ["songs/a.wav", "ids/z.wav"]);
+    ok(&run(&dir, &["--audio-dir", audio_arg, "prepare-fallback", "songs/a.wav"]));
+    assert_eq!(names(&dir.join("fallback")), ["0001.wav"]);
+}
+
+/// `--audio-dir` given to a watch: it converts what is there.
+#[test]
+fn watch_takes_an_audio_dir() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let (tmp, dir) = common::station();
+    let share = tmp.path().join("share");
+    common::write_tone(&share, "songs/a.wav", 300);
+    let watch = Watch(
+        Command::new(env!("CARGO_BIN_EXE_aired-library"))
+            .arg("--station-dir")
+            .arg(&dir)
+            .args(["watch", "--interval-seconds", "1", "--audio-dir"])
+            .arg(share.join("audio"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let found = loop {
+        let row = Index::open_ro(&dir).ok().and_then(|ix| ix.lookup("songs/a.wav", u64::MAX).ok().flatten());
+        if row.is_some() || Instant::now() > deadline {
+            break row;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(watch);
+    assert_eq!(found.map(|r| r.status), Some(aired_library::Status::Ok));
+}
+
+/// Stops a watch this test started: SIGTERM where there is one (a clean stop), else a kill.
+fn stop_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = i32::try_from(child.id()).unwrap();
+        // SAFETY: signals the child this test started.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// [`run`], but a program still running after 20 s is killed and the test fails (a second
+/// watch that was not refused would run for ever).
+fn run_briefly(station: &Path, args: &[&str]) -> Output {
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aired-library"))
+        .current_dir(station)
+        .arg("--station-dir")
+        .arg(station)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > end {
+            stop_child(&mut child);
+            panic!("{args:?} was still running after 20 s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// A watch this test started, stopped when dropped (also when the test fails part-way).
+struct Watch(std::process::Child);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        stop_child(&mut self.0);
+    }
+}
+
+/// Starts a watch on `dir` and waits for its first status (written once it holds the lock).
+fn start_watch(dir: &Path, extra: &[&str]) -> Watch {
+    use std::time::{Duration, Instant};
+    let watch = Watch(
+        Command::new(env!("CARGO_BIN_EXE_aired-library"))
+            .arg("--station-dir")
+            .arg(dir)
+            .args(["watch", "--interval-seconds", "1"])
+            .args(extra)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while aired_library::read_status(dir).ok().flatten().is_none_or(|s| s.alive_wall_ms == 0) {
+        assert!(Instant::now() < deadline, "the watch never wrote its status");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    watch
+}
+
+/// One library program per station: while a watch works on it, a scan (or a second watch)
+/// says so, changes nothing and exits 3. Once the watch has stopped, the scan runs.
+#[test]
+fn second_library_program_exits_3() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 300);
+    let watch = start_watch(&dir, &[]);
+    common::write_tone(&dir, "songs/b.wav", 300);
+    for args in [&["scan"][..], &["watch"], &["scan", "--apply-removals"]] {
+        let out = run_briefly(&dir, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {err}");
+        assert!(err.contains("another library program is working on this station"), "{err}");
+        if cfg!(unix) {
+            assert!(err.contains(&format!("process {}", watch.0.id())), "{err}");
+        }
+    }
+    drop(watch);
+    let out = ok(&run(&dir, &["scan"]));
+    assert!(out.contains("errors 0"), "{out}");
+}
+
+/// With the folder of converted audio away (its disk not mounted), a watch converts nothing
+/// and says so in its status from its first look, before it has finished a pass.
+#[test]
+fn missing_store_converts_nothing_and_reports() {
+    let (_tmp, dir) = common::station();
+    for i in 0..12 {
+        common::write_tone(&dir, &format!("songs/s{i:02}.wav"), 200);
+    }
+    ok(&run(&dir, &["scan", "--effective-ns", "1000"]));
+    fs::rename(dir.join("store"), dir.join("store-elsewhere")).unwrap();
+    common::write_tone(&dir, "songs/new.wav", 200);
+    let watch = start_watch(&dir, &[]);
+    let first = aired_library::read_status(&dir).unwrap().unwrap();
+    assert!(first.store_is_away, "{first:?}");
+    // Two passes later (a new file waits one pass): still away, one file waiting, nothing made.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        let s = aired_library::read_status(&dir).unwrap().unwrap();
+        if s.store_away > 0 || std::time::Instant::now() > deadline {
+            break s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    drop(watch);
+    assert!(status.store_is_away && status.store_away == 1, "{status:?}");
+    assert!(status.last_pass_wall_ms > 0 && status.alive_wall_ms >= status.last_pass_wall_ms, "{status:?}");
+    assert!(!dir.join("store").exists(), "a store folder was made");
+    let ix = Index::open_ro(&dir).unwrap();
+    assert_eq!(ix.lookup("songs/new.wav", u64::MAX).unwrap(), None);
+}
+
+/// Every item's time comes from --start alone: the same playlist imported at another moment
+/// gives the same log, and a start far from now is kept to the nanosecond.
+#[test]
+fn import_playlist_start_is_the_time_given() {
+    let (_tmp, dir) = scanned_station();
+    fs::write(dir.join("p.m3u"), "songs/a.wav\nsongs/b.wav\n").unwrap();
+    let start = "2031-03-04T05:06:07.123456789+02:00";
+    ok(&run(&dir, &["import-playlist", "p.m3u", "--start", start]));
+    let day = date!(2031 - 03 - 04);
+    let first = read_log(&dir, day);
+    let t0 = OffsetDateTime::parse(start, &Rfc3339).unwrap();
+    assert_eq!(first.items[0].time, t0);
+    let a_ns = play_ns(&dir, "songs/a.wav");
+    assert_eq!(first.items[1].time, t0 + time::Duration::nanoseconds(i64::try_from(a_ns).unwrap()));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    ok(&run(&dir, &["import-playlist", "p.m3u", "--start", start, "--replace"]));
+    assert_eq!(read_log(&dir, day), first);
+}
+
+/// Given the station's runtime folder while it is on air, the log takes over just past what
+/// the sound outputs are playing (their playhead), not from the PC clock: here the playhead
+/// is far ahead of the PC clock, as it can be (by seconds) while a clock step is caught up.
+#[test]
+fn import_takes_over_past_the_station_playhead() {
+    let (tmp, dir) = scanned_station();
+    fs::write(dir.join("p.m3u"), "songs/a.wav\n").unwrap();
+    let rt = tmp.path().join("run");
+    let ahead = now_block() + 3_000;
+    let ctl = aired_ring::ControlBlock::open(&aired_ring::ctl_path(&rt, "test-station", "main").unwrap()).unwrap();
+    ctl.set_pid(std::process::id());
+    ctl.heartbeat();
+    ctl.publish(ahead, 0);
+    // A second output that is not playing (no heartbeat) is not counted.
+    let dead = aired_ring::ControlBlock::open(&aired_ring::ctl_path(&rt, "test-station", "spare").unwrap()).unwrap();
+    dead.publish(ahead + 50_000, 0);
+    let today = OffsetDateTime::now_utc().date();
+    let start = format!("{today}T12:00:00Z");
+    ok(&run(&dir, &["import-playlist", "p.m3u", "--start", &start, "--runtime-dir", rt.to_str().unwrap()]));
+    let published = aired_log::read_published(&dir.join("state")).unwrap();
+    assert_eq!(published[0].from_block, ahead + aired_ring::MAX_LOOKAHEAD_BLOCKS + 200);
 }

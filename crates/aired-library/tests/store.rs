@@ -451,3 +451,20 @@ fn watch_converts_again_what_it_is_told_is_missing() {
     assert!(dir.join("store").join(&second).is_file());
     assert_eq!(go(&mut ix, &mut memory, NOW + 4).unchanged, 1, "converted once, not on every pass");
 }
+
+/// A converted file cut short on disk (a disk error, a hand) is refused by the reader the
+/// engines use, never played as far as it goes or past its end.
+#[test]
+fn store_file_cut_short_is_refused_by_the_reader() {
+    let (_tmp, dir) = common::station();
+    common::write_tone(&dir, "songs/a.wav", 500);
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    let file = dir.join("store").join(store_file_of(&ix, "songs/a.wav", u64::MAX));
+    assert!(StoreReader::open(&file).is_ok());
+    let len = fs::metadata(&file).unwrap().len();
+    for keep in [len - 1, len / 2, 200, 11, 0] {
+        fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(keep).unwrap();
+        assert!(StoreReader::open(&file).is_err(), "a file cut to {keep} of {len} bytes was opened");
+    }
+}

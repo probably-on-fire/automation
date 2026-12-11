@@ -27,6 +27,7 @@ use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
 use symphonia::core::probe::{Hint, ProbeResult};
 use symphonia::default::formats::MpaReader;
 
+use crate::cart::CartTimers;
 use crate::mp4_edit::{EditWindow, window_in};
 use crate::opus::{OpusCodec, parse_head};
 use crate::resample::ChunkResampler;
@@ -729,24 +730,67 @@ pub fn decode_all(path: &Path) -> Result<Vec<f32>, MediaError> {
 
 /// Title and artist from the file's tags; empty when there are none or the file cannot be read.
 pub fn read_tags(path: &Path) -> Tags {
+    read_tags_and_cues(path).0
+}
+
+/// Title and artist, and the cue points the tags give (`CUE_IN`, `CUE_OUT`, `SEGUE`, `INTRO`,
+/// in seconds: see [`crate::cart::CartTimers`]; here in 48 kHz frames). The cue points are
+/// `None` when no tag gives one.
+pub(crate) fn read_tags_and_cues(path: &Path) -> (Tags, Option<CartTimers>) {
     let Ok(mut probed) = Layout::read(path).and_then(|layout| probe(path, layout.file)) else {
-        return Tags::default();
+        return (Tags::default(), None);
     };
     let mut tags = Tags::default();
+    let mut cues = TagCues::default();
     // Container tags first; tags found ahead of the container (ID3v2) fill any gaps.
     if let Some(rev) = probed.format.metadata().current() {
-        take_tags(rev, &mut tags);
+        take_tags(rev, &mut tags, &mut cues);
     }
     if let Some(meta) = probed.metadata.get() {
         if let Some(rev) = meta.current() {
-            take_tags(rev, &mut tags);
+            take_tags(rev, &mut tags, &mut cues);
         }
     }
-    tags
+    (tags, cues.any.then_some(cues.timers))
 }
 
-fn take_tags(rev: &MetadataRevision, tags: &mut Tags) {
+#[derive(Default)]
+struct TagCues {
+    timers: CartTimers,
+    any: bool,
+}
+
+/// A tag's cue point: its key's last part (after any `:`, so `TXXX:CUE_IN` and
+/// `com.apple.iTunes:CUE_IN` count, as does a Vorbis comment `cue_in`), and a time in seconds
+/// (a decimal number, at least 0), as a 48 kHz frame. Anything else is not a cue point.
+fn tag_cue(key: &str, value: &str, cues: &mut TagCues) {
+    let name = key.rsplit(':').next().unwrap_or(key).trim();
+    let slot = match name.to_ascii_uppercase().as_str() {
+        "CUE_IN" => &mut cues.timers.start,
+        "CUE_OUT" => &mut cues.timers.end,
+        "SEGUE" => &mut cues.timers.segue,
+        "INTRO" => &mut cues.timers.intro_end,
+        _ => return,
+    };
+    let Ok(seconds) = value.trim().parse::<f64>() else { return };
+    if !(seconds.is_finite() && seconds >= 0.0) {
+        return;
+    }
+    let frame = (seconds * f64::from(PROGRAM_RATE)).round();
+    if frame > f64::from(u32::MAX) {
+        return;
+    }
+    if slot.is_none() {
+        *slot = Some(frame as u32);
+        cues.any = true;
+    }
+}
+
+fn take_tags(rev: &MetadataRevision, tags: &mut Tags, cues: &mut TagCues) {
     for tag in rev.tags() {
+        if tag.std_key.is_none() {
+            tag_cue(&tag.key, &tag.value.to_string(), cues);
+        }
         let slot = match tag.std_key {
             Some(StandardTagKey::TrackTitle) => &mut tags.title,
             Some(StandardTagKey::Artist) => &mut tags.artist,

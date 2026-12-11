@@ -88,9 +88,13 @@ be replaced while the station is on air.)
   the newest version of its date does nothing, unless that version's file cannot be read
   (lost or emptied by a power cut): then it is published again as a new version, which
   repairs it. `aired-library import-playlist` writes
-  `logs/` and publishes at once, in force 2 s from now (`--replace` overwrites the file in
-  `logs/`; publishing a new version is always allowed). Until the supervisor's log watcher
-  arrives, something must publish a log for engines to see it.
+  `logs/` and publishes at once (`--replace` overwrites the file in `logs/`; publishing a new
+  version is always allowed). Every item's time comes from `--start` alone. The version is in
+  force from just past what the station can have played: given `--runtime-dir` (the station's
+  runtime folder, while it is on air), 2.5 s past the furthest playhead of its sound outputs
+  (the largest look-ahead, 50 blocks, plus 200 blocks); and never earlier than 8 s past the PC
+  clock, which is all it has without a runtime folder (an output catching up a clock step can
+  be about 5 s ahead of the PC clock).
 - **Which logs are read.** For each block the engine uses, for the dates from the day before
   the block's UTC date to two days after it, the newest version of each in force at that
   block. Item times must lie within a day of their log's date, so these four are exactly the
