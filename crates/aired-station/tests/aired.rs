@@ -1093,6 +1093,81 @@ fn an_item_on_air_while_a_version_takes_over_has_one_whole_row() {
     assert_eq!(got, [("x1", t1, t2, "complete"), ("x2", t2 - 1, t3, "complete"), ("h", t3 - 1, t3 + 2_000, "complete")]);
 }
 
+/// `log-edit-waits`: a version handed in that is not on air from its first block, and that
+/// changes something before the moment it takes over, is said (with that moment). A version
+/// that is on air at once, or whose changes all lie after its takeover, is not.
+#[test]
+fn an_edit_that_waits_is_said_and_one_that_does_not_is_not() {
+    use aired_station::alarms::Alarms;
+    use aired_station::status::{edit_waits, edit_waits_alarm};
+    // x1 (hard), x2, x3: 20 s each; the hand-in is 10 s into x2.
+    let station = |edit: &dyn Fn(&mut Vec<Item>, u64, u64, u64) -> Option<Log>| {
+        let (s, midnight) = midnight_station(&["x1", "x2", "x3", "h"]);
+        let day = at_block(midnight - 1).date();
+        let (t1, t2, t3) = (midnight - 9_000, midnight - 7_000, midnight - 5_000);
+        let mut items = vec![hard("x1", t1), item("x2", t2, Kind::Song), item("x3", t3, Kind::Song)];
+        publish_log(&s, day, items.clone());
+        let change = t2 + 1_000;
+        let other = edit(&mut items, t1, t2, t3);
+        let v2 = other.unwrap_or(Log { station: "wtst".into(), date: day, items });
+        publish(&s.dir.join("state"), &v2, change).unwrap();
+        let mut p = aired_render::Planner::open(&s.dir, aired_render::Settings::default()).unwrap();
+        let said = edit_waits(&mut p, change);
+        assert_eq!(edit_waits(&mut p, change + 1), None, "a block that is no version's first");
+        (said, t3, midnight)
+    };
+    // The item on air is changed, and so is the next: the run on air plays on as it was to
+    // its end (x3's, 20 s after t3), and the change to x3 is not heard.
+    let (said, t3, _) = station(&|items, _, _, t3| {
+        items[1].audio = Some("music/h.wav".into());
+        items[2] = item("h", t3, Kind::Song);
+        None
+    });
+    let (until, text) = said.expect("an edit that waits was not said");
+    assert!((t3 + 1_900..=t3 + 2_100).contains(&until), "takes over at {until}, x3 ends at {}", t3 + 2_000);
+    let (c, t) = (at_block(t3 - 1_000), at_block(until));
+    assert!(text.contains(&format!("handed in at {:02}:{:02}:{:02}", c.hour(), c.minute(), c.second())), "{text}");
+    assert!(text.contains(&format!("takes over at {:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())), "{text}");
+    // The same, with a fixed-time item added 5 s into x3: the new log takes over there.
+    let (said, t3, _) = station(&|items, _, _, t3| {
+        items[1].audio = Some("music/h.wav".into());
+        items.push(hard("h", t3 + 500));
+        None
+    });
+    assert_eq!(said.map(|s| s.0), Some(t3 + 500));
+    // Only what is still to come is changed: on air at once, nothing to say.
+    let (said, ..) = station(&|items, _, _, t3| {
+        items[2] = item("h", t3, Kind::Song);
+        None
+    });
+    assert_eq!(said, None);
+    // The next day's log, handed in while this one is on air: it changes nothing before its
+    // own first item, so nothing waits.
+    let (said, ..) = station(&|items, _, _, t3| {
+        let date = items[0].time.date().next_day().unwrap();
+        Some(Log { station: "wtst".into(), date, items: vec![hard("h", t3 + 2_500)] })
+    });
+    assert_eq!(said, None);
+
+    // The alarm: held from the hand-in until the takeover, then cleared; cleared at once by
+    // a newer version that does not wait.
+    let dir = tempfile::tempdir().unwrap();
+    let mut alarms = Alarms::open(dir.path(), Some("wtst"));
+    let mut waiting = None;
+    edit_waits_alarm(&mut waiting, None, 100, &mut alarms);
+    assert!(!alarms.is_active("log-edit-waits"));
+    edit_waits_alarm(&mut waiting, Some(Some((500, "waits".into()))), 100, &mut alarms);
+    assert!(alarms.is_active("log-edit-waits"));
+    edit_waits_alarm(&mut waiting, None, 499, &mut alarms);
+    assert!(alarms.is_active("log-edit-waits"));
+    edit_waits_alarm(&mut waiting, None, 500, &mut alarms);
+    assert!(!alarms.is_active("log-edit-waits"), "not cleared at the takeover");
+    edit_waits_alarm(&mut waiting, Some(Some((900, "waits".into()))), 600, &mut alarms);
+    assert!(alarms.is_active("log-edit-waits"));
+    edit_waits_alarm(&mut waiting, Some(None), 610, &mut alarms);
+    assert!(!alarms.is_active("log-edit-waits"), "not cleared by a newer version that is on air at once");
+}
+
 /// A version handed in while an item is on air whose hard item cannot be planned for as if
 /// it had been there (that would drop x2, which is playing): the stretch plays on and is cut
 /// at the hard item, which starts on time. The record says so: x2 whole, x3 cut at h, h from

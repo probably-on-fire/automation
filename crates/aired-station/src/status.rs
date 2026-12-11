@@ -22,7 +22,7 @@ use crate::procs::{Kind, ProcState};
 use crate::settings::StationSettings;
 use crate::Station;
 use aired_log::Log;
-use aired_render::{FRAMES_PER_BLOCK, HoldRecord, Outcome, Placed, Planner, Settings as RenderSettings, read_holds, stopped_at};
+use aired_render::{FRAMES_PER_BLOCK, HoldRecord, Outcome, Placed, Planner, RecordKind, Settings as RenderSettings, read_holds, stopped_at};
 use aired_ring::{ControlView, Role, RingView, ctl_path, ring_path};
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -240,6 +240,9 @@ pub struct StatusSource {
     planner: Option<Planner>,
     /// When the end of the log was last looked for.
     runs_out_checked: Option<Instant>,
+    /// The newest log version handed in that is not on air yet: the block it takes over at,
+    /// and the `log-edit-waits` alarm's text.
+    edit_waits: Option<(u64, String)>,
     holds: Vec<HoldRecord>,
     holds_len: Option<u64>,
     shared: Arc<StatusShared>,
@@ -267,6 +270,7 @@ impl StatusSource {
             fallback: None,
             planner: None,
             runs_out_checked: None,
+            edit_waits: None,
             holds: Vec::new(),
             holds_len: None,
             station: station.clone(),
@@ -410,6 +414,44 @@ fn runs_out_alarm(planner: &mut Planner, block: u64, alarms: &Mutex<Alarms>) {
     }
 }
 
+/// Whether the log version in force from `from_block` waits ([`Planner::edit_waits_until`]):
+/// the block it takes over at, and the `log-edit-waits` alarm's text. None: it is on air
+/// from its first block (or changes nothing before it takes over).
+pub fn edit_waits(planner: &mut Planner, from_block: u64) -> Option<(u64, String)> {
+    let until = planner.edit_waits_until(from_block).ok().flatten()?;
+    let offset = planner.logs_at(from_block).iter().find_map(|l| l.items.first().map(|i| i.time.offset())).unwrap_or(UtcOffset::UTC);
+    let until = until.div_ceil(FRAMES_PER_BLOCK);
+    let (t, c) = (frame_time(until * FRAMES_PER_BLOCK, offset), frame_time(from_block * FRAMES_PER_BLOCK, offset));
+    let text = format!(
+        "The change to the log handed in at {:02}:{:02}:{:02} is not on air yet. What is on air plays on as it was, and the changed log takes over at {:02}:{:02}:{:02} (the next fixed-time item, or the end of the run of items on air). Changes to items before that time are not heard.",
+        c.hour(),
+        c.minute(),
+        c.second(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    );
+    Some((until, text))
+}
+
+/// Holds or clears `log-edit-waits`. `waiting` is the version waiting so far (the block it
+/// takes over at, the alarm's text); `handed_in` is `Some` when a version was handed in since
+/// the last look, with what [`edit_waits`] says of the newest. The alarm is held from the
+/// hand-in until the playhead (`block`) reaches the takeover, and cleared then, or as soon
+/// as a newer version is handed in that does not wait.
+pub fn edit_waits_alarm(waiting: &mut Option<(u64, String)>, handed_in: Option<Option<(u64, String)>>, block: u64, alarms: &mut Alarms) {
+    if let Some(newest) = handed_in {
+        *waiting = newest;
+    }
+    if waiting.as_ref().is_some_and(|(until, _)| *until <= block) {
+        *waiting = None;
+    }
+    match waiting {
+        Some((_, text)) => alarms.hold("log-edit-waits", crate::alarms::Severity::Warning, text),
+        None => alarms.clear("log-edit-waits"),
+    }
+}
+
 /// What is on air at `block`: (now, next three, next hard item).
 fn on_air(planner: &mut Planner, block: u64) -> (Option<NowItem>, Vec<NowItem>, Option<(OffsetDateTime, i64)>) {
     let frame = block * FRAMES_PER_BLOCK;
@@ -503,7 +545,11 @@ pub fn snapshot(src: &mut StatusSource) -> Status {
         Some(planner) => {
             planner.refresh();
             let _ = planner.take_events();
-            let _ = planner.take_new_records();
+            // A log version handed in since the last look: does it wait? (The newest decides:
+            // one that takes over at once is on air instead of any that was waiting.)
+            let handed_in = planner.take_new_records().into_iter().filter(|r| r.kind == RecordKind::Log).map(|r| r.from_block).max();
+            let handed_in = handed_in.map(|from_block| edit_waits(planner, from_block));
+            edit_waits_alarm(&mut src.edit_waits, handed_in, block, &mut lock(&src.alarms));
             let at = Instant::now();
             if src.runs_out_checked.is_none_or(|t| at.saturating_duration_since(t) >= RUNS_OUT_EVERY) {
                 src.runs_out_checked = Some(at);
