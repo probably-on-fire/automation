@@ -7,12 +7,13 @@ publish = false
 
 # The supervisor. Not in the audio path, so it may depend on the engine's library (status
 # records, deliberate kills); it must never depend on the sound layer (aired-sound) or on
-# aired-output, whose package pulls it in.
+# aired-output, whose package pulls it in. The output's source record (what it played) is read
+# through aired-ring's `events` feature instead.
 [dependencies]
 aired-engine = { path = "../aired-engine" }
 aired-log = { path = "../aired-log" }
 aired-proc = { path = "../aired-proc" }
-aired-ring = { path = "../aired-ring" }
+aired-ring = { path = "../aired-ring", features = ["events"] }
 clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

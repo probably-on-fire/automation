@@ -159,6 +159,7 @@ name = "aired-ring"
 version = "0.1.0"
 dependencies = [
  "memmap2",
+ "serde_json",
  "tempfile",
  "windows 0.101.0",
 ]

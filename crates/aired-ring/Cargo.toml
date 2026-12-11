@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Reading the output's source record back out of its events file (JSON). Off by default so the
+# fallback player and the engines, which only need `Source`, do not pull in serde_json.
+events = ["dep:serde_json"]
+
 [dependencies]
 memmap2.workspace = true
+serde_json = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
