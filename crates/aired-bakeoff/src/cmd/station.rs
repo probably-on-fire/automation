@@ -72,8 +72,9 @@ const SKIP_CHECK: &str = "skip heard within the look-ahead + 200 ms of the reque
 const PLAY_NOW_CHECK: &str = "play now starts the item within the look-ahead + 200 ms of the request";
 const STOP_CHECK: &str = "stop is engine-written silence (after a 50 ms fade) until the resume; both heard within the look-ahead + 200 ms";
 const CRASH_CHECK: &str = "crash item skipped under the supervisor after two crash episodes; air goes on";
-/// The silence watch lets the fallback go at the first look that finds the engines audible
-/// at or just ahead of the playhead (looks are 100 ms apart): the fallback may last at most
+/// The silence watch lets the fallback go at the look that finds the programme back (a tenth
+/// of a second of sound in a row, nothing silent prepared after it) with its first block at
+/// or just ahead of the playhead (looks are 100 ms apart): the fallback may last at most
 /// 0.3 s into the sound.
 const SILENCE_RELEASE_BLOCKS: u64 = 30;
 /// And it reads the engines 100 ms ahead of the air, so the fallback may end up to that much

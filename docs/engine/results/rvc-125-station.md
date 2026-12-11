@@ -2,10 +2,11 @@
 
 ## Read this first
 
-**Newest first: the open issues were fixed on the evening of 2026-12-11 and the proof was run
-a fourth time (18:38 UTC). The next section, "The open issues, fixed", has what changed and
-that run's figures. The rest of this document describes the third run and the reviews
-before it; where the two differ, the next section is the one that holds.**
+**Newest first: the review of the evening's fixes found more, those were fixed the same
+night, and the proof was run a fifth time (19:51 UTC): next section, "The review of the
+fixes, fixed". After it comes "The open issues, fixed" (the fourth run, 18:38 UTC). The rest
+of this document describes the third run and the reviews before it; where they differ, the
+newest section is the one that holds.**
 
 On 2026-12-11 the finished station runtime was put through its proof on rvc-125, the Linux
 server with no sound card, three times: at 12:54 UTC; at 14:56 UTC after the final review
@@ -41,6 +42,79 @@ have had a jump on air every day. The first fix for it then broke stations east 
 proof of that is a test that sweeps time zones, not the run described here. (The one kind
 of log that was still not right that afternoon, a log with no fixed-time item at all, was
 fixed in the evening: next section.) See "The final review and what it changed".
+
+## The review of the fixes, fixed (2026-12-11, late evening)
+
+Two reviewers read the evening's fixes. What they found, and what was done:
+
+**What changes on air**
+
+1. **A click no longer takes the fallback off the air.** After a silence the fallback used
+   to let go at the first loud block the engines had ready. A single click in a long
+   silence was enough, and then came about 3 s of dead air before the fallback was back.
+   Now it lets go only when the programme is demonstrably back: a tenth of a second of
+   sound in a row, with nothing silent prepared after it, as that sound reaches the air.
+   The engines prepare audio 0.3 s ahead, so a click or a short sound is seen to end before
+   it is heard, and the fallback plays through it with no dead air at all. A longer stray
+   sound can still fool it (nothing can tell it from the programme when it starts); the
+   fallback is then back about half a second after the sound ends, not three seconds. The
+   price: a programme that pauses for more than half a second in its first two seconds
+   back is covered by the fallback until it sounds again.
+2. **An edit that has to wait now says so.** Some log edits are not heard where the log
+   shows them: they wait for the next fixed-time item (the cases are listed in
+   `log-format.md`, "An edit that waits"). The rule itself was left as it is, by ruling.
+   The supervisor now raises a warning, `log-edit-waits`, with the time the changed log
+   takes over, every time this happens. It never waits silently.
+
+**Behind the scenes**
+
+3. **Windows: "cannot look at the process" is no longer "the process is gone".** On Windows
+   a refused look at a process was taken for the process having gone, which could have
+   started a second engine beside a live one. Every system now uses one decision: only a
+   plain "no such process" means gone; anything else is waited for, with no second copy.
+   A hung process the supervisor cannot kill is no longer counted dead: a new critical
+   alarm, `hung-not-killed`, asks for a person. Tested on Linux through the one decision
+   function; the Windows part is a small table of error codes. **Still not run on Windows.**
+4. **The library's "disk is away" guard now holds on every pass.** Before, the first new
+   song converted into the empty mount point made the folder look present, and the next
+   pass converted the whole library again onto the wrong disk. Now nothing is converted
+   while the folder holds none of the files the library knows (ten or more known), so the
+   folder can never start to look present; a new critical alarm, `store-away`, says so.
+   No marker file is used: the check is the library's own list against the folder.
+5. **The planner's two untested branches are tested** (a cut that is kept because its fade
+   has begun; a cut that a later version takes back or moves), in single cases and in the
+   sweep (6 shapes of log, 8 zones, 4 cases). **No fault was found in either.** The tests
+   were checked by breaking each branch on purpose: they fail when it is broken.
+6. Smaller: a status that cannot be read for a minute raises `status-unreadable`; a restart
+   for a late command no longer waits on a kill it cannot make; a test that could fail on
+   a busy machine no longer can, and the proof no longer calls it over-credit when a
+   killed output's own tap stops short of what it played.
+
+**The documents** now say what the code does: `log-format.md` (the three rules, where a log
+is joined part-way, the 50 ms corner, the edits that wait) and `station.md` (the silence
+rule, the new alarms, "cannot tell is never gone").
+
+**The fifth run** (19:51 UTC, the same 12 minutes of faults, the same bounds):
+**all 35 checks passed.** File:
+`bakeoff-results/rvc-125/station-run-null-default-20261211T195142Z.json`.
+
+| Check | Fourth run | Fifth run |
+|---|---|---|
+| Engine blocks compared with the reference, two stations | 71 787 + 71 426, 0 differ | 71 778 + 71 417, **0 differ** |
+| Fallback after the silent file (allowed: 0.3 s after the sound, 0.12 s before) | ended 0.05 s before | ended **0.07 s before**; one run of 594 fallback blocks, kept across the supervisor kill |
+| The item on air when the output was killed | aired; 0.09 s under-credited | aired; 0.09 s under-credited (allowed: 0.15 s) |
+| What-aired rows checked | 62 + 59, 0 wrong, 0 holes | 62 + 59, **0 wrong, 0 holes, no gap lines** |
+| Commands heard after the request | 400.8–409.2 ms | 401.7–410.8 ms (limit 500 ms) |
+| 300 ppm station, worst distance from the clock | 0.42 ms | 0.41 ms |
+| Supervisor killed twice | every process adopted (9, 10) | every process adopted (9, 10) |
+| Critical alarms nothing explains | none | none |
+
+**Tests:** 987 pass, 0 fail, 11 ignored as before (the long runs), up from 967. The Windows
+programs build with no warnings; they have still not been run.
+
+**Not fixed:** the 10 s lag of `log-runs-out` after a log is handed in (by design; the
+other half of that finding cannot happen, the planner always opens), and the reviewers'
+notes that were for information only.
 
 ## The open issues, fixed (2026-12-11, evening)
 
