@@ -115,15 +115,12 @@ pub struct Judged {
     pub too_long_for: Option<String>,
 }
 
-/// Judges each run: one the reference has no audio for at all is `gap` (the engines were right
-/// not to write it); otherwise the first allowance whose window holds the run's start and whose
-/// limit it keeps.
+/// Judges each run: the first allowance whose window holds the run's start and whose limit it
+/// keeps. There is no exemption for a run the reference has no audio for: the run's logs cover
+/// every moment, so such a run would be a fault too.
 pub fn judge_runs(runs: &[Run], allowances: &[Allowance]) -> Vec<Judged> {
     runs.iter()
         .map(|run| {
-            if run.unwritten_in_reference == run.blocks {
-                return Judged { run: run.clone(), cause: Some("gap in the programme".into()), too_long_for: None };
-            }
             let inside: Vec<&Allowance> =
                 allowances.iter().filter(|a| (a.from_wall_ns..=a.to_wall_ns).contains(&run.start_wall_ns)).collect();
             let fits = inside.iter().find(|a| run.blocks <= a.max_blocks);
@@ -145,9 +142,10 @@ pub struct Jump {
     pub cause: Option<String>,
 }
 
-/// Every jump in `taps`' block numbers, each judged: a jump is allowed when its later record's
-/// wall time is inside an allowance's window, or when it is exactly an expected jump
-/// `(from_block, to_block)` (an output's `clock_jump` event).
+/// Every jump in `taps`' block numbers, each judged: a jump is allowed when it is exactly an
+/// expected jump `(from_block, to_block)` (an output's `clock_jump` event), or when it goes
+/// forward by at most an allowance's `max_blocks` and its later record's wall time is inside
+/// that allowance's window (an output restart skips the blocks it was down for, never more).
 pub fn jumps(taps: &[TapRecord], allowances: &[Allowance], expected_jumps: &[(u64, u64, String)]) -> Vec<Jump> {
     taps.windows(2)
         .filter(|w| w[1].block_index != w[0].block_index + 1)
@@ -156,7 +154,7 @@ pub fn jumps(taps: &[TapRecord], allowances: &[Allowance], expected_jumps: &[(u6
             let exact = expected_jumps.iter().find(|(from, to, _)| near(a, *from) && near(b, *to)).map(|j| j.2.clone());
             let window = allowances
                 .iter()
-                .find(|al| (al.from_wall_ns..=al.to_wall_ns).contains(&w[1].wall_ns))
+                .find(|al| (al.from_wall_ns..=al.to_wall_ns).contains(&w[1].wall_ns) && b > a && b - a <= al.max_blocks)
                 .map(|al| al.cause.clone());
             Jump { after_block: a, next_block: b, wall_ns: w[1].wall_ns, cause: exact.or(window) }
         })
@@ -239,6 +237,10 @@ pub struct AiredCheck {
     pub holes: Vec<(u64, u64)>,
 }
 
+/// After a hard kill of the output its record ends at its last checkpoint (every 5 s), so a row
+/// that ended up to 5 s (plus 10 blocks of rounding) before the kill may be under-credited.
+pub const KILL_UNDER_CREDIT_BLOCKS: u64 = 510;
+
 /// The rule the record uses: some of it on air, and at most 500 ms (or a tenth) missing.
 pub fn aired_rule(on_air_ms: u64, length_ms: u64) -> bool {
     on_air_ms > 0 && on_air_ms + 500u64.min(length_ms / 10) >= length_ms
@@ -280,7 +282,7 @@ pub fn check_aired<E: Expected + ?Sized>(
         let on_air_ms = l["on_air_ms"].as_u64().unwrap_or(u64::MAX);
         let tap = (sb..eb).filter(|b| engine_blocks.contains(b) && !stopped(*b)).count() as u64 * 10;
         let aired = l["aired"].as_bool().unwrap_or(false);
-        let kill = kill_blocks.iter().any(|k| (sb..eb + 600).contains(k));
+        let kill = kill_blocks.iter().any(|k| (sb..eb + KILL_UNDER_CREDIT_BLOCKS).contains(k));
         let credit_ok = on_air_ms == tap || (kill && on_air_ms <= tap && tap - on_air_ms <= 5_000);
         let rule_ok = aired == aired_rule(on_air_ms, (eb - sb) * 10);
         let row = RowCheck {
@@ -345,6 +347,34 @@ pub fn settled_after(samples: &[(u64, i64)], from: u64, to: u64, limit_ns: u64) 
         Some(i) => inside.get(i + 1)?,
     };
     Some((settle.0 - from) as f64 / 1e9)
+}
+
+/// A clock step the output should slew: how far off the clock it went at most, when it was
+/// back within the limit for good, and whether both happened as they must.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Slew {
+    /// Largest |offset| seen between the step and `until`, ns (with its sign).
+    pub peak_ns: Option<i64>,
+    /// Seconds after `step_at + 2 s` when it came within the limit and stayed there.
+    pub settled_s: Option<f64>,
+    pub ok: bool,
+}
+
+/// Judges a slewed clock step of `step_ns` made at `step_at`: the offset must have reached at
+/// least four fifths of the step (else the step had no effect and "settled" proves nothing),
+/// and come back within `limit_ns` for good within `bound_s` of the step.
+pub fn slewed_step(samples: &[(u64, i64)], step_at: u64, until: u64, step_ns: i64, bound_s: f64, limit_ns: u64) -> Slew {
+    let (_, peak) = worst_offset(samples, step_at, until);
+    let settled = settled_after(samples, step_at + 2_000_000_000, until, limit_ns);
+    let felt = peak.is_some_and(|p| p.unsigned_abs() * 5 >= step_ns.unsigned_abs() * 4);
+    Slew { peak_ns: peak, settled_s: settled, ok: felt && settled.is_some_and(|t| t + 2.0 <= bound_s) }
+}
+
+/// Whether the output's `clock_jump` events `(from_block, to_block, _)` hold exactly one jump
+/// of the size and direction of a step of `step_ns` (within half a second).
+pub fn jump_matches(events: &[(u64, u64, String)], step_ns: i64) -> bool {
+    let want = step_ns / BLOCK_NS as i64;
+    events.len() == 1 && (events[0].1 as i64 - events[0].0 as i64 - want).abs() <= 50
 }
 
 // --- alarms ---------------------------------------------------------------------------------
@@ -558,7 +588,7 @@ mod tests {
         assert_eq!(j[0].cause.as_deref(), Some("output killed"));
         // Inside the second window, but 30 blocks is over its 20.
         assert_eq!((j[1].cause.as_deref(), j[1].too_long_for.as_deref()), (None, Some("both engines down")));
-        // A run the reference has no audio for is a gap, whatever the windows.
+        // A run the reference has no audio for is not excused either.
         struct Hole;
         impl Expected for Hole {
             fn checksum(&self, b: u64) -> Option<u64> {
@@ -566,7 +596,7 @@ mod tests {
             }
         }
         let j = judge_runs(&non_engine_runs(&taps, &Hole), &[]);
-        assert_eq!((j[0].cause.as_deref(), j[1].cause.as_deref()), (None, Some("gap in the programme")));
+        assert_eq!((j[0].cause.as_deref(), j[1].cause.as_deref()), (None, None));
     }
 
     #[test]
@@ -579,10 +609,15 @@ mod tests {
         let found = jumps(&taps, &[], &[]);
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|j| j.cause.is_none()));
-        let allow = [Allowance { cause: "output killed".into(), from_wall_ns: 290_000_000, to_wall_ns: 310_000_000, max_blocks: 0 }];
+        let allow = [Allowance { cause: "output killed".into(), from_wall_ns: 290_000_000, to_wall_ns: 310_000_000, max_blocks: 11 }];
         let found = jumps(&taps, &allow, &[(50, 31, "clock stepped back".into())]);
         assert_eq!((found[0].after_block, found[0].next_block, found[0].cause.as_deref()), (19, 30, Some("output killed")));
         assert_eq!((found[1].after_block, found[1].next_block, found[1].cause.as_deref()), (49, 30, Some("clock stepped back")));
+        // A forward jump longer than the allowance's limit is not excused, nor a backward one.
+        let short = [Allowance { max_blocks: 10, ..allow[0].clone() }];
+        assert_eq!(jumps(&taps, &short, &[])[0].cause, None);
+        let wide = [Allowance { from_wall_ns: 0, to_wall_ns: u64::MAX, ..allow[0].clone() }];
+        assert_eq!(jumps(&taps, &wide, &[])[1].cause, None);
         // An expected jump elsewhere does not excuse this one.
         assert!(jumps(&taps, &[], &[(10, 2, "x".into())]).iter().all(|j| j.cause.is_none()));
     }
@@ -669,6 +704,36 @@ mod tests {
     }
 
     #[test]
+    fn a_slew_must_be_felt_and_settle() {
+        // Stepped +0.5 s at 10 s: the offset is -500 ms, coming back by 10 ms a second.
+        let slewing: Vec<(u64, i64)> =
+            (0..120).map(|s| (s * S, if s < 10 { 0 } else { (-500_000_000 + (s as i64 - 10) * 10_000_000).min(1_000_000) })).collect();
+        let r = slewed_step(&slewing, 10 * S, 120 * S, 500_000_000, 160.0, 20_000_000);
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.peak_ns, Some(-500_000_000));
+        // Too slow for the bound.
+        assert!(!slewed_step(&slewing, 10 * S, 120 * S, 500_000_000, 40.0, 20_000_000).ok);
+        // The step had no effect: on the clock throughout, which must not pass.
+        let flat: Vec<(u64, i64)> = (0..120).map(|s| (s * S, 1_000_000)).collect();
+        let r = slewed_step(&flat, 10 * S, 120 * S, 500_000_000, 160.0, 20_000_000);
+        assert!(!r.ok && r.settled_s.is_some(), "{r:?}");
+        // Only part of it felt (200 ms of 500): not enough.
+        let part: Vec<(u64, i64)> = (0..120).map(|s| (s * S, if (10..20).contains(&s) { -200_000_000 } else { 0 })).collect();
+        assert!(!slewed_step(&part, 10 * S, 120 * S, 500_000_000, 160.0, 20_000_000).ok);
+    }
+
+    #[test]
+    fn a_clock_jump_must_match_the_step() {
+        let j = |from: u64, to: u64| (from, to, String::new());
+        assert!(jump_matches(&[j(95_509, 94_709)], -8_000_000_000));
+        // None, the wrong size, the wrong way, or two.
+        assert!(!jump_matches(&[], -8_000_000_000));
+        assert!(!jump_matches(&[j(95_509, 95_309)], -8_000_000_000));
+        assert!(!jump_matches(&[j(94_709, 95_509)], -8_000_000_000));
+        assert!(!jump_matches(&[j(95_509, 94_709), j(96_000, 95_200)], -8_000_000_000));
+    }
+
+    #[test]
     fn clock_settles() {
         let samples: Vec<(u64, i64)> = (0..100).map(|s| (s * S, if s < 40 { -500_000_000 + s as i64 * 12_000_000 } else { 3_000_000 })).collect();
         assert_eq!(settled_after(&samples, 10 * S, 100 * S, 20_000_000), Some(30.0));
@@ -725,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_known_failure_does_not_fail_the_run() {
+    fn a_check_is_pass_fail_or_not_judged() {
         assert_eq!(Check::judge("x", true, "").result, "pass");
         assert_eq!(Check::judge("not-listed", false, "").result, "fail");
         assert_eq!(Check::not_judged("y", "short run").result, "not_judged");

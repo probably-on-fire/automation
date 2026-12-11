@@ -254,7 +254,9 @@ Every run writes a new file; nothing is overwritten.
     ```
     You hear tones, a few short gaps or the fallback tone where faults are made on purpose, and
     a 10 s silence (the Stop). `--minutes` (3 or more) shortens it; a short run may leave a
-    check "not judged". On rvc-125: `--backend null` (the default) and no `--no-crash-run`.
+    check "not judged". With `--no-crash-run` the crash-item check is the one check not judged
+    (named in the result as allowed); every other check is judged. On rvc-125: `--backend
+    null` (the default) and no `--no-crash-run`.
 
 If a step reports that the device never opened, it still writes its file and exits with an error.
 Keep going with the next step; the failure is part of the answer. Press Ctrl-C to stop a run early.
@@ -432,7 +434,11 @@ It writes `station-run-null-default-<time>.json` (every step, check and figure) 
 taps, the reference checksums, both stations' state files (what aired, alarms, audit, skips,
 commands) and the supervisors' event lines under `artefacts/<that name>/`. Each check is
 `pass`, `fail`, `known_failure` (a product defect the run found and names, which does not fail
-the run) or `not_judged` (allowed only in a run shorter than 12 minutes). Its timetable and
+the run) or `not_judged`. A 12-minute run fails on any `not_judged` check but these named
+allowances, which the result lists under `not_judged_allowed`: the crash-item check when
+`--no-crash-run` is given or off Unix, and, on a system other than Linux or Windows, the
+checks that need a list of the running processes. A shorter run may leave others not judged
+(the +0.5 s slew needs 160 s). Its timetable and
 rules are at the top of `crates/aired-bakeoff/src/cmd/station.rs`; the results are written up
 in `docs/engine/results/rvc-125-station.md`.
 

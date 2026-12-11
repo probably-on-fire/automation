@@ -25,7 +25,7 @@ fi
 command -v cargo-zigbuild >/dev/null || { echo "cargo-zigbuild is not on PATH (see docs/engine/building.md)" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 is needed to write the zip" >&2; exit 2; }
 
-nice -n 15 cargo zigbuild --release --workspace --target "$target" -j 8
+nice -n 15 cargo zigbuild --locked --offline --release --workspace --target "$target" -j 8
 
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.stage-XXXXXX")
@@ -98,6 +98,10 @@ Open a Command Prompt in the folder you unzipped (C:\\Aired, say) and type:
    purpose, and a 10 s stop); station two plays into nothing. It ends with a list of checks,
    pass or fail. --no-crash-run leaves out the second, crash-item run: it needs a Unix shell
    script, and an intended crash may raise a Windows error-reporting dialog.
+   On Windows exactly one check is "not judged", and the result names it as allowed: "crash
+   item skipped under the supervisor ..." (left out by --no-crash-run). Every other check is
+   judged. The process counts (no second copy after a supervisor restart, nothing left after
+   the stop) come from tasklist; this is their first run on Windows.
    Send back the folder bakeoff-results (it holds the result file and the taps).
 
 Notes

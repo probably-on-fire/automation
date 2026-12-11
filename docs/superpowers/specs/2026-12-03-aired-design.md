@@ -135,6 +135,12 @@ until Chris overrules it:
   name and start time both match its record), and a restarted supervisor takes over the
   running processes instead of starting second copies. What restarts the supervisor itself
   (the service manager) is the next plan's.
+- **Found by the proof run, not yet changed** (for Chris to decide):
+  - After a silent stretch, the fallback audio keeps playing for about 2 s over the start of
+    the next real item. That item is then recorded "not aired" however long it is, because
+    the record allows at most 500 ms missing.
+  - A clock step of about half a second or more, corrected gradually, raises the
+    `clock-drift` warning, which blames the sound card although the card is fine.
 - **Not yet true:** at a UTC midnight, a log with items far outside its own local day can make
   the engines cut an item without a fade or jump mid-file (both engines agree). Normal logs
   cannot reach it; see the write-up's open decisions.

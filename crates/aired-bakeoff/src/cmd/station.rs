@@ -64,8 +64,13 @@ const STEP_UP_NS: i64 = 500_000_000;
 const STEP_DOWN_NS: i64 = STEP_UP_NS - 8_000_000_000;
 /// Within this of the clock counts as on it.
 const ON_CLOCK_NS: u64 = 20_000_000;
-/// A command must be heard within this of its answer.
+/// A command must be heard within this of its request.
 const HEARD_MS: f64 = 500.0;
+const CRASH_CHECK: &str = "crash item skipped under the supervisor after two crash episodes; air goes on";
+/// The silence watch lets the fallback go after 2 s of sound: allowed 2.5 s.
+const SILENCE_RELEASE_BLOCKS: u64 = 250;
+/// Why a check that needs a count of the running processes is not judged.
+const NO_PROCESS_LIST: &str = "the running processes cannot be listed on this system (Linux reads /proc, Windows asks tasklist)";
 
 #[derive(clap::Args)]
 pub struct StationRunArgs {
@@ -383,11 +388,7 @@ pub fn station_run(args: &StationRunArgs) -> Result<bool, String> {
         facts.steps.iter().all(|s| s.2.is_ok()),
         facts.steps.iter().filter_map(|s| s.2.as_ref().err().map(|e| format!("{}: {e}", s.0))).collect::<Vec<_>>().join("; "),
     ));
-    checks.push(Check::judge(
-        "the polite stop left nothing running",
-        stopped_politely && left.as_ref().is_none_or(Vec::is_empty) && left_after_kill.unwrap_or(0) == 0,
-        format!("stopped politely: {stopped_politely}; left after the stop: {left:?}"),
-    ));
+    checks.push(polite_stop_check("the polite stop left nothing running", stopped_politely, left.as_ref(), left_after_kill));
     let artefacts = analyse(&stations, &rig, &facts, play_ns, end_ns, args, &mut checks, &mut figures);
     let disk = json!({
         "station_one_bytes": du(&root.join(S1)),
@@ -402,7 +403,7 @@ pub fn station_run(args: &StationRunArgs) -> Result<bool, String> {
 
     // --- the crash-item run --------------------------------------------------------------------
     let crash = if args.no_crash_run || interrupted {
-        checks.push(Check::not_judged("crash item skipped under the supervisor", "not run (--no-crash-run or interrupted)"));
+        checks.push(Check::not_judged(CRASH_CHECK, "not run (--no-crash-run or interrupted)"));
         Value::Null
     } else {
         crash_run(&root.join("crash"), &mut checks)
@@ -411,9 +412,26 @@ pub fn station_run(args: &StationRunArgs) -> Result<bool, String> {
 
     let failed: Vec<&Check> = checks.iter().filter(|c| c.result == "fail").collect();
     let short = args.minutes < 12.0;
-    let unjudged: Vec<&Check> = checks.iter().filter(|c| c.result == "not_judged").collect();
+    // In a full-length run every check must be judged, but for these named allowances.
+    let allowed = |c: &Check| -> Option<&'static str> {
+        if c.name == CRASH_CHECK && args.no_crash_run {
+            Some("--no-crash-run was given")
+        } else if c.name == CRASH_CHECK && !cfg!(unix) {
+            Some("the crash run needs a Unix shell script as the engine")
+        } else if !cfg!(any(target_os = "linux", windows)) && c.detail.starts_with(NO_PROCESS_LIST) {
+            Some("this system's processes cannot be listed (only Linux and Windows are supported)")
+        } else {
+            None
+        }
+    };
+    let allowances: Vec<Value> = checks
+        .iter()
+        .filter(|c| c.result == "not_judged")
+        .filter_map(|c| allowed(c).map(|why| json!({ "check": c.name, "why": why })))
+        .collect();
+    let unjudged: Vec<&Check> = checks.iter().filter(|c| c.result == "not_judged" && allowed(c).is_none()).collect();
     let mut failures: Vec<String> = failed.iter().map(|c| format!("{}: {}", c.name, c.detail)).collect();
-    if !short && !args.no_crash_run {
+    if !short {
         failures.extend(unjudged.iter().map(|c| format!("{} was not judged: {}", c.name, c.detail)));
     }
     if interrupted {
@@ -443,6 +461,7 @@ pub fn station_run(args: &StationRunArgs) -> Result<bool, String> {
             "ok": r.is_ok(), "detail": r.as_ref().map_or_else(|e| json!(e), Clone::clone),
         })).collect::<Vec<_>>(),
         "checks": checks,
+        "not_judged_allowed": allowances,
         "failures": failures,
         "error": if failures.is_empty() { Value::Null } else { json!(failures.join("; ")) },
         "figures": figures,
@@ -461,12 +480,32 @@ pub fn station_run(args: &StationRunArgs) -> Result<bool, String> {
     for c in &checks {
         println!("{:<14} {}: {}", c.result, c.name, c.detail);
     }
+    for a in &allowances {
+        println!("not judged, allowed: {}: {}", a["check"], a["why"]);
+    }
     println!("aired-bakeoff station-run: results in {}", out.display());
     for f in &failures {
         eprintln!("aired-bakeoff station-run: FAILED: {f}");
     }
     Ok(failures.is_empty())
 }
+
+/// The supervisor exited within its grace after being asked to stop, and no Aired process of
+/// the run was left (`left`: the processes after it; `after_kill`: the count after the
+/// clean-up, when taken). Not judged where processes cannot be listed (`left` None).
+fn polite_stop_check(name: &str, stopped: bool, left: Option<&Proc4>, after_kill: Option<usize>) -> Check {
+    match left {
+        None if stopped => Check::not_judged(name, format!("{NO_PROCESS_LIST}; the supervisor did exit when asked")),
+        None => Check::judge(name, false, "the supervisor did not exit when asked"),
+        Some(l) => Check::judge(
+            name,
+            stopped && l.is_empty() && after_kill.unwrap_or(0) == 0,
+            format!("stopped politely: {stopped}; left after the stop: {l:?}; after the clean-up: {after_kill:?}"),
+        ),
+    }
+}
+
+type Proc4 = Vec<(u32, String, String, String)>;
 
 fn wait_until_gone(rig: &Rig, d: Duration) -> Option<Vec<(u32, String, String, String)>> {
     let end = Instant::now() + d;
@@ -808,8 +847,8 @@ fn analyse(
         }
     };
     push(&mut allow1, "both engines killed", win(f("kill-both-engines"), 0.0, 3.0), 300);
-    push(&mut allow1, "both engines frozen 3 s", win(f("freeze-both-engines"), 0.0, 4.0), 450);
-    push(&mut allow1, "output killed (100 ms after it plays again)", win(f("kill-output"), 0.0, 15.0), 10);
+    push(&mut allow1, "both engines frozen 3 s", win(f("freeze-both-engines"), 0.0, 4.0), 350);
+    push(&mut allow1, "output killed (100 ms after it plays again)", win(f("kill-output"), 0.0, 5.0), 10);
     push(&mut allow1, "output frozen (100 ms after it plays again)", win(f("freeze-output"), 0.0, 3.0), 10);
     let down_step = facts.clock_steps.iter().find(|c| c.1 == STEP_DOWN_NS).map(|c| c.0);
     // The output's clock: the jump lands about 7.5 s before the moment it was asked for.
@@ -822,12 +861,15 @@ fn analyse(
             Some((d["from_block"].as_u64()?, d["to_block"].as_u64()?, "clock jump (the output's clock_jump event)".to_owned()))
         })
         .collect();
-    let jump_allow: Vec<Allowance> = allow1.iter().filter(|a| a.cause.starts_with("output killed")).cloned().collect();
+    // A restarted output starts at "now": it skips the blocks it was down for (forward, at most
+    // 1 s here), once, within 5 s of the kill.
+    let mut jump_allow: Vec<Allowance> = Vec::new();
+    push(&mut jump_allow, "output killed (the restart skips the time it was down)", win(f("kill-output"), 0.0, 5.0), 100);
     // Station two's own test: the silence, by block (its clock is the wall clock).
     let silence = silence_span(&refs[1], stations[1].plan.anchor(plan::QUIET_SEGMENT));
     let mut allow2: Vec<Allowance> = Vec::new();
     if let Some((from, back)) = silence {
-        push(&mut allow2, "silence watch", Some(((from - 100) * BLOCK_NS, (back + 300) * BLOCK_NS)), back - from + 300);
+        push(&mut allow2, "silence watch", Some(((from - 100) * BLOCK_NS, (back + 300) * BLOCK_NS)), back - from + SILENCE_RELEASE_BLOCKS);
     }
     for (i, (taps, allow)) in [(t1, &allow1), (t2, &allow2)].into_iter().enumerate() {
         let st = &stations[i];
@@ -894,15 +936,23 @@ fn analyse(
                         }
                     }
                 }
+                for ((st, kind), pids) in count {
+                    if !KINDS.contains(&kind.as_str()) || ![S1, S2].contains(&st.as_str()) {
+                        problems.push(format!("Aired processes no supervisor reported ({st} {kind}): {pids:?}"));
+                    }
+                }
             }
-            None => problems.push("processes could not be counted on this system".into()),
+            None => {}
         }
         let adopted = evs.iter().filter(|e| e["event"] == "adopted").count();
-        checks.push(Check::judge(
-            &format!("{label}: every running process adopted, no second copy"),
-            problems.is_empty(),
-            format!("down {:.1} s; {adopted} adopted; {}", (started_ns.saturating_sub(k.killed_ns)) as f64 / 1e9, problems.join("; ")),
-        ));
+        let name = format!("{label}: every running process adopted, no second copy");
+        let detail = format!("down {:.1} s; {adopted} adopted; {}", (started_ns.saturating_sub(k.killed_ns)) as f64 / 1e9, problems.join("; "));
+        if k.count.is_none() && problems.is_empty() {
+            // Adoption is proven by the events; "no second copy" needs a count of the processes.
+            checks.push(Check::not_judged(&name, format!("{NO_PROCESS_LIST}; {detail}")));
+        } else {
+            checks.push(Check::judge(&name, problems.is_empty(), detail));
+        }
     }
     // The silence: forced fallback from about 5 s into it until within 3 s of the sound, kept
     // across the supervisor kill.
@@ -913,13 +963,13 @@ fn analyse(
             let kill = facts.silence_kill_ns.filter(|k| *k > 0);
             let ok = inside.len() == 1 && {
                 let r = inside[0];
-                (from + 400..=from + 800).contains(&r.from_block)
-                    && r.last_block <= back + 300
+                (from + 500..=from + 700).contains(&r.from_block)
+                    && r.last_block <= back + SILENCE_RELEASE_BLOCKS
                     && r.last_block >= back
                     && kill.is_some_and(|k| (r.start_wall_ns..r.end_wall_ns).contains(&k))
             };
             checks.push(Check::judge(
-                "station-two: silent file goes to the fallback about 5 s in, back within 3 s of the sound, force kept across a supervisor kill",
+                "station-two: silent file goes to the fallback 5 to 7 s in, back within 2.5 s of the sound, force kept across a supervisor kill",
                 ok,
                 format!(
                     "silence blocks {from}..{back}; runs inside: {:?}; supervisor killed at {:?}",
@@ -942,8 +992,8 @@ fn analyse(
             st.timeline.placed.iter().find(|x| x.start_frame >= from * FRAMES_PER_BLOCK).map(|x| (x.item_id.clone(), x.start_frame / FRAMES_PER_BLOCK))
         });
         let h = next.as_ref().map(|n| heard(t1, n.1, skip.answer.sent_ns, skip.answer.answered_ns));
-        let ok = next.as_ref().is_some_and(|n| n.1 <= from + 5) && h.as_ref().is_some_and(|h| h.from_engine && h.ms_after_answer.is_some_and(|m| m <= HEARD_MS));
-        checks.push(Check::judge("skip heard within 500 ms of the answer", ok, format!("from_block {from}, next item {next:?}, {h:?}")));
+        let ok = next.as_ref().is_some_and(|n| n.1 <= from + 5) && h.as_ref().is_some_and(|h| h.from_engine && h.ms_after_request.is_some_and(|m| m <= HEARD_MS));
+        checks.push(Check::judge("skip heard within 500 ms of the request", ok, format!("from_block {from}, next item {next:?}, {h:?}")));
         let skips = aired_render::read_skips(&s1dir.join("state")).unwrap_or_default();
         let at_from = skips.iter().filter(|x| x.from_block == from).count();
         let audit = read_events(s1dir.join("state").join("audit.jsonl"));
@@ -956,7 +1006,7 @@ fn analyse(
         ));
         cmd_fig.insert("skip".into(), json!({ "from_block": from, "next": next, "heard": h }));
     } else {
-        checks.push(Check::judge("skip heard within 500 ms of the answer", false, "the skip was not sent"));
+        checks.push(Check::judge("skip heard within 500 ms of the request", false, "the skip was not sent"));
     }
     if let Some((c, item)) = &facts.play_now {
         let from = c.from_block().unwrap_or(0);
@@ -965,11 +1015,11 @@ fn analyse(
             st.timeline.placed.iter().find(|x| &x.item_id == item).map(|x| x.start_frame / FRAMES_PER_BLOCK)
         });
         let h = heard(t1, from, c.answer.sent_ns, c.answer.answered_ns);
-        let ok = placed.is_some_and(|b| b.abs_diff(from) <= 1) && h.from_engine && h.ms_after_answer.is_some_and(|m| m <= HEARD_MS);
-        checks.push(Check::judge("play now starts the item within 500 ms of the answer", ok, format!("{item} placed at {placed:?}, from_block {from}, {h:?}")));
+        let ok = placed.is_some_and(|b| b.abs_diff(from) <= 1) && h.from_engine && h.ms_after_request.is_some_and(|m| m <= HEARD_MS);
+        checks.push(Check::judge("play now starts the item within 500 ms of the request", ok, format!("{item} placed at {placed:?}, from_block {from}, {h:?}")));
         cmd_fig.insert("play_now".into(), json!({ "item": item, "from_block": from, "placed_block": placed, "heard": h }));
     } else {
-        checks.push(Check::judge("play now starts the item within 500 ms of the answer", false, "play now was not sent"));
+        checks.push(Check::judge("play now starts the item within 500 ms of the request", false, "play now was not sent"));
     }
     match (&facts.stop, &facts.resume) {
         (Some(stop), Some(resume)) => {
@@ -982,7 +1032,7 @@ fn analyse(
             let ok = bad.is_empty()
                 && n + 5 >= rf.saturating_sub(5).saturating_sub(sf)
                 && fade_ok
-                && [&hs, &hr].iter().all(|h| h.from_engine && h.ms_after_answer.is_some_and(|m| m <= HEARD_MS));
+                && [&hs, &hr].iter().all(|h| h.from_engine && h.ms_after_request.is_some_and(|m| m <= HEARD_MS));
             checks.push(Check::judge(
                 "stop is engine-written silence (after a 50 ms fade) until the resume; both heard within 500 ms",
                 ok,
@@ -1120,23 +1170,22 @@ fn analyse(
     let slew_bound_s = STEP_UP_NS as f64 / 1e9 * 200.0 + 60.0;
     match (up, down_step) {
         (Some(u), Some(d)) if (d - u) as f64 / 1e9 >= slew_bound_s + 5.0 => {
-            let settled = settled_after(&facts.clock[0], u + 2 * s, d, ON_CLOCK_NS);
-            let (_, peak) = worst_offset(&facts.clock[0], u, d);
+            let r = slewed_step(&facts.clock[0], u, d, STEP_UP_NS, slew_bound_s, ON_CLOCK_NS);
             checks.push(Check::judge(
-                "station-one: +0.5 s clock step slewed back within 20 ms in the time the clamp allows (160 s)",
-                settled.is_some_and(|t| t + 2.0 <= slew_bound_s),
-                format!("settled {settled:?} s after the step (+2 s); largest offset {:.1} ms", peak.unwrap_or(0) as f64 / 1e6),
+                "station-one: +0.5 s clock step felt (offset of at least 400 ms) and slewed back within 20 ms in the time the clamp allows (160 s)",
+                r.ok,
+                format!("largest offset {:.1} ms; within 20 ms for good {:?} s after the step (+2 s)", r.peak_ns.unwrap_or(0) as f64 / 1e6, r.settled_s),
             ));
-            figures.insert("slew".into(), json!({ "settled_s": settled.map(|t| t + 2.0), "largest_offset_ms": peak.map(|p| p as f64 / 1e6) }));
+            figures.insert("slew".into(), json!({ "settled_s": r.settled_s.map(|t| t + 2.0), "largest_offset_ms": r.peak_ns.map(|p| p as f64 / 1e6) }));
         }
         _ => checks.push(Check::not_judged("station-one: +0.5 s clock step slewed back", "the run is too short to see it settle (160 s)")),
     }
     match down_step {
         Some(d) => {
             let settled = settled_after(&facts.clock[0], d + 2 * s, end_ns, ON_CLOCK_NS);
-            let jumped = !jump_events.is_empty();
+            let jumped = jump_matches(&jump_events, STEP_DOWN_NS - STEP_UP_NS);
             checks.push(Check::judge(
-                "station-one: -8 s clock step makes the output jump (clock_jump) and come back within 20 ms of the clock within 60 s",
+                "station-one: -8 s clock step makes the output jump 8 s back (one clock_jump of 800 ± 50 blocks) and come back within 20 ms of the clock within 60 s",
                 jumped && settled.is_some_and(|t| t + 2.0 <= 60.0) && (end_ns - d) > 20 * s,
                 format!(
                     "clock_jump events {jump_events:?}; within 20 ms {settled:?} s after the step (+2 s), and so to the end ({:.0} s after it)",
@@ -1198,8 +1247,13 @@ fn analyse(
         // is still wrong.
         for k in &facts.sup_kills {
             if let Some((_, started)) = k.next {
-                for e in eps.iter().filter(|e| e.clear_reason.as_deref() == Some("supervisor restarted")) {
-                    explain.push(Explain { key: e.key.clone(), from_ns: started, to_ns: started + 30 * s, why: "raised again after a supervisor restart".into() });
+                // Only the alarms this restart cleared (within 15 s of its start).
+                let cleared_by_it = |e: &&Episode| {
+                    e.clear_reason.as_deref() == Some("supervisor restarted") && e.cleared_ns.is_some_and(|c| (started..started + 15 * s).contains(&c))
+                };
+                for e in eps.iter().filter(cleared_by_it) {
+                    let from_ns = e.cleared_ns.unwrap_or(started);
+                    explain.push(Explain { key: e.key.clone(), from_ns, to_ns: from_ns + 30 * s, why: "raised again after the supervisor restart that cleared it".into() });
                 }
             }
         }
@@ -1267,7 +1321,7 @@ fn crash_run(root: &Path, checks: &mut Vec<Check>) -> Value {
     match crash_run_inner(root, checks) {
         Ok(v) => v,
         Err(e) => {
-            checks.push(Check::judge("crash item skipped under the supervisor", false, &e));
+            checks.push(Check::judge(CRASH_CHECK, false, &e));
             json!({ "error": e })
         }
     }
@@ -1275,7 +1329,7 @@ fn crash_run(root: &Path, checks: &mut Vec<Check>) -> Value {
 
 #[cfg(not(unix))]
 fn crash_run(_root: &Path, checks: &mut Vec<Check>) -> Value {
-    checks.push(Check::not_judged("crash item skipped under the supervisor", "needs a shell script as the engine (Unix only)"));
+    checks.push(Check::not_judged(CRASH_CHECK, "needs a shell script as the engine (Unix only)"));
     Value::Null
 }
 
@@ -1345,7 +1399,7 @@ fn crash_run_inner(root: &Path, checks: &mut Vec<Check>) -> Result<Value, String
     let fallback = t.iter().filter(|r| !is_engine(r.source)).count();
     let ok = only_item && crash_items_ok && air_goes_on && rc.mismatched == 0 && engines_running.is_none_or(|e| e == [true, true]) && skipped_alarm;
     checks.push(Check::judge(
-        "crash item skipped under the supervisor after two crash episodes; air goes on",
+        CRASH_CHECK,
         ok,
         format!(
             "skips {:?}; {} crash records, all of the item: {crash_items_ok}; engine blocks {} compared, {} differ; after the skip {} blocks, all engine: {air_goes_on}; non-engine blocks {fallback}; engines running at the end {engines_running:?}; item-skipped alarm {skipped_alarm}",
@@ -1356,11 +1410,7 @@ fn crash_run_inner(root: &Path, checks: &mut Vec<Check>) -> Result<Value, String
             after.len()
         ),
     ));
-    checks.push(Check::judge(
-        "crash run: the polite stop left nothing running",
-        stopped && left.as_ref().is_none_or(|l| l.iter().all(|x| x.1 == "aired-station")),
-        format!("{left:?}"),
-    ));
+    checks.push(polite_stop_check("crash run: the polite stop left nothing running", stopped, left.as_ref(), None));
     let deaths = rig.all_events().iter().filter(|e| e["event"] == "died").count();
     Ok(json!({
         "skips": skips.iter().map(|x| json!({"item_id": x.item_id, "from_block": x.from_block})).collect::<Vec<_>>(),

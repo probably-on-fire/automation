@@ -242,8 +242,14 @@ impl Rig {
         }
     }
 
-    /// The Aired processes whose command line names this run's folder, as (pid, program,
-    /// station, kind). Linux only (elsewhere a command line is not read): None.
+    /// The Aired processes of this run, as (pid, program, station, kind).
+    ///
+    /// Linux: every Aired program whose command line names this run's folder, its station and
+    /// kind read from its command line. Windows: every Aired program `tasklist` shows (the run
+    /// refused to start while any was running, so they are this run's), its station and kind
+    /// from the supervisors' `started`/`adopted` events by pid, or `("?", "unknown")` when no
+    /// supervisor reported it (a stray, which the checks count as a fault). Elsewhere: None
+    /// (the processes cannot be listed).
     pub fn processes(&self) -> Option<Vec<(u32, String, String, String)>> {
         #[cfg(target_os = "linux")]
         {
@@ -278,7 +284,32 @@ impl Rig {
             out.sort();
             Some(out)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let running = aired_running().ok()?;
+            let events = self.all_events();
+            let sups: Vec<u32> = self.sups.iter().map(|s| s.child.id()).collect();
+            let mut out: Vec<(u32, String, String, String)> = running
+                .into_iter()
+                .map(|(pid, name)| {
+                    let program = name.to_ascii_lowercase().trim_end_matches(".exe").to_owned();
+                    let (station, kind) = if sups.contains(&pid) {
+                        (String::new(), "supervisor".to_owned())
+                    } else {
+                        events
+                            .iter()
+                            .rev()
+                            .filter(|e| (e["event"] == "started" || e["event"] == "adopted") && e["pid"].as_u64() == Some(u64::from(pid)))
+                            .find_map(|e| Some((e["station"].as_str()?.to_owned(), e["kind"].as_str()?.to_owned())))
+                            .unwrap_or_else(|| ("?".to_owned(), "unknown".to_owned()))
+                    };
+                    (pid, program, station, kind)
+                })
+                .collect();
+            out.sort();
+            Some(out)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             None
         }
