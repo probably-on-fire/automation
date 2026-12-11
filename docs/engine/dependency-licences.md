@@ -6,21 +6,30 @@ Generated 2026-12-11. Every package Cargo resolves is listed, with every optiona
 
 Accepted without asking: 0BSD, Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, CC0-1.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0, Unicode-DFS-2016, Unlicense, Zlib (with LLVM-exception). A package is flagged when its licence expression names anything else, even on the side of an OR that we do not use.
 
-Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, aired-library, aired-log, aired-media, aired-output, aired-proc, aired-render, aired-ring, aired-sound, aired-station, aired-testsource.
+Our own crates (14, not listed): aired-bakeoff, aired-engine, aired-fallback, aired-library, aired-log, aired-media, aired-output, aired-proc, aired-remote, aired-render, aired-ring, aired-sound, aired-station, aired-testsource.
 
 ## Flagged
 
+- fiat-crypto 0.3.0: `MIT OR Apache-2.0 OR BSD-1-Clause` (flagged: BSD-1-Clause). An OR choice; Aired takes it under MIT OR Apache-2.0 (BSD-1-Clause is a BSD licence in any case). In Cargo.lock only because curve25519-dalek (through snow) names it as an optional backend; never compiled for Linux or Windows on x86-64 or ARM64. (Looked at by track LIVE-C, 2026-12-11; scripts/dependency-licences.py has no note for it yet, so running the script again brings back "Not yet looked at".)
 - r-efi 6.0.0: `MIT OR Apache-2.0 OR LGPL-2.1-or-later` (flagged: LGPL-2.1-or-later). An OR choice; Aired takes it under MIT OR Apache-2.0. Only compiled for UEFI targets (through getrandom), never for Linux or Windows.
+
+## Added with snow (2026-12-11, track LIVE-C)
+
+Owner-approved: `snow` 0.10.3 for the phone-to-station link (`aired-remote`), with only `std`, `default-resolver`, `use-curve25519`, `use-chacha20poly1305` and `use-blake2` switched on.
+
+- Compiled into Aired (15 new packages): snow, blake2, chacha20poly1305, aead, cipher, inout, poly1305, universal-hash, ctutils, cmov, curve25519-dalek, curve25519-dalek-derive (build time), subtle, and at build time only rustc_version and semver (already in the list for other packages' optional features). digest, block-buffer, crypto-common, hybrid-array, typenum, chacha20, cpufeatures and cfg-if are compiled for it too and were already listed.
+- In Cargo.lock only, never compiled (Cargo locks every optional dependency of snow and of what it uses, switched on or not): base16ct, base64ct, blake3, constant_time_eq, cpubits, crypto-bigint, der, ecdsa, elliptic-curve, ff, fiat-crypto, getrandom 0.2.17, group, hkdf, hmac, p256, pkcs8, primefield, primeorder, ring, sec1, serdect, sha2, signature, spki, untrusted, wasi, windows-sys 0.52.0, windows-targets and its seven windows_* parts, wnaf, zeroize. ring (Apache-2.0 AND ISC) contains C and assembly; it is behind snow's `ring-resolver` feature, which Aired does not switch on.
 
 ## C libraries built from source
 
 - audiopus_sys 0.2.2: libopus 1.3.1 (static feature): BSD-3-Clause (opus/COPYING; Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin and others), subject to the royalty-free patent licences of Xiph.Org, Microsoft and Broadcom that COPYING names (IETF IPR disclosures 1524, 1914, 1526).
 - libsqlite3-sys 0.30.1: SQLite (bundled feature): public domain.
 
-## All third-party packages (239)
+## All third-party packages (291)
 
 | Package | Version | Licence |
 |---|---|---|
+| aead | 0.6.1 | MIT OR Apache-2.0 |
 | ahash | 0.8.15 | MIT OR Apache-2.0 |
 | aho-corasick | 1.1.5 | Unlicense OR MIT |
 | alsa | 0.11.0 | Apache-2.0/MIT |
@@ -38,10 +47,14 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | audioadapter-sample | 5.2.0 | MIT OR Apache-2.0 |
 | audiopus_sys | 0.2.2 | ISC |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
+| base16ct | 1.0.0 | Apache-2.0 OR MIT |
+| base64ct | 1.8.3 | Apache-2.0 OR MIT |
 | bindgen | 0.72.1 | BSD-3-Clause |
 | bindgen | 0.73.2 | BSD-3-Clause |
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
+| blake2 | 0.11.0 | MIT OR Apache-2.0 |
+| blake3 | 1.8.9 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception |
 | block-buffer | 0.12.2 | MIT OR Apache-2.0 |
 | block2 | 0.6.2 | MIT |
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 |
@@ -52,28 +65,40 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | cfg-expr | 0.20.11 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 |
+| chacha20poly1305 | 0.11.0 | Apache-2.0 OR MIT |
+| cipher | 0.5.2 | MIT OR Apache-2.0 |
 | clang-sys | 1.9.1 | Apache-2.0 |
 | clap | 4.6.10 | MIT OR Apache-2.0 |
 | clap_builder | 4.6.10 | MIT OR Apache-2.0 |
 | clap_derive | 4.6.9 | MIT OR Apache-2.0 |
 | clap_lex | 1.1.2 | MIT OR Apache-2.0 |
 | cmake | 0.1.58 | MIT OR Apache-2.0 |
+| cmov | 0.5.4 | Apache-2.0 OR MIT |
 | colorchoice | 1.0.6 | MIT OR Apache-2.0 |
 | combine | 4.6.9 | MIT |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT |
+| constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | cookie-factory | 0.3.3 | MIT |
 | coreaudio-rs | 0.14.2 | MIT/Apache-2.0 |
 | cpal | 0.18.2 | Apache-2.0 |
+| cpubits | 0.1.1 | MIT OR Apache-2.0 |
 | cpufeatures | 0.3.2 | MIT OR Apache-2.0 |
+| crypto-bigint | 0.7.12 | Apache-2.0 OR MIT |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 |
+| ctutils | 0.4.9 | Apache-2.0 OR MIT |
+| curve25519-dalek | 5.1.0 | BSD-3-Clause |
+| curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 |
 | dasp_frame | 0.11.0 | MIT OR Apache-2.0 |
 | dasp_sample | 0.11.0 | MIT OR Apache-2.0 |
 | data-encoding | 2.11.1 | MIT |
+| der | 0.8.3 | Apache-2.0 OR MIT |
 | deranged | 0.5.9 | MIT OR Apache-2.0 |
 | digest | 0.11.3 | MIT OR Apache-2.0 |
 | dispatch2 | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
 | ebur128 | 0.1.11 | MIT |
+| ecdsa | 0.17.1 | Apache-2.0 OR MIT |
 | either | 1.19.0 | MIT OR Apache-2.0 |
+| elliptic-curve | 0.14.3 | Apache-2.0 OR MIT |
 | encoding_rs | 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | errno | 0.3.15 | MIT OR Apache-2.0 |
@@ -81,21 +106,28 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | fallible-iterator | 0.3.0 | MIT/Apache-2.0 |
 | fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT |
+| ff | 0.14.0 | MIT/Apache-2.0 |
+| fiat-crypto | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause **(flagged)** |
 | find-msvc-tools | 0.1.16 | MIT OR Apache-2.0 |
 | futures-core | 0.3.34 | MIT OR Apache-2.0 |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 |
 | gethostname | 1.1.0 | Apache-2.0 |
+| getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 |
 | glob | 0.3.4 | MIT OR Apache-2.0 |
+| group | 0.14.0 | MIT/Apache-2.0 |
 | hashbrown | 0.14.5 | MIT OR Apache-2.0 |
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 |
 | hashlink | 0.9.1 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
+| hkdf | 0.13.0 | MIT OR Apache-2.0 |
+| hmac | 0.13.0 | MIT OR Apache-2.0 |
 | http | 1.6.0 | MIT OR Apache-2.0 |
 | httparse | 1.10.1 | MIT OR Apache-2.0 |
 | hybrid-array | 0.4.16 | MIT OR Apache-2.0 |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT |
+| inout | 0.2.6 | MIT OR Apache-2.0 |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
 | itertools | 0.13.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
@@ -142,12 +174,17 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 |
 | opus | 0.3.1 | MIT/Apache-2.0 |
+| p256 | 0.14.0 | Apache-2.0 OR MIT |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT |
 | pipewire | 0.10.1 | MIT |
 | pipewire-sys | 0.10.1 | MIT |
+| pkcs8 | 0.11.0 | Apache-2.0 OR MIT |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 |
+| poly1305 | 0.9.1 | Apache-2.0 OR MIT |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 |
 | prettyplease | 0.3.0 | MIT OR Apache-2.0 |
+| primefield | 0.14.0 | Apache-2.0 OR MIT |
+| primeorder | 0.14.0 | Apache-2.0 OR MIT |
 | proc-macro-crate | 3.5.0 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
@@ -157,6 +194,7 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | regex | 1.13.2 | MIT OR Apache-2.0 |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
+| ring | 0.17.14 | Apache-2.0 AND ISC |
 | rtrb | 0.4.1 | MIT OR Apache-2.0 |
 | rubato | 5.1.0 | MIT OR Apache-2.0 |
 | rusqlite | 0.32.1 | MIT |
@@ -165,20 +203,27 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 |
 | same-file | 1.0.6 | Unlicense/MIT |
+| sec1 | 0.8.1 | Apache-2.0 OR MIT |
 | semver | 1.0.28 | MIT OR Apache-2.0 |
 | serde | 1.0.229 | MIT OR Apache-2.0 |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
+| serdect | 0.4.3 | Apache-2.0 OR MIT |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 |
+| sha2 | 0.11.0 | MIT OR Apache-2.0 |
 | shlex | 1.3.0 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
+| signature | 3.0.0 | Apache-2.0 OR MIT |
 | simd_cesu8 | 1.2.0 | Apache-2.0 OR MIT |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 |
+| snow | 0.10.3 | Apache-2.0 OR MIT |
+| spki | 0.8.1 | Apache-2.0 OR MIT |
 | strsim | 0.11.1 | MIT |
+| subtle | 2.6.1 | BSD-3-Clause |
 | symphonia | 0.5.5 | MPL-2.0 |
 | symphonia-bundle-flac | 0.5.5 | MPL-2.0 |
 | symphonia-bundle-mp3 | 0.5.5 | MPL-2.0 |
@@ -215,12 +260,15 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | typenum | 1.20.1 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 |
+| universal-hash | 0.6.1 | MIT OR Apache-2.0 |
+| untrusted | 0.9.0 | ISC |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT |
 | vcpkg | 0.2.15 | MIT/Apache-2.0 |
 | version-compare | 0.2.1 | MIT |
 | version_check | 0.9.5 | MIT/Apache-2.0 |
 | visibility | 0.1.1 | Zlib OR MIT OR Apache-2.0 |
 | walkdir | 2.5.1 | Unlicense/MIT |
+| wasi | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | wasm-bindgen | 0.2.130 | MIT OR Apache-2.0 |
 | wasm-bindgen-macro | 0.2.130 | MIT OR Apache-2.0 |
 | wasm-bindgen-macro-support | 0.2.130 | MIT OR Apache-2.0 |
@@ -252,11 +300,23 @@ Our own crates (13, not listed): aired-bakeoff, aired-engine, aired-fallback, ai
 | windows-result | 0.4.1 | MIT OR Apache-2.0 |
 | windows-strings | 0.101.0 | MIT OR Apache-2.0 |
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 |
+| windows-sys | 0.52.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
+| windows-targets | 0.52.6 | MIT OR Apache-2.0 |
 | windows-threading | 0.101.0 | MIT OR Apache-2.0 |
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 |
 | windows-time | 0.101.0 | MIT OR Apache-2.0 |
+| windows_aarch64_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
+| windows_aarch64_msvc | 0.52.6 | MIT OR Apache-2.0 |
+| windows_i686_gnu | 0.52.6 | MIT OR Apache-2.0 |
+| windows_i686_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
+| windows_i686_msvc | 0.52.6 | MIT OR Apache-2.0 |
+| windows_x86_64_gnu | 0.52.6 | MIT OR Apache-2.0 |
+| windows_x86_64_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
+| windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 |
 | winnow | 1.0.5 | MIT |
+| wnaf | 0.14.1 | Apache-2.0 OR MIT |
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
+| zeroize | 1.9.2 | Apache-2.0 OR MIT |
 | zmij | 1.0.23 | MIT |

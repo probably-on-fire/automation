@@ -43,6 +43,11 @@ getrandom = "0.4.3"
 # Owner-approved (2026-12-10, Task 12): WebSocket framing for the live status. No TLS; `handshake`
 # only for `derive_accept_key` (the request itself is read by our own server, crates/aired-station/src/api.rs).
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+# Owner-approved (2026-12-11, track LIVE-C): the Noise protocol for the phone-to-station link
+# (aired-remote; docs/live/remote-link.md). Only Noise_IK_25519_ChaChaPoly_BLAKE2s is compiled in,
+# all pure Rust: no AES, no SHA-2, no ring, and no random source of its own (aired-remote hands
+# it the caller's random bytes).
+snow = { version = "0.10.3", default-features = false, features = ["std", "default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2"] }
 
 # Every dependency above is used by at least one crate (2026-12-04). The lint stays allowed so a
 # dependency declared here ahead of the crate that needs it does not fail the build.
