@@ -237,6 +237,19 @@ impl Rig {
         Ok(pid)
     }
 
+    /// Freezes supervisor `n` (its stations play on) until [`Rig::thaw`]; its pid.
+    pub fn freeze_supervisor(&mut self, n: usize) -> Result<u32, String> {
+        let s = &mut self.sups[n];
+        if !matches!(s.child.try_wait(), Ok(None)) {
+            return Err(format!("supervisor {n} is not running"));
+        }
+        let pid = s.child.id();
+        let start = os::start_time(pid).ok_or_else(|| format!("supervisor {n} (pid {pid}): no start time"))?;
+        faults::freeze(pid).map_err(|e| format!("freezing supervisor {n}: {e}"))?;
+        self.frozen.push(Frozen { pid, program: "aired-station", start });
+        Ok(pid)
+    }
+
     /// Continues `pid` if this rig froze it and it is still that process.
     pub fn thaw(&mut self, pid: u32) {
         let (thaw, keep): (Vec<Frozen>, Vec<Frozen>) = self.frozen.drain(..).partition(|f| f.pid == pid);

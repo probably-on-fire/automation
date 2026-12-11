@@ -28,6 +28,10 @@ enum Cmd {
     /// faults and commands through the API, and every claim checked against the tap. Exits 1
     /// on any failed check (the result file is still written).
     StationRun(cmd::station::StationRunArgs),
+    /// The long run: generated stations under the supervisor for hours (72 by default), with
+    /// a fault or a command every 3 to 7 minutes drawn from --seed. Exits 1 if any step
+    /// failed (the result file is still written).
+    Soak(cmd::soak::SoakArgs),
     /// List every device of every compiled backend.
     Devices(cmd::devices::DevicesArgs),
     /// Time from starting the output to its first block played, over several runs. Exits 1 if
@@ -61,6 +65,7 @@ fn main() -> ExitCode {
     let (name, res) = match &cli.cmd {
         Cmd::Failover(a) => ("failover", cmd::failover::failover(a)),
         Cmd::StationRun(a) => ("station-run", cmd::station::station_run(a)),
+        Cmd::Soak(a) => ("soak", cmd::soak::soak(a)),
         Cmd::Devices(a) => ("devices", cmd::devices::devices(a)),
         Cmd::OpenTime(a) => ("open-time", cmd::measure::open_time(a)),
         Cmd::Dropouts(a) => ("dropouts", cmd::measure::dropouts(a)),

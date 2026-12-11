@@ -32,7 +32,8 @@ pub fn songs() -> Vec<(String, f64)> {
 pub const NEW_SONG: (&str, f64) = ("music/new.wav", 10.0);
 pub const QUIET_SONG: &str = "music/quiet.wav";
 
-fn write(path: &Path, samples: &[f32]) -> Result<u64, String> {
+/// Writes `samples` (48 kHz stereo) to `path` as a 16-bit WAV dated a minute back; its bytes.
+pub fn write(path: &Path, samples: &[f32]) -> Result<u64, String> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
@@ -43,7 +44,8 @@ fn write(path: &Path, samples: &[f32]) -> Result<u64, String> {
     Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
 }
 
-fn shape(ms: u32, freq: f32) -> Shape {
+/// A tone of `ms` in all at `freq`, its last 300 ms a fade.
+pub fn shape(ms: u32, freq: f32) -> Shape {
     Shape { lead_silence_ms: 0, body_ms: ms.saturating_sub(300), fade_out_ms: 300, tail_silence_ms: 0, freq_hz: freq, level_dbfs: -12.0 }
 }
 
@@ -76,7 +78,12 @@ pub fn write_audio(dir: &Path, base_freq: f32, quiet: bool) -> Result<u64, Strin
 /// `aired-library scan` of the station, rows dated two minutes back. Fails if a file was not
 /// taken in.
 pub fn scan(dir: &Path, stop: &dyn Fn() -> bool) -> Result<(), String> {
-    let effective = aired_ring::wall_ns().saturating_sub(BACKDATE_NS);
+    scan_from(dir, aired_ring::wall_ns().saturating_sub(BACKDATE_NS), stop)
+}
+
+/// `aired-library scan` of the station, rows in force from `effective` (Unix ns): items
+/// scheduled before it would find no file. Fails if a file was not taken in.
+pub fn scan_from(dir: &Path, effective: u64, stop: &dyn Fn() -> bool) -> Result<(), String> {
     let args = ["--station-dir".to_owned(), dir.display().to_string(), "scan".into(), "--effective-ns".into(), effective.to_string()];
     let out = procs::run("aired-library", &args, stop)?;
     if !out.success {
