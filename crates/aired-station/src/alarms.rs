@@ -1,0 +1,333 @@
+//! Alarms and the silence watch.
+//!
+//! **Alarms** ([`Alarms`], one set per station) are local: what is wrong now, in plain words
+//! for station staff, each under a stable key (`engine-down:a`, `file-rejected:<path>`; the
+//! table is in `docs/engine/station.md`). An alarm is raised once: raising a key that is
+//! already active counts it (`count`) and writes nothing. Every raise and every clear is one
+//! line in `<station-dir>/state/alarms.jsonl`, appended with a single write:
+//!
+//! ```text
+//! {"time":"2026-12-11T10:00:00Z","event":"raised","key":"no-log","station":"wxyz-fm","severity":"critical","text":"..."}
+//! {"time":"2026-12-11T10:05:00Z","event":"cleared","key":"no-log","station":"wxyz-fm","count":3}
+//! ```
+//!
+//! (a clear made by a supervisor start carries `"reason":"supervisor restarted"`). The file is
+//! moved to `alarms.jsonl.1` once it reaches 10 MB (the rename replaces the previous `.1`; the
+//! current file is never deleted before it). A supervisor that starts clears every alarm the
+//! history still shows active (raised, never cleared), so no alarm outlives the supervisor
+//! that could clear it; the conditions still true are raised afresh as they are seen.
+//!
+//! **The silence watch** ([`SilenceWatch`]) is the rule alone, driven by levels and instants:
+//! the supervisor feeds it and acts on what it answers (see [`crate::watch`]).
+
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+/// The history file, in `<station-dir>/state`.
+pub const ALARMS_FILE: &str = "alarms.jsonl";
+/// The history is moved to `.1` once it reaches this.
+pub const HISTORY_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// The reason written for alarms cleared by a supervisor start.
+pub const RESTART_REASON: &str = "supervisor restarted";
+
+/// How much an alarm matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    Info,
+    Warning,
+    Critical,
+}
+
+impl Severity {
+    /// `info`, `warning` or `critical`, as the history spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Warning => "warning",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
+/// One alarm.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alarm {
+    /// Stable identifier, such as `output-down:main`.
+    pub key: String,
+    pub station: Option<String>,
+    pub severity: Severity,
+    /// For station staff; the latest raise's text.
+    pub text: String,
+    pub raised: OffsetDateTime,
+    /// None while active.
+    pub cleared: Option<OffsetDateTime>,
+    /// How many times it was raised while active.
+    pub count: u32,
+}
+
+struct Active {
+    alarm: Alarm,
+    /// When it clears itself (an alarm raised "for a while").
+    clears_at: Option<OffsetDateTime>,
+}
+
+/// One station's active alarms and their history file.
+pub struct Alarms {
+    path: PathBuf,
+    station: Option<String>,
+    active: BTreeMap<String, Active>,
+    limit: u64,
+}
+
+fn time_text(t: OffsetDateTime) -> String {
+    t.format(&Rfc3339).unwrap_or_default()
+}
+
+impl Alarms {
+    /// The alarms of `station`, with their history in `state_dir` (made if missing). Every
+    /// alarm the history shows still active is cleared first, with reason "supervisor
+    /// restarted". Never fails: a history that cannot be read or written is left as it is
+    /// and the alarms are kept in memory all the same.
+    pub fn open(state_dir: &Path, station: Option<&str>) -> Alarms {
+        let _ = fs::create_dir_all(state_dir);
+        let a = Alarms {
+            path: state_dir.join(ALARMS_FILE),
+            station: station.map(str::to_owned),
+            active: BTreeMap::new(),
+            limit: HISTORY_MAX_BYTES,
+        };
+        let now = OffsetDateTime::now_utc();
+        for (key, count) in a.left_active() {
+            let mut line = a.line(now, "cleared", &key);
+            line["count"] = json!(count);
+            line["reason"] = json!(RESTART_REASON);
+            a.write(&line);
+        }
+        a
+    }
+
+    /// TEST ONLY: rotates the history at `bytes` instead of [`HISTORY_MAX_BYTES`].
+    pub fn set_history_limit(&mut self, bytes: u64) {
+        self.limit = bytes;
+    }
+
+    /// The history file.
+    pub fn history_path(&self) -> &Path {
+        &self.path
+    }
+
+    fn rotated(&self) -> PathBuf {
+        let mut p = self.path.clone().into_os_string();
+        p.push(".1");
+        PathBuf::from(p)
+    }
+
+    /// The keys raised and not cleared in the history (`.1`, then the current file), with the
+    /// count of the raise.
+    fn left_active(&self) -> Vec<(String, u64)> {
+        let mut open: HashMap<String, u64> = HashMap::new();
+        for path in [self.rotated(), self.path.clone()] {
+            let mut bytes = Vec::new();
+            if File::open(&path).and_then(|mut f| f.read_to_end(&mut bytes)).is_err() {
+                continue;
+            }
+            for v in bytes.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
+                let Some(key) = v["key"].as_str() else { continue };
+                match v["event"].as_str() {
+                    Some("raised") => {
+                        open.insert(key.to_owned(), 1);
+                    }
+                    Some("cleared") => {
+                        open.remove(key);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut keys: Vec<(String, u64)> = open.into_iter().collect();
+        keys.sort();
+        keys
+    }
+
+    fn line(&self, at: OffsetDateTime, event: &str, key: &str) -> Value {
+        json!({"time": time_text(at), "event": event, "key": key, "station": self.station})
+    }
+
+    /// Appends one line with one write; moves the file to `.1` first when the line would take
+    /// it past the limit. A failure is let go: the alarm itself is still kept in memory.
+    fn write(&self, line: &Value) {
+        let mut bytes = line.to_string().into_bytes();
+        bytes.push(b'\n');
+        let len = fs::metadata(&self.path).map_or(0, |m| m.len());
+        if len > 0 && len + bytes.len() as u64 > self.limit {
+            // Replaces the previous `.1`; the current file is never removed before this.
+            let _ = fs::rename(&self.path, self.rotated());
+        }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+            let _ = f.write(&bytes);
+        }
+    }
+
+    /// Raises `key`. Already active: counted, its text updated (and its severity raised if
+    /// this one is higher), nothing written.
+    pub fn raise(&mut self, key: &str, severity: Severity, text: &str) {
+        self.raise_until(key, severity, text, None);
+    }
+
+    /// Raises `key` until `lasts` after the last raise, when it clears itself (at the next
+    /// [`Alarms::expire`]).
+    pub fn raise_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
+        self.raise_until(key, severity, text, Some(OffsetDateTime::now_utc() + lasts));
+    }
+
+    fn raise_until(&mut self, key: &str, severity: Severity, text: &str, clears_at: Option<OffsetDateTime>) {
+        if let Some(a) = self.active.get_mut(key) {
+            a.alarm.count = a.alarm.count.saturating_add(1);
+            a.alarm.text = text.to_owned();
+            a.alarm.severity = a.alarm.severity.max(severity);
+            if clears_at.is_some() {
+                a.clears_at = clears_at;
+            }
+            return;
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut line = self.line(now, "raised", key);
+        line["severity"] = json!(severity.name());
+        line["text"] = json!(text);
+        self.write(&line);
+        let alarm = Alarm {
+            key: key.to_owned(),
+            station: self.station.clone(),
+            severity,
+            text: text.to_owned(),
+            raised: now,
+            cleared: None,
+            count: 1,
+        };
+        self.active.insert(key.to_owned(), Active { alarm, clears_at });
+    }
+
+    /// Clears `key` if it is active.
+    pub fn clear(&mut self, key: &str) {
+        let Some(a) = self.active.remove(key) else { return };
+        let mut line = self.line(OffsetDateTime::now_utc(), "cleared", key);
+        line["count"] = json!(a.alarm.count);
+        self.write(&line);
+    }
+
+    /// The active keys that start with `prefix`.
+    pub fn keys_with(&self, prefix: &str) -> Vec<String> {
+        self.active.keys().filter(|k| k.starts_with(prefix)).cloned().collect()
+    }
+
+    /// Clears the alarms raised for a while whose time is up at `now`.
+    pub fn expire(&mut self, now: OffsetDateTime) {
+        let due: Vec<String> =
+            self.active.iter().filter(|(_, a)| a.clears_at.is_some_and(|t| t <= now)).map(|(k, _)| k.clone()).collect();
+        for k in due {
+            self.clear(&k);
+        }
+    }
+
+    /// Whether `key` is active.
+    pub fn is_active(&self, key: &str) -> bool {
+        self.active.contains_key(key)
+    }
+
+    /// The active alarms, by key.
+    pub fn active(&self) -> Vec<Alarm> {
+        self.active.values().map(|a| a.alarm.clone()).collect()
+    }
+}
+
+// --- the silence watch ---------------------------------------------------------------------
+
+/// How long the engines must be audible again before a forced fallback is released.
+pub const RELEASE_AFTER: Duration = Duration::from_secs(2);
+
+/// What the supervisor must do after a look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilenceAction {
+    None,
+    /// Force the fallback on every output of the station (and keep renewing the lease).
+    ForceFallback,
+    /// End the forced fallback.
+    Release,
+}
+
+/// One station's silence rule: the programme quieter than `silence_dbfs` for
+/// `silence_seconds` forces the fallback; once forced, the engines' own level at or above it
+/// for [`RELEASE_AFTER`] releases it. Pure: driven by levels and instants.
+///
+/// The supervisor calls [`SilenceWatch::observe`] about ten times a second while the main
+/// output plays an engine (or while forced), with the loudest peak of the last second, and
+/// [`SilenceWatch::pause`] instead while the station is stopped (silent on purpose) or plays
+/// something else (the fallback or silence: the on-fallback alarm's business).
+pub struct SilenceWatch {
+    after: Option<Duration>,
+    threshold_db: f32,
+    quiet_since: Option<Instant>,
+    loud_since: Option<Instant>,
+    forced: bool,
+}
+
+impl SilenceWatch {
+    /// `silence_seconds` 0 switches the watch off.
+    pub fn new(silence_seconds: u32, silence_dbfs: f32) -> SilenceWatch {
+        let after = (silence_seconds > 0).then(|| Duration::from_secs(u64::from(silence_seconds)));
+        SilenceWatch { after, threshold_db: silence_dbfs, quiet_since: None, loud_since: None, forced: false }
+    }
+
+    /// One look: `peak_db` is the main output's level, `engine_peak_db` the engines' own (read
+    /// from their ring at the playhead), both in dBFS (digital silence is minus infinity). Not
+    /// forced, only the output's level counts; forced, the output plays the fallback, so only
+    /// the engines' level does.
+    pub fn observe(&mut self, peak_db: f32, engine_peak_db: f32, now: Instant) -> SilenceAction {
+        let Some(after) = self.after else { return SilenceAction::None };
+        if self.forced {
+            if engine_peak_db >= self.threshold_db {
+                let since = *self.loud_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= RELEASE_AFTER {
+                    self.forced = false;
+                    self.loud_since = None;
+                    self.quiet_since = None;
+                    return SilenceAction::Release;
+                }
+            } else {
+                self.loud_since = None;
+            }
+            return SilenceAction::None;
+        }
+        if peak_db < self.threshold_db {
+            let since = *self.quiet_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= after {
+                self.forced = true;
+                self.quiet_since = None;
+                self.loud_since = None;
+                return SilenceAction::ForceFallback;
+            }
+        } else {
+            self.quiet_since = None;
+        }
+        SilenceAction::None
+    }
+
+    /// The station is stopped, or does not play an engine while not forced: the count starts
+    /// again, and a forced fallback is released.
+    pub fn pause(&mut self) -> SilenceAction {
+        self.quiet_since = None;
+        self.loud_since = None;
+        if std::mem::take(&mut self.forced) { SilenceAction::Release } else { SilenceAction::None }
+    }
+
+    /// Whether the watch has the fallback forced.
+    pub fn forced(&self) -> bool {
+        self.forced
+    }
+}

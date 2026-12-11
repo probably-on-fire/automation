@@ -40,15 +40,15 @@ pub(crate) const SIZE: u64 = 128;
 
 pub(crate) const OFF_VERSION: usize = 8;
 pub(crate) const OFF_PID: usize = 12;
-const OFF_SEQ: usize = 16;
-const OFF_PLAYHEAD_BLOCK: usize = 24;
+pub(crate) const OFF_SEQ: usize = 16;
+pub(crate) const OFF_PLAYHEAD_BLOCK: usize = 24;
 const OFF_PLAYHEAD_WALL_NS: usize = 32;
 pub(crate) const OFF_HEARTBEAT_MS: usize = 40;
-const OFF_PEAKS: usize = 48;
-const OFF_SOURCE: usize = 56;
-const OFF_CLOCK_OFFSET_NS: usize = 64;
-const OFF_CLOCK_PPM: usize = 72;
-const OFF_FORCE_FALLBACK_UNTIL_MS: usize = 80;
+pub(crate) const OFF_PEAKS: usize = 48;
+pub(crate) const OFF_SOURCE: usize = 56;
+pub(crate) const OFF_CLOCK_OFFSET_NS: usize = 64;
+pub(crate) const OFF_CLOCK_PPM: usize = 72;
+pub(crate) const OFF_FORCE_FALLBACK_UNTIL_MS: usize = 80;
 
 /// The longest force-fallback lease in force: a deadline further ahead of the output's clock
 /// than this is ignored (a clock stepped back, a bad value), so a dead supervisor can never

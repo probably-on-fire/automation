@@ -26,7 +26,7 @@ pub use ring::{BlockSource, RingReader, RingWriter};
 pub use source::{Source, SourceRun};
 #[cfg(feature = "events")]
 pub use source::source_runs;
-pub use view::{ControlView, RingView};
+pub use view::{ControlLease, ControlView, RingView};
 
 /// Slots in a program ring: how many 10 ms blocks it holds at once.
 pub const PROGRAM_SLOTS: u32 = 64;

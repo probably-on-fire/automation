@@ -159,6 +159,12 @@ impl Config {
 
 // --- events -------------------------------------------------------------------------------
 
+/// `<state_dir>/engine-<role>.events.jsonl`: the events file of the engine with role `role`
+/// (`a` or `b`); the previous one, after a rotation, is the same path with `.1` added.
+pub fn engine_events_path(state_dir: &Path, role: &str) -> PathBuf {
+    state_dir.join(format!("engine-{role}.events.jsonl"))
+}
+
 /// The engine's events file: one JSON object per line, `{"wall_ns","block","kind",…}`. Each
 /// event is handed to the logger's thread at once ([`aired_proc::log::EventFile`]), which
 /// appends it, rotates the file once past the cap, and keeps events queued (and retries) while
@@ -333,7 +339,7 @@ pub fn run_with_opener(cfg: &Config, stop: &AtomicBool, priority: &str, open: Co
     let record: RecordSlot = Rc::new(RefCell::new(None));
     renderer.set_decode_observer(decode_observer(record.clone(), cfg.abort_on_item.clone(), cfg.decode_delay));
     let state_dir = cfg.state_dir();
-    let events_path = state_dir.join(format!("engine-{}.events.jsonl", cfg.role_name()));
+    let events_path = engine_events_path(&state_dir, cfg.role_name());
     let mut engine = Engine {
         cfg,
         g: Geometry::program(SAMPLE_RATE),

@@ -691,6 +691,33 @@ fn titles(s: &Station) -> Vec<String> {
     t
 }
 
+/// An item whose file is not in the library (and no fill to stand in) is written as dropped,
+/// and handed out once for the `file-missing` alarm, with its title.
+#[test]
+fn a_dropped_missing_file_is_handed_out_once() {
+    let s = station();
+    let start = at_block(s.l0);
+    let items = (0..10)
+        .map(|i| {
+            let mut it = item(&format!("i{i:03}"), s.l0, Kind::Song);
+            it.audio = Some(match i {
+                3 => "music/gone.wav".to_owned(),
+                _ if i % 2 == 0 => "music/one.wav".to_owned(),
+                _ => "music/two.wav".to_owned(),
+            });
+            it.timing = if i == 0 { Timing::Hard } else { Timing::None };
+            it.title = Some(format!("Song {i}"));
+            it
+        })
+        .collect();
+    publish(&s.dir.join("state"), &Log { station: "wtst".into(), date: start.date(), items }, 0).unwrap();
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    drive(&mut rec, s.l0, s.l0 + 12_000);
+    assert_eq!(rec.take_missing(), [("i003".to_owned(), Some("Song 3".to_owned()))], "{:#?}", all_rows(&s.dir));
+    drive(&mut rec, s.l0 + 12_000, s.l0 + 13_000);
+    assert!(rec.take_missing().is_empty());
+}
+
 #[test]
 fn a_log_version_that_cannot_be_read_holds_the_cursor() {
     let s = station();
@@ -1088,8 +1115,9 @@ fn the_runner_reports_a_missing_index_once_and_recovers() {
     });
     assert_eq!(ids_complete(&all_rows(&s.dir)), ten());
     let events = events.into_inner().unwrap();
-    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events.len(), 2, "{events:?}");
     assert!(matches!(&events[0], RecorderEvent::Error(e) if e.contains("index")), "{events:?}");
+    assert_eq!(events[1], RecorderEvent::Recovered);
 }
 
 /// Ten more items from block `l1` on, in the log of `l1`'s date, and the output's record of

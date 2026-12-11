@@ -1,0 +1,146 @@
+//! The log folder: a log dropped in `<station-dir>/logs/<YYYY-MM-DD>.json` (by a person or a
+//! scheduler) is published for the engines by itself once it has stood still for 5 seconds.
+//!
+//! A file counts as still when a look finds the same size and modification time as the looks
+//! of the last 5 seconds. It is then read once ([`publish_file`]): it must parse and validate
+//! as a log, carry this station's id, and have the date its name gives. A valid one is
+//! published ([`aired_log::publish_reporting`]) from the block after everything an engine can
+//! have rendered: the furthest playhead of the station's outputs, plus the look-ahead, plus
+//! 200 blocks (2 s); a log identical to the newest published version of its date changes
+//! nothing ([`LogFolderEvent::Unchanged`]). One that is not valid is reported once
+//! ([`LogFolderEvent::Invalid`], the `log-invalid:<file>` alarm), and again only when the file
+//! changes. Files in `logs/` are only ever read: never changed, moved or deleted.
+
+use aired_log::{Published, parse, publish_reporting};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use time::Date;
+use time::macros::format_description;
+
+/// How long a file must stand still before it is read: 5 s, in blocks.
+pub const SETTLE_BLOCKS: u64 = 500;
+/// Blocks past the playhead plus the look-ahead from which a log dropped in takes effect.
+pub const PUBLISH_MARGIN_BLOCKS: u64 = 200;
+/// The folder, in the station folder.
+pub const LOGS_DIR: &str = "logs";
+
+/// What a look at the folder did with a file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LogFolderEvent {
+    /// Published as a new version.
+    Published(Published),
+    /// `file` (its name in `logs/`) is not a log this station can play; `reason` says why, in
+    /// plain words.
+    Invalid { file: String, reason: String },
+    /// Valid, and identical to the newest version of its date, which is given.
+    Unchanged(Published),
+}
+
+impl LogFolderEvent {
+    /// The file name in `logs/` it is about.
+    pub fn file(&self) -> String {
+        match self {
+            LogFolderEvent::Published(p) | LogFolderEvent::Unchanged(p) => format!("{}.json", date_text(p.date)),
+            LogFolderEvent::Invalid { file, .. } => file.clone(),
+        }
+    }
+}
+
+fn date_text(d: Date) -> String {
+    d.format(format_description!("[year]-[month]-[day]")).unwrap_or_default()
+}
+
+/// The block a log dropped in now takes effect from, `playhead` being the furthest playhead of
+/// the station's outputs (the wall clock's block when none plays).
+pub fn from_block(playhead: u64, lookahead: u64) -> u64 {
+    playhead.saturating_add(lookahead).saturating_add(PUBLISH_MARGIN_BLOCKS)
+}
+
+/// Reads the log file at `file`, checks it is this station's log for the date its name gives,
+/// and publishes it into `state_dir` from `from_block`: (the version, whether it is new). The
+/// error says in plain words why it cannot be played. The file is only read.
+pub fn publish_file(state_dir: &Path, station: &str, file: &Path, from_block: u64) -> Result<(Published, bool), String> {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = name.strip_suffix(".json").unwrap_or("");
+    let named = Date::parse(stem, format_description!("[year]-[month]-[day]"))
+        .map_err(|_| format!("the file name must be the log's date, such as 2026-12-31.json, not {name}"))?;
+    let text = fs::read_to_string(file).map_err(|e| format!("the file cannot be read: {e}"))?;
+    let log = parse(&text).map_err(|e| format!("it is not a valid log: {e}"))?;
+    if log.station != station {
+        return Err(format!("it is a log for station {}, not for this station ({station})", log.station));
+    }
+    if log.date != named {
+        return Err(format!("it is the log for {}, but the file is named for {}", date_text(log.date), date_text(named)));
+    }
+    publish_reporting(state_dir, &log, from_block).map_err(|e| format!("it could not be published: {e}"))
+}
+
+/// What the folder memory knows of one file.
+struct Seen {
+    size: u64,
+    mtime: Option<SystemTime>,
+    /// The block at which it was first seen with this size and modification time.
+    since: u64,
+    handled: bool,
+}
+
+/// The folder watcher: remembers each file's size and modification time to tell when it has
+/// stood still, and which it has handled.
+pub struct LogFolder {
+    dir: PathBuf,
+    state_dir: PathBuf,
+    station: String,
+    seen: HashMap<String, Seen>,
+}
+
+impl LogFolder {
+    /// The folder `<station_dir>/logs` of station `station`.
+    pub fn new(station_dir: &Path, station: &str) -> LogFolder {
+        LogFolder {
+            dir: station_dir.join(LOGS_DIR),
+            state_dir: station_dir.join("state"),
+            station: station.to_owned(),
+            seen: HashMap::new(),
+        }
+    }
+
+    /// One look at the folder at block `now_block`: every `*.json` file that has stood still
+    /// for [`SETTLE_BLOCKS`] and was not handled in that state is read and published from
+    /// [`from_block`]`(playhead, lookahead)`. A missing folder is an empty one.
+    pub fn poll(&mut self, now_block: u64, playhead: u64, lookahead: u64) -> Vec<LogFolderEvent> {
+        let mut present = Vec::new();
+        let mut due = Vec::new();
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let (size, mtime) = (meta.len(), meta.modified().ok());
+            present.push(name.clone());
+            let s = self.seen.entry(name.clone()).or_insert(Seen { size, mtime, since: now_block, handled: false });
+            if s.size != size || s.mtime != mtime {
+                *s = Seen { size, mtime, since: now_block, handled: false };
+            }
+            if !s.handled && now_block.saturating_sub(s.since) >= SETTLE_BLOCKS {
+                s.handled = true;
+                due.push(name);
+            }
+        }
+        self.seen.retain(|name, _| present.contains(name));
+        due.sort();
+        let from = from_block(playhead, lookahead);
+        due.into_iter()
+            .map(|name| match publish_file(&self.state_dir, &self.station, &self.dir.join(&name), from) {
+                Ok((p, true)) => LogFolderEvent::Published(p),
+                Ok((p, false)) => LogFolderEvent::Unchanged(p),
+                Err(reason) => LogFolderEvent::Invalid { file: name, reason },
+            })
+            .collect()
+    }
+}

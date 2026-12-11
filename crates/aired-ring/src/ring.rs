@@ -26,9 +26,9 @@ pub(crate) const OFF_WRITER_PID: usize = 28;
 pub(crate) const OFF_WRITER_HEARTBEAT_MS: usize = 32;
 
 /// Stamp u64, a zero u64, then the samples.
-const SLOT_SAMPLES: usize = 16;
+pub(crate) const SLOT_SAMPLES: usize = 16;
 /// The part of a stamp that holds `index + 1`; the bits above count rewrites.
-const STAMP_INDEX: u64 = (1 << 48) - 1;
+pub(crate) const STAMP_INDEX: u64 = (1 << 48) - 1;
 const STAMP_REWRITE: u64 = 1 << 48;
 
 /// Anything that can hand over block `index` of a feed.

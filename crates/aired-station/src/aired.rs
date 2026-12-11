@@ -49,12 +49,13 @@ use aired_render::{
     COMMANDS_FILE, DropReason, FRAMES_PER_BLOCK, FRAMES_PER_DAY, HoldRecord, Outcome, Placed, Planner,
     Settings as RenderSettings, Stretch, read_holds, stopped_at,
 };
-use aired_ring::{FileId, Source, SourceRun, events_path, source_runs};
+use aired_ring::{Source, SourceRun, events_path, source_runs};
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
 
 use crate::StationSettings;
+use crate::tail::{LineSink, LineTail};
 
 /// An item still counts as aired with this much of it missing (or a tenth of it, when that
 /// is less): see [`aired_rule`].
@@ -444,11 +445,12 @@ fn placed_row(
 
 // --- the output's source record, read as it grows ------------------------------------------
 
-/// Bytes read from the events file at a time.
-const CHUNK: usize = 1 << 20;
+/// The longest line the source record is read for: far longer than any source line.
+const MAX_LINE: usize = 1 << 20;
 
 /// The main output's source record, read incrementally from its events file (and the rotated
-/// `.1`, at the start and when a rotation is seen), in chunks of at most 1 MiB.
+/// `.1`, at the start and when a rotation is seen) through a [`LineTail`], in chunks of at
+/// most 1 MiB.
 ///
 /// Each line is parsed once. Runs are closed as the line that ends them arrives (by
 /// [`source_runs`] over the open run's lines and that line, so the reading rule is the one
@@ -456,14 +458,12 @@ const CHUNK: usize = 1 << 20;
 /// Closed runs that ended before `keep_from` are let go (a prefix in play order), so what is
 /// kept grows with the number of source changes since then, not with the file.
 pub struct SourceTail {
-    path: PathBuf,
-    /// Bytes of the current file read so far, and which file that is (None: none read yet).
-    offset: u64,
-    file_id: Option<FileId>,
-    /// The start of a line not yet complete.
-    partial: Vec<u8>,
-    /// Inside a line too long to be a source line: skipped up to its newline.
-    skipping: bool,
+    tail: LineTail,
+    runs: Runs,
+}
+
+/// The runs read so far (the [`LineSink`] a [`SourceTail`] reads into).
+struct Runs {
     closed: Vec<SourceRun>,
     /// The highest end of any closed run (pruned ones included).
     closed_until: u64,
@@ -475,108 +475,72 @@ pub struct SourceTail {
     record_from: Option<u64>,
 }
 
+impl LineSink for Runs {
+    fn line(&mut self, line: &[u8]) {
+        self.take(line);
+    }
+
+    fn chunk_done(&mut self) {
+        self.prune();
+    }
+}
+
 impl SourceTail {
     /// Reads the events file at `path` (its `.1` first) from the start, keeping runs that end
     /// at or after `keep_from`.
     pub fn open(path: PathBuf, keep_from: u64) -> io::Result<SourceTail> {
         let mut t = SourceTail {
-            path,
-            offset: 0,
-            file_id: None,
-            partial: Vec::new(),
-            skipping: false,
-            closed: Vec::new(),
-            closed_until: 0,
-            open: Vec::new(),
-            open_source: None,
-            open_at: 0,
-            keep_from,
-            record_from: None,
+            tail: LineTail::new(path, MAX_LINE),
+            runs: Runs {
+                closed: Vec::new(),
+                closed_until: 0,
+                open: Vec::new(),
+                open_source: None,
+                open_at: 0,
+                keep_from,
+                record_from: None,
+            },
         };
-        t.read_file(&t.rotated(), 0)?;
-        t.partial.clear();
-        t.skipping = false;
-        (t.offset, t.file_id) = t.read_file(&t.path.clone(), 0)?;
+        t.tail.read_all(&mut t.runs)?;
         Ok(t)
     }
 
-    fn rotated(&self) -> PathBuf {
-        let mut p = self.path.clone().into_os_string();
-        p.push(".1");
-        PathBuf::from(p)
-    }
-
-    /// Reads `path` from `from` to its end; returns where it stopped (`from` if missing) and
-    /// which file it read.
-    fn read_file(&mut self, path: &Path, from: u64) -> io::Result<(u64, Option<FileId>)> {
-        let mut f = match File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((from, None)),
-            Err(e) => return Err(e),
-        };
-        let id = FileId::of_file(&f).ok();
-        f.seek(SeekFrom::Start(from))?;
-        let mut buf = vec![0u8; CHUNK];
-        let mut at = from;
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                return Ok((at, id));
-            }
-            at += n as u64;
-            let mut rest = &buf[..n];
-            while let Some(i) = rest.iter().position(|&b| b == b'\n') {
-                if self.skipping {
-                    self.skipping = false;
-                } else if self.partial.is_empty() {
-                    self.take(&rest[..i]);
-                } else {
-                    let mut line = std::mem::take(&mut self.partial);
-                    line.extend_from_slice(&rest[..i]);
-                    self.take(&line);
-                }
-                rest = &rest[i + 1..];
-            }
-            if !self.skipping {
-                self.partial.extend_from_slice(rest);
-                if self.partial.len() > CHUNK {
-                    // Far longer than any source line: not one.
-                    self.partial = Vec::new();
-                    self.skipping = true;
-                }
-            }
-            self.prune();
-        }
-    }
-
-    /// Reads what was appended since the last look. A rotation (the path names another file,
-    /// or a shorter one) is seen however long ago it happened: the rest of the file read
-    /// before is read from `.1` when that is still it, then the new file from its start.
+    /// Reads what was appended since the last look (see [`LineTail::read_new`]).
     pub fn read_new(&mut self) -> io::Result<()> {
-        let (len, now_id) = match fs::metadata(&self.path) {
-            Ok(m) => (m.len(), FileId::of_path(&self.path).ok()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (0, None),
-            Err(e) => return Err(e),
-        };
-        let replaced = matches!((self.file_id, now_id), (Some(was), Some(now)) if was != now);
-        if replaced || len < self.offset {
-            let rotated = self.rotated();
-            if self.file_id.is_none() || FileId::of_path(&rotated).ok() == self.file_id {
-                self.read_file(&rotated, self.offset)?;
-            }
-            self.partial.clear();
-            self.skipping = false;
-            self.offset = 0;
-            self.file_id = None;
-        }
-        let (end, id) = self.read_file(&self.path.clone(), self.offset)?;
-        self.offset = end;
-        if id.is_some() {
-            self.file_id = id;
-        }
-        Ok(())
+        self.tail.read_new(&mut self.runs)
     }
 
+    /// Lets go of closed runs, in play order, while they ended before `keep_from`.
+    pub fn forget_before(&mut self, keep_from: u64) {
+        self.runs.keep_from = keep_from;
+        self.runs.prune();
+    }
+
+    /// The runs kept that reach into `[from_block, to_block)`, in play order.
+    pub fn runs_overlapping(&self, from_block: u64, to_block: u64) -> Vec<SourceRun> {
+        let open = source_runs(self.runs.open.iter().cloned());
+        self.runs.closed.iter().chain(&open).filter(|r| r.to_block > from_block && r.from_block < to_block).copied().collect()
+    }
+
+    /// The block after the last one the record names (0: none).
+    pub fn recorded_until(&self) -> u64 {
+        source_runs(self.runs.open.iter().cloned()).iter().map(|r| r.to_block).fold(self.runs.closed_until, u64::max)
+    }
+
+    /// The runs kept, in play order (the open run last).
+    pub fn runs(&self) -> Vec<SourceRun> {
+        let mut runs = self.runs.closed.clone();
+        runs.extend(source_runs(self.runs.open.iter().cloned()));
+        runs
+    }
+
+    /// The lowest block any `source` line has named (None: none yet).
+    pub fn record_from(&self) -> Option<u64> {
+        self.runs.record_from
+    }
+}
+
+impl Runs {
     fn take(&mut self, line: &[u8]) {
         const MARK: &[u8] = b"\"kind\":\"source";
         if !line.windows(MARK.len()).any(|w| w == MARK) {
@@ -639,35 +603,6 @@ impl SourceTail {
             self.closed.drain(..keep);
         }
     }
-
-    /// Lets go of closed runs, in play order, while they ended before `keep_from`.
-    pub fn forget_before(&mut self, keep_from: u64) {
-        self.keep_from = keep_from;
-        self.prune();
-    }
-
-    /// The runs kept that reach into `[from_block, to_block)`, in play order.
-    pub fn runs_overlapping(&self, from_block: u64, to_block: u64) -> Vec<SourceRun> {
-        let open = source_runs(self.open.iter().cloned());
-        self.closed.iter().chain(&open).filter(|r| r.to_block > from_block && r.from_block < to_block).copied().collect()
-    }
-
-    /// The block after the last one the record names (0: none).
-    pub fn recorded_until(&self) -> u64 {
-        source_runs(self.open.iter().cloned()).iter().map(|r| r.to_block).fold(self.closed_until, u64::max)
-    }
-
-    /// The runs kept, in play order (the open run last).
-    pub fn runs(&self) -> Vec<SourceRun> {
-        let mut runs = self.closed.clone();
-        runs.extend(source_runs(self.open.iter().cloned()));
-        runs
-    }
-
-    /// The lowest block any `source` line has named (None: none yet).
-    pub fn record_from(&self) -> Option<u64> {
-        self.record_from
-    }
 }
 
 // --- the recorder ----------------------------------------------------------------------------
@@ -726,6 +661,9 @@ pub struct Recorder {
     gap: Option<(u64, u64)>,
     /// That gap line, until [`Recorder::take_gap`] hands it out.
     new_gap: Option<(u64, u64)>,
+    /// Items written as dropped because their file was missing (item id, title), until
+    /// [`Recorder::take_missing`] hands them out.
+    missing: Vec<(String, Option<String>)>,
 }
 
 impl Recorder {
@@ -770,7 +708,24 @@ impl Recorder {
         }
         let planner = Planner::open(station_dir, settings).map_err(io::Error::other)?;
         let events = SourceTail::open(events_file, cursor.saturating_sub(KEEP_RUNS_BLOCKS))?;
-        Ok(Recorder { state_dir, aired_dir, planner, events, cursor, holds: Vec::new(), holds_len: None, written, gap, new_gap: gap })
+        Ok(Recorder {
+            state_dir,
+            aired_dir,
+            planner,
+            events,
+            cursor,
+            holds: Vec::new(),
+            holds_len: None,
+            written,
+            gap,
+            new_gap: gap,
+            missing: Vec::new(),
+        })
+    }
+
+    /// The items written as dropped for a missing file since the last call: (item id, title).
+    pub fn take_missing(&mut self) -> Vec<(String, Option<String>)> {
+        std::mem::take(&mut self.missing)
     }
 
     /// Everything ending before this block is written.
@@ -838,10 +793,14 @@ impl Recorder {
         let played = Played { runs: &runs, holds: &self.holds, record_from: self.events.record_from() };
         let rows = rows(&stretches, &played, self.cursor, to);
         let mut by_file: HashMap<Date, String> = HashMap::new();
+        let mut missing = Vec::new();
         for r in rows {
             let key = (date_text(r.log_date), r.item_id.clone(), r.start_block);
             if self.written.contains(&key) {
                 continue;
+            }
+            if r.faults.iter().any(|f| f == "dropped: missing") {
+                missing.push((r.item_id.clone(), r.title.clone()));
             }
             let text = by_file.entry(r.log_date).or_default();
             text.push_str(&r.to_json());
@@ -853,6 +812,7 @@ impl Recorder {
             append(&self.aired_dir.join(format!("{}.jsonl", date_text(d))), &by_file[&d])?;
         }
         save_cursor(&self.aired_dir, to, None)?;
+        self.missing.extend(missing);
         self.cursor = to;
         self.events.forget_before(to.saturating_sub(KEEP_RUNS_BLOCKS));
         Ok(to)
@@ -1024,6 +984,10 @@ pub enum RecorderEvent {
     Gap { from_block: u64, to_block: u64 },
     /// Opening or catching up failed; tried again (reported once until it works again).
     Error(String),
+    /// It works again after an [`RecorderEvent::Error`].
+    Recovered,
+    /// An item was written as dropped because its file was missing and nothing stood in.
+    MissingDropped { item_id: String, title: Option<String> },
     /// A panic; the recorder starts again from its cursor after `retry_after`.
     Panicked(String),
 }
@@ -1113,7 +1077,13 @@ fn keep_record(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEven
     };
     let mut rec = loop {
         match Recorder::open(&runner.station_dir, runner.events_file.clone(), runner.settings.clone(), (runner.clock)()) {
-            Ok(r) => break r,
+            Ok(r) => {
+                if failing {
+                    report(RecorderEvent::Recovered);
+                    failing = false;
+                }
+                break r;
+            }
             Err(e) => fail(format!("cannot open the record: {e}"), &mut failing),
         }
         if !nap(runner.retry_after, stop) {
@@ -1134,8 +1104,14 @@ fn keep_record(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEven
             if let Some((from_block, to_block)) = rec.take_gap() {
                 report(RecorderEvent::Gap { from_block, to_block });
             }
+            for (item_id, title) in rec.take_missing() {
+                report(RecorderEvent::MissingDropped { item_id, title });
+            }
             match result {
                 Ok(c) => {
+                    if failing {
+                        report(RecorderEvent::Recovered);
+                    }
                     failing = false;
                     if c < before.saturating_add(MAX_WINDOW_BLOCKS) || stop.load(Ordering::SeqCst) {
                         break;

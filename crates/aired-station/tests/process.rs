@@ -78,6 +78,12 @@ fn write_tone(path: &Path, body_ms: u32, freq_hz: f32) {
 /// A tiny station at `dir`: two 8 s tones, scanned, a log from two seconds ago for about three
 /// minutes, and a fallback file.
 fn make_station(dir: &Path, id: &str) {
+    make_station_first(dir, id, None);
+}
+
+/// [`make_station`], the log's first item playing `first` (a file already in `audio/`) when
+/// given.
+fn make_station_first(dir: &Path, id: &str, first: Option<&str>) {
     write_tone(&dir.join("audio/music/one.wav"), 8_000, 440.0);
     write_tone(&dir.join("audio/music/two.wav"), 8_000, 330.0);
     write_tone(&dir.join("fallback/0001.wav"), 2_000, 550.0);
@@ -92,7 +98,11 @@ fn make_station(dir: &Path, id: &str) {
         .map(|i| Item {
             id: format!("i{i:03}"),
             kind: Kind::Song,
-            audio: Some(if i % 2 == 0 { "music/one.wav" } else { "music/two.wav" }.into()),
+            audio: Some(match (i, first) {
+                (0, Some(f)) => f.to_owned(),
+                _ if i % 2 == 0 => "music/one.wav".to_owned(),
+                _ => "music/two.wav".to_owned(),
+            }),
             time: start,
             timing: if i == 0 { Timing::Hard } else { Timing::None },
             segue: Segue::Cue,
@@ -119,15 +129,21 @@ struct Rig {
 
 impl Rig {
     fn new(ids: &[&str]) -> Rig {
+        Rig::with(ids, "", make_station)
+    }
+
+    /// As [`Rig::new`], each station made by `make` and with `fields` (`"name": value, `) added
+    /// to its settings.
+    fn with(ids: &[&str], fields: &str, make: fn(&Path, &str)) -> Rig {
         require_programs();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let stations: Vec<String> = ids
             .iter()
             .map(|id| {
-                make_station(&root.join(id), id);
+                make(&root.join(id), id);
                 format!(
-                    r#"{{"id": "{id}", "dir": "{id}", "outputs": [{{"name": "main", "backend": "null",
+                    r#"{{"id": "{id}", "dir": "{id}", {fields}"outputs": [{{"name": "main", "backend": "null",
                         "device": "Null Output", "test_args": ["--tap"]}}]}}"#
                 )
             })
@@ -835,3 +851,128 @@ fn a_genuine_orphan_is_waited_for_and_never_touched() {
     assert!(os::alive(orphan), "the orphan was signalled");
     assert!(!os::alive(c.sup(first).pid("wtst", "engine-b").unwrap()), "the adopted engine B was not stopped");
 }
+
+// --- alarms and the silence watch -------------------------------------------------------------
+
+/// Every line of `station`'s alarm history.
+fn alarm_lines(rig: &Rig, station: &str) -> Vec<Value> {
+    let text = fs::read_to_string(rig.root.join(station).join("state").join("alarms.jsonl")).unwrap_or_default();
+    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// The history lines of `key`: (event, wall time).
+fn alarm_events(rig: &Rig, station: &str, key: &str) -> Vec<(String, OffsetDateTime)> {
+    alarm_lines(rig, station)
+        .iter()
+        .filter(|l| l["key"] == key)
+        .map(|l| {
+            let at = OffsetDateTime::parse(l["time"].as_str().unwrap(), &time::format_description::well_known::Rfc3339).unwrap();
+            (l["event"].as_str().unwrap().to_owned(), at)
+        })
+        .collect()
+}
+
+/// Both engines killed once the start-up grace (15 s) is over, and again each time they are
+/// started, four times (so the restart back-off keeps them off air for about 2 s: one kill is
+/// covered by the look-ahead and a 100 ms restart): the main output plays the fallback,
+/// `on-fallback` is raised (saying both engines stopped) and cleared once the restarted
+/// engines have played for 2 s.
+#[test]
+fn killing_both_engines_raises_and_clears_on_fallback() {
+    let _serial = serial();
+    let rig = Rig::new(&["wtst"]);
+    let mut c = Cleanup::default();
+    let began = Instant::now();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    std::thread::sleep(Duration::from_secs(16).saturating_sub(began.elapsed()));
+    assert!(alarm_lines(&rig, "wtst").is_empty(), "alarms while playing normally: {:?}", alarm_lines(&rig, "wtst"));
+    let killed_at = wall_ms();
+    for round in 1..=4 {
+        for kind in ["engine-a", "engine-b"] {
+            let s = c.sup(n);
+            let started = wait_until(Duration::from_secs(5), || s.of("started", "wtst", kind).len() >= round);
+            assert!(started, "{kind} was not started again\n{}", s.describe());
+            let pid = s.pid("wtst", kind).unwrap();
+            c.kill(pid, kind);
+        }
+    }
+    let raised = wait_until(Duration::from_secs(10), || !alarm_events(&rig, "wtst", "on-fallback").is_empty());
+    let fallback_after = rig.taps("wtst").iter().filter(|t| t.2 / 1_000_000 > killed_at && t.1 == 3).count();
+    assert!(raised, "on-fallback was not raised ({fallback_after} fallback blocks): {:?}\n{}", alarm_lines(&rig, "wtst"), c.sup(n).describe());
+    let line = alarm_lines(&rig, "wtst").into_iter().find(|l| l["key"] == "on-fallback").unwrap();
+    assert_eq!(line["severity"], "critical");
+    assert!(line["text"].as_str().unwrap().contains("both engines stopped"), "{line}");
+    let cleared = wait_until(Duration::from_secs(20), || alarm_events(&rig, "wtst", "on-fallback").len() == 2);
+    assert!(cleared, "on-fallback was not cleared: {:?}", alarm_lines(&rig, "wtst"));
+    let ev = alarm_events(&rig, "wtst", "on-fallback");
+    assert_eq!(ev[1].0, "cleared");
+    // Cleared only once the engines have played again for 2 s.
+    let taps = rig.taps("wtst");
+    let last_fallback = taps.iter().filter(|t| t.2 / 1_000_000 > killed_at && t.1 == 3).map(|t| t.2).last().unwrap();
+    let cleared_ns = ev[1].1.unix_timestamp_nanos() as u64;
+    let after = cleared_ns.saturating_sub(last_fallback) / 1_000_000;
+    assert!(cleared_ns >= last_fallback + 1_900_000_000, "cleared {after} ms after the engines were back");
+    // Whatever else came and went (`engine-down` only if one was off for over 2 s), the crash
+    // loop the kills made is the only alarm left active.
+    std::thread::sleep(Duration::from_secs(2));
+    let lines = alarm_lines(&rig, "wtst");
+    let mut keys: Vec<&str> = lines.iter().filter_map(|l| l["key"].as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for k in keys.iter().filter(|k| !k.starts_with("crash-loop:")) {
+        assert_eq!(alarm_events(&rig, "wtst", k).len() % 2, 0, "{k} left active: {lines:?}");
+    }
+    assert!(keys.contains(&"crash-loop:engine-a"), "{keys:?}");
+}
+
+/// A station whose first item is 300 ms of tone, 14 s of digital silence and 300 ms of tone.
+fn make_silent_first(dir: &Path, id: &str) {
+    let path = dir.join("audio/music/quiet.wav");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let beep = |tail| Shape { lead_silence_ms: 0, body_ms: 300, fade_out_ms: 0, tail_silence_ms: tail, freq_hz: 440.0, level_dbfs: -12.0 };
+    let mut samples = tone(48_000, 2, beep(SILENT_MS));
+    samples.extend(tone(48_000, 2, beep(0)));
+    write_wav_i16(&path, 48_000, 2, &samples).unwrap();
+    backdate(&path);
+    make_station_first(dir, id, Some("music/quiet.wav"));
+}
+
+const SILENT_MS: u32 = 14_000;
+
+/// Silence on air for `silence_seconds` (3 here) switches every output to the fallback until
+/// the engines are heard again: fallback blocks reach the tap about 3 s into the silence and
+/// stop within 3 s of the sound coming back; the `silence` alarm is raised and cleared, and
+/// the forced fallback is not reported as `on-fallback`.
+#[test]
+fn silent_file_goes_to_fallback() {
+    let _serial = serial();
+    let rig = Rig::with(&["wtst"], r#""silence_seconds": 3, "#, make_silent_first);
+    let mut c = Cleanup::default();
+    let n = start_playing(&mut c, &rig, &["wtst"], &[]);
+    // The log starts at its first item: the tone, then the silence, from 30 blocks in.
+    let published = aired_log::read_published(&rig.root.join("wtst/state")).unwrap();
+    let log = aired_log::load_version(&rig.root.join("wtst/state"), &published[0]).unwrap();
+    let silent_from = log.items[0].start_block() + 30;
+    let sound_back = silent_from + u64::from(SILENT_MS) / 10;
+    let done = wait_until(Duration::from_secs(40), || rig.taps("wtst").iter().any(|t| t.0 >= sound_back + 600));
+    assert!(done, "the tap did not get past the silence\n{}", c.sup(n).describe());
+    let taps = rig.taps("wtst");
+    let first_engine = taps.iter().find(|t| t.1 == 1 || t.1 == 2).unwrap().0;
+    // Before the engines' first block the output plays the fallback while they start.
+    let fallback: Vec<u64> = taps.iter().filter(|t| t.1 == 3 && t.0 > first_engine).map(|t| t.0).collect();
+    assert!(!fallback.is_empty(), "no fallback block in the tap");
+    let (first, last) = (fallback[0], *fallback.last().unwrap());
+    // Silence is counted from when it was first seen on air (the engines' first block, or the
+    // silence's start if later): 3 s, plus up to a second for the window and the looks.
+    let quiet_from = first_engine.max(silent_from);
+    assert!((quiet_from + 290..=quiet_from + 450).contains(&first), "first fallback block {} blocks into the silence", first - quiet_from);
+    assert!(last < sound_back + 300, "fallback until {} blocks after the sound came back", last - sound_back);
+    // Between the two, all fallback; after it, the engines again.
+    assert!(taps.iter().filter(|t| (first..=last).contains(&t.0)).all(|t| t.1 == 3));
+    assert!(taps.iter().filter(|t| t.0 > last).all(|t| t.1 == 1 || t.1 == 2));
+    let silence = alarm_events(&rig, "wtst", "silence");
+    let events: Vec<&str> = silence.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(events, ["raised", "cleared"], "{:?}", alarm_lines(&rig, "wtst"));
+    assert!(alarm_events(&rig, "wtst", "on-fallback").is_empty(), "{:?}", alarm_lines(&rig, "wtst"));
+}
+

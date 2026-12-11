@@ -15,13 +15,21 @@
 //! and no `kind`: the supervisor was held up; at most one a minute per station),
 //! `supervisor_stopped`. The record of what aired (one thread per station, see
 //! [`aired_station::aired`]) adds `aired_gap` (with `from_block`, `to_block`: the record was
-//! too old and restarts 48 h back), `aired_error` (with `error`; once until it works again) and
-//! `aired_panic` (with `error`; it starts again from its cursor 10 s later). Exit codes: 0 after a stop (or `--check` of good
-//! settings), 1 when another supervisor holds the runtime folder or the lock cannot be taken,
-//! 2 for bad arguments or settings.
+//! too old and restarts 48 h back), `aired_error` (with `error`; once until it works again),
+//! `aired_recovered` (it works again after an `aired_error`), `aired_missing` (with `item_id`
+//! and `title`: an item written as dropped because its file was missing) and `aired_panic`
+//! (with `error`; it starts again from its cursor 10 s later).
+//!
+//! Each station also has its watchers ([`aired_station::watch`]: alarms, the silence watch,
+//! the log folder), on threads of their own. Alarms are not printed: they are kept per
+//! station in `state/alarms.jsonl` ([`aired_station::alarms`]).
+//!
+//! Exit codes: 0 after a stop (or `--check` of good settings), 1 when another supervisor
+//! holds the runtime folder or the lock cannot be taken, 2 for bad arguments or settings.
 
 use aired_station::aired::{RecorderEvent, Runner, run_recorder};
 use aired_station::os::{self, LockError};
+use aired_station::watch::{Watch, WatchMsg};
 use aired_station::{LOCK_FILE, Settings, Station, StationEvent, settings};
 use clap::Parser;
 use serde_json::{Value, json};
@@ -108,7 +116,12 @@ fn report(station: &Station, ev: &StationEvent) {
 }
 
 /// Starts `station`'s record of what aired on a thread of its own; it ends soon after `stop`.
-fn start_recorder(station: &Station, stop: &'static AtomicBool) -> Option<std::thread::JoinHandle<()>> {
+/// Its events also go to the station's watch (`watch`), for the alarms.
+fn start_recorder(
+    station: &Station,
+    watch: std::sync::mpsc::Sender<WatchMsg>,
+    stop: &'static AtomicBool,
+) -> Option<std::thread::JoinHandle<()>> {
     let id = station.settings().id.clone();
     let runner = match Runner::for_station(station.settings(), station.runtime_dir()) {
         Ok(r) => r,
@@ -119,12 +132,17 @@ fn start_recorder(station: &Station, stop: &'static AtomicBool) -> Option<std::t
     };
     let spawned = std::thread::Builder::new().name(format!("aired-{id}")).spawn(move || {
         let report = |ev: RecorderEvent| {
+            let _ = watch.send(WatchMsg::Recorder(ev.clone()));
             let line = match ev {
                 RecorderEvent::Gap { from_block, to_block } => {
                     json!({"event": "aired_gap", "station": id, "from_block": from_block, "to_block": to_block})
                 }
                 RecorderEvent::Error(e) => json!({"event": "aired_error", "station": id, "error": e}),
                 RecorderEvent::Panicked(e) => json!({"event": "aired_panic", "station": id, "error": e}),
+                RecorderEvent::Recovered => json!({"event": "aired_recovered", "station": id}),
+                RecorderEvent::MissingDropped { item_id, title } => {
+                    json!({"event": "aired_missing", "station": id, "item_id": item_id, "title": title})
+                }
             };
             emit(line);
         };
@@ -186,18 +204,22 @@ fn main() -> ExitCode {
     emit(json!({"event": "supervisor_started", "pid": std::process::id(), "stations": settings.stations.len()}));
     let mut stations: Vec<Station> =
         settings.stations.iter().map(|s| Station::start(s, &settings, &exe_dir)).collect();
-    let recorders: Vec<_> = stations.iter().map(|st| start_recorder(st, stop)).collect();
+    let watches: Vec<Watch> = stations.iter().map(|st| Watch::start(st.settings(), st.runtime_dir(), stop)).collect();
+    let recorders: Vec<_> = stations.iter().zip(&watches).map(|(st, w)| start_recorder(st, w.sender(), stop)).collect();
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
-        for st in &mut stations {
-            for ev in st.tick(now) {
-                report(st, &ev);
+        for (st, w) in stations.iter_mut().zip(&watches) {
+            let events = st.tick(now);
+            for ev in &events {
+                report(st, ev);
             }
+            w.station_events(&events);
         }
         std::thread::sleep(TICK);
     }
     if args.leave_running {
         join_recorders(recorders);
+        watches.into_iter().for_each(Watch::join);
         emit(json!({"event": "supervisor_stopped", "left_running": true}));
     } else {
         // Every station at once: each takes up to about 4 s.
@@ -207,6 +229,7 @@ fn main() -> ExitCode {
             }
         });
         join_recorders(recorders);
+        watches.into_iter().for_each(Watch::join);
         emit(json!({"event": "supervisor_stopped", "left_running": false}));
     }
     aired_proc::stop_finished();

@@ -10,7 +10,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aired_library::{
-    Index, Row, ScanReport, Status, WatchMemory, scan_applying_removals, scan_until, sweep, wall_clock_ns, watch_pass,
+    Index, LibraryStatus, Row, ScanReport, Status, WatchMemory, scan_applying_removals, scan_until, sweep, wall_clock_ns,
+    watch_pass, write_status,
 };
 use aired_log::{Item, Kind, Log, Segue, Timing};
 use aired_media::PROGRAM_RATE;
@@ -201,6 +202,15 @@ fn watch_loop(dir: &Path, interval_seconds: u64, stopping: &dyn Fn() -> bool) ->
             }
         }
         let r = watch_pass(dir, &mut ix, None, &mut memory, &mut aired_media::write_store_file, stopping);
+        // For the supervisor's alarms: what the index does not record.
+        let status = LibraryStatus {
+            held_removals: u64::from(r.held),
+            disk_full: r.disk_full,
+            last_pass_wall_ms: wall_clock_ns() / 1_000_000,
+        };
+        if let Err(e) = write_status(dir, &status) {
+            aired_proc::say(format!("error\tcannot write {}: {e}", aired_library::status_path(dir).display()));
+        }
         let news = r.added + r.updated + r.removed > 0;
         // A file still failing with "disk full" is reported again, at most once a minute.
         let full_due = r.disk_full > 0 && last_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
