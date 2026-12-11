@@ -1,7 +1,8 @@
-//! Who may ask: the API token (made, read, checked) and the names the API answers to (`Host`,
-//! and a live status request's `Origin`).
+//! Who may ask: the API's keys (made, read, checked; whose each one is) and the names the API
+//! answers to (`Host`, and a live status request's `Origin`).
 
 use super::http::HttpRequest;
+use crate::access::{Keys, Principal};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::IpAddr;
@@ -10,18 +11,17 @@ use std::path::Path;
 /// The token file, in the runtime folder.
 pub const TOKEN_FILE: &str = "api-token";
 
-/// Who a request with a valid key comes from. Today there is one key, the operator's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Principal {
-    Operator,
+/// Reads the token in `<runtime_dir>/api-token`, or makes one (see [`load_or_create_key`]).
+pub fn load_or_create_token(runtime_dir: &Path) -> io::Result<String> {
+    load_or_create_key(runtime_dir, TOKEN_FILE)
 }
 
-/// Reads the token in `<runtime_dir>/api-token`, or makes one (32 random bytes in hex, the file
-/// readable by its user only) when the file is missing or does not hold one. On Unix a token
-/// file that belongs to another user, or that others can read or write, is not trusted (it
-/// may have been planted, or copied carelessly): it is replaced by a new one.
-pub fn load_or_create_token(runtime_dir: &Path) -> io::Result<String> {
-    let path = runtime_dir.join(TOKEN_FILE);
+/// Reads the key in `<dir>/<file>`, or makes one (32 random bytes in hex, the file readable by
+/// its user only) when the file is missing or does not hold one. On Unix a key file that
+/// belongs to another user, or that others can read or write, is not trusted (it may have
+/// been planted, or copied carelessly): it is replaced by a new one.
+pub fn load_or_create_key(dir: &Path, file: &str) -> io::Result<String> {
+    let path = dir.join(file);
     match fs::read_to_string(&path) {
         Ok(text) if valid_token(text.trim()) && private_to_us(&path) => return Ok(text.trim().to_owned()),
         Ok(_) => {
@@ -31,11 +31,11 @@ pub fn load_or_create_token(runtime_dir: &Path) -> io::Result<String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    fs::create_dir_all(runtime_dir)?;
+    fs::create_dir_all(dir)?;
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
     let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = runtime_dir.join(format!("{TOKEN_FILE}.tmp"));
+    let tmp = dir.join(format!("{file}.tmp"));
     let _ = fs::remove_file(&tmp);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -68,19 +68,38 @@ fn valid_token(t: &str) -> bool {
     t.len() == 64 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Whether the request carries the token: `Authorization: Bearer <token>`, or, on the live
-/// status route only, the `token` query parameter; compared in constant time.
-pub(super) fn authorized(req: &HttpRequest, token: &str) -> bool {
+/// Whether the request carries one of the keys (see [`who`]).
+pub(super) fn authorized(req: &HttpRequest, keys: &Keys) -> bool {
+    who(req, keys).is_some()
+}
+
+/// Whose key the request carries: `Authorization: Bearer <key>`, or, on the live status route
+/// only, the `token` query parameter. Compared in constant time with every key the API knows.
+pub(super) fn who(req: &HttpRequest, keys: &Keys) -> Option<Principal> {
     // `Bearer`, in any case, then one or more spaces (RFC 7235).
     let bearer = req
         .header("Authorization")
         .and_then(|v| v.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, given)| given.trim_start_matches(' '));
-    if bearer.is_some_and(|given| same_token(given, token)) {
-        return true;
+    if let Some(p) = bearer.and_then(|given| whose(given, keys)) {
+        return Some(p);
     }
-    events_station(req).is_some() && query_token(req).is_some_and(|given| same_token(given, token))
+    events_station(req).and(query_token(req)).and_then(|given| whose(given, keys))
+}
+
+/// Whose key `given` is. Every key is compared, whichever matches, so the time taken does not
+/// say which it was.
+fn whose(given: &str, keys: &Keys) -> Option<Principal> {
+    let operator = same_token(given, &keys.operator);
+    let assistant = keys.assistant.as_deref().is_some_and(|k| same_token(given, k));
+    if operator {
+        Some(Principal::Operator)
+    } else if assistant {
+        Some(Principal::Assistant)
+    } else {
+        None
+    }
 }
 
 /// The `token` query parameter (None when missing or given twice).
@@ -113,11 +132,6 @@ fn same_token(given: &str, token: &str) -> bool {
         diff |= a.get(i).copied().unwrap_or(0) ^ t;
     }
     diff == 0
-}
-
-/// Who the request is from, when it carries the token (see [`authorized`]).
-pub(super) fn who(req: &HttpRequest, token: &str) -> Option<Principal> {
-    authorized(req, token).then_some(Principal::Operator)
 }
 
 /// Whether the request's `Host` (if it gives one) is this PC by a name the API answers to:

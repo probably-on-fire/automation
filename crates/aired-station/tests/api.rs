@@ -2,7 +2,7 @@
 //! stand-in for the supervisor: malformed, oversized and hostile requests get a 4xx answer,
 //! nothing is written for them but their audit line, and the server goes on answering.
 
-use aired_station::api::{self, Backend, ServeOptions};
+use aired_station::api::{self, Backend, Keys, ServeOptions};
 use aired_station::alarms::Alarm;
 use aired_station::commands::{AUDIT_FILE, CommandError, Done, Request};
 use aired_station::status::Status;
@@ -49,6 +49,8 @@ impl Backend for Fake {
             fallback_ready: true,
             alarms: Vec::new(),
             disk_free_bytes: None,
+            assistant_on_air: false,
+            waiting: Vec::new(),
         }))
     }
 
@@ -89,6 +91,10 @@ fn serve_with(options: ServeOptions) -> Api {
 }
 
 fn serve_routes(options: ServeOptions, extra: Vec<Box<dyn api::RouteSet>>) -> Api {
+    serve_keys(options, Keys::operator_only(TOKEN.to_owned()), extra)
+}
+
+fn serve_keys(options: ServeOptions, keys: Keys, extra: Vec<Box<dyn api::RouteSet>>) -> Api {
     let tmp = tempfile::tempdir().unwrap();
     for s in ["wtst", "boom"] {
         std::fs::create_dir_all(tmp.path().join(s).join("state")).unwrap();
@@ -98,7 +104,7 @@ fn serve_routes(options: ServeOptions, extra: Vec<Box<dyn api::RouteSet>>) -> Ap
     let addr = listener.local_addr().unwrap();
     // Never set: the server lives until the test process ends.
     let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-    api::serve_with_routes(listener, TOKEN.to_owned(), fake.clone(), extra, options, stop).unwrap();
+    api::serve_with_routes(listener, keys, fake.clone(), extra, options, stop).unwrap();
     Api { addr, fake, _tmp: tmp }
 }
 
@@ -768,4 +774,203 @@ fn route_sets_cannot_shadow_station_routes() {
     assert_eq!(a.status, 500, "{a:?}");
     assert_plain(&a);
     still_answers(&api);
+}
+
+const ASSISTANT: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+/// Answers `/api/v1/who` with whose key it was and what it saw.
+struct Who;
+
+impl api::RouteSet for Who {
+    fn handle(&self, req: &api::ApiRequest<'_>, who: api::Principal) -> Option<api::Reply> {
+        matches!(req.segments[..], ["", "api", "v1", "who"]).then(|| {
+            api::Reply::ok(serde_json::json!({
+                "who": format!("{who:?}"),
+                "segments": req.segments,
+                "query": req.query.iter().map(|(k, v)| [k.as_str(), v.as_str()]).collect::<Vec<_>>(),
+                "q": req.param("q"),
+            }))
+        })
+    }
+}
+
+fn get_with(api: &Api, path: &str, key: &str) -> Answer {
+    get(api, path, Some(key))
+}
+
+#[test]
+fn assistant_key_is_assistant() {
+    let api = serve_keys(ServeOptions::default(), Keys { operator: TOKEN.into(), assistant: Some(ASSISTANT.into()) }, vec![Box::new(Who)]);
+    assert_eq!(get_with(&api, "/api/v1/who", ASSISTANT).json()["who"], "Assistant");
+    assert_eq!(get_with(&api, "/api/v1/who", TOKEN).json()["who"], "Operator");
+    // Either key reads the station routes; a wrong key is still 401.
+    assert_eq!(get_with(&api, "/api/v1/stations", ASSISTANT).status, 200);
+    let wrong = format!("{}1", &ASSISTANT[..63]);
+    assert_eq!(get_with(&api, "/api/v1/stations", &wrong).status, 401);
+    // A command carries whose key sent it; the body cannot say who confirmed it.
+    let send_as = |key: &str, body: &str| {
+        let head = format!("POST /api/v1/stations/wtst/commands HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n", body.len());
+        send(&api, format!("{head}{body}").as_bytes())
+    };
+    let a = send_as(ASSISTANT, r#"{"command":"reload_log","who":"the assistant","reason":"new log","source":"mcp"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    let a = send_as(TOKEN, r#"{"command":"resume","who":"Sam","reason":"back","source":"cli"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    {
+        let seen = api.fake.commands.lock().unwrap();
+        assert_eq!((seen[0].1.principal, seen[0].1.source.as_str(), &seen[0].1.confirmed_by), (api::Principal::Assistant, "mcp", &None));
+        assert_eq!((seen[1].1.principal, seen[1].1.source.as_str()), (api::Principal::Operator, "cli"));
+    }
+    let a = send_as(ASSISTANT, r#"{"command":"skip","who":"x","reason":"y","confirmed_by":"Sam"}"#);
+    assert_eq!(a.status, 400, "{a:?}");
+    let refused = audit(&api);
+    assert_eq!(refused.last().unwrap()["principal"], "assistant", "{refused:#?}");
+    assert_eq!(api.fake.commands.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn old_single_key_still_works_without_keys_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("wtst/state")).unwrap();
+    let start = |keys_dir: &str| {
+        let text = format!(r#"{{"runtime_dir": "run{keys_dir}", {} "api": {{"port": 0}}}}"#, if keys_dir.is_empty() { String::new() } else { format!(r#""keys_dir": "{keys_dir}","#) });
+        let settings = aired_station::settings::parse(&text, tmp.path()).unwrap();
+        let fake = Arc::new(Fake { dir: tmp.path().to_path_buf(), commands: Mutex::new(Vec::new()), status_age: Mutex::new(Duration::ZERO) });
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let addr = api::start(&settings, fake.clone(), Vec::new(), stop).unwrap();
+        (Api { addr, fake, _tmp: tempfile::tempdir().unwrap() }, settings)
+    };
+    // No keys folder: one key in <runtime dir>/api-token, the person's.
+    let (old, s) = start("");
+    let token = std::fs::read_to_string(s.runtime_dir.join(api::TOKEN_FILE)).unwrap();
+    assert_eq!(get(&old, "/api/v1/stations", Some(token.trim())).status, 200);
+    assert_eq!(get(&old, "/api/v1/stations", None).status, 401);
+    // A keys folder: both its keys are taken, and no api-token is made.
+    let (new, s) = start("keys");
+    let keys = s.keys_dir.clone().unwrap();
+    let key = |f: &str| std::fs::read_to_string(keys.join(f)).unwrap().trim().to_owned();
+    assert_eq!(get(&new, "/api/v1/stations", Some(&key(aired_station::access::OPERATOR_KEY_FILE))).status, 200);
+    assert_eq!(get(&new, "/api/v1/stations", Some(&key(aired_station::access::ASSISTANT_KEY_FILE))).status, 200);
+    assert_eq!(get(&new, "/api/v1/stations", Some(token.trim())).status, 401);
+    assert!(!s.runtime_dir.join(api::TOKEN_FILE).exists());
+}
+
+/// No stations: the supervisor waits for setup.
+struct Empty;
+
+impl Backend for Empty {
+    fn station_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn state_dir(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+    fn status(&self, _: &str) -> Option<Arc<Status>> {
+        None
+    }
+    fn alarms(&self, _: &str) -> Option<Vec<Alarm>> {
+        None
+    }
+    fn command(&self, _: &str, _: Request) -> Result<Done, CommandError> {
+        Err(CommandError::BadRequest("no such station".into()))
+    }
+    fn log(&self, _: &str, _: time::Date) -> Result<Value, (u16, String)> {
+        Err((404, "no such station".into()))
+    }
+    fn system(&self) -> api::SystemInfo {
+        api::SystemInfo { data_dir: Some(PathBuf::from("/srv/aired")), run_mode: api::RunMode::Background }
+    }
+}
+
+#[test]
+fn system_reports_setup_needed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let keys = Keys { operator: TOKEN.into(), assistant: Some(ASSISTANT.into()) };
+    api::serve_with_routes(listener, keys, Arc::new(Empty), Vec::new(), ServeOptions::default(), stop).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake { dir: tmp.path().to_path_buf(), commands: Mutex::new(Vec::new()), status_age: Mutex::new(Duration::ZERO) });
+    let empty = Api { addr, fake, _tmp: tmp };
+    let a = get(&empty, "/api/v1/system", Some(ASSISTANT));
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_plain(&a);
+    let v = a.json();
+    assert_eq!(v["setup_needed"], true);
+    assert_eq!(v["stations"], serde_json::json!([]));
+    assert_eq!(v["run_mode"], "background");
+    assert_eq!(v["data_dir"], "/srv/aired");
+    assert_eq!(v["os"], std::env::consts::OS);
+    assert!(v["version"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(get(&empty, "/api/v1/system", None).status, 401);
+    // With stations: not needed; a backend that says nothing else runs by hand.
+    let api = serve(Duration::from_secs(5));
+    let v = get(&api, "/api/v1/system", Some(TOKEN)).json();
+    assert_eq!((v["setup_needed"].as_bool(), v["run_mode"].as_str(), &v["data_dir"]), (Some(false), Some("by-hand"), &Value::Null));
+    assert_eq!(v["stations"], serde_json::json!(["wtst", "boom"]));
+    assert_eq!(post(&api, "/api/v1/system", "{}").status, 405);
+    // The setup page is served like the status page: no key, no outside resources.
+    let page = get(&api, "/setup", None);
+    assert_eq!(page.status, 200);
+    assert!(page.header("Content-Type").unwrap().starts_with("text/html"));
+    assert!(page.header("Content-Security-Policy").unwrap().contains("default-src 'none'"));
+    assert_eq!(page.body, api::SETUP_PAGE);
+}
+
+#[test]
+fn route_sets_get_the_query_decoded() {
+    let api = serve_routes(ServeOptions::default(), vec![Box::new(Who)]);
+    let v = get(&api, "/api/v1/who?q=blue+monday&cat=Old%20Hits&flag", Some(TOKEN)).json();
+    assert_eq!(v["segments"], serde_json::json!(["", "api", "v1", "who"]));
+    assert_eq!(v["query"], serde_json::json!([["q", "blue monday"], ["cat", "Old Hits"], ["flag", ""]]));
+    assert_eq!(v["q"], "blue monday");
+    for bad in ["q=%", "q=%zz", "q=%FF", "q=a%0Ab"] {
+        let a = get(&api, &format!("/api/v1/who?{bad}"), Some(TOKEN));
+        assert_eq!(a.status, 400, "{bad}: {a:?}");
+        assert_plain(&a);
+    }
+    let many = (0..=api::QUERY_PAIRS_MAX).map(|i| format!("k{i}=1")).collect::<Vec<_>>().join("&");
+    assert_eq!(get(&api, &format!("/api/v1/who?{many}"), Some(TOKEN)).status, 400);
+    // The key is checked before the query is looked at.
+    assert_eq!(get(&api, "/api/v1/who?q=%", None).status, 401);
+    still_answers(&api);
+}
+
+/// A supervisor with no station runs the control API and nothing else: the system route says
+/// setup is needed, and `aired-station service …` answers in plain words without starting.
+#[test]
+fn a_supervisor_with_no_station_waits_for_setup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("aired.json");
+    std::fs::write(&file, r#"{"runtime_dir": "run", "keys_dir": "keys", "api": {"port": 0}}"#).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_aired-station"))
+        .arg("--settings")
+        .arg(&file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let port_file = tmp.path().join("run").join(api::PORT_FILE);
+    let end = Instant::now() + Duration::from_secs(20);
+    let port: u16 = loop {
+        if let Some(p) = std::fs::read_to_string(&port_file).ok().and_then(|t| t.trim().parse().ok()) {
+            break p;
+        }
+        assert!(Instant::now() < end, "the API did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let key = std::fs::read_to_string(tmp.path().join("keys").join(aired_station::access::ASSISTANT_KEY_FILE)).unwrap();
+    let fake = Arc::new(Fake { dir: tmp.path().to_path_buf(), commands: Mutex::new(Vec::new()), status_age: Mutex::new(Duration::ZERO) });
+    let at = Api { addr: SocketAddr::from(([127, 0, 0, 1], port)), fake, _tmp: tempfile::tempdir().unwrap() };
+    let v = get(&at, "/api/v1/system", Some(key.trim())).json();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(v["setup_needed"], true, "{v}");
+    assert_eq!(v["stations"], serde_json::json!([]));
+    assert_eq!(v["run_mode"], "by-hand");
+    assert_eq!(v["data_dir"].as_str().map(std::path::PathBuf::from), Some(std::path::absolute(tmp.path()).unwrap()));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_aired-station")).args(["service", "status"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not built yet"));
 }

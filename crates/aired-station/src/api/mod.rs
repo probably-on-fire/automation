@@ -38,30 +38,50 @@
 //! when the runtime folder is under their profile) and read at each start. It is compared in
 //! constant time and never logged, echoed or written to the audit.
 //!
+//! **Two keys.** With `keys_dir` in the settings the API knows two keys instead, made and
+//! kept by the same rules in that folder: the person's (`operator.key`,
+//! [`Principal::Operator`]) and the assistant's (`assistant.key`, [`Principal::Assistant`]).
+//! Either is taken wherever the token is; what each may do is decided per route (track A).
+//!
+//! **Setup.** `GET /setup` is the setup page (`web/setup.html`), served like `/`. With no
+//! station in the settings the supervisor runs this API and nothing else, and
+//! `GET /api/v1/system` says `"setup_needed": true`.
+//!
 //! **Route sets.** After the `Host` check and the token, the station routes (`routes`) answer
 //! first; what they do not answer goes to each [`RouteSet`] given to [`start`], in order, and
 //! what none of them answers is 404. A route set sees the request ([`ApiRequest`]) and who sent
 //! it ([`Principal`]), and answers with a [`Reply`].
 //!
-//! The parts: `http` (reading a request, writing an answer), `auth` (the token, `Host` and
-//! `Origin`), `routes` (the station routes), `history` (history files, the planned log).
+//! The parts: `http` (reading a request, writing an answer), `auth` (the keys, `Host` and
+//! `Origin`), `routes` (the system and station routes), `history` (history files, the planned
+//! log), and the route sets the supervisor gives [`start`]: [`AccessRoutes`], [`SetupRoutes`],
+//! [`LibraryRoutes`] (stubs until tracks A and D fill them in).
 
 mod auth;
 mod history;
 mod http;
 mod routes;
+mod routes_access;
+mod routes_library;
+mod routes_setup;
 
-pub use auth::{Principal, TOKEN_FILE, load_or_create_token};
+pub use crate::access::{Keys, Principal};
+pub use auth::{TOKEN_FILE, load_or_create_key, load_or_create_token};
 pub use history::planned_log;
 pub use http::Reply;
 pub use routes::STATUS_MAX_AGE_MS;
+pub use routes_access::AccessRoutes;
+pub use routes_library::LibraryRoutes;
+pub use routes_setup::SetupRoutes;
 
+use crate::access::{AccessShared, load_or_create_keys};
 use crate::alarms::{Alarm, Alarms, Bell};
 use crate::commands::{self, CommandError, CommandMsg, Done, Request};
 use crate::settings::{Settings, StationSettings};
 use crate::status::{Status, StatusShared};
 use crate::ws::Hub;
 use auth::{authorized, host_allowed, host_is_ip, who};
+pub use http::{QUERY_PAIRS_MAX, QUERY_TEXT_MAX};
 use http::{Body, HttpRequest, Refused, head_end, parse_head, read_request, write_reply};
 use serde_json::Value;
 use std::fs;
@@ -104,6 +124,8 @@ const TAIL_BUDGET: u64 = 8 * 1024 * 1024;
 pub const AIRED_MAX_BYTES: u64 = 50 * 1024 * 1024;
 /// The status page: one self-contained file, built in.
 pub const PAGE: &str = include_str!("../../web/index.html");
+/// The setup page: one self-contained file, built in, served like the status page.
+pub const SETUP_PAGE: &str = include_str!("../../web/setup.html");
 /// What the page's answer allows: its own inline script and styles, calls to this server, and
 /// nothing from anywhere else.
 pub const PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -144,6 +166,46 @@ pub trait Backend: Send + Sync + 'static {
     fn bell(&self, _station: &str) -> Option<Arc<Bell>> {
         None
     }
+    /// The station's access state: its switch and the requests waiting for a person (None:
+    /// no such station, or a backend without one).
+    fn access(&self, _station: &str) -> Option<Arc<AccessShared>> {
+        None
+    }
+    /// What `GET /api/v1/system` says of this installation.
+    fn system(&self) -> SystemInfo {
+        SystemInfo::default()
+    }
+}
+
+/// How the supervisor was started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunMode {
+    /// As a system service, with nobody signed in.
+    Background,
+    /// When a person signs in.
+    SignedIn,
+    /// Started by hand (a terminal, a script, a test).
+    #[default]
+    ByHand,
+}
+
+impl RunMode {
+    /// `background`, `signed-in` or `by-hand`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RunMode::Background => "background",
+            RunMode::SignedIn => "signed-in",
+            RunMode::ByHand => "by-hand",
+        }
+    }
+}
+
+/// What `GET /api/v1/system` says besides the stations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemInfo {
+    /// The folder of the settings file (None: not known).
+    pub data_dir: Option<PathBuf>,
+    pub run_mode: RunMode,
 }
 
 /// One station as the API sees it.
@@ -151,6 +213,7 @@ pub struct StationApi {
     pub settings: StationSettings,
     pub status: Arc<StatusShared>,
     pub alarms: Arc<Mutex<Alarms>>,
+    pub access: Arc<AccessShared>,
 }
 
 /// The supervisor behind the API: statuses and alarms shared with the stations' threads,
@@ -158,6 +221,7 @@ pub struct StationApi {
 pub struct SupervisorBackend {
     pub stations: Vec<StationApi>,
     pub commands: Mutex<Sender<CommandMsg>>,
+    pub system: SystemInfo,
 }
 
 impl SupervisorBackend {
@@ -197,6 +261,14 @@ impl Backend for SupervisorBackend {
     fn bell(&self, station: &str) -> Option<Arc<Bell>> {
         self.find(station).map(|(_, s)| s.alarms.lock().unwrap_or_else(|e| e.into_inner()).bell())
     }
+
+    fn access(&self, station: &str) -> Option<Arc<AccessShared>> {
+        self.find(station).map(|(_, s)| s.access.clone())
+    }
+
+    fn system(&self) -> SystemInfo {
+        self.system.clone()
+    }
 }
 
 // --- route sets -------------------------------------------------------------------------------------
@@ -208,18 +280,30 @@ pub trait RouteSet: Send + Sync + 'static {
     fn handle(&self, req: &ApiRequest<'_>, who: Principal) -> Option<Reply>;
 }
 
-/// A request as a [`RouteSet`] sees it (its query is not passed on).
+/// A request as a [`RouteSet`] sees it.
 pub struct ApiRequest<'a> {
     /// `GET`, `POST`, …
     pub method: &'a str,
-    /// The path split at `/` (not decoded), so the first is empty: `/api/v1/x` is
-    /// `["", "api", "v1", "x"]`.
+    /// The path split at `/`, not decoded. It keeps the leading empty segment, as the
+    /// station routes match it: `/api/v1/x` is `["", "api", "v1", "x"]`.
     pub segments: Vec<&'a str>,
+    /// The query's `key=value` pairs in order, percent-decoded (`+` is a space; a key without
+    /// `=` has an empty value): at most [`QUERY_PAIRS_MAX`] pairs, each key and value at most
+    /// [`QUERY_TEXT_MAX`] characters, no control characters. A query that breaks these rules
+    /// is answered 400 before any route set is asked.
+    pub query: Vec<(String, String)>,
     /// The body (at most [`BODY_MAX`] bytes).
     pub body: &'a [u8],
     /// The request came from this PC.
     pub peer_is_loopback: bool,
     pub backend: &'a dyn Backend,
+}
+
+impl ApiRequest<'_> {
+    /// The first value of the query parameter `name`.
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
 }
 
 // --- starting ---------------------------------------------------------------------------------------
@@ -241,7 +325,7 @@ pub fn start(
             "{ip} can be reached from other computers; the control API listens only on this PC (such as 127.0.0.1) unless the settings say \"api\": {{\"allow_lan\": true}}"
         ));
     }
-    let token = load_or_create_token(&settings.runtime_dir).map_err(|e| format!("its token file cannot be made: {e}"))?;
+    let keys = load_or_create_keys(settings).map_err(|e| format!("its key files cannot be made: {e}"))?;
     let listener = TcpListener::bind((ip, settings.api.port)).map_err(|e| format!("cannot listen on {ip} port {}: {e}", settings.api.port))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let port_file = settings.runtime_dir.join(PORT_FILE);
@@ -249,12 +333,12 @@ pub fn start(
     if fs::write(&tmp, format!("{}\n", addr.port())).and_then(|()| fs::rename(&tmp, &port_file)).is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    serve_with_routes(listener, token, backend, extra, ServeOptions::default(), stop).map_err(|e| e.to_string())?;
+    serve_with_routes(listener, keys, backend, extra, ServeOptions::default(), stop).map_err(|e| e.to_string())?;
     Ok(addr)
 }
 
 struct Shared {
-    token: String,
+    keys: Keys,
     backend: Arc<dyn Backend>,
     options: ServeOptions,
     /// Connections in service (at most [`MAX_IN_SERVICE`]).
@@ -294,14 +378,14 @@ pub fn serve(
     options: ServeOptions,
     stop: &'static AtomicBool,
 ) -> io::Result<JoinHandle<()>> {
-    serve_with_routes(listener, token, backend, Vec::new(), options, stop)
+    serve_with_routes(listener, Keys::operator_only(token), backend, Vec::new(), options, stop)
 }
 
-/// As [`serve`], with each of `extra` asked, in order, for what the station routes do not
-/// answer (see [`RouteSet`]).
+/// As [`serve`], with the keys `keys` (two with an assistant's key), and each of `extra`
+/// asked, in order, for what the station routes do not answer (see [`RouteSet`]).
 pub fn serve_with_routes(
     listener: TcpListener,
-    token: String,
+    keys: Keys,
     backend: Arc<dyn Backend>,
     extra: Vec<Box<dyn RouteSet>>,
     options: ServeOptions,
@@ -340,7 +424,7 @@ pub fn serve_with_routes(
     })?;
     let hub = Hub::new(backend.clone(), stop);
     let shared = Arc::new(Shared {
-        token,
+        keys,
         backend,
         options,
         in_service: AtomicUsize::new(0),
@@ -431,8 +515,8 @@ fn arrived(stream: &mut TcpStream, buf: &mut Vec<u8>) {
 }
 
 /// Whether `buf` holds a whole request head carrying the token.
-fn shows_token(buf: &[u8], token: &str) -> bool {
-    head_end(buf).and_then(|end| parse_head(&buf[..end]).ok()).is_some_and(|req| authorized(&req, token))
+fn shows_token(buf: &[u8], keys: &Keys) -> bool {
+    head_end(buf).and_then(|end| parse_head(&buf[..end]).ok()).is_some_and(|req| authorized(&req, keys))
 }
 
 /// Takes a connection into service, or answers it 503: at most [`MAX_IN_SERVICE`] at once, of
@@ -451,7 +535,7 @@ fn dispatch(mut stream: TcpStream, shared: &Arc<Shared>) {
     let mut slot = Slot { shared: shared.clone(), unauthenticated: false };
     let mut buf = Vec::with_capacity(2048);
     arrived(&mut stream, &mut buf);
-    if !shows_token(&buf, &shared.token) {
+    if !shows_token(&buf, &shared.keys) {
         if shared.unauthenticated.fetch_add(1, Ordering::SeqCst) >= MAX_UNAUTHENTICATED {
             shared.unauthenticated.fetch_sub(1, Ordering::SeqCst);
             // Not in service while it waits: its head may be on its way.
@@ -526,11 +610,11 @@ fn grace_loop(waiting: &Receiver<Waiting>, shared: &Arc<Shared>) {
             if closed {
                 continue;
             }
-            if shows_token(&w.buf, &shared.token) && shared.in_service.fetch_add(1, Ordering::SeqCst) < MAX_IN_SERVICE {
+            if shows_token(&w.buf, &shared.keys) && shared.in_service.fetch_add(1, Ordering::SeqCst) < MAX_IN_SERVICE {
                 let slot = Slot { shared: shared.clone(), unauthenticated: false };
                 serve_on_thread(w.stream, w.buf, w.accepted, slot);
             } else {
-                if shows_token(&w.buf, &shared.token) {
+                if shows_token(&w.buf, &shared.keys) {
                     shared.in_service.fetch_sub(1, Ordering::SeqCst);
                 }
                 reject(w.stream, shared);
@@ -559,7 +643,7 @@ fn serve_connection(mut stream: TcpStream, buf: Vec<u8>, accepted: Instant, shar
     let body_by = accepted + shared.options.read_timeout;
     let peer_is_loopback = stream.peer_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback());
     let reply = match read_request(&mut stream, buf, head_by, body_by, |req| {
-        if authorized(req, &shared.token) {
+        if authorized(req, &shared.keys) {
             slot.authenticated();
         }
     }) {
@@ -616,16 +700,22 @@ fn route(req: &HttpRequest, shared: &Shared, peer_is_loopback: bool) -> Reply {
     if !by_ip && !host_allowed(req, &shared.hosts, shared.port) {
         return Reply::error(421, "this API answers only to 127.0.0.1, localhost, [::1] or its own address (the Host header)");
     }
-    if req.path == "/" {
-        return if req.method == "GET" { Reply::html(PAGE) } else { routes::method_not_allowed("GET") };
+    for (path, page) in [("/", PAGE), ("/setup", SETUP_PAGE)] {
+        if req.path == path {
+            return if req.method == "GET" { Reply::html(page) } else { routes::method_not_allowed("GET") };
+        }
     }
-    let Some(who) = who(req, &shared.token) else {
+    let Some(who) = who(req, &shared.keys) else {
         return Reply::error(401, "this needs the API token: Authorization: Bearer <the token in the runtime folder's api-token file>");
     };
     let segments: Vec<&str> = req.path.split('/').collect();
-    if let Some(reply) = routes::station_routes(req, &segments, shared) {
+    if let Some(reply) = routes::station_routes(req, &segments, shared, who) {
         return reply;
     }
-    let api_req = ApiRequest { method: &req.method, segments, body: &req.body, peer_is_loopback, backend: &*shared.backend };
+    let query = match http::decoded_query(req.query.as_deref()) {
+        Ok(q) => q,
+        Err(why) => return Reply::error(400, why),
+    };
+    let api_req = ApiRequest { method: &req.method, segments, query, body: &req.body, peer_is_loopback, backend: &*shared.backend };
     shared.extra.iter().find_map(|set| set.handle(&api_req, who)).unwrap_or_else(|| Reply::error(404, "no such route"))
 }

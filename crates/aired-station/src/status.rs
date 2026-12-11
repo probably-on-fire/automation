@@ -16,6 +16,7 @@
 //! hard-timed item of the logs in force. Times are written with the offset of the log item
 //! they belong to.
 
+use crate::access::AccessShared;
 use crate::alarms::{Alarm, Alarms};
 use crate::commands::{date_text, item_on_air};
 use crate::procs::{Kind, ProcState};
@@ -115,6 +116,10 @@ pub struct Status {
     pub alarms: Vec<Alarm>,
     /// As the slow watch last measured it (None before the first measure).
     pub disk_free_bytes: Option<u64>,
+    /// The assistant may ask for on-air changes on this station (each allowed by a person).
+    pub assistant_on_air: bool,
+    /// The assistant's requests waiting for a person ([`AccessShared::waiting`]).
+    pub waiting: Vec<Value>,
 }
 
 fn time_text(t: OffsetDateTime) -> String {
@@ -122,11 +127,16 @@ fn time_text(t: OffsetDateTime) -> String {
 }
 
 /// An alarm as the API writes it.
+/// `happened`, `doing` and `todo` are null for an alarm raised with one text.
 pub fn alarm_json(a: &Alarm) -> Value {
+    let part = |k: &str| a.parts.as_ref().map_or(Value::Null, |p| p.parts_json()[k].clone());
     json!({
         "key": a.key,
         "severity": a.severity.name(),
         "text": a.text,
+        "happened": part("happened"),
+        "doing": part("doing"),
+        "todo": part("todo"),
         "raised": time_text(a.raised),
         "count": a.count,
     })
@@ -178,6 +188,8 @@ impl Status {
             "fallback_ready": self.fallback_ready,
             "alarms": self.alarms.iter().map(alarm_json).collect::<Vec<_>>(),
             "disk_free_bytes": self.disk_free_bytes,
+            "assistant_on_air": self.assistant_on_air,
+            "waiting": self.waiting,
         })
     }
 }
@@ -248,6 +260,7 @@ pub struct StatusSource {
     shared: Arc<StatusShared>,
     alarms: Arc<Mutex<Alarms>>,
     disk_free: Arc<AtomicU64>,
+    access: Option<Arc<AccessShared>>,
 }
 
 impl StatusSource {
@@ -277,7 +290,15 @@ impl StatusSource {
             shared,
             alarms,
             disk_free,
+            access: None,
         }
+    }
+
+    /// The station's access state, for `assistant_on_air` and `waiting` (without it: off,
+    /// and nothing waits).
+    pub fn with_access(mut self, access: Arc<AccessShared>) -> StatusSource {
+        self.access = Some(access);
+        self
     }
 
     /// (Re)opens the mappings that are missing or name a replaced file.
@@ -577,6 +598,8 @@ pub fn snapshot(src: &mut StatusSource) -> Status {
         fallback_ready,
         alarms,
         disk_free_bytes: (free != crate::watch::DISK_FREE_UNKNOWN).then_some(free),
+        assistant_on_air: src.access.as_ref().is_some_and(|a| a.assistant_on_air()),
+        waiting: src.access.as_ref().map(|a| a.waiting()).unwrap_or_default(),
     }
 }
 

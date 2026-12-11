@@ -6,6 +6,7 @@ use aired_library::{Index, scan_once};
 use aired_log::{Item, Kind, Log, Segue, Timing, publish};
 use aired_media::{Shape, tone, write_wav_i16};
 use aired_render::{FRAMES_PER_BLOCK, Hold, Placed, Planner, Settings as RenderSettings, Stretch, read_holds, read_skips};
+use aired_station::access::Principal;
 use aired_station::commands::{self, Command, CommandError, OnAir, RecentIds, Request, block_time};
 use aired_station::settings::{self, StationSettings};
 use serde_json::Value;
@@ -160,7 +161,15 @@ impl OnAir for Fake {
 }
 
 fn req(command: Command) -> Request {
-    Request { command, who: "Sam".into(), source: "api".into(), reason: "a test".into(), request_id: None }
+    Request {
+        command,
+        who: "Sam".into(),
+        source: "api".into(),
+        reason: "a test".into(),
+        request_id: None,
+        principal: Principal::Operator,
+        confirmed_by: None,
+    }
 }
 
 fn first_stretch(st: &StationSettings) -> Stretch {
@@ -649,6 +658,8 @@ fn audit_lines_never_merge_and_errors_are_capped() {
         source: "api",
         reason: "x",
         request_id: None,
+        principal: Principal::Operator,
+        confirmed_by: None,
         result: commands::AuditResult::Refused(error),
     };
     commands::write_audit(&state, &entry("x".repeat(1000))).unwrap();
@@ -899,4 +910,50 @@ fn planned_log_uses_the_version_the_engines_use() {
     let (status, why) = aired_station::api::planned_log(&st, T0.date()).unwrap_err();
     assert_eq!(status, 500);
     assert!(why.contains("cannot be read"), "{why}");
+}
+
+/// Every audit line says whose key sent the command and who allowed it, if anyone; the steps
+/// of a request that waits for a person each have their own result.
+#[test]
+fn audit_line_has_principal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let from = frame(T0) / FRAMES_PER_BLOCK + 500;
+    let mut playing = Fake::at(&st, from);
+    commands::run(&mut playing, &req(Command::Stop)).unwrap();
+    let confirmed = Request { principal: Principal::Assistant, confirmed_by: Some("Sam".into()), source: "mcp".into(), ..req(Command::Resume) };
+    commands::run(&mut playing, &confirmed).unwrap();
+    let state = st.dir.join("state");
+    let entry = |result| commands::AuditEntry {
+        station: "wtst",
+        command: Some("skip"),
+        args: serde_json::json!({}),
+        who: "the assistant",
+        source: "mcp",
+        reason: "x",
+        request_id: None,
+        principal: Principal::Assistant,
+        confirmed_by: None,
+        result,
+    };
+    commands::write_audit(&state, &entry(commands::AuditResult::Asked)).unwrap();
+    commands::write_audit(&state, &entry(commands::AuditResult::Declined { by: "Sam" })).unwrap();
+    commands::write_audit(&state, &entry(commands::AuditResult::Unanswered)).unwrap();
+    commands::write_audit(&state, &entry(commands::AuditResult::Withdrawn("the item has ended".into()))).unwrap();
+    let lines = audit(&st);
+    assert_eq!(lines.len(), 6, "{lines:#?}");
+    assert_eq!((lines[0]["principal"].as_str(), &lines[0]["confirmed_by"]), (Some("operator"), &Value::Null));
+    assert_eq!((lines[1]["principal"].as_str(), lines[1]["confirmed_by"].as_str()), (Some("assistant"), Some("Sam")));
+    assert_eq!((lines[1]["result"].as_str(), lines[1]["source"].as_str()), (Some("done"), Some("mcp")));
+    let results: Vec<&str> = lines[2..].iter().map(|l| l["result"].as_str().unwrap()).collect();
+    assert_eq!(results, ["asked", "declined", "unanswered", "withdrawn"]);
+    assert_eq!(lines[3]["by"], "Sam");
+    assert_eq!(lines[5]["error"], "the item has ended");
+    assert!(lines[2..].iter().all(|l| l["principal"] == "assistant"));
+    // A source outside page, api, cli and mcp is refused by the main loop; a confirmed_by
+    // with a control character too.
+    let odd = Request { source: "elsewhere".into(), ..req(Command::Stop) };
+    assert!(matches!(commands::run(&mut playing, &odd), Err(CommandError::BadRequest(_))));
+    let forged = Request { confirmed_by: Some("Sam\nEve".into()), ..req(Command::Stop) };
+    assert!(matches!(commands::run(&mut playing, &forged), Err(CommandError::BadRequest(_))));
 }

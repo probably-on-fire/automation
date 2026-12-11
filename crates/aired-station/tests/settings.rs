@@ -127,8 +127,8 @@ fn settings_errors_name_the_field() {
         r#"{"name": "main", "backend": "null", "device": "x"}"#
     )));
     assert!(e.contains("stations[0].outputs[1].name"), "{e}");
-    let e = error(r#"{"runtime_dir": "run", "stations": []}"#);
-    assert!(e.contains("stations"), "{e}");
+    // No station is setup mode, not an error (zero_stations_is_setup_mode).
+    assert!(parse(r#"{"runtime_dir": "run", "stations": []}"#).unwrap().setup_needed());
     let e = error(r#"{"stations": []}"#);
     assert!(e.contains("runtime_dir"), "{e}");
     // Port 0 is any free port; an address other computers can reach is taken by the settings
@@ -214,4 +214,44 @@ fn two_outputs_may_not_share_channels_of_one_device() {
     parse(&two(card("main", "cpal", "Speakers", 1), card("main", "cpal", "Line 1", 1))).unwrap();
     parse(&two(card("main", "cpal", "Speakers", 1), card("main", "portaudio", "Speakers", 1))).unwrap();
     parse(&two(card("main", "null", "Null Output", 1), card("main", "null", "Null Output", 1))).unwrap();
+}
+
+#[test]
+fn zero_stations_is_setup_mode() {
+    for text in [r#"{"runtime_dir": "run", "stations": []}"#, r#"{"runtime_dir": "run"}"#] {
+        let s = parse(text).unwrap();
+        assert!(s.setup_needed(), "{text}");
+        assert!(s.stations.is_empty());
+        assert!(s.summary().contains("waiting for setup"), "{}", s.summary());
+    }
+    assert!(!parse(&one(&station("wxyz-fm", ""))).unwrap().setup_needed());
+    // A keys folder, relative to the settings file's folder; without one, None (the old key).
+    let s = parse(r#"{"runtime_dir": "run", "keys_dir": "keys"}"#).unwrap();
+    assert_eq!(s.keys_dir, Some(base().join("keys")));
+    assert_eq!(parse(r#"{"runtime_dir": "run"}"#).unwrap().keys_dir, None);
+    // --check says so, and starts nothing.
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("aired.json");
+    std::fs::write(&file, r#"{"runtime_dir": "run", "stations": []}"#).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_aired-station")).arg("--settings").arg(&file).arg("--check").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(text.contains("No stations yet") && text.contains("waiting for setup"), "{text}");
+    assert!(!tmp.path().join("run").exists());
+}
+
+#[test]
+fn audio_and_logs_dir_default_inside_station_dir() {
+    let s = parse(&one(&station("wxyz-fm", ""))).unwrap();
+    let st = &s.stations[0];
+    assert_eq!((st.audio_dir.as_ref(), st.logs_dir.as_ref()), (None, None));
+    assert_eq!(st.audio_dir(), st.dir.join("audio"));
+    assert_eq!(st.logs_dir(), st.dir.join("logs"));
+    // Set: relative to the settings file's folder, like every other path.
+    let s = parse(&one(&station("wxyz-fm", r#", "audio_dir": "music", "logs_dir": "/x/logs""#))).unwrap();
+    let st = &s.stations[0];
+    assert_eq!(st.audio_dir(), base().join("music"));
+    assert_eq!(st.logs_dir(), if cfg!(windows) { PathBuf::from(r"C:\x\logs") } else { PathBuf::from("/x/logs") });
+    let e = error(&one(&station("wxyz-fm", r#", "audio_dir": """#)));
+    assert!(e.contains("stations[0].audio_dir"), "{e}");
 }

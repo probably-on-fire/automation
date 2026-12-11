@@ -36,17 +36,27 @@
 //! `late_command_gave_up` a restart of the engines that could not be done safely within 30 s
 //! (the `late-command` alarm).
 //!
+//! With no station in the settings it runs the control API and nothing else, waiting for
+//! setup (`waiting_for_setup`). When setup has written new settings
+//! ([`aired_station::setup::request_restart`]) the main loop ends as with `--leave-running`
+//! and the supervisor exits with [`EXIT_RESTART_ME`] (75), to be started again.
+//! `aired-station service …` is handed to [`aired_station::service::run`] before anything
+//! else.
+//!
 //! Exit codes: 0 after a stop (or `--check` of good settings), 1 when another supervisor
-//! holds the runtime folder or the lock cannot be taken, 2 for bad arguments or settings.
+//! holds the runtime folder or the lock cannot be taken, 2 for bad arguments or settings, 75
+//! to be started again.
 
 use aired_station::aired::{RecorderEvent, Runner, run_recorder};
-use aired_station::api::{self, Backend, StationApi, SupervisorBackend};
+use aired_station::access::AccessShared;
+use aired_station::api::{self, AccessRoutes, Backend, LibraryRoutes, RouteSet, RunMode, SetupRoutes, StationApi, SupervisorBackend, SystemInfo};
 use aired_station::commands::{self, CommandMsg, RecentIds};
 use aired_station::emit::Emitter;
 use aired_station::status::{StatusShared, StatusSource, start_producer};
 use aired_station::os::{self, LockError};
+use aired_station::service::{self, EXIT_RESTART_ME};
 use aired_station::watch::{Watch, WatchMsg};
-use aired_station::{LOCK_FILE, Settings, Station, StationEvent, settings};
+use aired_station::{LOCK_FILE, Settings, Station, StationEvent, settings, setup};
 use clap::Parser;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -207,9 +217,11 @@ fn start_recorder(
 /// receiver. None (and `api_refused`) when it does not start.
 fn start_api(
     settings: &Settings,
+    system: SystemInfo,
     stations: &[Station],
     watches: &[Watch],
     shared: &[Arc<StatusShared>],
+    access: &[Arc<AccessShared>],
     stop: &'static AtomicBool,
 ) -> Option<Receiver<CommandMsg>> {
     let (tx, rx) = channel();
@@ -218,12 +230,20 @@ fn start_api(
             .iter()
             .zip(watches)
             .zip(shared)
-            .map(|((st, w), sh)| StationApi { settings: st.settings().clone(), status: sh.clone(), alarms: w.alarms.clone() })
+            .zip(access)
+            .map(|(((st, w), sh), ac)| StationApi {
+                settings: st.settings().clone(),
+                status: sh.clone(),
+                alarms: w.alarms.clone(),
+                access: ac.clone(),
+            })
             .collect(),
         commands: Mutex::new(tx),
+        system,
     };
     let backend: Arc<dyn Backend> = Arc::new(backend);
-    match api::start(settings, backend, Vec::new(), stop) {
+    let extra: Vec<Box<dyn RouteSet>> = vec![Box::new(AccessRoutes), Box::new(SetupRoutes), Box::new(LibraryRoutes)];
+    match api::start(settings, backend, extra, stop) {
         Ok(addr) => {
             emit(json!({"event": "api_started", "address": addr.ip().to_string(), "port": addr.port()}));
             Some(rx)
@@ -242,6 +262,10 @@ fn join_recorders(recorders: Vec<Option<std::thread::JoinHandle<()>>>) {
 }
 
 fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("service") {
+        return service::run(&argv[2..]);
+    }
     let args = Args::parse();
     let settings: Settings = match settings::load(&args.settings) {
         Ok(s) => s,
@@ -299,18 +323,27 @@ fn main() -> ExitCode {
     let watches: Vec<Watch> = stations.iter().map(|st| Watch::start(st.settings(), st.runtime_dir(), stop)).collect();
     let recorders: Vec<_> = stations.iter().zip(&watches).map(|(st, w)| start_recorder(st, w.sender(), stop)).collect();
     let shared: Vec<Arc<StatusShared>> = stations.iter().map(|_| Arc::new(StatusShared::default())).collect();
+    let access: Vec<Arc<AccessShared>> = stations.iter().map(|st| Arc::new(AccessShared::new(st.state_dir()))).collect();
     let producers: Vec<_> = stations
         .iter()
         .zip(&watches)
         .zip(&shared)
-        .map(|((st, w), sh)| {
-            let src = StatusSource::new(st.settings(), st.runtime_dir(), sh.clone(), w.alarms.clone(), w.disk_free.clone());
+        .zip(&access)
+        .map(|(((st, w), sh), ac)| {
+            let src = StatusSource::new(st.settings(), st.runtime_dir(), sh.clone(), w.alarms.clone(), w.disk_free.clone())
+                .with_access(ac.clone());
             start_producer(src, stop)
                 .map_err(|e| emit(json!({"event": "status_error", "station": st.settings().id, "error": e.to_string()})))
                 .ok()
         })
         .collect();
-    let commands = start_api(&settings, &stations, &watches, &shared, stop);
+    if settings.setup_needed() {
+        emit(json!({"event": "waiting_for_setup"}));
+    }
+    // The folder of the settings file: where setup keeps Aired's own files.
+    let data_dir = std::path::absolute(&args.settings).ok().and_then(|p| p.parent().map(PathBuf::from));
+    let system = SystemInfo { data_dir, run_mode: RunMode::ByHand };
+    let commands = start_api(&settings, system, &stations, &watches, &shared, &access, stop);
     // The request ids of the commands done in the last 10 minutes, read back from each
     // station's audit: a retry sent after this supervisor was started again is not carried out
     // a second time.
@@ -334,7 +367,7 @@ fn main() -> ExitCode {
         report(st, &ev);
         w.station_events(&[ev]);
     };
-    while !stop.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) && !setup::restart_requested() {
         let now = Instant::now();
         for (i, ((st, w), sh)) in stations.iter_mut().zip(&watches).zip(&shared).enumerate() {
             if look_after[i].is_some_and(|t| now < t) {
@@ -393,10 +426,16 @@ fn main() -> ExitCode {
             }
         }
     }
+    // Asked to start again with new settings: the stations are left running (the next
+    // supervisor adopts them) and the threads are told to end.
+    let restart = setup::restart_requested();
+    if restart {
+        stop.store(true, Ordering::SeqCst);
+    }
     for h in producers.into_iter().flatten() {
         let _ = h.join();
     }
-    if args.leave_running {
+    if args.leave_running || restart {
         join_recorders(recorders);
         watches.into_iter().for_each(Watch::join);
         emit(json!({"event": "supervisor_stopped", "left_running": true}));
@@ -414,5 +453,5 @@ fn main() -> ExitCode {
         drain_events();
     }
     aired_proc::stop_finished();
-    ExitCode::SUCCESS
+    if restart { ExitCode::from(EXIT_RESTART_ME) } else { ExitCode::SUCCESS }
 }

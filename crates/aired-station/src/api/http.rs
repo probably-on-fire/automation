@@ -294,3 +294,88 @@ pub(super) fn query(req: &HttpRequest, allowed: &[&str]) -> Option<HashMap<Strin
     }
     Some(out)
 }
+
+/// The most `key=value` pairs a route set is given ([`super::ApiRequest::query`]).
+pub const QUERY_PAIRS_MAX: usize = 32;
+/// The longest key or value of those, in characters, once decoded.
+pub const QUERY_TEXT_MAX: usize = 1024;
+
+/// The query's pairs, percent-decoded (`+` a space), for a route set; or why it is refused.
+pub(super) fn decoded_query(query: Option<&str>) -> Result<Vec<(String, String)>, &'static str> {
+    let mut out = Vec::new();
+    for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        if out.len() == QUERY_PAIRS_MAX {
+            return Err("the query has more than 32 parameters");
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.push((percent_decoded(k)?, percent_decoded(v)?));
+    }
+    Ok(out)
+}
+
+/// `text` with each `%XX` made the byte it names and `+` a space; refused when a `%` is not
+/// followed by two hex digits, when the bytes are not UTF-8, when it holds a control character
+/// or is longer than [`QUERY_TEXT_MAX`] characters.
+fn percent_decoded(text: &str) -> Result<String, &'static str> {
+    let hex = |b: u8| char::from(b).to_digit(16);
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let (Some(hi), Some(lo)) = (bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) else {
+                    return Err("the query has a % that is not followed by two hex digits (write a % itself as %25)");
+                };
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    let text = String::from_utf8(out).map_err(|_| "the query, once decoded, is not UTF-8 text")?;
+    if text.chars().any(char::is_control) {
+        return Err("the query holds a control character (such as a line break)");
+    }
+    if text.chars().count() > QUERY_TEXT_MAX {
+        return Err("a query parameter is longer than 1,024 characters");
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_is_decoded() {
+        let q = decoded_query(Some("q=blue+monday&category=Music%20Old&x&&q=%C3%A9t%C3%A9")).unwrap();
+        let want = [("q", "blue monday"), ("category", "Music Old"), ("x", ""), ("q", "été")];
+        assert_eq!(q, want.map(|(k, v)| (k.to_owned(), v.to_owned())));
+        assert_eq!(decoded_query(None).unwrap(), Vec::new());
+        assert_eq!(decoded_query(Some("")).unwrap(), Vec::new());
+        assert_eq!(decoded_query(Some("a=%25")).unwrap(), vec![("a".to_owned(), "%".to_owned())]);
+    }
+
+    #[test]
+    fn bad_queries_are_refused() {
+        for bad in ["q=%", "q=%4", "q=%GG", "q=%zz1", "%=1", "q=%FF", "q=%C3", "q=a%0Ab", "q=%00", "q=%7F"] {
+            assert!(decoded_query(Some(bad)).is_err(), "{bad}");
+        }
+        let many = (0..=QUERY_PAIRS_MAX).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join("&");
+        assert!(decoded_query(Some(&many)).is_err());
+        let fewer = (0..QUERY_PAIRS_MAX).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join("&");
+        assert_eq!(decoded_query(Some(&fewer)).unwrap().len(), QUERY_PAIRS_MAX);
+        let long = "a".repeat(QUERY_TEXT_MAX + 1);
+        assert!(decoded_query(Some(&format!("q={long}"))).is_err());
+        assert!(decoded_query(Some(&format!("{long}=1"))).is_err());
+        assert!(decoded_query(Some(&format!("q={}", &long[1..]))).is_ok());
+    }
+}

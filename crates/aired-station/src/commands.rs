@@ -50,6 +50,7 @@
 //! reads the ids of the commands done in the last 10 minutes back from the audit
 //! ([`RecentIds::from_audit`]), so a retry after a restart is not carried out twice either.
 
+use crate::access::Principal;
 use crate::alarms::rotate_before_append;
 use crate::settings::StationSettings;
 use crate::{Station, logs};
@@ -139,7 +140,7 @@ pub struct Request {
     pub command: Command,
     /// Who sent it (free text from the client; 1 to 200 characters, no control characters).
     pub who: String,
-    /// Where it came from: `page` or `api`.
+    /// Where it came from: one of [`SOURCES`] (`page`, `api`, `cli`, `mcp`).
     pub source: String,
     /// Why (required; 1 to 200 characters, no control characters).
     pub reason: String,
@@ -147,6 +148,19 @@ pub struct Request {
     /// `+`). The same id again within 10 minutes is answered with the first result and not
     /// carried out again ([`RecentIds`]).
     pub request_id: Option<String>,
+    /// Who the key says it is.
+    pub principal: Principal,
+    /// The person who pressed Allow for it (an assistant's request a person confirmed; track
+    /// A). None otherwise.
+    pub confirmed_by: Option<String>,
+}
+
+/// Where a request may say it came from; the API takes anything else as `api`.
+pub const SOURCES: [&str; 4] = ["page", "api", "cli", "mcp"];
+
+/// `source` as the API takes it: one of [`SOURCES`], anything else `api`.
+pub fn source_of(given: Option<&str>) -> &'static str {
+    given.and_then(|g| SOURCES.iter().find(|s| **s == g)).copied().unwrap_or("api")
 }
 
 /// A command carried out.
@@ -299,6 +313,8 @@ fn audit_request(station: &StationSettings, req: &Request, result: AuditResult<'
             source: &req.source,
             reason: &req.reason,
             request_id: req.request_id.as_deref(),
+            principal: req.principal,
+            confirmed_by: req.confirmed_by.as_deref(),
             result,
         },
     );
@@ -456,8 +472,11 @@ pub fn handle<S: OnAir + ?Sized>(station: &mut S, recent: &mut RecentIds, msg: C
 pub fn check_request(req: &Request) -> Result<(), CommandError> {
     check_text("who", &req.who)?;
     check_text("reason", &req.reason)?;
-    if !matches!(req.source.as_str(), "page" | "api") {
-        return Err(CommandError::BadRequest(format!("source must be page or api, not {:?}", cap(&req.source, 20))));
+    if !SOURCES.contains(&req.source.as_str()) {
+        return Err(CommandError::BadRequest(format!("source must be page, api, cli or mcp, not {:?}", cap(&req.source, 20))));
+    }
+    if let Some(by) = &req.confirmed_by {
+        check_text("confirmed_by", by)?;
     }
     if let Command::PlayNow { item_id, .. } | Command::SkipItem { item_id, .. } = &req.command {
         if !valid_item_id(item_id) {
@@ -870,6 +889,14 @@ pub enum AuditResult<'a> {
     Expired,
     /// A request id seen before: answered with the first result, not carried out again.
     Duplicate(&'a Done),
+    /// An assistant's request, now waiting for a person to allow it (track A).
+    Asked,
+    /// A person did not allow it; `by` is who.
+    Declined { by: &'a str },
+    /// Nobody answered in time: not carried out.
+    Unanswered,
+    /// Given up before it was carried out; why.
+    Withdrawn(String),
 }
 
 /// One audit line.
@@ -883,6 +910,10 @@ pub struct AuditEntry<'a> {
     pub source: &'a str,
     pub reason: &'a str,
     pub request_id: Option<&'a str>,
+    /// Who the key says it is.
+    pub principal: Principal,
+    /// The person who allowed it, for an assistant's request.
+    pub confirmed_by: Option<&'a str>,
     pub result: AuditResult<'a>,
 }
 
@@ -893,13 +924,17 @@ pub const ERROR_MAX_CHARS: usize = 300;
 /// file moved to `.1` first when it would pass 10 MB):
 ///
 /// ```text
-/// {"time":"2026-12-11T10:00:00.123Z","station":"wxyz-fm","who":"Sam","source":"api","command":"skip","args":{},"reason":"wrong song","request_id":null,"result":"done","from_block":178…,"detail":"skipped item i004"}
+/// {"time":"2026-12-11T10:00:00.123Z","station":"wxyz-fm","who":"Sam","source":"api","command":"skip","args":{},"reason":"wrong song","request_id":null,"principal":"operator","confirmed_by":null,"result":"done","from_block":178…,"detail":"skipped item i004"}
 /// {"time":…,"command":"stop",…,"result":"refused","error":"the station is already stopped"}
 /// {"time":…,"result":"expired","error":"not carried out: …"}
 /// {"time":…,"result":"duplicate","from_block":…,"detail":…}
+/// {"time":…,"principal":"assistant",…,"result":"asked"}
+/// {"time":…,"result":"declined","by":"Sam"}
+/// {"time":…,"result":"unanswered"}
+/// {"time":…,"result":"withdrawn","error":"…why…"}
 /// ```
 ///
-/// `who` and `reason` are cut to 200 characters, the error to 300; serde escapes whatever
+/// `who`, `reason`, `confirmed_by` and `by` are cut to 200 characters, the error to 300; serde escapes whatever
 /// they hold. A last line left unfinished (a write cut short) is ended first, in the same
 /// write, so it never runs into this one. The token is never written.
 pub fn write_audit(state_dir: &Path, e: &AuditEntry<'_>) -> Result<(), String> {
@@ -912,6 +947,8 @@ pub fn write_audit(state_dir: &Path, e: &AuditEntry<'_>) -> Result<(), String> {
         "args": e.args,
         "reason": cap(e.reason, TEXT_MAX_CHARS),
         "request_id": e.request_id.map(|id| cap(id, REQUEST_ID_MAX)),
+        "principal": e.principal.name(),
+        "confirmed_by": e.confirmed_by.map(|by| cap(by, TEXT_MAX_CHARS)),
     });
     match &e.result {
         AuditResult::Done(done) | AuditResult::Duplicate(done) => {
@@ -926,6 +963,16 @@ pub fn write_audit(state_dir: &Path, e: &AuditEntry<'_>) -> Result<(), String> {
         AuditResult::Expired => {
             line["result"] = json!("expired");
             line["error"] = json!("not carried out: the supervisor had not taken it within 2 seconds");
+        }
+        AuditResult::Asked => line["result"] = json!("asked"),
+        AuditResult::Declined { by } => {
+            line["result"] = json!("declined");
+            line["by"] = json!(cap(by, TEXT_MAX_CHARS));
+        }
+        AuditResult::Unanswered => line["result"] = json!("unanswered"),
+        AuditResult::Withdrawn(why) => {
+            line["result"] = json!("withdrawn");
+            line["error"] = json!(cap(why, ERROR_MAX_CHARS));
         }
     }
     let mut bytes = line.to_string().into_bytes();

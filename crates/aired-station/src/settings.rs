@@ -27,6 +27,13 @@ pub struct Settings {
     /// Leave crash dumps on in the output, engines and fallback player (`--crash-dumps`).
     #[serde(default)]
     pub crash_dumps: bool,
+    /// The folder of the control API's two keys (`operator.key`, `assistant.key`). None: the
+    /// old single key in `<runtime dir>/api-token`, the person's, as before.
+    #[serde(default)]
+    pub keys_dir: Option<PathBuf>,
+    /// None (or empty): no station yet. The supervisor then runs the control API and nothing
+    /// else, waiting for setup ([`Settings::setup_needed`]).
+    #[serde(default)]
     pub stations: Vec<StationSettings>,
     /// TEST ONLY: how often the `unknown` event is repeated while a process is waited for, in
     /// ms (default 60 000). Never set in production.
@@ -71,6 +78,12 @@ pub struct StationSettings {
     pub silence_seconds: u32,
     #[serde(default = "default_silence_dbfs")]
     pub silence_dbfs: f32,
+    /// The station's audio folder. None: `<dir>/audio` ([`StationSettings::audio_dir`]).
+    #[serde(default)]
+    pub audio_dir: Option<PathBuf>,
+    /// The folder logs are handed in to. None: `<dir>/logs` ([`StationSettings::logs_dir`]).
+    #[serde(default)]
+    pub logs_dir: Option<PathBuf>,
     /// At least one; the first is the main output (the one what aired is taken from).
     #[serde(default)]
     pub outputs: Vec<OutputSettings>,
@@ -171,9 +184,23 @@ pub fn parse(text: &str, base_dir: &Path) -> Result<Settings, SettingsError> {
         return Err(invalid("runtime_dir", "must name a folder"));
     }
     s.runtime_dir = resolve(&s.runtime_dir);
-    for st in &mut s.stations {
+    if let Some(k) = &mut s.keys_dir {
+        if k.as_os_str().is_empty() {
+            return Err(invalid("keys_dir", "must name a folder (or be left out)"));
+        }
+        *k = resolve(k);
+    }
+    for (i, st) in s.stations.iter_mut().enumerate() {
         if !st.dir.as_os_str().is_empty() {
             st.dir = resolve(&st.dir);
+        }
+        for (field, dir) in [("audio_dir", &mut st.audio_dir), ("logs_dir", &mut st.logs_dir)] {
+            if let Some(d) = dir {
+                if d.as_os_str().is_empty() {
+                    return Err(invalid(format!("stations[{i}].{field}"), "must name a folder (or be left out)"));
+                }
+                *d = resolve(d);
+            }
         }
     }
     validate(&s)?;
@@ -218,9 +245,6 @@ fn overlap(a: &Path, b: &Path) -> bool {
 fn validate(s: &Settings) -> Result<(), SettingsError> {
     if s.api.listen.parse::<std::net::IpAddr>().is_err() {
         return Err(invalid("api.listen", format!("{:?} is not an IP address such as 127.0.0.1", s.api.listen)));
-    }
-    if s.stations.is_empty() {
-        return Err(invalid("stations", "at least one station is needed"));
     }
     if s.stations.len() > MAX_STATIONS {
         return Err(invalid(
@@ -336,7 +360,25 @@ fn validate_station(s: &Settings, i: usize, st: &StationSettings) -> Result<(), 
     Ok(())
 }
 
+impl StationSettings {
+    /// The station's audio folder: `audio_dir`, or `<dir>/audio`.
+    pub fn audio_dir(&self) -> PathBuf {
+        self.audio_dir.clone().unwrap_or_else(|| self.dir.join("audio"))
+    }
+
+    /// The folder logs are handed in to: `logs_dir`, or `<dir>/logs`.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.logs_dir.clone().unwrap_or_else(|| self.dir.join("logs"))
+    }
+}
+
 impl Settings {
+    /// No station yet: the supervisor runs the control API and nothing else, waiting for
+    /// setup.
+    pub fn setup_needed(&self) -> bool {
+        self.stations.is_empty()
+    }
+
     /// The settings in plain English, for `--check`. Warns about station folders that do not
     /// exist (yet).
     pub fn summary(&self) -> String {
@@ -348,12 +390,26 @@ impl Settings {
                 format!("Control API address: {}:{}", self.api.listen, self.api.port)
             },
             format!("Crash dumps: {}", if self.crash_dumps { "on" } else { "off" }),
-            format!("{} station(s):", self.stations.len()),
+            match &self.keys_dir {
+                Some(k) => format!("Keys: the person's and the assistant's, in {}", k.display()),
+                None => "Key: one, in api-token in the runtime folder".to_string(),
+            },
         ];
+        if self.setup_needed() {
+            lines.push(
+                "No stations yet: Aired is waiting for setup. It runs only the control API until a station is set up."
+                    .to_string(),
+            );
+            return lines.join("\n") + "\n";
+        }
+        lines.push(format!("{} station(s):", self.stations.len()));
         for st in &self.stations {
             lines.push(format!("  {} in {}", st.id, st.dir.display()));
             if !st.dir.is_dir() {
                 lines.push("    warning: this folder does not exist".to_string());
+            }
+            if st.audio_dir.is_some() || st.logs_dir.is_some() {
+                lines.push(format!("    audio from {}; logs from {}", st.audio_dir().display(), st.logs_dir().display()));
             }
             lines.push(format!(
                 "    files evened out to {} LUFS; audio kept ready {} ms ahead of air",

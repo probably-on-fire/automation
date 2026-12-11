@@ -1,12 +1,12 @@
-//! The station routes: `/api/v1/stations` and `/api/v1/stations/{id}/{status, log, aired,
-//! alarms, audit, commands, events}`, and the commands' bodies.
+//! The station routes: `/api/v1/system`, `/api/v1/stations` and `/api/v1/stations/{id}/{status,
+//! log, aired, alarms, audit, commands, events}`, and the commands' bodies.
 
 use super::auth::origin_allowed;
 use super::history::{aired_reply, tail_lines};
 use super::http::{Body, HttpRequest, Reply, query};
-use super::{Backend, Shared, TAIL_LINES};
+use super::{Backend, Principal, Shared, TAIL_LINES};
 use crate::alarms::ALARMS_FILE;
-use crate::commands::{self, AuditEntry, AuditResult, Command, CommandError, Request, date_text, parse_date, valid_item_id};
+use crate::commands::{self, AuditEntry, AuditResult, Command, CommandError, Request, date_text, parse_date, source_of, valid_item_id};
 use crate::status::{Status, alarm_json};
 use serde::Deserialize;
 use serde_json::json;
@@ -24,11 +24,20 @@ fn date_param(req: &HttpRequest) -> Result<Date, Reply> {
 
 const STATION_ROUTES: [&str; 7] = ["status", "log", "aired", "alarms", "audit", "commands", "events"];
 
-/// Answers a station route (the token was checked already; `segments` is the path split at
-/// `/`, so the first is empty). None: not a station route.
-pub(super) fn station_routes(req: &HttpRequest, segments: &[&str], shared: &Shared) -> Option<Reply> {
+/// Answers a station route (the key was checked already: it is `who`'s; `segments` is the
+/// path split at `/`, so the first is empty). None: not a station route.
+pub(super) fn station_routes(req: &HttpRequest, segments: &[&str], shared: &Shared, who: Principal) -> Option<Reply> {
     let backend = &*shared.backend;
     let reply = match segments[..] {
+        ["", "api", "v1", "system"] => {
+            if req.method != "GET" {
+                return Some(method_not_allowed("GET"));
+            }
+            if query(req, &[]).is_none() {
+                return Some(Reply::error(400, "system takes no query parameters"));
+            }
+            system_reply(backend)
+        }
         ["", "api", "v1", "stations"] => {
             if req.method != "GET" {
                 return Some(method_not_allowed("GET"));
@@ -67,12 +76,27 @@ pub(super) fn station_routes(req: &HttpRequest, segments: &[&str], shared: &Shar
                     Some(_) => Reply::ok(json!({"audit": tail_lines(&commands::audit_path(&state), TAIL_LINES)})),
                     None => Reply::error(400, "audit takes no query parameters"),
                 },
-                _ => command_reply(req, backend, id, &state),
+                _ => command_reply(req, backend, id, &state, who),
             }
         }
         _ => return None,
     };
     Some(reply)
+}
+
+/// What this installation is: `{"version", "os", "setup_needed", "stations", "data_dir",
+/// "run_mode"}`.
+fn system_reply(backend: &dyn Backend) -> Reply {
+    let stations = backend.station_ids();
+    let system = backend.system();
+    Reply::ok(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "setup_needed": stations.is_empty(),
+        "stations": stations,
+        "data_dir": system.data_dir.map(|d| d.display().to_string()),
+        "run_mode": system.run_mode.name(),
+    }))
 }
 
 /// A live status request: checked (the token was already), then to be upgraded. Its `Origin`,
@@ -155,7 +179,7 @@ struct CommandBody {
     who: Option<String>,
     #[serde(default)]
     request_id: Option<String>,
-    /// `page` from the status page; `api` (the default) otherwise.
+    /// `page` from the status page, `cli`, `mcp`; `api` (the default) for anything else.
     #[serde(default)]
     source: Option<String>,
 }
@@ -166,22 +190,33 @@ struct NotACommand {
     why: String,
 }
 
-/// The command a body asks for, as a request from the API; or why it is not one, with what
-/// of the request could be read (for its audit line).
-fn parse_command(body: &[u8]) -> Result<Request, (Request, NotACommand)> {
+/// The command a body asks for, as a request from `principal` through the API; or why it is
+/// not one, with what of the request could be read (for its audit line). The body cannot say
+/// who confirmed it (an unknown field is refused).
+fn parse_command(body: &[u8], principal: Principal) -> Result<Request, (Request, NotACommand)> {
     let b: CommandBody = match serde_json::from_slice(body) {
         Ok(b) => b,
         Err(e) => {
-            let empty = Request { command: Command::Skip, who: String::new(), source: "api".into(), reason: String::new(), request_id: None };
+            let empty = Request {
+                command: Command::Skip,
+                who: String::new(),
+                source: "api".into(),
+                reason: String::new(),
+                request_id: None,
+                principal,
+                confirmed_by: None,
+            };
             return Err((empty, NotACommand { command: None, why: format!("the body is not a command: {e}") }));
         }
     };
     let mut req = Request {
         command: Command::Skip,
         who: b.who.clone().unwrap_or_else(|| "unnamed".to_owned()),
-        source: b.source.clone().unwrap_or_else(|| "api".to_owned()),
+        source: source_of(b.source.as_deref()).to_owned(),
         reason: b.reason.clone().unwrap_or_default(),
         request_id: b.request_id.clone(),
+        principal,
+        confirmed_by: None,
     };
     let fail = |req: &Request, name: Option<&'static str>, why: String| Err((req.clone(), NotACommand { command: name, why }));
     let date = |v: &Option<String>| v.as_deref().and_then(parse_date);
@@ -223,7 +258,7 @@ fn parse_command(body: &[u8]) -> Result<Request, (Request, NotACommand)> {
     Ok(req)
 }
 
-fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Path) -> Reply {
+fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Path, who: Principal) -> Reply {
     if query(req, &[]).is_none() {
         return Reply::error(400, "commands take no query parameters");
     }
@@ -233,15 +268,17 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
             command,
             args: if command.is_some() { r.command.args() } else { json!({}) },
             who: &r.who,
-            source: if r.source == "page" { "page" } else { "api" },
+            source: source_of(Some(&r.source)),
             reason: &r.reason,
             request_id: r.request_id.as_deref(),
+            principal: r.principal,
+            confirmed_by: r.confirmed_by.as_deref(),
             result: AuditResult::Refused(why.clone()),
         };
         let _ = commands::write_audit(state, &entry);
         Reply::error(400, why)
     };
-    let request = match parse_command(&req.body) {
+    let request = match parse_command(&req.body, who) {
         Ok(r) => r,
         Err((r, not)) => return refuse(&r, not.command, not.why),
     };

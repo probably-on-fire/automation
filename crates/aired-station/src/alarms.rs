@@ -26,6 +26,7 @@
 //! unknown or unreadable level) and the lease: every decision of a look, pure. The supervisor
 //! feeds it plain values and writes what it answers (see [`crate::watch`]).
 
+use crate::alarm_text::AlarmText;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -111,6 +112,9 @@ pub struct Alarm {
     pub cleared: Option<OffsetDateTime>,
     /// How many times it was raised while active.
     pub count: u32,
+    /// The text in three parts, when the latest raise gave them ([`Alarms::raise_text`]);
+    /// `text` is then their [`AlarmText::one_line`]. None: raised with one text.
+    pub parts: Option<AlarmText>,
 }
 
 struct Active {
@@ -328,21 +332,51 @@ impl Alarms {
     /// Raises `key`. Already active: counted, its text updated (and its severity raised if
     /// this one is higher), nothing written.
     pub fn raise(&mut self, key: &str, severity: Severity, text: &str) {
-        self.raise_until(key, severity, text, None, true);
+        self.raise_until(key, severity, text, None, true, None);
+    }
+
+    /// As [`Alarms::raise`], with the text in three parts (what happened, what Aired is doing,
+    /// what to do): the way a new alarm is raised.
+    pub fn raise_text(&mut self, key: &str, severity: Severity, text: &AlarmText) {
+        self.raise_until(key, severity, &text.one_line(), None, true, Some(text));
+    }
+
+    /// As [`Alarms::raise_for`], with the text in three parts.
+    pub fn raise_text_for(&mut self, key: &str, severity: Severity, text: &AlarmText, lasts: Duration) {
+        self.raise_until(key, severity, &text.one_line(), Some(OffsetDateTime::now_utc() + lasts), true, Some(text));
+    }
+
+    /// As [`Alarms::hold`], with the text in three parts.
+    pub fn hold_text(&mut self, key: &str, severity: Severity, text: &AlarmText) {
+        self.raise_until(key, severity, &text.one_line(), None, false, Some(text));
+    }
+
+    /// As [`Alarms::hold_for`], with the text in three parts.
+    pub fn hold_text_for(&mut self, key: &str, severity: Severity, text: &AlarmText, lasts: Duration) {
+        self.raise_until(key, severity, &text.one_line(), Some(OffsetDateTime::now_utc() + lasts), false, Some(text));
     }
 
     /// Raises `key` until `lasts` after the last raise, when it clears itself (at the next
     /// [`Alarms::expire`]).
     pub fn raise_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
-        self.raise_until(key, severity, text, Some(OffsetDateTime::now_utc() + lasts), true);
+        self.raise_until(key, severity, text, Some(OffsetDateTime::now_utc() + lasts), true, None);
     }
 
-    fn raise_until(&mut self, key: &str, severity: Severity, text: &str, clears_at: Option<OffsetDateTime>, counted: bool) {
+    fn raise_until(
+        &mut self,
+        key: &str,
+        severity: Severity,
+        text: &str,
+        clears_at: Option<OffsetDateTime>,
+        counted: bool,
+        parts: Option<&AlarmText>,
+    ) {
         if let Some(a) = self.active.get_mut(key) {
             if counted {
                 a.alarm.count = a.alarm.count.saturating_add(1);
             }
             a.alarm.text = text.to_owned();
+            a.alarm.parts = parts.cloned();
             a.alarm.severity = a.alarm.severity.max(severity);
             if clears_at.is_some() {
                 a.clears_at = clears_at;
@@ -356,6 +390,11 @@ impl Alarms {
         let mut line = self.line(now, "raised", key);
         line["severity"] = json!(severity.name());
         line["text"] = json!(text);
+        if let Some(p) = parts {
+            line["happened"] = json!(p.happened);
+            line["doing"] = json!(p.doing);
+            line["todo"] = json!(p.todo.sentence());
+        }
         let alarm = Alarm {
             key: key.to_owned(),
             station: self.station.clone(),
@@ -364,6 +403,7 @@ impl Alarms {
             raised: now,
             cleared: None,
             count: 1,
+            parts: parts.cloned(),
         };
         self.active.insert(key.to_owned(), Active { alarm, clears_at });
         self.write(line);
@@ -373,12 +413,12 @@ impl Alarms {
     /// Raises `key` if it is not active; if it is, only its text (and severity, if higher) is
     /// updated: not counted. For a condition seen again and again while it lasts.
     pub fn hold(&mut self, key: &str, severity: Severity, text: &str) {
-        self.raise_until(key, severity, text, None, false);
+        self.raise_until(key, severity, text, None, false, None);
     }
 
     /// As [`Alarms::hold`], for an alarm raised for a while: the while starts again.
     pub fn hold_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
-        self.raise_until(key, severity, text, Some(OffsetDateTime::now_utc() + lasts), false);
+        self.raise_until(key, severity, text, Some(OffsetDateTime::now_utc() + lasts), false, None);
     }
 
     /// Clears `key` if it is active.
@@ -421,6 +461,11 @@ pub trait AlarmSink {
     fn raise_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration);
     fn hold(&mut self, key: &str, severity: Severity, text: &str);
     fn hold_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration);
+    /// The forms with the text in three parts ([`AlarmText`]): the way a new alarm is raised.
+    fn raise_text(&mut self, key: &str, severity: Severity, text: &AlarmText);
+    fn raise_text_for(&mut self, key: &str, severity: Severity, text: &AlarmText, lasts: Duration);
+    fn hold_text(&mut self, key: &str, severity: Severity, text: &AlarmText);
+    fn hold_text_for(&mut self, key: &str, severity: Severity, text: &AlarmText, lasts: Duration);
     fn clear(&mut self, key: &str);
 }
 
@@ -437,13 +482,25 @@ impl AlarmSink for Alarms {
     fn hold_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
         Alarms::hold_for(self, key, severity, text, lasts);
     }
+    fn raise_text(&mut self, key: &str, severity: Severity, text: &AlarmText) {
+        Alarms::raise_text(self, key, severity, text);
+    }
+    fn raise_text_for(&mut self, key: &str, severity: Severity, text: &AlarmText, lasts: Duration) {
+        Alarms::raise_text_for(self, key, severity, text, lasts);
+    }
+    fn hold_text(&mut self, key: &str, severity: Severity, text: &AlarmText) {
+        Alarms::hold_text(self, key, severity, text);
+    }
+    fn hold_text_for(&mut self, key: &str, severity: Severity, text: &AlarmText, lasts: Duration) {
+        Alarms::hold_text_for(self, key, severity, text, lasts);
+    }
     fn clear(&mut self, key: &str) {
         Alarms::clear(self, key);
     }
 }
 
 enum Op {
-    Raise { key: String, severity: Severity, text: String, clears_at: Option<OffsetDateTime>, counted: bool },
+    Raise { key: String, severity: Severity, text: String, clears_at: Option<OffsetDateTime>, counted: bool, parts: Option<AlarmText> },
     Clear(String),
     Expire(OffsetDateTime),
 }
@@ -473,7 +530,9 @@ impl AlarmOps {
     pub fn apply(&mut self, alarms: &mut Alarms) {
         for op in self.0.drain(..) {
             match op {
-                Op::Raise { key, severity, text, clears_at, counted } => alarms.raise_until(&key, severity, &text, clears_at, counted),
+                Op::Raise { key, severity, text, clears_at, counted, parts } => {
+                    alarms.raise_until(&key, severity, &text, clears_at, counted, parts.as_ref());
+                }
                 Op::Clear(key) => alarms.clear(&key),
                 Op::Expire(now) => alarms.expire(now),
             }
@@ -482,7 +541,13 @@ impl AlarmOps {
 
     fn push(&mut self, key: &str, severity: Severity, text: &str, lasts: Option<Duration>, counted: bool) {
         let clears_at = lasts.map(|d| OffsetDateTime::now_utc() + d);
-        self.0.push(Op::Raise { key: key.to_owned(), severity, text: text.to_owned(), clears_at, counted });
+        self.0.push(Op::Raise { key: key.to_owned(), severity, text: text.to_owned(), clears_at, counted, parts: None });
+    }
+
+    fn push_text(&mut self, key: &str, severity: Severity, text: &AlarmText, lasts: Option<Duration>, counted: bool) {
+        let clears_at = lasts.map(|d| OffsetDateTime::now_utc() + d);
+        let one_line = text.one_line();
+        self.0.push(Op::Raise { key: key.to_owned(), severity, text: one_line, clears_at, counted, parts: Some(text.clone()) });
     }
 }
 
@@ -498,6 +563,18 @@ impl AlarmSink for AlarmOps {
     }
     fn hold_for(&mut self, key: &str, severity: Severity, text: &str, lasts: Duration) {
         self.push(key, severity, text, Some(lasts), false);
+    }
+    fn raise_text(&mut self, key: &str, severity: Severity, text: &AlarmText) {
+        self.push_text(key, severity, text, None, true);
+    }
+    fn raise_text_for(&mut self, key: &str, severity: Severity, text: &AlarmText, lasts: Duration) {
+        self.push_text(key, severity, text, Some(lasts), true);
+    }
+    fn hold_text(&mut self, key: &str, severity: Severity, text: &AlarmText) {
+        self.push_text(key, severity, text, None, false);
+    }
+    fn hold_text_for(&mut self, key: &str, severity: Severity, text: &AlarmText, lasts: Duration) {
+        self.push_text(key, severity, text, Some(lasts), false);
     }
     fn clear(&mut self, key: &str) {
         self.0.push(Op::Clear(key.to_owned()));

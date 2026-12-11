@@ -90,6 +90,8 @@ impl Backend for Fake {
             fallback_ready: true,
             alarms: Vec::new(),
             disk_free_bytes: None,
+            assistant_on_air: false,
+            waiting: Vec::new(),
         }))
     }
 
@@ -536,8 +538,10 @@ fn page_api_calls_work() {
         assert_eq!(seen[0].1.source, "page");
         assert_eq!(seen[0].1.who, "Sam");
     }
+    // A source the API does not know is taken as "api" (page, api, cli and mcp are known).
     let body = r#"{"command":"stop","reason":"x","source":"elsewhere"}"#;
-    assert_eq!(page_request(&api, "POST", "/api/v1/stations/wtst/commands", Some(body)).status, 400);
+    assert_eq!(page_request(&api, "POST", "/api/v1/stations/wtst/commands", Some(body)).status, 200);
+    assert_eq!(api.fake.commands.lock().unwrap().last().unwrap().1.source, "api");
     // Skip, as the page sends it: with the item that was on air when the button was pressed.
     let body = r#"{"command":"skip","reason":"wrong song","source":"page","request_id":"r1123456789abcdef","item_id":"i001","log_date":"2026-06-01"}"#;
     let a = page_request(&api, "POST", "/api/v1/stations/wtst/commands", Some(body));
