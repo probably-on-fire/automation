@@ -960,6 +960,12 @@ impl<'c> Live<'c> {
                 "A command could not be applied cleanly; the engines were not restarted.",
                 Duration::from_secs(1800),
             ),
+            StationEvent::ClockMovedBack => a.raise_for(
+                "clock-moved-back",
+                Severity::Warning,
+                "The computer's clock moved back. Commands sent just before it moved may take effect later than ones sent after it.",
+                Duration::from_secs(3600),
+            ),
             StationEvent::WatchGap { .. } | StationEvent::Restarted(_) => {}
         }
     }

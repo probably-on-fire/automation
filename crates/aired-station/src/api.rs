@@ -42,7 +42,7 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Sender, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -62,6 +62,13 @@ pub const MAX_IN_SERVICE: usize = 16;
 /// Of those, at most this many that have not shown the token yet, so that the others are
 /// always there for a client that sends its request with the token at once.
 pub const MAX_UNAUTHENTICATED: usize = 8;
+/// A connection over that quota waits this long for its whole head: with the token it is
+/// served, without it is answered 503.
+pub const GRACE: Duration = Duration::from_millis(150);
+/// At most this many wait at once: one more and the one that has waited longest is answered
+/// 503 at once, so a burst of connections that send nothing cannot keep a later client with
+/// the token from its wait.
+pub const GRACE_MAX: usize = 64;
 /// How long a command is waited for.
 pub const COMMAND_WAIT: Duration = Duration::from_secs(2);
 /// Lines answered by `alarms?history=1` and `audit`.
@@ -225,6 +232,16 @@ struct Shared {
     port: u16,
     /// Connections to answer 503 and close, off the accept thread.
     rejects: SyncSender<TcpStream>,
+    /// Over-quota connections waiting a moment for their head ([`GRACE`]).
+    grace: SyncSender<Waiting>,
+}
+
+/// A connection over the unauthenticated quota, waiting for its head: what has arrived, when
+/// it was accepted.
+struct Waiting {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    accepted: Instant,
 }
 
 /// Serves the API on `listener` until `stop` (see the module docs). Returns the accept thread.
@@ -246,6 +263,7 @@ pub fn serve(
         hosts.push(listen);
     }
     let (rejects, rejected) = sync_channel::<TcpStream>(64);
+    let (grace, waiting) = sync_channel::<Waiting>(4 * GRACE_MAX);
     std::thread::Builder::new().name("api-busy".into()).spawn(move || {
         // Ends when the accept thread (the only sender) ends.
         for mut stream in rejected {
@@ -274,7 +292,10 @@ pub fn serve(
         hosts,
         port: addr.port(),
         rejects,
+        grace,
     });
+    let in_grace = shared.clone();
+    std::thread::Builder::new().name("api-grace".into()).spawn(move || grace_loop(&waiting, &in_grace))?;
     std::thread::Builder::new().name("api-accept".into()).spawn(move || {
         while !stop.load(Ordering::SeqCst) {
             if catch_unwind(AssertUnwindSafe(|| accept_loop(&listener, &shared, stop))).is_ok() {
@@ -374,13 +395,94 @@ fn dispatch(mut stream: TcpStream, shared: &Arc<Shared>) {
     if !shows_token(&buf, &shared.token) {
         if shared.unauthenticated.fetch_add(1, Ordering::SeqCst) >= MAX_UNAUTHENTICATED {
             shared.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+            // Not in service while it waits: its head may be on its way.
             drop(slot);
-            reject(stream, shared);
+            wait_for_head(Waiting { stream, buf, accepted }, shared);
             return;
         }
         slot.unauthenticated = true;
     }
-    let shared = shared.clone();
+    serve_on_thread(stream, buf, accepted, slot);
+}
+
+/// Over the quota: waits for its head on the grace thread (503 when its queue is full).
+fn wait_for_head(w: Waiting, shared: &Arc<Shared>) {
+    if let Err(TrySendError::Full(w) | TrySendError::Disconnected(w)) = shared.grace.try_send(w) {
+        reject(w.stream, shared);
+    }
+}
+
+/// The grace thread: each waiting connection is looked at every few milliseconds (without
+/// blocking) until its head is complete or its [`GRACE`] is over. A complete head with the
+/// token is served (a place in service, counted as having shown the token); anything else is
+/// answered 503. None of them holds a place in service while it waits.
+fn grace_loop(waiting: &Receiver<Waiting>, shared: &Arc<Shared>) {
+    let mut pending: Vec<(Waiting, Instant)> = Vec::new();
+    loop {
+        let next = if pending.is_empty() {
+            match waiting.recv() {
+                Ok(w) => Some(w),
+                Err(_) => return,
+            }
+        } else {
+            waiting.recv_timeout(Duration::from_millis(3)).ok()
+        };
+        for w in next.into_iter().chain(std::iter::from_fn(|| waiting.try_recv().ok())) {
+            let _ = w.stream.set_nonblocking(true);
+            if pending.len() >= GRACE_MAX {
+                let (old, _) = pending.remove(0);
+                let _ = old.stream.set_nonblocking(false);
+                reject(old.stream, shared);
+            }
+            pending.push((w, Instant::now() + GRACE));
+        }
+        let now = Instant::now();
+        let mut i = 0;
+        while i < pending.len() {
+            let (w, until) = &mut pending[i];
+            let mut chunk = [0u8; 4096];
+            let mut closed = false;
+            while w.buf.len() <= HEAD_MAX {
+                match w.stream.read(&mut chunk) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(n) => w.buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            let complete = head_end(&w.buf).is_some() || w.buf.len() > HEAD_MAX;
+            if !(complete || closed || now >= *until) {
+                i += 1;
+                continue;
+            }
+            // In arrival order still, so the oldest is first.
+            let (w, _) = pending.remove(i);
+            let _ = w.stream.set_nonblocking(false);
+            if closed {
+                continue;
+            }
+            if shows_token(&w.buf, &shared.token) && shared.in_service.fetch_add(1, Ordering::SeqCst) < MAX_IN_SERVICE {
+                let slot = Slot { shared: shared.clone(), unauthenticated: false };
+                serve_on_thread(w.stream, w.buf, w.accepted, slot);
+            } else {
+                if shows_token(&w.buf, &shared.token) {
+                    shared.in_service.fetch_sub(1, Ordering::SeqCst);
+                }
+                reject(w.stream, shared);
+            }
+        }
+    }
+}
+
+/// Serves a connection taken into service (`slot`) on a thread of its own.
+fn serve_on_thread(stream: TcpStream, buf: Vec<u8>, accepted: Instant, mut slot: Slot) {
+    let shared = slot.shared.clone();
     // A thread that cannot be made drops the connection (and, with the slot, its count).
     let _ = std::thread::Builder::new().name("api-conn".into()).spawn(move || {
         let answered = catch_unwind(AssertUnwindSafe(|| serve_connection(stream, buf, accepted, &shared, &mut slot)));

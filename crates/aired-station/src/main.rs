@@ -126,6 +126,7 @@ fn report(station: &Station, ev: &StationEvent) {
         StationEvent::CrashLoop(_) => "crash_loop",
         StationEvent::Restarted(_) => "restarted",
         StationEvent::LateCommandGaveUp => "late_command_gave_up",
+        StationEvent::ClockMovedBack => "clock_moved_back",
     };
     line["event"] = json!(event);
     emit(line);

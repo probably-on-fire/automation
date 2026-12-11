@@ -106,6 +106,9 @@ pub enum StationEvent {
     /// A deliberate restart of both engines for a late command gave up after 30 s without
     /// being able to restart them safely (see [`crate::restart`]); both play on as they are.
     LateCommandGaveUp,
+    /// A command found the station's clock had moved back (more than 2 s before the previous
+    /// command's from_block) and took effect from now ([`crate::commands`]).
+    ClockMovedBack,
 }
 
 impl StationEvent {
@@ -120,7 +123,7 @@ impl StationEvent {
             | StationEvent::Unknown { kind: k, .. }
             | StationEvent::RecordFailed { kind: k, .. }
             | StationEvent::Died { kind: k, .. } => Some(k),
-            StationEvent::WatchGap { .. } | StationEvent::LateCommandGaveUp => None,
+            StationEvent::WatchGap { .. } | StationEvent::LateCommandGaveUp | StationEvent::ClockMovedBack => None,
         }
     }
 }
@@ -343,6 +346,12 @@ impl Station {
     /// The latest `from_block` a command of this station took effect from (0: none yet).
     pub fn last_from_block(&mut self) -> &mut u64 {
         &mut self.last_from_block
+    }
+
+    /// A command found the clock had moved back: reported ([`StationEvent::ClockMovedBack`])
+    /// by the next tick.
+    pub fn note_clock_moved_back(&mut self) {
+        self.queued.push(StationEvent::ClockMovedBack);
     }
 
     /// Whether a deliberate engine restart is under way.

@@ -77,6 +77,10 @@ struct Api {
 }
 
 fn serve(read_timeout: Duration) -> Api {
+    serve_with(ServeOptions { read_timeout, ..ServeOptions::default() })
+}
+
+fn serve_with(options: ServeOptions) -> Api {
     let tmp = tempfile::tempdir().unwrap();
     for s in ["wtst", "boom"] {
         std::fs::create_dir_all(tmp.path().join(s).join("state")).unwrap();
@@ -86,7 +90,6 @@ fn serve(read_timeout: Duration) -> Api {
     let addr = listener.local_addr().unwrap();
     // Never set: the server lives until the test process ends.
     let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-    let options = ServeOptions { read_timeout, ..ServeOptions::default() };
     api::serve(listener, TOKEN.to_owned(), fake.clone(), options, stop).unwrap();
     Api { addr, fake, _tmp: tmp }
 }
@@ -487,4 +490,50 @@ fn token_is_made_once_and_kept_private() {
         let mode = std::fs::metadata(tmp.path().join(api::TOKEN_FILE)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+}
+
+/// Eight connections without the token hold every place they may have. An authorized client
+/// whose request arrives a moment after its connection (1 ms later, or in two writes) is
+/// still served: it waits up to 150 ms for its head instead of being turned away at once.
+#[test]
+fn a_late_head_with_the_token_is_still_served() {
+    let long = Duration::from_secs(60);
+    let api = serve_with(ServeOptions { head_timeout: long, read_timeout: long, ..ServeOptions::default() });
+    let mut stalled: Vec<TcpStream> = (0..8)
+        .map(|_| {
+            let mut s = TcpStream::connect(api.addr).unwrap();
+            s.write_all(b"GET /api/v1/stations HTTP/1.1\r\nHost:").unwrap();
+            s
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(100));
+    let request = format!("GET /api/v1/stations HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");
+    let (first, second) = request.split_at(30);
+    let mut statuses = Vec::new();
+    for i in 0..400 {
+        let mut s = TcpStream::connect(api.addr).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        if i % 2 == 0 {
+            s.write_all(request.as_bytes()).unwrap();
+        } else {
+            s.write_all(first.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+            s.write_all(second.as_bytes()).unwrap();
+        }
+        statuses.push(read_answer(&mut s).status);
+    }
+    let late = statuses.iter().step_by(2).filter(|&&c| c == 200).count();
+    let split = statuses.iter().skip(1).step_by(2).filter(|&&c| c == 200).count();
+    assert_eq!((late, split), (200, 200), "{statuses:?}");
+    // The eight still hold their places (not answered).
+    for s in &mut stalled {
+        s.set_nonblocking(true).unwrap();
+        let mut b = [0u8; 16];
+        assert!(matches!(s.read(&mut b), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+    // One more without the token waits its 150 ms and is turned away.
+    let began = Instant::now();
+    let a = send(&api, b"GET /api/v1/stations HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert_eq!(a.status, 503, "{a:?}");
+    assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
 }

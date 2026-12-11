@@ -91,6 +91,7 @@ struct Fake {
     last: Option<u64>,
     restarts: usize,
     floor: u64,
+    clock_moved: usize,
     /// How long each look at the playhead takes.
     delay: Duration,
 }
@@ -103,6 +104,7 @@ impl Fake {
             last: None,
             restarts: 0,
             floor: 0,
+            clock_moved: 0,
             delay: Duration::ZERO,
         }
     }
@@ -132,6 +134,10 @@ impl OnAir for Fake {
 
     fn restart_engines(&mut self) {
         self.restarts += 1;
+    }
+
+    fn clock_moved_back(&mut self) {
+        self.clock_moved += 1;
     }
 }
 
@@ -268,7 +274,7 @@ fn reload_refuses_invalid_log() {
     assert_eq!(done.from_block, playhead + LOOKAHEAD + 200);
     assert!(done.detail.contains("version 2"), "{}", done.detail);
     let again = run(Command::ReloadLog { date }).unwrap();
-    assert!(again.detail.contains("nothing changed"), "{}", again.detail);
+    assert!(again.detail.contains("already the one in use"), "{}", again.detail);
 }
 
 /// Every command received is one audit line, done or refused; `who` and `reason` are stored
@@ -365,24 +371,73 @@ fn playhead_is_read_again_after_planning() {
     assert_eq!(fake.restarts, 0, "{}", done.detail);
 }
 
-/// from_block never goes back before an earlier command's.
+/// from_block never goes back before an earlier command's, while that is within 2 s of the
+/// block computed now.
 #[test]
 fn from_block_never_goes_backwards() {
     let tmp = tempfile::tempdir().unwrap();
     let st = station(tmp.path());
     let p = frame(T0) / FRAMES_PER_BLOCK + 500;
-    let mut fake = Fake::at(&st, p + LOOKAHEAD + commands::COMMAND_MARGIN_BLOCKS);
-    fake.floor = p + 5_000;
+    let computed = p + LOOKAHEAD + commands::COMMAND_MARGIN_BLOCKS;
+    let mut fake = Fake::at(&st, computed);
+    fake.floor = computed + 150;
     let done = commands::run(&mut fake, &req(Command::Stop)).unwrap();
-    assert_eq!(done.from_block, p + 5_000);
-    // A playhead that went back (another output took over) does not take it back either.
-    fake.playheads.push_back(Some(p - 100));
+    assert_eq!(done.from_block, computed + 150);
+    // A playhead that went back a little (another output took over) does not take it back.
+    fake.playheads.push_back(Some(p - 40));
     let done = commands::run(&mut fake, &req(Command::Resume)).unwrap();
-    assert_eq!(done.from_block, p + 5_000);
+    assert_eq!(done.from_block, computed + 150);
     fake.playheads.push_back(Some(p + 6_000));
     let done = commands::run(&mut fake, &req(Command::Stop)).unwrap();
     assert_eq!(done.from_block, p + 6_000 + LOOKAHEAD + commands::COMMAND_MARGIN_BLOCKS);
     assert_eq!(fake.floor, done.from_block);
+    assert_eq!(fake.clock_moved, 0);
+}
+
+/// After the clock stepped back (the floor is more than 2 s past the block computed now), the
+/// floor is dropped: the command takes effect now, says why, and the station is told (for its
+/// `clock-moved-back` alarm).
+#[test]
+fn a_clock_step_back_drops_the_floor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let p = frame(T0) / FRAMES_PER_BLOCK + 500;
+    let computed = p + LOOKAHEAD + commands::COMMAND_MARGIN_BLOCKS;
+    let mut fake = Fake::at(&st, computed);
+    // An hour ahead: the clock moved back an hour since the last command.
+    fake.floor = computed + 360_000;
+    let done = commands::run(&mut fake, &req(Command::Stop)).unwrap();
+    assert_eq!(done.from_block, computed);
+    assert!(done.detail.contains("clock moved back"), "{}", done.detail);
+    assert_eq!(fake.clock_moved, 1);
+    assert_eq!(fake.floor, computed, "the floor starts again from this command");
+    // Just past the 2 s: dropped too; just within: kept.
+    let mut fake = Fake::at(&st, computed);
+    fake.floor = computed + 201;
+    assert_eq!(commands::run(&mut fake, &req(Command::Resume)).unwrap().from_block, computed);
+    assert_eq!(fake.clock_moved, 1);
+    let mut fake = Fake::at(&st, computed);
+    fake.floor = computed + 200;
+    assert_eq!(commands::run(&mut fake, &req(Command::Stop)).unwrap().from_block, computed + 200);
+    assert_eq!(fake.clock_moved, 0);
+}
+
+/// Loading a log identical to the one in use changes nothing: it says so, asks for no engine
+/// restart (however far the playhead is past that version's from_block), and is audited.
+#[test]
+fn an_unchanged_reload_is_a_clean_no_op() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let date = T0.date();
+    fs::write(st.dir.join("logs").join("2026-06-01.json"), aired_log::to_json(&log("wtst"))).unwrap();
+    let playhead = frame(T0) / FRAMES_PER_BLOCK + 100_000;
+    let mut fake = Fake::new(&st, &[Some(playhead), Some(playhead + 50)]);
+    let done = commands::run(&mut fake, &req(Command::ReloadLog { date })).unwrap();
+    assert!(done.detail.contains("already the one in use") && done.detail.contains("version 1"), "{}", done.detail);
+    assert_eq!(fake.restarts, 0, "a no-op reload restarted the engines");
+    assert_eq!(aired_log::read_published(&st.dir.join("state")).unwrap().len(), 1);
+    let lines = audit(&st);
+    assert_eq!((lines.len(), lines[0]["result"].as_str()), (1, Some("done")));
 }
 
 /// A log is loaded with no output playing, from the wall clock's block (as the log folder

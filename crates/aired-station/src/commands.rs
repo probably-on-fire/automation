@@ -9,7 +9,9 @@
 //!   look-ahead + [`COMMAND_MARGIN_BLOCKS`] (a reload: + [`crate::logs::PUBLISH_MARGIN_BLOCKS`],
 //!   as for a log dropped in the folder). A stop or resume changes blocks from `from_block`
 //!   minus its 50 ms fade (5 blocks), still 5 blocks past anything rendered. It never goes
-//!   back before the `from_block` of the station's previous command, and the playhead is read
+//!   back before the `from_block` of the station's previous command while that is within 2 s
+//!   ([`CLOCK_STEP_BLOCKS`]); further than that, the clock moved back, and the command takes
+//!   effect from now (its detail says so, the station raises `clock-moved-back`). The playhead is read
 //!   again after planning (planned again if it moved on), so planning time never eats into
 //!   the margin. With no output playing, every command but a reload is refused
 //!   ([`CommandError::NothingPlaying`]); a reload then counts from the wall clock's block, as
@@ -57,6 +59,10 @@ use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{Date, OffsetDateTime};
+
+/// A station's previous `from_block` holds a new command back only while it is at most this
+/// far (2 s) past the block computed now; further means the clock moved back.
+pub const CLOCK_STEP_BLOCKS: u64 = 200;
 
 /// Blocks past the playhead plus the look-ahead from which a command takes effect (100 ms).
 pub const COMMAND_MARGIN_BLOCKS: u64 = 10;
@@ -192,6 +198,9 @@ pub trait OnAir {
     fn playhead(&mut self) -> Option<u64>;
     /// Restarts engine A, then engine B once A is rendering again; never waits.
     fn restart_engines(&mut self);
+    /// The station's clock moved back (a command's floor was dropped): for the
+    /// `clock-moved-back` alarm.
+    fn clock_moved_back(&mut self);
 }
 
 impl OnAir for Station {
@@ -209,6 +218,10 @@ impl OnAir for Station {
 
     fn restart_engines(&mut self) {
         Station::restart_engines(self);
+    }
+
+    fn clock_moved_back(&mut self) {
+        Station::note_clock_moved_back(self);
     }
 }
 
@@ -377,7 +390,20 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
         (None, _) => return Err(CommandError::NothingPlaying),
     };
     // Never before a block an earlier command of this station took effect from.
-    let floor = *station.last_from_block();
+    // The block it would take effect from by the playhead alone.
+    let computed = match req.command {
+        Command::ReloadLog { .. } => logs::from_block(playhead, lookahead),
+        _ => playhead.saturating_add(lookahead).saturating_add(COMMAND_MARGIN_BLOCKS),
+    };
+    let mut floor = *station.last_from_block();
+    // A floor more than 2 s ahead of now means the clock moved back: it is dropped (else
+    // every command would wait out the step), and the station is told.
+    let clock_moved = floor > computed.saturating_add(CLOCK_STEP_BLOCKS);
+    if clock_moved {
+        floor = 0;
+        *station.last_from_block() = 0;
+        station.clock_moved_back();
+    }
     let at = |p: u64| p.saturating_add(lookahead).saturating_add(COMMAND_MARGIN_BLOCKS).max(floor);
     let mut from = at(playhead);
     // (the first block the record changes, what was done)
@@ -431,15 +457,27 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
             let from = logs::from_block(playhead, lookahead).max(floor);
             let (published, new) =
                 logs::publish_file(&state, &settings.id, &file, from).map_err(CommandError::InvalidLog)?;
-            let detail = if new {
-                format!("the {} log was loaded as version {}", date_text(*date), published.version)
+            if new {
+                let detail = format!("the {} log was loaded as version {}", date_text(*date), published.version);
+                (published.from_block, published.from_block, detail)
             } else {
-                format!("the {} log is the same as version {}, already loaded; nothing changed", date_text(*date), published.version)
-            };
-            (published.from_block, published.from_block, detail)
+                // Nothing written, so nothing can be late: no engine restart. from_block is
+                // the block that version has been in use from.
+                let detail = format!(
+                    "that log is already the one in use (the {} log, version {}); nothing changed",
+                    date_text(*date),
+                    published.version
+                );
+                (published.from_block, u64::MAX, detail)
+            }
         }
     };
     let mut detail = detail;
+    if clock_moved {
+        detail.push_str(
+            "; the station's clock moved back, so this takes effect from now (a command sent just before the clock moved may take effect later than this one)",
+        );
+    }
     let now = station.playhead().unwrap_or(playhead);
     if changes_from < now.saturating_add(lookahead).saturating_add(LATE_MARGIN_BLOCKS) {
         station.restart_engines();

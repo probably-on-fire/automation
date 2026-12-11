@@ -264,7 +264,7 @@ The supervisor writes one JSON line per event to its standard output, for exampl
 `supervisor_started`, `adopted` and `started` (with the pid), `unknown` (with the pid),
 `record_failed` (with the pid and `error`), `watch_gap` (with `ms`, no `kind`), `died` (with the exit code when it is known, and
 an `error` when a program could not be started), `hang_killed`, `crash_loop`, `restarted`
-(an engine killed on purpose for a late command), `late_command_gave_up` (no `kind`),
+(an engine killed on purpose for a late command), `late_command_gave_up` and `clock_moved_back` (no `kind`),
 `api_started` (with `address` and `port`) or `api_refused` (with `error`),
 `supervisor_stopped`; from the record of what aired: `aired_gap` (with `from_block` and
 `to_block`), `aired_error` (with `error`, once until it works again), `aired_recovered` (it
@@ -345,6 +345,7 @@ delay alarms, never the switch.
 | `record-gap` | warning | the record of what aired had to leave a gap | a day later |
 | `record-failed:<process>` | warning | the supervisor could not write a process's child record | that process is next started with one |
 | `supervisor-stalled` | warning | the supervisor itself was held up for over 5 s | 10 minutes later |
+| `clock-moved-back` | warning | a command found the computer's clock had moved back more than 2 s; commands sent just before it moved may take effect later than ones sent after it | an hour later |
 | `late-command` | warning | a command came too late for what the engines had rendered, and they could not be restarted safely within 30 s (see *The control API*) | 30 minutes later |
 | `supervisor-error` | critical | a part of the supervisor (the record of what aired, a watcher) failed and was restarted | an hour later |
 
@@ -533,13 +534,18 @@ characters with no control characters (no line breaks). The answer is
 "taken" and "given up"). A client may also give `"request_id": "<1 to 64 letters, digits, _,
 - or +>"`: the same id again within 10 minutes is answered with the first answer (the same
 `from_block`, `"duplicate": true`; a refusal is answered with the same refusal) and not
-carried out again. The ids are kept in memory: a restarted supervisor forgets them.
+carried out again. A refusal answered for an id is answered again for that id for 10 minutes,
+even if the station has changed since: to try again, use a new id. The ids are kept in memory:
+a restarted supervisor forgets them. Once the main loop has taken a command, the API waits
+for its result without a time limit (carrying one out takes milliseconds).
 
 **When a command is heard.** A command takes effect at `from_block`: the furthest playhead of
 the station's outputs, plus the engines' lookahead (30 blocks), plus 10 blocks of margin.
 With the usual lookahead that is about 0.4 s after the command arrives, whatever the engines
 had already rendered. It is never earlier than the station's previous command's
-`from_block`, and the playhead is read again just before the record is written (the command
+`from_block` while that is at most 2 s later than this one would be; when it is further ahead,
+the computer's clock moved back, so the command takes effect from now rather than waiting the
+step out: its `detail` says so, and the station raises the `clock-moved-back` alarm. The playhead is read again just before the record is written (the command
 planned again if it moved on), so the time spent planning never eats the margin. With no
 output playing, a command is refused ("nothing is playing"), except `reload_log`, which then
 counts from the clock (as a log dropped in the folder does).
@@ -568,7 +574,10 @@ record was written can differ, and the engines' own `late-state` alarm reports t
   so it starts at `from_block`. An item of another stretch, or one already playing or played,
   is refused (404).
 - **reload_log** publishes `logs/<date>.json` now, from `from_block` (the same checks as a log
-  dropped in the folder; a log that cannot be played is refused with 422 and why).
+  dropped in the folder; a log that cannot be played is refused with 422 and why). A file
+  identical to the version in use changes nothing: the answer says "that log is already the
+  one in use" with its version, and `from_block` is the block that version has been in use
+  from.
 
 **The audit.** Every command received, carried out or refused, is one line in
 `<station dir>/state/audit.jsonl`: time, station, who, source (`api`, or `page` for the status
@@ -586,7 +595,10 @@ line and headers within 2 seconds and the whole request within 5, at most 16 req
 service at once, of which at most 8 that have not shown the token yet. What a client has sent
 by the time its connection is taken is looked at first, so a client that sends its request
 with the token at once is served even while connections that send nothing hold the other
-places; the ones turned away get 503 at once. A panic while answering is answered 500 and the
+places. A connection over the 8 waits up to 150 ms (off the accepting thread, holding no
+place in service) for the rest of its request line and headers: with the token it is served,
+otherwise it gets 503. At most 64 wait at once; one more and the one that has waited longest
+gets 503 at once. A panic while answering is answered 500 and the
 server goes on. (`tiny_http`, approved for this, was tried and set aside:
 a request claiming a huge `Content-Length` made it allocate that much and abort the process,
 and it has no read timeouts or limits on header size or threads.)
