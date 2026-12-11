@@ -1,45 +1,78 @@
 //! Everything the supervisor does to a process by pid, per operating system: is it alive, is it
-//! the program it should be, ask it to stop, kill it; how a child is detached so it outlives
-//! the supervisor; and the single-instance lock.
+//! the very process the supervisor started ([`is_ours`]), ask it to stop, kill it; how a child
+//! is detached so it outlives the supervisor; and the single-instance lock.
+//!
+//! **No pid is ever signalled unless it is this supervisor's own unreaped `Child`, or
+//! [`is_ours`] says, immediately before, that it is the process recorded at its start: the
+//! right program and the same operating-system start time.** A pid a dead process left in a
+//! file, given since to an unrelated process (or to another station's copy of the same
+//! program), fails that check and is left alone.
 //!
 //! Unix: `kill(pid, 0)` for alive, SIGTERM for a polite stop (every Aired program stops
 //! cleanly on it), SIGKILL for a hard kill, `setsid` for a child of its own session (a Ctrl-C
-//! or a hang-up at the supervisor's terminal never reaches it), `flock` for the lock.
-//! Windows: `OpenProcess` + `GetExitCodeProcess`, CTRL_BREAK to the child's own process group
-//! (`CREATE_NEW_PROCESS_GROUP`; the programs' stop handlers take it as a clean stop, as the
-//! test harness relies on), `TerminateProcess`, an exclusive share mode for the lock. No job
-//! object is used, so nothing kills the children when the supervisor's handles close.
+//! or a hang-up at the supervisor's terminal never reaches it), `flock` for the lock. Start
+//! time: Linux `/proc/<pid>/stat` field 22; macOS `proc_pidinfo(PROC_PIDTBSDINFO)`.
+//! Windows: `OpenProcess` + `GetExitCodeProcess`, `GetProcessTimes` and
+//! `QueryFullProcessImageNameW` for [`is_ours`], CTRL_BREAK to an own child's process group
+//! (`CREATE_NEW_PROCESS_GROUP`; the programs' stop handlers take it as a clean stop) and
+//! `TerminateProcess`. A process adopted from an earlier supervisor is never sent a console
+//! event on Windows (it may not be in this console, and a pid that is not a group leader
+//! reaches the whole console): it is stopped hard. No job object is used, so nothing kills the
+//! children when the supervisor's handles close.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command};
+use std::time::SystemTime;
 
-/// Whether process `pid` exists (and, on Linux, has not already exited as a zombie).
+/// Whether process `pid` exists (on Linux: and has not already exited as a zombie).
 pub fn alive(pid: u32) -> bool {
     pid != 0 && imp::alive(pid)
 }
 
-/// Whether process `pid` runs `program` (e.g. `aired-engine`), so a pid a dead process left in
-/// a file and the system gave to another is never adopted or killed. Linux checks the process
-/// name (`/proc/<pid>/comm`, else the name of `/proc/<pid>/exe`); elsewhere a live pid is
-/// taken as enough.
-pub fn is_program(pid: u32, program: &str) -> bool {
-    imp::is_program(pid, program)
+/// Whether process `pid` runs `program` (e.g. `aired-engine`, no extension): Linux
+/// `/proc/<pid>/comm` or the name of `/proc/<pid>/exe`; macOS the process's command name;
+/// Windows the image file's name.
+pub fn name_is(pid: u32, program: &str) -> bool {
+    pid != 0 && imp::name_is(pid, program)
 }
 
-/// Kills `pid` at once (SIGKILL / TerminateProcess). Refuses pid 0.
-pub fn kill_hard(pid: u32) -> io::Result<()> {
-    if pid == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing to signal pid 0"));
-    }
-    imp::kill_hard(pid)
+/// The process's start time in the system's own units (Linux: clock ticks since boot;
+/// macOS: microseconds since 1970; Windows: 100 ns since 1601). Only for comparing with a
+/// value read the same way. None when the process is gone or cannot be read.
+pub fn start_time(pid: u32) -> Option<u64> {
+    if pid == 0 { None } else { imp::start_time(pid) }
 }
 
-/// Asks `pid` to stop the way Ctrl-C would (SIGTERM / CTRL_BREAK to its process group). False
-/// when that could not be sent (on Windows: a process in another console, or none).
-pub fn ask_to_stop(pid: u32) -> bool {
-    pid != 0 && imp::ask_to_stop(pid)
+/// When the process started, on the wall clock (to about a second on Linux).
+pub fn start_wall(pid: u32) -> Option<SystemTime> {
+    if pid == 0 { None } else { imp::start_wall(pid) }
+}
+
+/// Whether `pid` is alive, runs `program`, and started at `recorded_start` (its
+/// [`start_time`] as read when it was started): the same process, not a pid reused since.
+pub fn is_ours(pid: u32, program: &str, recorded_start: u64) -> bool {
+    alive(pid) && name_is(pid, program) && start_time(pid) == Some(recorded_start)
+}
+
+/// Kills `pid` at once (SIGKILL / TerminateProcess), only if [`is_ours`] says it is the
+/// recorded process. Returns whether the kill was sent.
+pub fn kill_if_ours(pid: u32, program: &str, recorded_start: u64) -> bool {
+    is_ours(pid, program, recorded_start) && imp::kill_hard(pid).is_ok()
+}
+
+/// Asks a process adopted from an earlier supervisor to stop, only if [`is_ours`]: SIGTERM on
+/// Unix. On Windows it is not sent (see the module docs) and this returns false, so the
+/// caller stops it hard. Returns whether the request was sent.
+pub fn ask_to_stop_if_ours(pid: u32, program: &str, recorded_start: u64) -> bool {
+    is_ours(pid, program, recorded_start) && imp::ask_adopted_to_stop(pid)
+}
+
+/// Asks this process's own unreaped child (started with [`detach`]) to stop the way Ctrl-C
+/// would: SIGTERM, or CTRL_BREAK to its own process group. Returns whether it was sent.
+pub fn ask_child_to_stop(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(None)) && imp::ask_child_to_stop(child.id())
 }
 
 /// Starts the child in a session (Unix) or process group (Windows) of its own, so it is not
@@ -79,6 +112,14 @@ pub fn lock(path: &Path) -> Result<InstanceLock, LockError> {
     Ok(InstanceLock { _file: file })
 }
 
+/// Opens (creating) a file for appending: the children's standard streams.
+pub fn append(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
 #[cfg(unix)]
 mod imp {
     use super::LockError;
@@ -108,47 +149,129 @@ mod imp {
             // It exists but belongs to someone else.
             Err(e) => e.raw_os_error() == Some(libc::EPERM),
         };
-        exists && !zombie(pid)
-    }
-
-    /// Linux: the state letter in `/proc/<pid>/stat` is Z (exited, not yet reaped).
-    #[cfg(target_os = "linux")]
-    fn zombie(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|s| s.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next()))
-            == Some('Z')
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn zombie(_pid: u32) -> bool {
-        false
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn is_program(pid: u32, program: &str) -> bool {
-        // comm is cut to 15 bytes; every Aired program name fits.
-        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
-        if comm.as_deref().map(str::trim) == Some(program) {
-            return true;
-        }
-        std::fs::read_link(format!("/proc/{pid}/exe"))
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .is_some_and(|n| n == program || n.strip_suffix(" (deleted)") == Some(program))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub fn is_program(pid: u32, _program: &str) -> bool {
-        alive(pid)
+        exists && !sys::zombie(pid)
     }
 
     pub fn kill_hard(pid: u32) -> io::Result<()> {
         signal(pid, libc::SIGKILL)
     }
 
-    pub fn ask_to_stop(pid: u32) -> bool {
+    pub fn ask_adopted_to_stop(pid: u32) -> bool {
         signal(pid, libc::SIGTERM).is_ok()
+    }
+
+    pub fn ask_child_to_stop(pid: u32) -> bool {
+        signal(pid, libc::SIGTERM).is_ok()
+    }
+
+    // `sys`: this system's way of naming a process and reading its start time.
+    #[cfg(target_os = "linux")]
+    use linux as sys;
+    #[cfg(target_os = "macos")]
+    use macos as sys;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    use other as sys;
+    pub use sys::{name_is, start_time, start_wall};
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        /// The fields of `/proc/<pid>/stat` after the command name, from field 3 (state).
+        fn stat_fields(pid: u32) -> Option<Vec<String>> {
+            let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (_, rest) = s.rsplit_once(')')?;
+            Some(rest.split_whitespace().map(str::to_owned).collect())
+        }
+
+        pub fn zombie(pid: u32) -> bool {
+            stat_fields(pid).and_then(|f| f.first().cloned()).as_deref() == Some("Z")
+        }
+
+        pub fn name_is(pid: u32, program: &str) -> bool {
+            // comm is cut to 15 bytes; every Aired program name fits.
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
+            if comm.as_deref().map(str::trim) == Some(program) {
+                return true;
+            }
+            std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .is_some_and(|n| n == program || n.strip_suffix(" (deleted)") == Some(program))
+        }
+
+        /// Field 22, starttime: clock ticks after boot.
+        pub fn start_time(pid: u32) -> Option<u64> {
+            stat_fields(pid)?.get(19)?.parse().ok()
+        }
+
+        pub fn start_wall(pid: u32) -> Option<SystemTime> {
+            let ticks = start_time(pid)?;
+            let stat = std::fs::read_to_string("/proc/stat").ok()?;
+            let btime: u64 = stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+            // SAFETY: sysconf takes a plain integer.
+            let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|h| *h > 0)?;
+            Some(UNIX_EPOCH + Duration::from_secs(btime) + Duration::from_millis(ticks * 1000 / hz))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        pub fn zombie(_pid: u32) -> bool {
+            false
+        }
+
+        fn info(pid: u32) -> Option<libc::proc_bsdinfo> {
+            let pid = libc::c_int::try_from(pid).ok()?;
+            let size = std::mem::size_of::<libc::proc_bsdinfo>();
+            // SAFETY: an all-zero proc_bsdinfo is a valid value (plain integers and arrays).
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            // SAFETY: the buffer is a proc_bsdinfo of exactly the size passed.
+            let n = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size as libc::c_int)
+            };
+            (usize::try_from(n).ok() == Some(size)).then_some(info)
+        }
+
+        fn text(chars: &[libc::c_char]) -> String {
+            let bytes: Vec<u8> = chars.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        pub fn name_is(pid: u32, program: &str) -> bool {
+            info(pid).is_some_and(|i| text(&i.pbi_comm) == program || text(&i.pbi_name) == program)
+        }
+
+        pub fn start_time(pid: u32) -> Option<u64> {
+            let i = info(pid)?;
+            Some(i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec)
+        }
+
+        pub fn start_wall(pid: u32) -> Option<SystemTime> {
+            Some(UNIX_EPOCH + Duration::from_micros(start_time(pid)?))
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    mod other {
+        use std::time::SystemTime;
+
+        pub fn zombie(_pid: u32) -> bool {
+            false
+        }
+        // Without a start time nothing can be verified, so nothing is ever adopted or
+        // signalled by pid here.
+        pub fn name_is(_pid: u32, _program: &str) -> bool {
+            false
+        }
+        pub fn start_time(_pid: u32) -> Option<u64> {
+            None
+        }
+        pub fn start_wall(_pid: u32) -> Option<SystemTime> {
+            None
+        }
     }
 
     pub fn detach(cmd: &mut Command) {
@@ -194,12 +317,14 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::Command;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
     use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        TerminateProcess,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
     };
+    use windows::core::PWSTR;
 
     /// GetExitCodeProcess's answer for a process still running.
     const STILL_ACTIVE: u32 = 259;
@@ -207,6 +332,8 @@ mod imp {
     const NEW_GROUP: u32 = 0x0000_0200;
     /// ERROR_SHARING_VIOLATION.
     const SHARING_VIOLATION: i32 = 32;
+    /// 100 ns intervals from 1601-01-01 to 1970-01-01.
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
     /// Runs `f` on a handle of `pid` opened with `access`; None if it cannot be opened.
     fn with_process<T>(pid: u32, access: PROCESS_ACCESS_RIGHTS, f: impl FnOnce(HANDLE) -> T) -> Option<T> {
@@ -227,8 +354,36 @@ mod imp {
         .unwrap_or(false)
     }
 
-    pub fn is_program(pid: u32, _program: &str) -> bool {
-        alive(pid)
+    pub fn name_is(pid: u32, program: &str) -> bool {
+        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            // SAFETY: `buf` holds `len` u16s; the call writes at most that many and sets `len`.
+            if unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_err() {
+                return false;
+            }
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            let file = path.rsplit(['\\', '/']).next().unwrap_or("");
+            let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+            stem.eq_ignore_ascii_case(program)
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn start_time(pid: u32) -> Option<u64> {
+        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| {
+            let (mut created, mut exited, mut kernel, mut user) =
+                (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            // SAFETY: `h` has query access; the four FILETIMEs are ours.
+            unsafe { GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+            Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+        })
+        .flatten()
+    }
+
+    pub fn start_wall(pid: u32) -> Option<SystemTime> {
+        let t = start_time(pid)?.checked_sub(EPOCH_DIFF_100NS)?;
+        Some(UNIX_EPOCH + Duration::from_nanos(t.saturating_mul(100)))
     }
 
     pub fn kill_hard(pid: u32) -> io::Result<()> {
@@ -239,9 +394,13 @@ mod imp {
         .unwrap_or_else(|| Err(io::Error::last_os_error()))
     }
 
-    pub fn ask_to_stop(pid: u32) -> bool {
-        // SAFETY: plain integers. The children are started in a process group of their own
-        // (CREATE_NEW_PROCESS_GROUP), whose id is the child's pid.
+    pub fn ask_adopted_to_stop(_pid: u32) -> bool {
+        false
+    }
+
+    pub fn ask_child_to_stop(pid: u32) -> bool {
+        // SAFETY: plain integers. Our own children are started in a process group of their
+        // own (CREATE_NEW_PROCESS_GROUP), whose id is the child's pid.
         unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) }.is_ok()
     }
 
@@ -267,31 +426,33 @@ mod imp {
     use std::io;
     use std::path::Path;
     use std::process::Command;
+    use std::time::SystemTime;
 
     pub fn alive(_pid: u32) -> bool {
         false
     }
-    pub fn is_program(_pid: u32, _program: &str) -> bool {
+    pub fn name_is(_pid: u32, _program: &str) -> bool {
         false
+    }
+    pub fn start_time(_pid: u32) -> Option<u64> {
+        None
+    }
+    pub fn start_wall(_pid: u32) -> Option<SystemTime> {
+        None
     }
     pub fn kill_hard(_pid: u32) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "not supported on this system"))
     }
-    pub fn ask_to_stop(_pid: u32) -> bool {
+    pub fn ask_adopted_to_stop(_pid: u32) -> bool {
+        false
+    }
+    pub fn ask_child_to_stop(_pid: u32) -> bool {
         false
     }
     pub fn detach(_cmd: &mut Command) {}
     pub fn lock_file(path: &Path) -> Result<File, LockError> {
         OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(LockError::Io)
     }
-}
-
-/// Opens (creating) a file for appending: the children's standard streams.
-pub fn append(path: &Path) -> io::Result<File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    OpenOptions::new().create(true).append(true).open(path)
 }
 
 #[cfg(test)]
@@ -302,17 +463,28 @@ mod tests {
     fn this_process_is_alive_and_pid_zero_is_not() {
         assert!(alive(std::process::id()));
         assert!(!alive(0));
-        assert!(kill_hard(0).is_err());
-        assert!(!ask_to_stop(0));
+        assert!(!name_is(0, "x"));
+        assert_eq!(start_time(0), None);
+        assert!(!kill_if_ours(0, "x", 0));
+        assert!(!ask_to_stop_if_ours(0, "x", 0));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn program_names_are_checked_on_linux() {
-        let me = std::env::current_exe().unwrap();
-        let name = me.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(is_program(std::process::id(), &name));
-        assert!(!is_program(std::process::id(), "aired-engine"));
+    fn is_ours_needs_the_name_and_the_start_time() {
+        let me = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let started = start_time(me).expect("own start time");
+        assert!(is_ours(me, &name, started));
+        assert!(!is_ours(me, &name, started + 1), "another start time");
+        assert!(!is_ours(me, "aired-engine", started), "another program");
+        // Never signalled when not ours (this would kill the test otherwise).
+        assert!(!kill_if_ours(me, &name, started + 1));
+        assert!(!ask_to_stop_if_ours(me, "aired-engine", started));
+        let wall = start_wall(me).unwrap();
+        let age = SystemTime::now().duration_since(wall).unwrap();
+        assert!(age < std::time::Duration::from_secs(600), "{age:?}");
     }
 
     #[test]

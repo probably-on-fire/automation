@@ -34,16 +34,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"AIREDCTL");
-const VERSION: u32 = 2;
-const SIZE: u64 = 128;
+pub(crate) const MAGIC: u64 = u64::from_le_bytes(*b"AIREDCTL");
+pub(crate) const VERSION: u32 = 2;
+pub(crate) const SIZE: u64 = 128;
 
-const OFF_VERSION: usize = 8;
-const OFF_PID: usize = 12;
+pub(crate) const OFF_VERSION: usize = 8;
+pub(crate) const OFF_PID: usize = 12;
 const OFF_SEQ: usize = 16;
 const OFF_PLAYHEAD_BLOCK: usize = 24;
 const OFF_PLAYHEAD_WALL_NS: usize = 32;
-const OFF_HEARTBEAT_MS: usize = 40;
+pub(crate) const OFF_HEARTBEAT_MS: usize = 40;
 const OFF_PEAKS: usize = 48;
 const OFF_SOURCE: usize = 56;
 const OFF_CLOCK_OFFSET_NS: usize = 64;
@@ -156,16 +156,6 @@ impl ControlBlock {
     /// Records that the output is alive (wall-clock milliseconds).
     pub fn heartbeat(&self) {
         self.map.u64_at(OFF_HEARTBEAT_MS).store(wall_ms(), Ordering::Relaxed);
-    }
-
-    /// The pid the output wrote at start (0 before that): for the supervisor.
-    pub fn pid(&self) -> u32 {
-        self.map.u32_at(OFF_PID).load(Ordering::Relaxed)
-    }
-
-    /// The last heartbeat, wall-clock milliseconds (0 before the first): for the supervisor.
-    pub fn heartbeat_ms(&self) -> u64 {
-        self.map.u64_at(OFF_HEARTBEAT_MS).load(Ordering::Relaxed)
     }
 
     /// Audio callback, once per fetched block: the block's peak absolute sample per channel
@@ -286,9 +276,6 @@ pub(crate) mod tests {
         c.set_pid(42);
         c.heartbeat();
         assert_eq!(c.snapshot(), None);
-        // What the supervisor reads.
-        assert_eq!(c.pid(), 42);
-        assert!(c.heartbeat_ms() > 1_700_000_000_000);
     }
 
     #[test]

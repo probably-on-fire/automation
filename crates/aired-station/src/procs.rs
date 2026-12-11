@@ -15,12 +15,19 @@
 //!   not there yet, or one still naming an earlier process) is never a hang before that.
 //! - **Start-up.** A process is `Starting` until its first heartbeat (the library: until its
 //!   pid file names it), then `Running`.
+//! - **Adoption.** A process is adopted only through its [`ChildRecord`] (pid plus the OS start
+//!   time): Running if its heartbeat is fresh, otherwise Starting with the grace from now. A
+//!   live process of the right name with no matching record is `WaitingForUnknown`: never
+//!   signalled, never duplicated, started for again only once it has gone.
+//! - **Freeze.** [`Proc::rebase`] restarts every heartbeat and hang check from now; the station
+//!   calls it when its own ticks were more than a second apart.
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The wait before restarting a process that died once (in [`DEATH_WINDOW`]).
 pub const FIRST_RESTART: Duration = Duration::from_millis(100);
@@ -116,6 +123,10 @@ pub enum ProcState {
     BackingOff,
     /// Stopped by the supervisor's own stop; not restarted.
     Stopped,
+    /// Not started, because a process of this kind that this supervisor cannot verify as its
+    /// own (no child record with its start time) is running: starting a second output or
+    /// engine would be worse than waiting. Started once that process is gone.
+    WaitingForUnknown,
 }
 
 /// What the supervisor could read of a process's own record at one moment.
@@ -133,6 +144,10 @@ pub struct Proc {
     kind: Kind,
     child: Option<Child>,
     pid: Option<u32>,
+    /// The running process's operating-system start time (see `os::start_time`).
+    os_start: Option<u64>,
+    /// While waiting for an unknown process: its pid.
+    unknown: Option<u32>,
     state: ProcState,
     restarts: u32,
     started: Option<Instant>,
@@ -141,6 +156,8 @@ pub struct Proc {
     hang_checks_from: Option<Instant>,
     /// The last heartbeat value seen and when it was first seen.
     heartbeat: Option<(u64, Instant)>,
+    /// Nothing before this is judged: the supervisor was not watching (see [`Proc::rebase`]).
+    watched_from: Option<Instant>,
     deaths: VecDeque<Instant>,
     restart_at: Option<Instant>,
     in_crash_loop: bool,
@@ -163,12 +180,15 @@ impl Proc {
             kind,
             child: None,
             pid: None,
+            os_start: None,
+            unknown: None,
             state: ProcState::BackingOff,
             restarts: 0,
             started: None,
             started_wall: None,
             hang_checks_from: None,
             heartbeat: None,
+            watched_from: None,
             deaths: VecDeque::new(),
             restart_at: None,
             in_crash_loop: false,
@@ -187,6 +207,16 @@ impl Proc {
 
     pub fn state(&self) -> ProcState {
         self.state
+    }
+
+    /// The running process's operating-system start time, as recorded at its start.
+    pub fn os_start(&self) -> Option<u64> {
+        self.os_start
+    }
+
+    /// While [`ProcState::WaitingForUnknown`]: the pid of the process waited for.
+    pub fn unknown_pid(&self) -> Option<u32> {
+        self.unknown
     }
 
     /// How many times it was started again after a death.
@@ -214,28 +244,61 @@ impl Proc {
         self.state == ProcState::BackingOff && self.restart_at.is_none_or(|t| now >= t)
     }
 
-    /// Records a start: `child` is the supervisor's own.
-    pub fn started(&mut self, child: Child, now: Instant) {
+    /// Records a start: `child` is the supervisor's own; `os_start` its start time as read
+    /// right after the spawn.
+    pub fn started(&mut self, child: Child, os_start: Option<u64>, now: Instant) {
         let pid = child.id();
         if self.started.is_some() {
             self.restarts += 1;
         }
         self.child = Some(child);
-        self.begin(pid, now, self.kind.grace().map(|g| now + g));
+        self.begin(pid, os_start, now, self.kind.grace().map(|g| now + g));
         self.state = ProcState::Starting;
     }
 
-    /// Records an adoption of `pid`, found alive with a fresh heartbeat (or, for the library,
-    /// alive).
-    pub fn adopted_pid(&mut self, pid: u32, now: Instant, start_wall: Option<SystemTime>) {
+    /// Records an adoption of `pid` (verified as the process an earlier supervisor started,
+    /// with start time `os_start`). With a `fresh` heartbeat it is Running and hang-checked at
+    /// once; without one it is Starting and gets its kind's grace from now, so one that never
+    /// comes up is killed for a hang and replaced, never duplicated.
+    pub fn adopt(&mut self, pid: u32, os_start: u64, now: Instant, fresh: bool, start_wall: Option<SystemTime>) {
         self.child = None;
-        self.begin(pid, now, self.kind.grace().map(|_| now));
+        let from = self.kind.grace().map(|g| if fresh { now } else { now + g });
+        self.begin(pid, Some(os_start), now, from);
         self.started_wall = start_wall.or(self.started_wall);
-        self.state = ProcState::Running;
+        self.state = if fresh || self.kind.grace().is_none() { ProcState::Running } else { ProcState::Starting };
     }
 
-    fn begin(&mut self, pid: u32, now: Instant, hang_checks_from: Option<Instant>) {
+    /// Waits for unknown process `pid` instead of starting this kind (see
+    /// [`ProcState::WaitingForUnknown`]).
+    pub fn wait_for_unknown(&mut self, pid: u32) {
+        self.unknown = Some(pid);
+        self.state = ProcState::WaitingForUnknown;
+    }
+
+    /// The unknown process waited for is gone: due to start now.
+    pub fn unknown_gone(&mut self) {
+        self.unknown = None;
+        self.restart_at = None;
+        self.state = ProcState::BackingOff;
+    }
+
+    /// The supervisor was not watching until `now` (its own process stood still: a VM pause,
+    /// a machine-wide stall). Heartbeats are timed from now, so the gap is never taken for a
+    /// hang of the processes, which stood still with it.
+    pub fn rebase(&mut self, now: Instant) {
+        self.watched_from = Some(now);
+        if let Some((v, _)) = self.heartbeat {
+            self.heartbeat = Some((v, now));
+        }
+        if let Some(from) = self.hang_checks_from {
+            self.hang_checks_from = Some(from.max(now));
+        }
+    }
+
+    fn begin(&mut self, pid: u32, os_start: Option<u64>, now: Instant, hang_checks_from: Option<Instant>) {
         self.pid = Some(pid);
+        self.os_start = os_start;
+        self.unknown = None;
         self.started = Some(now);
         self.started_wall = Some(SystemTime::now());
         self.hang_checks_from = hang_checks_from;
@@ -279,7 +342,13 @@ impl Proc {
         }
         // Still since the current heartbeat value was first seen; never seen: since the start.
         let still_since = self.heartbeat.map(|(_, at)| at).or(self.started).unwrap_or(from);
+        let still_since = self.watched_from.map_or(still_since, |w| still_since.max(w));
         (now.saturating_duration_since(still_since) >= HANG_AFTER).then_some(Change::Hung)
+    }
+
+    /// The supervisor's own child, if the running process is one.
+    pub fn child_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
     }
 
     /// The child, taken away to be killed and reaped (None for an adopted process).
@@ -292,6 +361,7 @@ impl Proc {
     pub fn died(&mut self, now: Instant) -> bool {
         self.child = None;
         self.pid = None;
+        self.os_start = None;
         self.heartbeat = None;
         self.forget_old_deaths(now);
         self.deaths.push_back(now);
@@ -331,8 +401,61 @@ impl Proc {
     pub fn stopped(&mut self) {
         self.child = None;
         self.pid = None;
+        self.os_start = None;
+        self.unknown = None;
         self.state = ProcState::Stopped;
         self.restart_at = None;
+    }
+}
+
+/// What the supervisor wrote right after starting a process: its pid, its operating-system
+/// start time and the supervisor's wall clock then. With [`crate::os::is_ours`] it tells a
+/// later supervisor that a live pid is the very process started, not a pid reused since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildRecord {
+    pub pid: u32,
+    pub os_start: u64,
+    pub supervisor_wall_ms: u64,
+}
+
+/// `<runtime>/<station>/<kind label>.child` (e.g. `output-main.child`, `engine-a.child`).
+pub fn child_record_path(runtime_dir: &Path, station: &str, kind: &Kind) -> PathBuf {
+    runtime_dir.join(station).join(format!("{}.child", kind.label()))
+}
+
+/// Writes a child record ("pid\nos-start\nsupervisor-wall-ms\n") through a temporary file
+/// in the same folder and a rename, so a reader never sees half of one.
+pub fn write_child_record(path: &Path, pid: u32, os_start: u64) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let tmp = dir.join(format!(".{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(format!("{pid}\n{os_start}\n{now_ms}\n").as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Reads a child record; None when missing or malformed.
+pub fn read_child_record(path: &Path) -> Option<ChildRecord> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut n = text.lines().map(|l| l.trim().parse::<u64>());
+    let pid = u32::try_from(n.next()?.ok()?).ok()?;
+    Some(ChildRecord { pid, os_start: n.next()?.ok()?, supervisor_wall_ms: n.next()?.ok()? })
+}
+
+/// Removes the child record at `path` if it still names `pid` (a newer process's record at
+/// the same path is kept).
+pub fn remove_child_record(path: &Path, pid: u32) {
+    if read_child_record(path).is_some_and(|r| r.pid == pid) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -359,7 +482,7 @@ mod tests {
     /// A Proc that "runs" this test process's pid, as if adopted (no child to wait for).
     fn adopted(kind: Kind, now: Instant) -> Proc {
         let mut p = Proc::new(kind);
-        p.adopted_pid(std::process::id(), now, None);
+        p.adopt(std::process::id(), 1, now, true, None);
         p
     }
 
@@ -379,7 +502,7 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Proc::new(Kind::Output("main".into()));
         // A start, without a child to wait for: give it this test's own pid.
-        p.begin(std::process::id(), t0, Some(t0 + Duration::from_secs(15)));
+        p.begin(std::process::id(), None, t0, Some(t0 + Duration::from_secs(15)));
         p.state = ProcState::Starting;
         let none = || Probe::default();
         assert_eq!(p.look(t0 + Duration::from_secs(14), |_| true, none), None);
@@ -392,13 +515,69 @@ mod tests {
     fn a_heartbeat_seen_in_the_grace_counts_from_when_it_stopped() {
         let t0 = Instant::now();
         let mut p = Proc::new(Kind::EngineB);
-        p.begin(std::process::id(), t0, Some(t0 + Duration::from_secs(10)));
+        p.begin(std::process::id(), None, t0, Some(t0 + Duration::from_secs(10)));
         p.state = ProcState::Starting;
         assert_eq!(p.look(t0 + Duration::from_secs(1), |_| true, || hb(5)), None);
         assert_eq!(p.state(), ProcState::Running);
         // Stopped moving at 1 s; the grace ends at 10 s, so the hang shows then.
         assert_eq!(p.look(t0 + Duration::from_millis(9_900), |_| true, || hb(5)), None);
         assert_eq!(p.look(t0 + Duration::from_secs(10), |_| true, || hb(5)), Some(Change::Hung));
+    }
+
+    #[test]
+    fn a_gap_in_watching_is_never_judged() {
+        // The whole machine stood still for 20 s: on the first look after it, the children have
+        // not written a new heartbeat yet. Nothing is a hang until 5 s of watching.
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut p = adopted(Kind::Output("main".into()), t0);
+        assert_eq!(p.look(t0, |_| true, || hb(1)), None);
+        p.rebase(t0 + s(20));
+        assert_eq!(p.look(t0 + s(20), |_| true, || hb(1)), None);
+        assert_eq!(p.look(t0 + s(24), |_| true, || hb(1)), None);
+        assert_eq!(p.look(t0 + s(25), |_| true, || hb(1)), Some(Change::Hung));
+    }
+
+    #[test]
+    fn adopted_without_a_fresh_heartbeat_gets_the_grace_then_is_hung() {
+        let t0 = Instant::now();
+        let mut p = Proc::new(Kind::EngineA);
+        p.adopt(std::process::id(), 7, t0, false, None);
+        assert_eq!(p.state(), ProcState::Starting);
+        assert_eq!(p.os_start(), Some(7));
+        assert_eq!(p.look(t0 + Duration::from_millis(9_999), |_| true, Probe::default), None);
+        assert_eq!(p.look(t0 + Duration::from_secs(10), |_| true, Probe::default), Some(Change::Hung));
+        // Fresh: running at once, hang checks from now.
+        let mut q = Proc::new(Kind::EngineB);
+        q.adopt(std::process::id(), 7, t0, true, None);
+        assert_eq!(q.state(), ProcState::Running);
+    }
+
+    #[test]
+    fn waiting_for_an_unknown_process_never_starts_it() {
+        let t0 = Instant::now();
+        let mut p = Proc::new(Kind::EngineA);
+        p.wait_for_unknown(1234);
+        assert_eq!(p.state(), ProcState::WaitingForUnknown);
+        assert_eq!(p.unknown_pid(), Some(1234));
+        assert!(!p.due(t0 + Duration::from_secs(60)));
+        p.unknown_gone();
+        assert!(p.due(t0));
+    }
+
+    #[test]
+    fn child_records_round_trip_and_are_removed_only_for_their_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = child_record_path(dir.path(), "wtst", &Kind::Output("main".into()));
+        assert_eq!(path, dir.path().join("wtst").join("output-main.child"));
+        write_child_record(&path, 42, 99).unwrap();
+        let r = read_child_record(&path).unwrap();
+        assert_eq!((r.pid, r.os_start), (42, 99));
+        assert!(r.supervisor_wall_ms > 1_700_000_000_000);
+        remove_child_record(&path, 43);
+        assert!(path.exists());
+        remove_child_record(&path, 42);
+        assert!(!path.exists());
     }
 
     #[test]

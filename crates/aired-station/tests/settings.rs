@@ -166,3 +166,48 @@ fn check_prints_a_summary_or_the_error() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("stations[0].lookahead_blocks"), "{err}");
 }
+
+fn st(id: &str, dir: &str, outputs: &str) -> String {
+    format!(r#"{{"id": "{id}", "dir": "{dir}", "outputs": {outputs}}}"#)
+}
+
+fn card(name: &str, backend: &str, device: &str, first: u16) -> String {
+    format!(r#"{{"name": "{name}", "backend": "{backend}", "device": "{device}", "first_channel": {first}}}"#)
+}
+
+#[test]
+fn folders_may_not_overlap() {
+    // Nested station folders.
+    let e = error(&one(&format!("{},{}", st("a", "st/a", OUT), st("b", "st/a/b", OUT))));
+    assert!(e.contains("stations[1].dir"), "{e}");
+    let e = error(&one(&format!("{},{}", st("a", "st/a/b", OUT), st("b", "st/a", OUT))));
+    assert!(e.contains("stations[1].dir"), "{e}");
+    // The same folder written two ways.
+    let e = error(&one(&format!("{},{}", st("a", "st/a", OUT), st("b", "st/x/../a", OUT))));
+    assert!(e.contains("stations[1].dir"), "{e}");
+    // A station folder inside the runtime folder, and the other way round.
+    let e = error(&one(&st("a", "run/a", OUT)));
+    assert!(e.contains("stations[0].dir") && e.contains("runtime"), "{e}");
+    let e = error(&format!(r#"{{"runtime_dir": "st/a/run", "stations": [{}]}}"#, st("a", "st/a", OUT)));
+    assert!(e.contains("stations[0].dir") && e.contains("runtime"), "{e}");
+    let e = error(&format!(r#"{{"runtime_dir": "st/a", "stations": [{}]}}"#, st("a", "st/a", OUT)));
+    assert!(e.contains("stations[0].dir"), "{e}");
+    // Siblings whose names share a prefix are fine.
+    parse(&one(&format!("{},{}", st("a", "st/a", OUT), st("b", "st/ab", OUT)))).unwrap();
+}
+
+#[test]
+fn two_outputs_may_not_share_channels_of_one_device() {
+    let two = |o1: String, o2: String| one(&format!("{},{}", st("a", "st/a", &format!("[{o1}]")), st("b", "st/b", &format!("[{o2}]"))));
+    // Overlapping pairs on one card: 1-2 and 2-3.
+    let e = error(&two(card("main", "cpal", "Speakers", 1), card("main", "cpal", "speakers", 2)));
+    assert!(e.contains("stations[1].outputs[0]") && e.contains("stations[0].outputs[0]"), "{e}");
+    // The same pair within one station.
+    let e = error(&one(&st("a", "st/a", &format!("[{},{}]", card("main", "cpal", "Speakers", 3), card("alt", "cpal", "Speakers", 3)))));
+    assert!(e.contains("stations[0].outputs[1]"), "{e}");
+    // 1-2 and 3-4 are separate; another device or backend is separate; the null backend is shared.
+    parse(&two(card("main", "cpal", "Speakers", 1), card("main", "cpal", "Speakers", 3))).unwrap();
+    parse(&two(card("main", "cpal", "Speakers", 1), card("main", "cpal", "Line 1", 1))).unwrap();
+    parse(&two(card("main", "cpal", "Speakers", 1), card("main", "portaudio", "Speakers", 1))).unwrap();
+    parse(&two(card("main", "null", "Null Output", 1), card("main", "null", "Null Output", 1))).unwrap();
+}

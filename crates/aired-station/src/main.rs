@@ -6,7 +6,9 @@
 //!
 //! Every event is one JSON line on standard output:
 //! `{"wall_ms":…,"event":"started","station":"wxyz-fm","kind":"engine-a","pid":1234}`, with
-//! `event` one of `supervisor_started`, `adopted`, `started`, `died` (with `code`, null when
+//! `event` one of `supervisor_started`, `adopted`, `unknown` (a process of that kind runs that
+//! cannot be verified as started by a supervisor: left alone, nothing started until it is
+//! gone), `started`, `died` (with `code`, null when
 //! not known, and `error` when the program could not be started), `hang_killed`,
 //! `crash_loop`, `supervisor_stopped`. Exit codes: 0 after a stop (or `--check` of good
 //! settings), 1 when another supervisor holds the runtime folder or the lock cannot be taken,
@@ -60,8 +62,18 @@ fn report(station: &Station, ev: &StationEvent) {
     let proc = station.procs().iter().find(|p| p.kind() == kind);
     let mut line = json!({"station": station.settings().id, "kind": kind.label()});
     let event = match ev {
-        StationEvent::Started(_) => "started",
-        StationEvent::Adopted(_) => "adopted",
+        StationEvent::Started { pid, .. } => {
+            line["pid"] = json!(pid);
+            "started"
+        }
+        StationEvent::Adopted { pid, .. } => {
+            line["pid"] = json!(pid);
+            "adopted"
+        }
+        StationEvent::Unknown { pid, .. } => {
+            line["pid"] = json!(pid);
+            "unknown"
+        }
         StationEvent::Died { code, .. } => {
             line["code"] = json!(code);
             if let Some(e) = proc.and_then(|p| p.last_error()) {
@@ -73,9 +85,6 @@ fn report(station: &Station, ev: &StationEvent) {
         StationEvent::CrashLoop(_) => "crash_loop",
     };
     line["event"] = json!(event);
-    if matches!(ev, StationEvent::Started(_) | StationEvent::Adopted(_)) {
-        line["pid"] = json!(proc.and_then(|p| p.pid()));
-    }
     emit(line);
 }
 

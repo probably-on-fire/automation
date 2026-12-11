@@ -108,7 +108,7 @@ list is an error (so a misspelt name is caught rather than ignored).
 | Field | Default | Meaning |
 |---|---|---|
 | `id` | (required) | The station's id: 1 to 32 lowercase letters, digits or `-`. The same id the station's logs carry. No two stations may share one. |
-| `dir` | (required) | The station's folder (see "Folders" below). No two stations may share one. |
+| `dir` | (required) | The station's folder (see "Folders" below). No two stations may share one, one may not be inside another, and none may be the runtime folder, inside it or contain it. |
 | `target_lufs` | `-18.0` | How loud every file is made, in LUFS (between -70 and 0). |
 | `lookahead_blocks` | `30` | How far ahead of air the engines keep audio ready, in 10 ms steps: 10 to 50 (0.1 to 0.5 s). More is safer on a busy PC; less makes commands take effect sooner. |
 | `silence_seconds` | `20` | How many seconds of silence on air raise the silence alarm and switch to the fallback audio (arrives in a later step). `0` turns the silence watch off. |
@@ -123,7 +123,7 @@ list is an error (so a misspelt name is caught rather than ignored).
 | `backend` | (required) | How the card is reached: `cpal` (the system's own sound: WASAPI on Windows, Core Audio on Mac, ALSA on Linux), `portaudio` (needed for ASIO), or `null` (no card; plays into nothing, for tests). |
 | `host_api` | none | Which of the backend's systems to use, e.g. `"ASIO"` with `portaudio`. Left out, the backend's default. |
 | `device` | (required) | The device's name. An exact match (ignoring case) wins; otherwise the first device whose name contains this. `aired-bakeoff devices` lists them. |
-| `first_channel` | `1` | The card channel the left side goes to; the right side goes to the next one. |
+| `first_channel` | `1` | The card channel the left side goes to; the right side goes to the next one. Two outputs (of any stations) on the same backend, host API and device may not share a channel. |
 | `period_frames` | `256` | How much audio the card takes at a time, in samples per channel (256 is 5.3 ms at 48 kHz). Larger is safer, smaller is quicker. |
 | `exclusive` | `false` | Ask for the device to itself (WASAPI exclusive mode). |
 
@@ -141,6 +141,9 @@ reads the file, says in plain words what it will run (and warns about a station 
 does not exist), or names the field that is wrong, and exits without starting anything. A
 mistake names the field, for example
 `stations[0].lookahead_blocks: must be between 10 and 50 (blocks of 10 ms); it is 9`.
+
+Folder names are made absolute and tidied (`.` and `..` worked out, links followed when the
+folder exists) before they are compared, so `run` and `./x/../run` are the same folder.
 
 A change to the settings takes effect the next time the supervisor starts.
 
@@ -161,6 +164,9 @@ A change to the settings takes effect the next time the supervisor starts.
                                           each output's control file and events
 <runtime dir>/<station>/fallback.pid      the fallback player's pid (while it runs)
 <runtime dir>/<station>/library.pid       the library watcher's pid (while it runs)
+<runtime dir>/<station>/<process>.child   the supervisor's record of each process it
+                                          started: pid, the system's start time for that
+                                          pid, when (removed when the process has gone)
 ```
 
 `<process>` is `output-<name>`, `engine-a`, `engine-b`, `fallback` or `library`.
@@ -197,18 +203,39 @@ process that is still running and healthy, and starts only what is missing.
   take a while. An engine killed for a hang counts as a crash against the file it was
   playing (twice on the same file and that file is skipped); every other stop of an engine
   by the supervisor is recorded as deliberate and never counts.
-- **Adopting.** When the supervisor starts, it looks for each process it would start: the
-  output's pid in its control file, each engine's in its status record, the fallback
-  player's and the library's in their pid files. A process whose pid is alive, is the right
-  program, and whose heartbeat moved in the last 2 seconds is adopted (the library: alive and
-  the right program).
+- **Adopting: never a second copy.** Right after starting a process the supervisor writes its
+  child record (`<process>.child`: the pid and the start time the system gives that pid).
+  When a supervisor starts, for each process it would start it reads the child record. A
+  process is *ours* only if that pid is alive, is the right program (by name) **and** the
+  system's start time for it is the one recorded: a pid number reused by some other program
+  never matches. Ours is adopted whatever its heartbeat says: if the heartbeat moved in the
+  last 2 seconds it counts as running; if not, it gets the starting grace (15 s for an output,
+  10 s for an engine or the fallback player) and is then killed for a hang like any other. A
+  new process is started only when no process of ours is alive.
+- **A process it cannot vouch for is left alone.** If there is no child record (or it does not
+  match) but the pid the process published (the output's control file, the engine's status
+  record, the fallback player's or the library's pid file) is alive and is the right program,
+  the supervisor cannot know whether it is the process it once started, so it never adopts,
+  signals or kills it. It reports it once as an `unknown` event and starts no second copy
+  while that pid stays alive with that program's name; once it has gone, the supervisor
+  starts the process as usual. Stop such a process by hand if it is stuck.
+- **Every signal is checked.** Before the supervisor stops or kills any process it did not
+  start itself in this run, it checks again, immediately before, that the pid is alive, is
+  the right program and has the recorded start time.
+- **Reading, never writing, what is on air.** The supervisor watches heartbeats by reading
+  the processes' shared files (control files, rings, status records) read-only; it never
+  creates, clears or changes them, and no look at them waits. It keeps them open and opens
+  them again when a process has replaced its file.
+- **A frozen PC is not a hang.** If the supervisor itself was held up for over a second (the
+  PC slept, or was frozen), it starts every heartbeat and hang check afresh from that moment
+  rather than killing processes that were held up along with it.
 - **Nothing it does is in the audio path.** Its children write their messages to files, not
   to the supervisor; they are in a session (Mac, Linux) or process group (Windows) of their
   own; nothing ties their life to the supervisor's.
 
 The supervisor writes one JSON line per event to its standard output, for example
 `{"event":"died","station":"wxyz-fm","kind":"engine-a","code":null,"wall_ms":...}`. Events:
-`supervisor_started`, `adopted`, `started`, `died` (with the exit code when it is known, and
+`supervisor_started`, `adopted` and `started` (with the pid), `unknown` (with the pid), `died` (with the exit code when it is known, and
 an `error` when a program could not be started), `hang_killed`, `crash_loop`,
 `supervisor_stopped`.
 
@@ -217,7 +244,20 @@ an `error` when a program could not be started), `hang_killed`, `crash_loop`,
 - On Windows, a station's processes share the supervisor's console. Closing that console
   window stops them too (they stop cleanly). Run the supervisor without a console window
   (as a service: the installer step) for a supervisor restart that never touches them.
-- On Windows a polite stop reaches only processes in the supervisor's own console; one
-  adopted from a supervisor in another console is stopped hard (TerminateProcess).
-- On Mac and Windows a pid that is alive is taken as the right program; on Linux the
-  program's name is checked as well.
+- On Windows a polite stop (Ctrl-Break) is sent only to processes the supervisor started
+  itself. A process it adopted is never sent a console event (it may share a console with
+  something else): on stop it is checked to be ours and then stopped hard
+  (TerminateProcess). On Mac and Linux an adopted process is asked to stop (SIGTERM) after
+  the same check.
+- There is a moment just after a process starts, before its child record is written, in which
+  a supervisor killed at that instant leaves no record; the next one then reports that
+  process as `unknown` and waits for it rather than starting a second copy.
+
+## For the installer
+
+- **systemd (Linux):** the unit must use `KillMode=process`, so that stopping or restarting
+  the supervisor's service stops only the supervisor; the default (`control-group`) would kill
+  every station process with it. The supervisor stops the stations itself when asked to.
+- **The runtime folder** should be on a tmpfs (or another folder emptied at boot), so that
+  child records, pid files and rings from before a reboot are never found by the first
+  supervisor after it.

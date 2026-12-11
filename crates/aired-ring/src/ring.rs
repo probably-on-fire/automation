@@ -12,18 +12,18 @@ use crate::{Geometry, RingError, wall_ms};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"AIREDRNG");
-const VERSION: u32 = 1;
-const HEADER: usize = 64;
+pub(crate) const MAGIC: u64 = u64::from_le_bytes(*b"AIREDRNG");
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const HEADER: usize = 64;
 
-const OFF_VERSION: usize = 8;
-const OFF_SAMPLE_RATE: usize = 12;
+pub(crate) const OFF_VERSION: usize = 8;
+pub(crate) const OFF_SAMPLE_RATE: usize = 12;
 /// u16 channels then u16 0, accessed as one little-endian u32.
-const OFF_CHANNELS: usize = 16;
-const OFF_BLOCK_FRAMES: usize = 20;
-const OFF_SLOTS: usize = 24;
-const OFF_WRITER_PID: usize = 28;
-const OFF_WRITER_HEARTBEAT_MS: usize = 32;
+pub(crate) const OFF_CHANNELS: usize = 16;
+pub(crate) const OFF_BLOCK_FRAMES: usize = 20;
+pub(crate) const OFF_SLOTS: usize = 24;
+pub(crate) const OFF_WRITER_PID: usize = 28;
+pub(crate) const OFF_WRITER_HEARTBEAT_MS: usize = 32;
 
 /// Stamp u64, a zero u64, then the samples.
 const SLOT_SAMPLES: usize = 16;
@@ -47,23 +47,14 @@ struct Ring {
 
 impl Ring {
     fn open(path: &Path, g: Geometry) -> Result<Ring, RingError> {
-        Ring::open_with(path, g, true)
-    }
-
-    fn open_with(path: &Path, g: Geometry, create: bool) -> Result<Ring, RingError> {
         let (slot_size, size) = sizes(g)?;
-        let init = |m: &MapFile| {
+        let map = MapFile::open(path, size, MAGIC, |m| {
             m.u32_at(OFF_VERSION).store(VERSION, Ordering::Relaxed);
             m.u32_at(OFF_SAMPLE_RATE).store(g.sample_rate, Ordering::Relaxed);
             m.u32_at(OFF_CHANNELS).store(u32::from(g.channels), Ordering::Relaxed);
             m.u32_at(OFF_BLOCK_FRAMES).store(g.block_frames, Ordering::Relaxed);
             m.u32_at(OFF_SLOTS).store(g.slots, Ordering::Relaxed);
-        };
-        let map = if create {
-            MapFile::open(path, size, MAGIC, init)?
-        } else {
-            MapFile::open_existing(path, size, MAGIC, init)?
-        };
+        })?;
         let version = map.u32_at(OFF_VERSION).load(Ordering::Relaxed);
         if version != VERSION {
             return Err(RingError::VersionMismatch { found: version });
@@ -98,7 +89,7 @@ impl Ring {
 }
 
 /// Slot size (rounded up to 64 bytes) and total file size for `g`.
-fn sizes(g: Geometry) -> Result<(usize, u64), RingError> {
+pub(crate) fn sizes(g: Geometry) -> Result<(usize, u64), RingError> {
     let invalid = || {
         RingError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -193,22 +184,6 @@ impl RingReader {
         Ok(RingReader { ring: Ring::open(path, g)? })
     }
 
-    /// As [`RingReader::open`], but a missing file is an error (`Io`, `NotFound`), never
-    /// created: for a process (the supervisor) that only looks at a ring another one writes.
-    pub fn open_existing(path: &Path, g: Geometry) -> Result<RingReader, RingError> {
-        Ok(RingReader { ring: Ring::open_with(path, g, false)? })
-    }
-
-    /// The pid of the writer that last opened the ring (0 before any).
-    pub fn writer_pid(&self) -> u32 {
-        self.ring.map.u32_at(OFF_WRITER_PID).load(Ordering::Relaxed)
-    }
-
-    /// The writer's last heartbeat, wall-clock milliseconds (0 before any).
-    pub fn writer_heartbeat_ms(&self) -> u64 {
-        self.ring.map.u64_at(OFF_WRITER_HEARTBEAT_MS).load(Ordering::Relaxed)
-    }
-
     /// Whether `path` still names the file this reader has mapped (see
     /// [`RingWriter::still_at`]).
     pub fn still_at(&self, path: &Path) -> bool {
@@ -270,19 +245,6 @@ mod tests {
         let got = read(&r, g, 7).expect("block 7 should read back");
         let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&got), bits(&want));
-    }
-
-    #[test]
-    fn supervisor_view_of_a_ring() {
-        let (_dir, path, g) = setup();
-        // Looking never makes the file.
-        assert!(RingReader::open_existing(&path, g).is_err());
-        assert!(!path.exists());
-        let w = RingWriter::open(&path, g).unwrap();
-        w.heartbeat();
-        let r = RingReader::open_existing(&path, g).unwrap();
-        assert_eq!(r.writer_pid(), std::process::id());
-        assert!(r.writer_heartbeat_ms() > 1_700_000_000_000);
     }
 
     #[test]

@@ -3,40 +3,64 @@
 //! earlier supervisor and starts the rest; [`Station::tick`] restarts what died and kills what
 //! hung; [`Station::stop`] stops everything politely.
 //!
-//! What each process publishes about itself, and so how it is adopted and hang-checked:
+//! **Child records.** Right after starting a process the supervisor writes
+//! `<runtime>/<station>/<kind>.child` (pid, the process's operating-system start time, the
+//! supervisor's wall clock) and removes it once it has seen the process dead. A supervisor
+//! that starts finds each process it would start through that record: a pid that
+//! [`os::is_ours`] verifies (alive, the right program, the recorded start time) is adopted
+//! whatever its heartbeat says: Running when the heartbeat moved in the last 2 s, otherwise
+//! Starting, with its grace counted from now, so one that never comes up is killed for a hang
+//! and replaced, never duplicated. Without a verified record, a pid the process published
+//! itself (output: control file; engine: status record; fallback and library: pid file) that
+//! is alive and names the right program cannot be verified: it is never adopted or signalled,
+//! it is reported once (`Unknown`), and nothing of that kind is started until it is gone,
+//! because a second output on one device or a second engine of one role is worse than
+//! waiting.
 //!
-//! | process | pid from | heartbeat from |
-//! |---|---|---|
-//! | output | its control block | its control block |
-//! | engine | `state/status-<role>.bin` | the same record |
-//! | fallback | `<runtime>/<station>/fallback.pid` | its ring's writer heartbeat |
-//! | library | `<runtime>/<station>/library.pid` | none: never killed for a hang |
+//! **Heartbeats** (read-only, never creating or writing any file of a process on air):
+//!
+//! | process | heartbeat from |
+//! |---|---|
+//! | output | its control file (`aired_ring::ControlView`) |
+//! | engine | `state/status-<role>.bin` (`aired_engine::read_status`) |
+//! | fallback | its ring's writer heartbeat (`aired_ring::RingView`) |
+//! | library | none: never killed for a hang; its pid file only marks it Running |
 //!
 //! A heartbeat counts only while the record names the process's own pid, so a record an
-//! earlier process left behind is never taken for a live one. A process is adopted when its
-//! pid is alive, runs the right program, and its heartbeat moved in the last 2 s (the library:
-//! alive and the right program).
+//! earlier process left behind is never taken for a live one. Views are kept open and opened
+//! again when their path names another file (checked once a second). If the supervisor itself
+//! was not running for over a second between two ticks (a machine-wide stall), every heartbeat
+//! is timed afresh from that tick: a period it did not watch is never judged.
 //!
-//! Engines: every stop or kill the supervisor makes is first written to `kills.jsonl`
-//! (`aired_engine::mark_deliberate_kill`, with the run id read just before) so it is never
-//! taken for a crash, except a kill for a hang, which counts against the file the engine was
-//! reading.
+//! **Kills.** Own children are killed and stopped through their `Child`. Every signal to an
+//! adopted pid goes through [`os::is_ours`] immediately before it. Engines: every stop or kill
+//! the supervisor makes is first written to `kills.jsonl` (`aired_engine::mark_deliberate_kill`,
+//! with the run id read just before) so it is never taken for a crash, except a kill for a
+//! hang, which counts against the file the engine was reading.
 
 use crate::os;
-use crate::procs::{ADOPT_HEARTBEAT_WITHIN, Change, Kind, Probe, Proc, STOP_GRACE, spawn};
+use crate::procs::{
+    ADOPT_HEARTBEAT_WITHIN, Change, Kind, Probe, Proc, ProcState, STOP_GRACE, child_record_path, read_child_record,
+    remove_child_record, spawn, write_child_record,
+};
 use crate::settings::{Settings, StationSettings};
-use aired_ring::{ControlBlock, Geometry, RingReader, Role, ctl_path, ring_path};
+use aired_ring::{ControlView, Role, RingView, ctl_path, ring_path};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How often a process's own record (status, control block, ring, pid file) is read.
+/// How often a process's own record (status, control file, ring, pid file) is read.
 const PROBE_EVERY: Duration = Duration::from_millis(100);
+/// How often a kept view is checked against its path.
+const VIEW_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// A gap between two ticks longer than this means the supervisor was not watching.
+const WATCH_GAP: Duration = Duration::from_secs(1);
 
 /// What happened to a station's processes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StationEvent {
-    Started(Kind),
+    /// Started (or started again) as process `pid`.
+    Started { kind: Kind, pid: u32 },
     /// It exited (`code` when known: an adopted process's exit code is not) or could not be
     /// started.
     Died { kind: Kind, code: Option<i32> },
@@ -44,20 +68,62 @@ pub enum StationEvent {
     HangKilled(Kind),
     /// Its third death in a minute (see `procs::CRASH_LOOP_DEATHS`).
     CrashLoop(Kind),
-    /// Found running from an earlier supervisor; not started again.
-    Adopted(Kind),
+    /// Found running from an earlier supervisor (verified by its child record); not started
+    /// again.
+    Adopted { kind: Kind, pid: u32 },
+    /// A process of this kind is running that cannot be verified as one this supervisor (or
+    /// an earlier one) started; it is left alone and nothing of this kind is started until it
+    /// is gone.
+    Unknown { kind: Kind, pid: u32 },
 }
 
 impl StationEvent {
     pub fn kind(&self) -> &Kind {
         match self {
-            StationEvent::Started(k)
-            | StationEvent::HangKilled(k)
+            StationEvent::HangKilled(k)
             | StationEvent::CrashLoop(k)
-            | StationEvent::Adopted(k)
+            | StationEvent::Started { kind: k, .. }
+            | StationEvent::Adopted { kind: k, .. }
+            | StationEvent::Unknown { kind: k, .. }
             | StationEvent::Died { kind: k, .. } => k,
         }
     }
+}
+
+/// A process the supervisor has killed (or found dead) whose child record waits for its end.
+struct Reap {
+    child: Option<Child>,
+    pid: u32,
+    program: &'static str,
+    os_start: Option<u64>,
+    record: PathBuf,
+}
+
+impl Reap {
+    /// Whether it has ended (an own child: reaped by this).
+    fn done(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(c) => !matches!(c.try_wait(), Ok(None)),
+            None => self.os_start.is_none_or(|s| !os::is_ours(self.pid, self.program, s)),
+        }
+    }
+}
+
+/// Read-only views kept open for one process's probes.
+#[derive(Default)]
+struct Views {
+    ctl: Option<ControlView>,
+    ring: Option<RingView>,
+    checked_at: Option<Instant>,
+}
+
+/// What [`Station::find_running`] found for one kind.
+enum Found {
+    /// Verified by its child record.
+    Ours { pid: u32, os_start: u64, fresh: bool, start_wall: Option<SystemTime> },
+    /// Alive, the right program, but not verifiable.
+    Unknown(u32),
+    Nothing,
 }
 
 /// One station's processes.
@@ -70,10 +136,12 @@ pub struct Station {
     procs: Vec<Proc>,
     /// The last probe of each process and when it was read.
     probes: Vec<Option<(Instant, Probe)>>,
-    /// Killed children not yet reaped.
-    reaping: Vec<Child>,
+    views: Vec<Views>,
+    /// Killed or dead processes whose end (and child record) is still to be seen to.
+    reaping: Vec<Reap>,
     /// Events from `start`, handed out by the first `tick`.
     queued: Vec<StationEvent>,
+    last_tick: Option<Instant>,
 }
 
 impl Station {
@@ -91,37 +159,64 @@ impl Station {
             exe_dir: exe_dir.to_path_buf(),
             crash_dumps: global.crash_dumps,
             probes: vec![None; kinds.len()],
+            views: kinds.iter().map(|_| Views::default()).collect(),
             procs: kinds.into_iter().map(Proc::new).collect(),
             reaping: Vec::new(),
             queued: Vec::new(),
+            last_tick: None,
         };
         let _ = std::fs::create_dir_all(st.runtime_dir.join(&st.settings.id));
         let now = Instant::now();
+        let mut events = Vec::new();
         for i in 0..st.procs.len() {
-            if let Some((pid, start_wall)) = st.find_running(st.procs[i].kind()) {
-                st.procs[i].adopted_pid(pid, now, start_wall);
-                let kind = st.procs[i].kind().clone();
-                st.queued.push(StationEvent::Adopted(kind));
+            let kind = st.procs[i].kind().clone();
+            match st.find_running(i) {
+                Found::Ours { pid, os_start, fresh, start_wall } => {
+                    st.procs[i].adopt(pid, os_start, now, fresh, start_wall);
+                    events.push(StationEvent::Adopted { kind, pid });
+                }
+                Found::Unknown(pid) => {
+                    st.procs[i].wait_for_unknown(pid);
+                    events.push(StationEvent::Unknown { kind, pid });
+                }
+                Found::Nothing => {}
             }
         }
-        let mut events = Vec::new();
         for i in 0..st.procs.len() {
             if st.procs[i].due(now) {
                 st.start_proc(i, now, &mut events);
             }
         }
-        st.queued.extend(events);
+        st.queued = events;
         st
     }
 
     /// One look at every process: restarts what is due, reports what died, kills what hung.
-    /// Never waits on a process (a killed child is reaped on later ticks); a tick reads a few
-    /// small files at most every 100 ms per process.
+    /// Never waits on a process (a killed child is reaped on later ticks) and never blocks on
+    /// a file: it reads a few small mapped words, at most every 100 ms per process.
     pub fn tick(&mut self, now: Instant) -> Vec<StationEvent> {
         let mut events = std::mem::take(&mut self.queued);
-        self.reaping.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        if self.last_tick.is_some_and(|t| now.saturating_duration_since(t) > WATCH_GAP) {
+            for p in &mut self.procs {
+                p.rebase(now);
+            }
+        }
+        self.last_tick = Some(now);
+        self.reaping.retain_mut(|r| {
+            let done = r.done();
+            if done {
+                remove_child_record(&r.record, r.pid);
+            }
+            !done
+        });
         for i in 0..self.procs.len() {
             self.procs[i].forget_old_deaths(now);
+            if self.procs[i].state() == ProcState::WaitingForUnknown {
+                let program = self.procs[i].kind().program();
+                if self.procs[i].unknown_pid().is_none_or(|p| !(os::alive(p) && os::name_is(p, program))) {
+                    self.procs[i].unknown_gone();
+                }
+            }
             if self.procs[i].due(now) {
                 self.start_proc(i, now, &mut events);
                 continue;
@@ -130,18 +225,20 @@ impl Station {
             let probe = match self.probes[i] {
                 Some((at, p)) if now.saturating_duration_since(at) < PROBE_EVERY => p,
                 _ => {
-                    let p = self.probe(self.procs[i].kind(), pid);
+                    let p = self.probe(i, pid, now);
                     self.probes[i] = Some((now, p));
                     p
                 }
             };
             let program = self.procs[i].kind().program();
-            let alive = |pid: u32| os::alive(pid) && os::is_program(pid, program);
+            let os_start = self.procs[i].os_start();
+            let still_ours = |pid: u32| os_start.is_some_and(|s| os::is_ours(pid, program, s));
             let kind = self.procs[i].kind().clone();
-            match self.procs[i].look(now, alive, || probe) {
+            match self.procs[i].look(now, still_ours, || probe) {
                 None => {}
                 Some(Change::Exited(code)) => {
-                    events.push(StationEvent::Died { kind: kind.clone(), code });
+                    remove_child_record(&self.record_path(&kind), pid);
+                    events.push(StationEvent::Died { kind, code });
                     self.died(i, now, &mut events);
                 }
                 Some(Change::Hung) => {
@@ -157,7 +254,8 @@ impl Station {
 
     /// Stops every process politely: the outputs first (asked to stop, killed after 2 s if
     /// they have not), then the rest the same way. Every engine is marked as killed on purpose
-    /// first. Nothing is restarted afterwards. Blocks for up to about 4 s.
+    /// first. Nothing is restarted afterwards. A process adopted on Windows is stopped hard
+    /// (no console event can safely reach it). Blocks for up to about 5 s.
     pub fn stop(&mut self) {
         let outputs: Vec<usize> =
             (0..self.procs.len()).filter(|&i| matches!(self.procs[i].kind(), Kind::Output(_))).collect();
@@ -166,11 +264,17 @@ impl Station {
         for group in [outputs, others] {
             self.stop_group(&group);
         }
-        for c in &mut self.reaping {
-            let _ = c.kill();
-            let _ = c.wait();
+        let end = Instant::now() + Duration::from_millis(500);
+        while !self.reaping.is_empty() && Instant::now() < end {
+            self.reaping.retain_mut(|r| {
+                let done = r.done();
+                if done {
+                    remove_child_record(&r.record, r.pid);
+                }
+                !done
+            });
+            std::thread::sleep(Duration::from_millis(10));
         }
-        self.reaping.clear();
     }
 
     fn stop_group(&mut self, group: &[usize]) {
@@ -181,7 +285,7 @@ impl Station {
                 continue;
             };
             self.mark_deliberate(i, pid);
-            if os::ask_to_stop(pid) {
+            if self.ask_to_stop(i) {
                 asked.push(i);
             } else {
                 self.kill_hard(i);
@@ -193,28 +297,26 @@ impl Station {
             asked.retain(|&i| !self.gone(i));
             std::thread::sleep(Duration::from_millis(20));
         }
-        for i in asked {
-            if let Some(pid) = self.procs[i].pid() {
-                self.mark_deliberate(i, pid);
-            }
-            self.kill_hard(i);
-        }
         for &i in group {
-            if let Some(mut c) = self.procs[i].take_child() {
-                let _ = c.wait();
+            if self.procs[i].pid().is_some() {
+                if asked.contains(&i) {
+                    if let Some(pid) = self.procs[i].pid() {
+                        self.mark_deliberate(i, pid);
+                    }
+                }
+                // Gone (its record goes now) or killed (its record goes once it is seen dead).
+                self.kill_hard(i);
             }
             self.procs[i].stopped();
         }
     }
 
-    /// Whether process `i` has exited (a child is reaped by this).
+    /// Whether process `i` has exited (an own child is reaped by this).
     fn gone(&mut self, i: usize) -> bool {
-        let Some(pid) = self.procs[i].pid() else { return true };
         let program = self.procs[i].kind().program();
-        match self.procs[i].look(Instant::now(), |p| os::alive(p) && os::is_program(p, program), Probe::default) {
-            Some(Change::Exited(_)) => true,
-            _ => !os::alive(pid),
-        }
+        let os_start = self.procs[i].os_start();
+        let still_ours = |pid: u32| os_start.is_some_and(|s| os::is_ours(pid, program, s));
+        matches!(self.procs[i].look(Instant::now(), still_ours, Probe::default), Some(Change::Exited(_)))
     }
 
     /// This station's settings.
@@ -244,10 +346,18 @@ impl Station {
         let program = self.exe_dir.join(format!("{}{}", kind.program(), std::env::consts::EXE_SUFFIX));
         let log = self.runtime_dir.join("logs").join(format!("{}-{}.log", self.settings.id, kind.label()));
         self.probes[i] = None;
+        self.views[i] = Views::default();
         match spawn(&program, &self.args(&kind), &log) {
             Ok(child) => {
-                self.procs[i].started(child, now);
-                events.push(StationEvent::Started(kind));
+                let pid = child.id();
+                // Read at once, while the child cannot have been reaped: an own unreaped child's
+                // pid cannot have been reused.
+                let os_start = os::start_time(pid);
+                if let Some(s) = os_start {
+                    let _ = write_child_record(&self.record_path(&kind), pid, s);
+                }
+                self.procs[i].started(child, os_start, now);
+                events.push(StationEvent::Started { kind, pid });
             }
             Err(e) => {
                 let looped = self.procs[i].start_failed(now, format!("cannot start {}: {e}", program.display()));
@@ -310,71 +420,97 @@ impl Station {
 
     // --- what each process publishes -------------------------------------------------------------
 
-    /// A running copy of `kind` an earlier supervisor left: its pid and, if known, when it
-    /// started.
-    fn find_running(&self, kind: &Kind) -> Option<(u32, Option<SystemTime>)> {
+    fn record_path(&self, kind: &Kind) -> PathBuf {
+        child_record_path(&self.runtime_dir, &self.settings.id, kind)
+    }
+
+    /// A running copy of process `i`'s kind that an earlier supervisor left (see the module
+    /// docs).
+    fn find_running(&mut self, i: usize) -> Found {
+        let kind = self.procs[i].kind().clone();
         let program = kind.program();
-        let live = |pid: u32| pid != 0 && os::alive(pid) && os::is_program(pid, program);
-        let fresh = |hb: u64| hb != 0 && wall_ms().abs_diff(hb) <= ADOPT_HEARTBEAT_WITHIN.as_millis() as u64;
-        match kind {
-            Kind::Library => {
-                let rec = aired_proc::read_pid_file(&self.pid_file("library"))?;
-                live(rec.pid).then(|| (rec.pid, Some(UNIX_EPOCH + Duration::from_millis(rec.start_wall_ms))))
+        let path = self.record_path(&kind);
+        if let Some(rec) = read_child_record(&path) {
+            if os::is_ours(rec.pid, program, rec.os_start) {
+                let fresh = match kind {
+                    Kind::Library => true,
+                    _ => self.probe(i, rec.pid, Instant::now()).heartbeat_ms.is_some_and(|hb| {
+                        wall_ms().abs_diff(hb) <= ADOPT_HEARTBEAT_WITHIN.as_millis() as u64
+                    }),
+                };
+                let start_wall = os::start_wall(rec.pid);
+                return Found::Ours { pid: rec.pid, os_start: rec.os_start, fresh, start_wall };
             }
-            Kind::Fallback => {
-                let rec = aired_proc::read_pid_file(&self.pid_file("fallback"))?;
-                let ring = self.fallback_ring()?;
-                (live(rec.pid) && ring.writer_pid() == rec.pid && fresh(ring.writer_heartbeat_ms()))
-                    .then(|| (rec.pid, Some(UNIX_EPOCH + Duration::from_millis(rec.start_wall_ms))))
+            // Names a process that is gone (or a pid given since to another).
+            remove_child_record(&path, rec.pid);
+        }
+        match self.published_pid(i) {
+            Some(pid) if pid != 0 && os::alive(pid) && os::name_is(pid, program) => Found::Unknown(pid),
+            _ => Found::Nothing,
+        }
+    }
+
+    /// The pid process `i`'s kind published about itself, if any.
+    fn published_pid(&mut self, i: usize) -> Option<u32> {
+        match self.procs[i].kind().clone() {
+            Kind::Library => aired_proc::read_pid_file(&self.pid_file("library")).map(|r| r.pid),
+            Kind::Fallback => aired_proc::read_pid_file(&self.pid_file("fallback")).map(|r| r.pid),
+            Kind::EngineA | Kind::EngineB => {
+                aired_engine::read_status(&self.state_dir, self.procs[i].kind().engine_role()?).map(|s| s.pid)
             }
-            _ => {
-                let (pid, hb) = self.record(kind)?;
-                (live(pid) && fresh(hb)).then_some((pid, None))
+            Kind::Output(name) => {
+                let path = ctl_path(&self.runtime_dir, &self.settings.id, &name).ok()?;
+                ControlView::open(&path).map(|v| v.pid())
             }
         }
     }
 
-    /// What process `pid` of `kind` has published about itself.
-    fn probe(&self, kind: &Kind, pid: u32) -> Probe {
-        let (owner, heartbeat) = match kind {
-            Kind::Library => {
-                let named = aired_proc::read_pid_file(&self.pid_file("library")).map(|r| r.pid);
-                (named, None)
+    /// What process `pid` (process `i`) has published about itself.
+    fn probe(&mut self, i: usize, pid: u32, now: Instant) -> Probe {
+        let kind = self.procs[i].kind().clone();
+        let (owner, heartbeat) = match &kind {
+            Kind::Library => (aired_proc::read_pid_file(&self.pid_file("library")).map(|r| r.pid), None),
+            Kind::EngineA | Kind::EngineB => match kind.engine_role().and_then(|r| aired_engine::read_status(&self.state_dir, r)) {
+                Some(s) => (Some(s.pid), Some(s.heartbeat_ms)),
+                None => (None, None),
+            },
+            Kind::Output(name) => {
+                let Ok(path) = ctl_path(&self.runtime_dir, &self.settings.id, name) else { return Probe::default() };
+                let v = &mut self.views[i];
+                let due = v.checked_at.is_none_or(|t| now.saturating_duration_since(t) >= VIEW_CHECK_EVERY);
+                if v.ctl.is_none() || (due && !v.ctl.as_ref().is_some_and(|c| c.still_at(&path))) {
+                    v.ctl = ControlView::open(&path);
+                    v.checked_at = Some(now);
+                } else if due {
+                    v.checked_at = Some(now);
+                }
+                match &v.ctl {
+                    Some(c) => (Some(c.pid()), Some(c.heartbeat_ms())),
+                    None => (None, None),
+                }
             }
-            Kind::Fallback => match self.fallback_ring() {
-                Some(r) => (Some(r.writer_pid()), Some(r.writer_heartbeat_ms())),
-                None => (None, None),
-            },
-            _ => match self.record(kind) {
-                Some((p, hb)) => (Some(p), Some(hb)),
-                None => (None, None),
-            },
+            Kind::Fallback => {
+                let Ok(path) = ring_path(&self.runtime_dir, &self.settings.id, Role::Fallback) else {
+                    return Probe::default();
+                };
+                let v = &mut self.views[i];
+                let due = v.checked_at.is_none_or(|t| now.saturating_duration_since(t) >= VIEW_CHECK_EVERY);
+                if v.ring.is_none() || (due && !v.ring.as_ref().is_some_and(|r| r.still_at(&path))) {
+                    v.ring = RingView::open(&path);
+                    v.checked_at = Some(now);
+                } else if due {
+                    v.checked_at = Some(now);
+                }
+                match &v.ring {
+                    Some(r) => (Some(r.writer_pid()), Some(r.writer_heartbeat_ms())),
+                    None => (None, None),
+                }
+            }
         };
         if owner != Some(pid) {
             return Probe::default();
         }
         Probe { names_it: true, heartbeat_ms: heartbeat.filter(|&h| h != 0) }
-    }
-
-    /// (pid, heartbeat) from an engine's status record or an output's control block.
-    fn record(&self, kind: &Kind) -> Option<(u32, u64)> {
-        match kind {
-            Kind::Output(name) => {
-                let path = ctl_path(&self.runtime_dir, &self.settings.id, name).ok()?;
-                let ctl = ControlBlock::open_existing(&path).ok()?;
-                Some((ctl.pid(), ctl.heartbeat_ms()))
-            }
-            Kind::EngineA | Kind::EngineB => {
-                let s = aired_engine::read_status(&self.state_dir, kind.engine_role()?)?;
-                Some((s.pid, s.heartbeat_ms))
-            }
-            Kind::Fallback | Kind::Library => None,
-        }
-    }
-
-    fn fallback_ring(&self) -> Option<RingReader> {
-        let path = ring_path(&self.runtime_dir, &self.settings.id, Role::Fallback).ok()?;
-        RingReader::open_existing(&path, Geometry::program(48_000)).ok()
     }
 
     fn pid_file(&self, kind: &str) -> PathBuf {
@@ -385,23 +521,42 @@ impl Station {
 
     fn died(&mut self, i: usize, now: Instant, events: &mut Vec<StationEvent>) {
         self.probes[i] = None;
+        self.views[i] = Views::default();
         if self.procs[i].died(now) {
             events.push(StationEvent::CrashLoop(self.procs[i].kind().clone()));
         }
     }
 
-    /// Kills process `i` at once. An own child is killed through its handle and reaped later;
-    /// an adopted pid only if it still runs the right program.
+    /// Asks process `i` to stop: an own child through its handle; an adopted pid only if it
+    /// is still verified as ours (and never on Windows). False when nothing was sent.
+    fn ask_to_stop(&mut self, i: usize) -> bool {
+        let program = self.procs[i].kind().program();
+        let (pid, os_start) = (self.procs[i].pid(), self.procs[i].os_start());
+        match self.procs[i].child_mut() {
+            Some(c) => os::ask_child_to_stop(c),
+            None => match (pid, os_start) {
+                (Some(pid), Some(s)) => os::ask_to_stop_if_ours(pid, program, s),
+                _ => false,
+            },
+        }
+    }
+
+    /// Kills process `i` at once: an own child through its handle; an adopted pid only if it
+    /// is still verified as ours. Its child record is removed once it is seen dead.
     fn kill_hard(&mut self, i: usize) {
-        let pid = self.procs[i].pid();
-        if let Some(mut c) = self.procs[i].take_child() {
+        let kind = self.procs[i].kind().clone();
+        let program = kind.program();
+        let (Some(pid), os_start) = (self.procs[i].pid(), self.procs[i].os_start()) else { return };
+        let child = self.procs[i].take_child().map(|mut c| {
             let _ = c.kill();
-            self.reaping.push(c);
-        } else if let Some(pid) = pid {
-            if os::is_program(pid, self.procs[i].kind().program()) {
-                let _ = os::kill_hard(pid);
+            c
+        });
+        if child.is_none() {
+            if let Some(s) = os_start {
+                os::kill_if_ours(pid, program, s);
             }
         }
+        self.reaping.push(Reap { child, pid, program, os_start, record: self.record_path(&kind) });
     }
 
     /// For an engine, writes the coming kill to `kills.jsonl` with the run id its status

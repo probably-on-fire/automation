@@ -1,14 +1,16 @@
 //! `aired.json`: the supervisor's settings, one file for every station on the PC.
 //!
 //! JSON through serde, unknown fields refused (a misspelt field is an error, never silently
-//! ignored). Relative paths are taken from the settings file's own folder. Every error names
+//! ignored). Relative paths are taken from the settings file's own folder and normalised (the
+//! real path when it exists). Station folders may not overlap each other or the runtime
+//! folder, and no two outputs may share a channel of one device. Every error names
 //! the field it is in, as a path such as `stations[1].outputs[0].backend`. The reference,
 //! with a full example, is `docs/engine/station.md`. A settings change takes effect when the
 //! supervisor is restarted.
 
 use serde::Deserialize;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The most stations one supervisor runs.
 pub const MAX_STATIONS: usize = 8;
@@ -155,7 +157,7 @@ pub fn load(path: &Path) -> Result<Settings, SettingsError> {
 pub fn parse(text: &str, base_dir: &Path) -> Result<Settings, SettingsError> {
     let mut s: Settings = serde_json::from_str(text).map_err(|e| SettingsError::Json { error: e.to_string() })?;
     let base = std::path::absolute(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
-    let resolve = |p: &Path| std::path::absolute(base.join(p)).unwrap_or_else(|_| base.join(p));
+    let resolve = |p: &Path| normalise(&base.join(p));
     if s.runtime_dir.as_os_str().is_empty() {
         return Err(invalid("runtime_dir", "must name a folder"));
     }
@@ -167,6 +169,41 @@ pub fn parse(text: &str, base_dir: &Path) -> Result<Settings, SettingsError> {
     }
     validate(&s)?;
     Ok(s)
+}
+
+/// An absolute path with `.` and `..` resolved: the real path (links followed) when it
+/// exists, else worked out from its text. Two spellings of one folder compare equal.
+fn normalise(p: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(p) {
+        return strip_verbatim(real);
+    }
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Windows: `canonicalize` gives `\\?\C:\...`; the plain `C:\...` is what the programs and
+/// people expect. Elsewhere unchanged.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let text = p.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+/// Whether one folder is the other or inside it.
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 fn validate(s: &Settings) -> Result<(), SettingsError> {
@@ -188,6 +225,42 @@ fn validate(s: &Settings) -> Result<(), SettingsError> {
     for (i, st) in s.stations.iter().enumerate() {
         validate_station(s, i, st)?;
     }
+    validate_cards(s)
+}
+
+/// No two outputs play on overlapping channel pairs of one device (the null backend, which
+/// has no real device, excepted).
+fn validate_cards(s: &Settings) -> Result<(), SettingsError> {
+    let all: Vec<(String, &OutputSettings)> = s
+        .stations
+        .iter()
+        .enumerate()
+        .flat_map(|(i, st)| st.outputs.iter().enumerate().map(move |(k, o)| (format!("stations[{i}].outputs[{k}]"), o)))
+        .filter(|(_, o)| o.backend != "null")
+        .collect();
+    let host = |o: &OutputSettings| o.host_api.as_deref().unwrap_or("").to_ascii_lowercase();
+    for (n, (at, o)) in all.iter().enumerate() {
+        let clash = all[..n].iter().find(|(_, p)| {
+            p.backend == o.backend
+                && host(p) == host(o)
+                && p.device.trim().eq_ignore_ascii_case(o.device.trim())
+                && p.first_channel.abs_diff(o.first_channel) <= 1
+        });
+        if let Some((other, p)) = clash {
+            return Err(invalid(
+                format!("{at}.first_channel"),
+                format!(
+                    "channels {} and {} of {} device {:?} overlap {other} (channels {} and {})",
+                    o.first_channel,
+                    u32::from(o.first_channel) + 1,
+                    o.backend,
+                    o.device,
+                    p.first_channel,
+                    u32::from(p.first_channel) + 1
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -202,8 +275,17 @@ fn validate_station(s: &Settings, i: usize, st: &StationSettings) -> Result<(), 
     if st.dir.as_os_str().is_empty() {
         return Err(invalid(at("dir"), "must name the station's folder"));
     }
-    if let Some(j) = s.stations[..i].iter().position(|o| o.dir == st.dir) {
-        return Err(invalid(at("dir"), format!("{} is also the folder of stations[{j}]", st.dir.display())));
+    if let Some(j) = s.stations[..i].iter().position(|o| overlap(&o.dir, &st.dir)) {
+        return Err(invalid(
+            at("dir"),
+            format!("{} is, contains or is inside the folder of stations[{j}]", st.dir.display()),
+        ));
+    }
+    if overlap(&st.dir, &s.runtime_dir) {
+        return Err(invalid(
+            at("dir"),
+            format!("{} is, contains or is inside the runtime folder {}", st.dir.display(), s.runtime_dir.display()),
+        ));
     }
     if !st.target_lufs.is_finite() || !(-70.0..=0.0).contains(&st.target_lufs) {
         return Err(invalid(at("target_lufs"), "must be a loudness between -70 and 0 LUFS"));
