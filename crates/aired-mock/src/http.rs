@@ -664,10 +664,8 @@ fn station_route(req: &HttpRequest, shared: &Arc<Shared>, id: &str, what: &str) 
             Reply::ok(world.stations[index].status_json(t, age))
         }
         "log" => {
-            // NEW (R1): a version of the log by its number.
-            if query(req, &["date", "version"]).is_some_and(|q| q.contains_key("version")) {
-                return not_built();
-            }
+            // `version=` (NEW, R1) is refused as an Aired built today refuses it: an unknown
+            // query parameter (tests/drift.rs holds this to aired-station).
             let Some(q) = query(req, &["date"]) else { return Reply::error(400, "the only query parameter here is date=YYYY-MM-DD") };
             match date_param(&q) {
                 Ok(date) => world.stations[index].log_json(date, now).map_or_else(|(code, why)| Reply::error(code, why), Reply::ok),
@@ -719,17 +717,25 @@ fn station_route(req: &HttpRequest, shared: &Arc<Shared>, id: &str, what: &str) 
 }
 
 /// `/mock`, `GET /mock/state`, `POST /mock/scenario/<name>`.
+/// Whether `req` comes from a page of this mock, or from a program (which sends no `Origin`):
+/// a page of another site, or a sandboxed one (`Origin: null`), does not.
+fn own_origin(req: &HttpRequest) -> bool {
+    let own = req.header("Host").map(|h| format!("http://{}", h.to_ascii_lowercase()));
+    req.header("Origin").is_none_or(|o| Some(o.to_ascii_lowercase()) == own)
+}
+
 fn mock_route(req: &HttpRequest, shared: &Arc<Shared>) -> Reply {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/mock") => Reply::Html { status: 200, body: pages::mock_page(&shared.token), csp: PAGE_CSP },
+        ("GET", "/mock") => Reply::Html { status: 200, body: pages::MOCK_PAGE_HTML.to_owned(), csp: PAGE_CSP },
         ("GET", "/mock/state") => {
+            if !own_origin(req) {
+                return Reply::error(403, "The pretend station's state can be read only from this mock's own page.");
+            }
             let now = shared.clock.now();
             Reply::ok(shared.world_now().state_json(now))
         }
         ("POST", path) if path.starts_with("/mock/scenario/") => {
-            // Only from a page of this mock (or a program, which sends no Origin).
-            let own = req.header("Host").map(|h| format!("http://{}", h.to_ascii_lowercase()));
-            if req.header("Origin").is_some_and(|o| Some(o.to_ascii_lowercase()) != own) {
+            if !own_origin(req) {
                 return Reply::error(403, "The pretend troubles can be switched only from this mock's own page.");
             }
             let name = &path["/mock/scenario/".len()..];

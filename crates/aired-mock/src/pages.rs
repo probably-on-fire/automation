@@ -3,7 +3,7 @@
 //! (`/app/`, from `--app-dir`).
 
 use crate::http::Reply;
-use std::path::{Component, Path};
+use std::path::{Path, PathBuf};
 
 /// `aired-station`'s status page, built in as it is (read, not changed): it works against the
 /// mock as against a real station.
@@ -11,10 +11,9 @@ pub const STATION_PAGE: &str = include_str!("../../aired-station/web/index.html"
 
 const MOCK_PAGE: &str = include_str!("mock.html");
 
-/// The `/mock` page, with the link that opens the app with this mock's key.
-pub fn mock_page(token: &str) -> String {
-    MOCK_PAGE.replace("{{KEY}}", token)
-}
+/// The `/mock` page. It holds no key: the key comes in the address after `#`, as the mock's
+/// first line prints it, and the page reads it from there.
+pub const MOCK_PAGE_HTML: &str = MOCK_PAGE;
 
 const NO_APP: &str = "<!DOCTYPE html>
 <html lang=\"en\"><head><meta charset=\"utf-8\"><title>The app is not included</title>
@@ -49,28 +48,79 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-/// `GET /app/<rel>`: the file at `rel` under `dir`, or the folder's `index.html` for anything
-/// that is not a file (the app finds its own screen from the address). Nothing outside the
-/// folder: `rel` is not decoded, and a part that is `..`, `.`, empty or not plain is refused by
-/// serving `index.html` instead. Without a folder: a page saying the app is not included.
+/// The largest file of the app the mock sends (a Flutter build's biggest is a few MB).
+pub const APP_FILE_MAX: u64 = 64 * 1024 * 1024;
+
+/// Names Windows keeps for its devices: a file of that name (with any extension) is the
+/// device, whatever folder it is in.
+const DEVICE_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4",
+    "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Whether `part` (one `/`-part of an address under `/app/`) may name a file of the app:
+/// letters, digits, `-`, `_`, `.`, `~` only; not hidden (a leading `.`, which also takes `.`
+/// and `..`); not ending in `.` (Windows drops it, so `index.html.` would be `index.html`);
+/// not a Windows device name, with or without an extension, in any case.
+fn plain_part(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    !part.is_empty()
+        && !part.starts_with('.')
+        && !part.ends_with('.')
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+        && !DEVICE_NAMES.contains(&stem.as_str())
+}
+
+fn not_found() -> Reply {
+    Reply::Html {
+        status: 404,
+        body: "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>No such file</title></head><body><p>The app has no file at this address.</p></body></html>\n".to_owned(),
+        csp: crate::http::PAGE_CSP,
+    }
+}
+
+/// The file `rel` under `dir`, if it is one and really is in the folder (a link out of it is
+/// not followed): its path and size.
+fn real_file(dir: &Path, rel: &str) -> Option<(PathBuf, u64)> {
+    let root = dir.canonicalize().ok()?;
+    let p = root.join(rel).canonicalize().ok()?;
+    if !p.starts_with(&root) {
+        return None;
+    }
+    let m = std::fs::metadata(&p).ok()?;
+    m.is_file().then(|| (p, m.len()))
+}
+
+/// `GET /app/<rel>`: the file at `rel` under `dir`. An address whose last part has no
+/// extension is one of the app's own screens: the folder's `index.html` (the app finds the
+/// screen from the address). Refused with a 404: a part that is not plain ([`plain_part`]),
+/// a file that is not there or not in the folder. Over [`APP_FILE_MAX`]: 413. `rel` is not
+/// decoded. Without a folder: a page saying the app is not included.
 pub fn app_file(dir: Option<&Path>, rel: &str) -> Reply {
     let Some(dir) = dir else {
         return Reply::Html { status: 404, body: NO_APP.to_owned(), csp: crate::http::PAGE_CSP };
     };
-    let plain = !rel.is_empty()
-        && rel.split('/').all(|part| {
-            !part.is_empty() && part != "." && part != ".." && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
-        });
-    let file = if plain {
-        let p = dir.join(rel);
-        let inside = Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)));
-        if inside && p.is_file() { Some(p) } else { None }
+    let parts: Vec<&str> = rel.split('/').collect();
+    let last = parts.last().copied().unwrap_or_default();
+    let screen = !last.contains('.');
+    let wanted = if rel.is_empty() || (screen && !last.starts_with('.')) {
+        // `/app/` itself, or a screen: the file if there is one of that name, else the page.
+        if !rel.is_empty() && parts.iter().all(|p| plain_part(p)) { real_file(dir, rel).or_else(|| real_file(dir, "index.html")) } else { real_file(dir, "index.html") }
+    } else if parts.iter().all(|p| plain_part(p)) {
+        real_file(dir, rel)
     } else {
         None
     };
-    let path = file.unwrap_or_else(|| dir.join("index.html"));
+    let Some((path, len)) = wanted else { return not_found() };
+    if len > APP_FILE_MAX {
+        return Reply::Html {
+            status: 413,
+            body: format!("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>File too large</title></head><body><p>This file of the app is over {} MB, too large for the mock to send.</p></body></html>\n", APP_FILE_MAX / (1024 * 1024)),
+            csp: crate::http::PAGE_CSP,
+        };
+    }
     match std::fs::read(&path) {
         Ok(bytes) => Reply::File { bytes, content_type: content_type(&path) },
-        Err(_) => Reply::Html { status: 404, body: NO_APP.to_owned(), csp: crate::http::PAGE_CSP },
+        Err(_) => not_found(),
     }
 }

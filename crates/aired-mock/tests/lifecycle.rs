@@ -45,19 +45,43 @@ fn stopping_ends_every_connection_and_thread() {
     drop(idle);
 }
 
+/// The program, killed and waited for when the test ends, passed or failed.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn the_program_says_where_it_is_and_answers() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aired-mock"))
-        .args(["--port", "0", "--token", TOKEN])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the program starts");
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
-    let first = lines.next().and_then(Result::ok).unwrap_or_default();
-    let second = lines.next().and_then(Result::ok).unwrap_or_default();
+    let mut child = Child(
+        Command::new(env!("CARGO_BIN_EXE_aired-mock"))
+            .args(["--port", "0", "--token", TOKEN])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the program starts"),
+    );
+    // Its first two lines, read on a thread so that a program that prints nothing fails the
+    // test instead of hanging it.
+    let out = child.0.stdout.take().expect("stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let line = || rx.recv_timeout(Duration::from_secs(20)).expect("a line within 20 s");
+    let first = line();
+    let second = line();
     let url = first.split_whitespace().find(|w| w.starts_with("http://127.0.0.1:")).expect("the address").to_owned();
+    assert!(first.contains(&format!("/mock#key={TOKEN}")), "{first}");
     assert!(second.starts_with(&format!("Key for the app: {TOKEN}")), "{second}");
     assert!(second.contains("/app/#key="), "{second}");
     let hostport = url.trim_start_matches("http://").trim_end_matches('/');
@@ -68,8 +92,7 @@ fn the_program_says_where_it_is_and_answers() {
     let _ = s.read_to_string(&mut out);
     assert!(out.starts_with("HTTP/1.1 200 "), "{out}");
     assert!(out.ends_with(r#"{"stations":["wxyz-fm","kabc-am"]}"#), "{out}");
-    child.kill().expect("stopped");
-    child.wait().expect("ended");
+    drop(child);
 }
 
 #[test]
@@ -81,5 +104,9 @@ fn a_bad_key_or_a_port_in_use_is_said_plainly() {
     let port = t.port().to_string();
     let out = Command::new(env!("CARGO_BIN_EXE_aired-mock")).args(["--port", &port]).output().expect("runs");
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).starts_with(&format!("Port {port} is already in use")), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.starts_with(&format!("Port {port} is already in use")), "{out:?}");
+    // The port it suggests is a real one.
+    let suggested: u16 = said.rsplit("--port ").next().and_then(|n| n.trim().trim_end_matches('.').parse().ok()).expect("a port suggested");
+    assert!(suggested >= 1024, "{said}");
 }

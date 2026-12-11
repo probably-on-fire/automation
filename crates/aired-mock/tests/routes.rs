@@ -304,7 +304,6 @@ fn routes_not_built_in_this_version() {
         ("POST", "/api/v1/stations/wxyz-fm/log/check?date=2026-12-11"),
         ("PUT", "/api/v1/stations/wxyz-fm/log?date=2026-12-11"),
         ("GET", "/api/v1/stations/wxyz-fm/log/versions?date=2026-12-11"),
-        ("GET", "/api/v1/stations/wxyz-fm/log?date=2026-12-11&version=2"),
         ("GET", "/api/v1/stations/wxyz-fm/library/x1/audio"),
         ("GET", "/api/v1/stations/wxyz-fm/settings"),
         ("GET", "/api/v1/stations/wxyz-fm/assistant"),
@@ -315,6 +314,10 @@ fn routes_not_built_in_this_version() {
         assert_eq!(a.status, 501, "{method} {path}: {a:?}");
         same_json(&a.json(), &not_built, &[]);
     }
+    // A version of the log: refused as an Aired built today refuses an unknown parameter.
+    let v = t.api("GET", "/api/v1/stations/wxyz-fm/log?date=2026-12-11&version=2", None);
+    assert_eq!(v.status, 400);
+    assert_eq!(v.json(), json!({"error": "the only query parameter here is date=YYYY-MM-DD"}));
     // The one that takes no key.
     assert_eq!(t.request("POST", "/api/v1/pairing/claim", &[], Some(b"{}")).status, 501);
     // A station that does not exist is still 404.
@@ -344,7 +347,7 @@ fn app_from_its_folder() {
     std::fs::write(dir.join("index.html"), "<!DOCTYPE html><title>app</title>").expect("write");
     std::fs::write(dir.join("assets").join("main.dart.js"), "1;").expect("write");
     // Beside the app's folder, not in it.
-    std::fs::write(root.path().join("secret.txt"), "no").expect("write");
+    std::fs::write(root.path().join("secret.txt"), "SECRET").expect("write");
     let t = T::with_app(Some(dir));
     let index = t.request("GET", "/app/", &[], None);
     assert_eq!(index.status, 200);
@@ -354,12 +357,103 @@ fn app_from_its_folder() {
     assert_eq!(js.status, 200);
     assert_eq!(js.text(), "1;");
     assert!(js.header("Content-Type").is_some_and(|c| c.starts_with("text/javascript")));
-    // Not a file: the app's own page (it finds its screen from the address).
-    for path in ["/app/board/wxyz-fm", "/app/../secret.txt", "/app/%2e%2e/secret.txt", "/app/assets/../../secret.txt"] {
+    // A screen of the app (no extension): the app's own page (it finds the screen from the
+    // address), also when the address tries to leave the folder.
+    for path in ["/app/board/wxyz-fm", "/app/settings", "/app/../secret", "/app/assets/../../secret", "/app/.git/config"] {
         let a = t.request("GET", path, &[], None);
         assert_eq!(a.status, 200, "{path}");
         assert_eq!(a.text(), "<!DOCTYPE html><title>app</title>", "{path}");
     }
+    // A file that is not there, or not to be served: 404, never the page or another file.
+    for path in [
+        "/app/assets/missing.js",
+        "/app/../secret.txt",
+        "/app/%2e%2e/secret.txt",
+        "/app/assets/../../secret.txt",
+        "/app/..\\secret.txt",
+        "/app/C:/secret.txt",
+        "/app/assets//main.dart.js",
+        "/app//etc/passwd.txt",
+        "/app/secret.txt%00.js",
+        "/app/index.html.",
+        "/app/assets/main.dart.js.",
+        "/app/.env",
+        "/app/.hidden.js",
+        "/app/.git/HEAD.txt",
+        "/app/CON",
+        "/app/con.txt",
+        "/app/assets/Nul.js",
+        "/app/aux.html",
+        "/app/COM1.js",
+        "/app/lpt9",
+        "/app/prn.",
+    ] {
+        let a = t.request("GET", path, &[], None);
+        let sent = a.text();
+        if path.rsplit('/').next().is_some_and(|l| !l.contains('.')) {
+            // Device names with no extension are screens: the page, never the device.
+            assert_eq!(a.status, 200, "{path}");
+            assert_eq!(sent, "<!DOCTYPE html><title>app</title>", "{path}");
+        } else {
+            assert_eq!(a.status, 404, "{path}: {sent}");
+            assert!(sent.contains("The app has no file at this address."), "{path}: {sent}");
+        }
+        assert!(!sent.contains("SECRET"), "{path}: the secret: {sent}");
+    }
+}
+
+/// Hidden files, files named as Windows devices and names ending in a dot are not served even
+/// when they are in the folder; a file over the size limit is refused with a plain 413.
+#[test]
+fn app_files_not_served() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("app");
+    std::fs::create_dir_all(dir.join(".git")).expect("dirs");
+    std::fs::write(dir.join("index.html"), "page").expect("write");
+    std::fs::write(dir.join(".env"), "SECRET").expect("write");
+    std::fs::write(dir.join(".git").join("config.txt"), "SECRET").expect("write");
+    // Windows cannot make these names; elsewhere they are plain files, and still refused.
+    if !cfg!(windows) {
+        std::fs::write(dir.join("con.txt"), "SECRET").expect("write");
+        std::fs::write(dir.join("LPT1.js"), "SECRET").expect("write");
+    }
+    let big = std::fs::File::create(dir.join("big.bin")).expect("create");
+    big.set_len(aired_mock::pages::APP_FILE_MAX + 1).expect("size");
+    drop(big);
+    let t = T::with_app(Some(dir));
+    for path in ["/app/.env", "/app/.git/config.txt", "/app/con.txt", "/app/LPT1.js"] {
+        let a = t.request("GET", path, &[], None);
+        assert_eq!(a.status, 404, "{path}");
+        assert!(!a.text().contains("SECRET"), "{path}");
+    }
+    let big = t.request("GET", "/app/big.bin", &[], None);
+    assert_eq!(big.status, 413);
+    assert!(big.text().contains("too large for the mock to send"), "{}", big.text());
+}
+
+/// A link in the folder to a file outside it is not followed.
+#[cfg(unix)]
+#[test]
+fn app_links_out_of_the_folder_are_not_followed() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("app");
+    std::fs::create_dir_all(&dir).expect("dirs");
+    std::fs::write(dir.join("index.html"), "page").expect("write");
+    std::fs::write(root.path().join("secret.txt"), "SECRET").expect("write");
+    std::fs::create_dir_all(root.path().join("outside")).expect("dirs");
+    std::fs::write(root.path().join("outside").join("x.js"), "SECRET").expect("write");
+    std::fs::write(dir.join("real.js"), "ok").expect("write");
+    std::os::unix::fs::symlink(root.path().join("secret.txt"), dir.join("link.txt")).expect("link");
+    std::os::unix::fs::symlink(root.path().join("outside"), dir.join("assets")).expect("link");
+    std::os::unix::fs::symlink(dir.join("real.js"), dir.join("inside.js")).expect("link");
+    let t = T::with_app(Some(dir));
+    for path in ["/app/link.txt", "/app/assets/x.js"] {
+        let a = t.request("GET", path, &[], None);
+        assert_eq!(a.status, 404, "{path}");
+        assert!(!a.text().contains("SECRET"), "{path}");
+    }
+    // A link that stays in the folder is fine.
+    assert_eq!(t.request("GET", "/app/inside.js", &[], None).text(), "ok");
 }
 
 #[test]
@@ -371,7 +465,12 @@ fn the_mock_page_has_its_buttons() {
     for b in ["Make it go silent", "Stop the engines", "Drop the connection", "Slow connection", "Back to normal"] {
         assert!(page.contains(b), "{b}");
     }
-    assert!(page.contains(&format!("/app/#key={TOKEN}")));
+    // The key is not in the page: it comes in the address after "#".
+    assert!(!page.contains(TOKEN), "the page holds no key");
+    assert!(page.contains("location.hash"));
+    let state = t.request("GET", "/mock/state", &[], None);
+    assert_eq!(state.status, 200);
+    assert!(!state.text().contains(TOKEN));
     assert!(!page.contains("http://") && !page.contains("https://"), "nothing from elsewhere");
     let unknown = t.request("POST", "/mock/scenario/nope", &[], Some(b""));
     assert_eq!(unknown.status, 404);

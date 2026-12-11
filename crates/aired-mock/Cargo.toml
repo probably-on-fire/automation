@@ -20,6 +20,9 @@ time.workspace = true
 tungstenite.workspace = true
 
 [dev-dependencies]
+# Tests only: the real control API server, to hold the mock's copy of its rules to it
+# (tests/drift.rs). The program itself still depends on no other Aired crate.
+aired-station = { path = "../aired-station" }
 tempfile.workspace = true
 
 [lints]

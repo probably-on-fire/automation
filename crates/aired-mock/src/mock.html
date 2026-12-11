@@ -30,10 +30,12 @@ controls no real station. Its songs move on by themselves, and the buttons in th
 change it.</p>
 
 <div class="links">
-  <a href="/app/#key={{KEY}}" target="_blank" rel="noopener">Open the app</a>
+  <a id="app" href="/app/" target="_blank" rel="noopener">Open the app</a>
   <a href="/" target="_blank" rel="noopener">Open Aired's own status page</a>
 </div>
-<p class="note">The key the app and the status page need: <code>{{KEY}}</code></p>
+<p class="note" id="key-note">The key the app and the status page need is in the window where the mock
+was started. Open this page from the address shown there (it ends with <code>#key=</code> and the key)
+to have it here.</p>
 
 <div class="now" aria-live="polite">
   <b id="headline">Everything is normal.</b>
@@ -59,6 +61,18 @@ again. Press <b>Back to normal</b> to end it at once.</p>
 </main>
 <script>
 "use strict";
+// The key comes in the address after "#" (never sent to the mock), so this page does not
+// hold it: another page cannot read it from here.
+(function () {
+  const m = /(?:^#|&)key=([0-9a-f]{64})(?:&|$)/.exec(location.hash);
+  if (!m) return;
+  document.getElementById("app").href = "/app/#key=" + m[1];
+  const note = document.getElementById("key-note");
+  note.textContent = "The key the app and the status page need: ";
+  const code = document.createElement("code");
+  code.textContent = m[1];
+  note.appendChild(code);
+})();
 const names = {
   "silent": "The programme has gone silent",
   "engines-stopped": "The engines have stopped",

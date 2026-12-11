@@ -122,6 +122,7 @@ dependencies = [
 name = "aired-mock"
 version = "0.1.0"
 dependencies = [
+ "aired-station",
  "clap",
  "getrandom",
  "serde",

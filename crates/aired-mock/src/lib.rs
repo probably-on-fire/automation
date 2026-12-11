@@ -67,6 +67,12 @@ pub fn valid_token(t: &str) -> bool {
     t.len() == 64 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The port to suggest when `port` is in use: two on, or 8790 when that is no port to choose
+/// (past 65535, or a port below 1024 that needs an administrator).
+pub fn other_port(port: u16) -> u16 {
+    port.checked_add(2).filter(|p| *p >= 1024).unwrap_or(8790)
+}
+
 impl Mock {
     /// Starts the mock on 127.0.0.1. The error is a sentence for the person who started it.
     pub fn start(options: Options) -> Result<Mock, String> {
@@ -80,7 +86,7 @@ impl Mock {
                 format!(
                     "Port {} is already in use, perhaps by another copy of the mock. Close it, or start this one with --port and another number, such as --port {}.",
                     options.port,
-                    options.port.wrapping_add(2)
+                    other_port(options.port)
                 )
             } else {
                 format!("The mock cannot listen on 127.0.0.1 port {}: {e}", options.port)
@@ -150,5 +156,19 @@ impl Drop for Mock {
         if self.accept.is_some() {
             self.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_port_suggested_is_one_to_choose() {
+        assert_eq!(other_port(8788), 8790);
+        assert_eq!(other_port(65534), 8790);
+        assert_eq!(other_port(65535), 8790);
+        assert_eq!(other_port(80), 8790);
+        assert_eq!(other_port(1022), 1024);
     }
 }

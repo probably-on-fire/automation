@@ -67,11 +67,12 @@ fn main() -> ExitCode {
     };
     let base = format!("http://{}", mock.addr());
     let app = format!("{base}/app/#key={}", mock.token());
-    println!("Aired mock (a pretend station) is answering at {base}/ - pretend troubles at {base}/mock");
+    let troubles = format!("{base}/mock#key={}", mock.token());
+    println!("Aired mock (a pretend station) is answering at {base}/ - pretend troubles at {troubles}");
     println!("Key for the app: {}   Open the app: {app}", mock.token());
     println!("Press Ctrl+C or close this window to stop it.");
     if args.open {
-        let page = if has_app { app.clone() } else { format!("{base}/mock") };
+        let page = if has_app { app.clone() } else { troubles.clone() };
         open_browser(&page);
     }
     loop {
