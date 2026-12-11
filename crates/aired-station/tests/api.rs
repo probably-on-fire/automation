@@ -715,3 +715,57 @@ fn extra_route_set_none_falls_through_to_404() {
     assert!(page.header("Content-Type").unwrap().starts_with("text/html"));
     still_answers(&api);
 }
+
+/// Claims the station routes, `/api/v1/z` and `/api/v1/boom` (which panics).
+struct Greedy;
+
+impl api::RouteSet for Greedy {
+    fn handle(&self, req: &api::ApiRequest<'_>, _who: api::Principal) -> Option<api::Reply> {
+        match req.segments[..] {
+            ["", "api", "v1", "stations", ..] | ["", "api", "v1", "z"] => Some(api::Reply::refused(418, "greedy", "the first route set")),
+            ["", "api", "v1", "boom"] => panic!("a route set that panics"),
+            _ => None,
+        }
+    }
+}
+
+/// Claims `/api/v1/z` too: never reached, the first set answers it.
+struct Second;
+
+impl api::RouteSet for Second {
+    fn handle(&self, req: &api::ApiRequest<'_>, _who: api::Principal) -> Option<api::Reply> {
+        matches!(req.segments[..], ["", "api", "v1", "z"]).then(|| api::Reply::ok(serde_json::json!({"set": "second"})))
+    }
+}
+
+#[test]
+fn route_sets_cannot_shadow_station_routes() {
+    let api = serve_routes(ServeOptions::default(), vec![Box::new(Greedy), Box::new(Second)]);
+    // The station routes answer first, with their own 200, 405 and 404.
+    still_answers(&api);
+    let a = get(&api, "/api/v1/stations/wtst/status", Some(TOKEN));
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(a.json()["station"], "wtst");
+    let a = post(&api, "/api/v1/stations/wtst/status", "{}");
+    assert_eq!(a.status, 405, "{a:?}");
+    let a = get(&api, "/api/v1/stations/nope/status", Some(TOKEN));
+    assert_eq!(a.status, 404, "{a:?}");
+    assert_eq!(a.json()["error"], "no such station");
+    let a = post(&api, "/api/v1/stations/wtst/commands", r#"{"command":"skip","who":"t","reason":"test"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(api.fake.commands.lock().unwrap().len(), 1);
+    // A path no station route answers goes to the route sets: the first that answers wins.
+    let a = get(&api, "/api/v1/stations/wtst/other", Some(TOKEN));
+    assert_eq!(a.status, 418, "{a:?}");
+    let a = get(&api, "/api/v1/z", Some(TOKEN));
+    assert_eq!(a.status, 418, "{a:?}");
+    assert_eq!(a.json(), serde_json::json!({"error": "the first route set", "code": "greedy"}));
+    // The page is answered before the token and the route sets.
+    let a = send(&api, b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(a.status, 405, "{a:?}");
+    // A route set that panics is answered 500, and the server goes on answering.
+    let a = get(&api, "/api/v1/boom", Some(TOKEN));
+    assert_eq!(a.status, 500, "{a:?}");
+    assert_plain(&a);
+    still_answers(&api);
+}

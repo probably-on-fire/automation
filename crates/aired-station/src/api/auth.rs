@@ -16,7 +16,6 @@ pub enum Principal {
     Operator,
 }
 
-
 /// Reads the token in `<runtime_dir>/api-token`, or makes one (32 random bytes in hex, the file
 /// readable by its user only) when the file is missing or does not hold one. On Unix a token
 /// file that belongs to another user, or that others can read or write, is not trusted (it

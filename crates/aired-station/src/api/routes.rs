@@ -15,7 +15,6 @@ use std::sync::Arc;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
 
-
 fn date_param(req: &HttpRequest) -> Result<Date, Reply> {
     let q = query(req, &["date"]).ok_or_else(|| Reply::error(400, "the only query parameter here is date=YYYY-MM-DD"))?;
     q.get("date")
@@ -125,7 +124,6 @@ fn status_reply(status: Option<Arc<Status>>) -> Reply {
 pub(super) fn method_not_allowed(allow: &'static str) -> Reply {
     Reply(Body::Json { status: 405, body: json!({"error": format!("this route answers {allow} only")}), extra: vec![("Allow", allow)] })
 }
-
 
 fn alarms_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Path) -> Reply {
     let Some(q) = query(req, &["history"]) else { return Reply::error(400, "the only query parameter here is history=1") };

@@ -194,6 +194,7 @@ impl Reply {
         Reply(Body::Json { status, body, extra })
     }
 }
+
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         101 => "Switching Protocols",

@@ -38,13 +38,13 @@
 //! when the runtime folder is under their profile) and read at each start. It is compared in
 //! constant time and never logged, echoed or written to the audit.
 //!
-//! **Route sets.** After the `Host` check and the token, the station routes ([`routes`]) answer
+//! **Route sets.** After the `Host` check and the token, the station routes (`routes`) answer
 //! first; what they do not answer goes to each [`RouteSet`] given to [`start`], in order, and
 //! what none of them answers is 404. A route set sees the request ([`ApiRequest`]) and who sent
 //! it ([`Principal`]), and answers with a [`Reply`].
 //!
-//! The parts: [`http`] (reading a request, writing an answer), [`auth`] (the token, `Host` and
-//! `Origin`), [`routes`] (the station routes), [`history`] (history files, the planned log).
+//! The parts: `http` (reading a request, writing an answer), `auth` (the token, `Host` and
+//! `Origin`), `routes` (the station routes), `history` (history files, the planned log).
 
 mod auth;
 mod history;
