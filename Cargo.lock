@@ -48,6 +48,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aired-client"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "aired-engine"
 version = "0.1.0"
 dependencies = [
