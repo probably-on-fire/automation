@@ -231,10 +231,13 @@ pub struct AiredCheck {
     pub rows_bad: Vec<RowCheck>,
     /// Rows the kill allowance was used for, with the under-credit.
     pub under_credited: Vec<RowCheck>,
-    /// Rows the kill hit that are credited with blocks the tap has no record of at all (it
-    /// had not been written that far when the output was killed): not over-credit.
+    /// Rows that failed for showing more than the tap, where the excess is no more than the
+    /// row's blocks just after an output kill that the tap has no record of at all: the
+    /// killed output's tap may have stopped short of what it played (see
+    /// [`KILL_TAP_LAG_BLOCKS`]). They are in `rows_bad` all the same: the tap cannot tell
+    /// that from over-credit, so the check fails and the run must be made again.
     #[serde(default)]
-    pub beyond_tap: Vec<RowCheck>,
+    pub tap_may_have_lagged: Vec<RowCheck>,
     /// `gap` lines in the record.
     pub gap_lines: u64,
     /// Blocks the reference has audio for that no row covers: (first, last) of each hole.
@@ -249,9 +252,11 @@ pub const KILL_UNDER_CREDIT_BLOCKS: u64 = 20;
 /// The most a row the kill hit may be under-credited.
 pub const KILL_UNDER_CREDIT_MS: u64 = 150;
 /// The tap is written by the output's main thread, a tick (50 ms) or more behind the audio
-/// callback; killed hard, the output leaves a tap that ends up to this many blocks before the
-/// last block it played (a main thread half a second late, on a loaded machine). The record
-/// is written from the playhead, so it may credit those blocks: the tap cannot say.
+/// callback; killed hard on a loaded machine, the output can leave a tap that ends before the
+/// last block its record credits (the record is recovered from the playhead, less 11
+/// blocks). Over-credit is **never** accepted on that account: a row that shows more than the
+/// tap fails. This is only how far after the kill block a failing row's untapped blocks are
+/// looked for, to say in the failure that the tap may be what is short.
 pub const KILL_TAP_LAG_BLOCKS: u64 = 50;
 
 /// The rule the record uses: some of it on air, and at most 500 ms (or a tenth) missing.
@@ -263,10 +268,9 @@ pub fn aired_rule(on_air_ms: u64, length_ms: u64) -> bool {
 /// range lies inside `window`: each row's `on_air_ms` must be the count of distinct blocks of
 /// its range the tap shows played from an engine while not `stopped`, × 10; its `aired` must
 /// follow [`aired_rule`]. A row overlapping one of `kill_blocks` (an output killed hard: the
-/// last block its tap has) may show up to 0.15 s less, and may show more only by blocks of
-/// its own in the [`KILL_TAP_LAG_BLOCKS`] after the kill block that the tap has **no record
-/// of at all**, from any source (never by a block the tap shows was not an engine's). There
-/// must be no gap line, and every block of `window` the
+/// last block its tap has) may show up to 0.15 s less, **never more**: any row that shows
+/// more than the tap fails (one that may be the tap's own lag at the kill is also listed in
+/// `tap_may_have_lagged`, for the failure's text). There must be no gap line, and every block of `window` the
 /// reference has audio for must be inside some row: a block whose reference checksum is
 /// `silent` (digital silence: the engine's own between a chain that ended early and the next
 /// hard item, where nothing is scheduled) need not be.
@@ -305,8 +309,8 @@ pub fn check_aired<E: Expected + ?Sized>(
             .filter(|b| !tapped.contains(b) && !stopped(*b) && kill_blocks.iter().any(|k| *b > *k && *b - *k <= KILL_TAP_LAG_BLOCKS))
             .count() as u64
             * 10;
-        let beyond_tap = kill && on_air_ms > tap && on_air_ms - tap <= untapped;
-        let credit_ok = on_air_ms == tap || (kill && on_air_ms <= tap && tap - on_air_ms <= KILL_UNDER_CREDIT_MS) || beyond_tap;
+        let tap_may_have_lagged = kill && on_air_ms > tap && on_air_ms - tap <= untapped;
+        let credit_ok = on_air_ms == tap || (kill && on_air_ms <= tap && tap - on_air_ms <= KILL_UNDER_CREDIT_MS);
         let rule_ok = aired == aired_rule(on_air_ms, (eb - sb) * 10);
         let row = RowCheck {
             item_id: l["item_id"].as_str().unwrap_or("?").to_owned(),
@@ -320,9 +324,10 @@ pub fn check_aired<E: Expected + ?Sized>(
         };
         c.rows_checked += 1;
         if !row.ok {
+            if tap_may_have_lagged {
+                c.tap_may_have_lagged.push(row.clone());
+            }
             c.rows_bad.push(row);
-        } else if beyond_tap {
-            c.beyond_tap.push(row);
         } else if row.kill_allowance {
             c.under_credited.push(row);
         }
@@ -714,29 +719,20 @@ mod tests {
         assert_eq!(check_aired(&lines, &taps, &every_block, &not_stopped, 0..300, &[150], 1).rows_bad.len(), 1);
         let lines = vec![row("b", 100, 200, 1000, true)];
         assert_eq!(check_aired(&lines, &taps, &every_block, &not_stopped, 0..300, &[150], 1).rows_bad.len(), 1);
-        // Killed with the tap 30 blocks behind the audio (it ends at block 149; the output
-        // started again writes it from 200): the row may be credited with up to those 30
-        // blocks the tap never got to, since the record goes by the playhead...
+        // Over-credit is never accepted, a kill or not. Killed with the tap ending at block
+        // 149 (the output started again writes it from 200), a row credited past the tap
+        // fails; the failure notes when the tap itself may be what is short.
         let cut: Vec<TapRecord> = engine_taps(300).into_iter().filter(|t| !(150..200).contains(&t.block_index)).collect();
         let lines = vec![row("b", 100, 180, 500, false)];
         assert!(check_aired(&lines, &cut, &every_block, &not_stopped, 0..300, &[149], 1).rows_bad.is_empty());
-        let lines = vec![row("b", 100, 180, 800, true)];
-        let c = check_aired(&lines, &cut, &every_block, &not_stopped, 0..300, &[149], 1);
-        assert_eq!((c.rows_bad.len(), c.beyond_tap.len(), c.under_credited.len()), (0, 1, 0));
-        // ...never with more than the row has there, nor further than half a second on...
-        let lines = vec![row("b", 100, 180, 810, true)];
-        assert_eq!(check_aired(&lines, &cut, &every_block, &not_stopped, 0..300, &[149], 1).rows_bad.len(), 1);
-        let far: Vec<TapRecord> = engine_taps(400).into_iter().filter(|t| !(150..300).contains(&t.block_index)).collect();
-        let lines = vec![row("b", 100, 260, 1_010, false)];
-        assert_eq!(check_aired(&lines, &far, &every_block, &not_stopped, 0..400, &[149], 1).rows_bad.len(), 1);
-        // ...nor with a block the tap shows was the fallback's, nor without a kill.
-        let mut fell = engine_taps(300);
-        for t in &mut fell[150..180] {
-            t.source = Source::Fallback;
+        for (ms, noted) in [(510, 1), (800, 1), (810, 0)] {
+            let lines = vec![row("b", 100, 180, ms, ms >= 720)];
+            let c = check_aired(&lines, &cut, &every_block, &not_stopped, 0..300, &[149], 1);
+            assert_eq!((c.rows_bad.len(), c.tap_may_have_lagged.len()), (1, noted), "{ms} ms credited, the tap shows 500");
         }
         let lines = vec![row("b", 100, 180, 800, true)];
-        assert_eq!(check_aired(&lines, &fell, &every_block, &not_stopped, 0..300, &[149], 1).rows_bad.len(), 1);
-        assert_eq!(check_aired(&lines, &cut, &every_block, &not_stopped, 0..300, &[], 1).rows_bad.len(), 1);
+        let c = check_aired(&lines, &cut, &every_block, &not_stopped, 0..300, &[], 1);
+        assert_eq!((c.rows_bad.len(), c.tap_may_have_lagged.len()), (1, 0));
         // A block played twice counts once.
         let mut twice = engine_taps(100);
         twice.extend((50..100).map(|b| rec(b, Source::EngineB, 2000 + b)));
