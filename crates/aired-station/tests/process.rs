@@ -206,15 +206,18 @@ impl Supervisor {
 /// Kills, when the test ends however it ends, every supervisor it started and every process
 /// any of them reported (by pid: adopted and left-running processes are nobody's `Child`).
 /// These tests run on a production server: a pid is killed only if it runs the expected
-/// Aired program and started after the test began (see [`kill_test_process`]).
+/// Aired program and started after the test began (see [`kill_test_process`]). The
+/// supervisors' event files live in a folder of its own (not a rig's), so it can read them
+/// whatever was dropped before it.
 struct Cleanup {
     began: SystemTime,
+    events_dir: tempfile::TempDir,
     sups: Vec<Supervisor>,
 }
 
 impl Default for Cleanup {
     fn default() -> Self {
-        Cleanup { began: SystemTime::now(), sups: Vec::new() }
+        Cleanup { began: SystemTime::now(), events_dir: tempfile::tempdir().unwrap(), sups: Vec::new() }
     }
 }
 
@@ -280,8 +283,8 @@ impl Cleanup {
     /// Starts `aired-station --settings <rig> <extra>` from `bin` (default: the built one).
     fn start(&mut self, rig: &Rig, extra: &[&str], bin: Option<&Path>) -> usize {
         let n = self.sups.len();
-        let out = rig.root.join(format!("supervisor-{n}.out"));
-        let err = rig.root.join(format!("supervisor-{n}.err"));
+        let out = self.events_dir.path().join(format!("supervisor-{n}.out"));
+        let err = self.events_dir.path().join(format!("supervisor-{n}.err"));
         let mut cmd = Command::new(bin.map_or_else(supervisor_exe, Path::to_path_buf));
         cmd.arg("--settings")
             .arg(&rig.settings)
@@ -627,12 +630,14 @@ fn engine_fresh(rig: &Rig, station: &str, role: &str, pid: u32) -> bool {
 #[test]
 fn early_supervisor_death_leaves_no_second_copies() {
     let _serial = serial();
-    // Declared before the Cleanup so it is dropped after it: the Cleanup reads the events in
-    // the rig's folder to find what to kill.
+    // Every try's rig is kept (declared before the Cleanup, so dropped after it) until the
+    // test ends, however it ends.
+    let mut rigs: Vec<Rig> = Vec::new();
     let mut attempt = None;
     let mut c = Cleanup::default();
     for _ in 0..3 {
-        let rig = Rig::new(&["wtst"]);
+        rigs.push(Rig::new(&["wtst"]));
+        let rig = rigs.last().unwrap();
         let first = c.start(&rig, &[], None);
         let mut pids = Vec::new();
         let ok = wait_until(Duration::from_secs(5), || {
@@ -643,17 +648,17 @@ fn early_supervisor_death_leaves_no_second_copies() {
         c.sup(first).child.kill().unwrap();
         c.sup(first).child.wait().unwrap();
         let stale: Vec<&str> =
-            [("a", pids[1]), ("b", pids[2])].into_iter().filter(|(r, p)| !engine_fresh(&rig, "wtst", r, *p)).map(|(r, _)| r).collect();
+            [("a", pids[1]), ("b", pids[2])].into_iter().filter(|(r, p)| !engine_fresh(rig, "wtst", r, *p)).map(|(r, _)| r).collect();
         if !stale.is_empty() {
-            attempt = Some((rig, pids, stale));
+            attempt = Some((rigs.len() - 1, pids, stale));
             break;
         }
         c.kill_everything();
     }
-    // Borrowed, not moved out: the rig must outlive the Cleanup (see above).
-    let Some((rig, pids, stale)) = attempt.as_ref() else {
+    let Some((at, pids, stale)) = attempt.as_ref() else {
         panic!("in three tries the supervisor never died before an engine's first heartbeat")
     };
+    let rig = &rigs[*at];
     eprintln!("engines without a fresh heartbeat when the supervisor died: {stale:?}");
 
     let second = c.start(rig, &[], None);

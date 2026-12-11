@@ -412,7 +412,9 @@ impl Proc {
     /// The supervisor was not watching for `gap`, until `now` (its own process stood still: a
     /// VM pause, a machine-wide stall). Heartbeats are timed from now, so the gap is never
     /// taken for a hang of the processes, which stood still with it, and the hang checks start
-    /// `gap` later than they would have (a start-up grace keeps the part not yet used).
+    /// `gap` later than they would have (a start-up grace keeps the part not yet used). The
+    /// same for a process waited for: an unknown one's evidence is timed from now, and a wait
+    /// for a spawn in progress is extended by `gap`.
     pub fn rebase(&mut self, now: Instant, gap: Duration) {
         self.watched_from = Some(now);
         if let Some((v, _)) = self.heartbeat {
@@ -420,6 +422,14 @@ impl Proc {
         }
         if let Some(from) = self.hang_checks_from {
             self.hang_checks_from = Some(from + gap);
+        }
+        // A process waited for is judged only over time actually watched: its evidence counts
+        // as seen now, and a wait for a spawn in progress lasts the gap longer.
+        if let Some(u) = self.unknown.as_mut() {
+            u.evidence_at = now;
+        }
+        if let Some(until) = self.spawn_until {
+            self.spawn_until = Some(until + gap);
         }
     }
 
@@ -750,6 +760,36 @@ mod tests {
         q.rebase(t0 + s(30), s(30));
         assert_eq!(q.look(t0 + Duration::from_millis(34_999), |_| true, || hb(1)), None);
         assert_eq!(q.look(t0 + s(35), |_| true, || hb(1)), Some(Change::Hung));
+    }
+
+    #[test]
+    fn a_freeze_while_waiting_for_an_unknown_process_is_not_a_lack_of_evidence() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let repeat = Duration::from_secs(600);
+        let none = UnknownCheck { alive_named: true, names_this: false, fresh: false };
+        let fresh = UnknownCheck { alive_named: true, names_this: false, fresh: true };
+        let mut p = Proc::new(Kind::EngineA);
+        p.wait_for_unknown(77, t0);
+        assert_eq!(p.judge_unknown(t0 + ms(1_000), fresh, repeat), UnknownVerdict::Wait);
+        // The machine stood still for 60 s; on the first look after it the heartbeat is not
+        // fresh (the process has not run yet either). Not given up.
+        p.rebase(t0 + ms(61_000), ms(60_000));
+        assert_eq!(p.judge_unknown(t0 + ms(61_000), none, repeat), UnknownVerdict::Wait);
+        assert_eq!(p.judge_unknown(t0 + ms(66_000), none, repeat), UnknownVerdict::Wait);
+        // Given up only after more than HANG_AFTER of watched time without evidence.
+        assert_eq!(p.judge_unknown(t0 + ms(66_001), none, repeat), UnknownVerdict::Gone);
+    }
+
+    #[test]
+    fn a_freeze_extends_the_wait_for_a_spawn_in_progress() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut p = Proc::new(Kind::Fallback);
+        p.wait_for_spawn(t0 + s(25));
+        p.rebase(t0 + s(10), s(8));
+        assert!(!p.spawn_wait_over(t0 + s(32)));
+        assert!(p.spawn_wait_over(t0 + s(33)));
     }
 
     #[test]

@@ -35,6 +35,18 @@ fn plant_status(state_dir: &Path, role: &str, pid: u32, heartbeat_ms: u64) {
     assert_eq!((st.pid, st.heartbeat_ms), (pid, heartbeat_ms));
 }
 
+/// A station that is stopped (every process it started stopped) when the test ends, however
+/// it ends.
+#[cfg(unix)]
+struct Stopping(Station);
+
+#[cfg(unix)]
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 fn of<'a>(events: &'a [StationEvent], kind: &Kind) -> Vec<&'a StationEvent> {
     events.iter().filter(|e| e.kind() == Some(kind)).collect()
 }
@@ -83,13 +95,15 @@ fn a_young_spawning_marker_is_waited_for_and_an_old_one_removed() {
     let a = st.procs().iter().find(|p| p.kind() == &Kind::EngineA).unwrap();
     assert_eq!(a.state(), ProcState::WaitingForSpawn);
     assert!(young.exists());
+    // Ticks a second apart (a longer gap would extend the wait by the time not watched).
     let mut later = Vec::new();
-    for step in 1..=23 {
+    for step in 1..=24 {
         later.extend(st.tick(t0 + Duration::from_secs(step)));
     }
     assert!(of(&later, &Kind::EngineA).is_empty(), "{later:?}");
-    // 26 s after the start the marker is over 30 s old.
-    let events = st.tick(t0 + Duration::from_secs(26));
+    // By 26 s after the start the marker is over 30 s old.
+    let mut events = st.tick(t0 + Duration::from_secs(25));
+    events.extend(st.tick(t0 + Duration::from_secs(26)));
     assert!(tried_to_start(&events, &Kind::EngineA), "{events:?}");
     assert!(!young.exists());
 }
@@ -124,17 +138,18 @@ fn a_child_record_that_cannot_be_written_is_reported() {
     let record = child_record_path(&s.runtime_dir, "wtst", &Kind::Library);
     fs::create_dir_all(&record).unwrap();
 
-    let mut st = Station::start(&s.stations[0], &s, bin.path());
-    let events = st.tick(Instant::now());
+    // Stopped by the guard if anything below panics.
+    let mut st = Stopping(Station::start(&s.stations[0], &s, bin.path()));
+    let events = st.0.tick(Instant::now());
     let lib_events = of(&events, &Kind::Library);
     let Some(StationEvent::Started { pid, .. }) = lib_events.first() else { panic!("{events:?}") };
     assert!(
         lib_events.iter().any(|e| matches!(e, StationEvent::RecordFailed { pid: p, error, .. } if p == pid && !error.is_empty())),
         "{events:?}"
     );
-    let p = st.procs().iter().find(|p| p.kind() == &Kind::Library).unwrap();
+    let p = st.0.procs().iter().find(|p| p.kind() == &Kind::Library).unwrap();
     assert_eq!(p.pid(), Some(*pid));
     assert!(!spawning_marker_path(&s.runtime_dir, "wtst", &Kind::Library).exists());
-    st.stop();
+    st.0.stop();
     assert!(!aired_station::os::alive(*pid));
 }

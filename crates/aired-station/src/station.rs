@@ -537,28 +537,16 @@ impl Station {
         if !(os::alive(pid) && os::name_is(pid, program)) {
             return UnknownCheck::default();
         }
-        let names_this = os::command_line(pid).is_some_and(|args| self.names_this(i, &args));
+        let rt = self.runtime_dir.display().to_string();
+        let kind = self.procs[i].kind();
+        let names_this = os::command_line(pid).is_some_and(|args| names_this(&args, &rt, &self.settings.id, kind));
         let fresh = self.probe(i, pid, now).heartbeat_ms.is_some_and(|hb| {
             hb <= wall_ms() + 1_000 && wall_ms().saturating_sub(hb) <= ADOPT_HEARTBEAT_WITHIN.as_millis() as u64
         });
         UnknownCheck { alive_named: true, names_this, fresh }
     }
 
-    /// Whether a command line is that of process `i` of this station: the same runtime folder
-    /// and station, and the same output name or engine role.
-    fn names_this(&self, i: usize, args: &[String]) -> bool {
-        let has = |flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
-        let rt = self.runtime_dir.display().to_string();
-        if !(has("--runtime-dir", &rt) && has("--station", &self.settings.id)) {
-            return false;
-        }
-        match self.procs[i].kind() {
-            Kind::Output(name) => has("--name", name),
-            Kind::EngineA | Kind::EngineB => self.procs[i].kind().engine_role().is_some_and(|r| has("--role", r)),
-            Kind::Fallback => args.iter().any(|a| a == "--audio-dir"),
-            Kind::Library => args.iter().any(|a| a == "watch"),
-        }
-    }
+
 
     /// The pid process `i`'s kind published about itself, if any.
     fn published_pid(&mut self, i: usize) -> Option<u32> {
@@ -679,6 +667,70 @@ impl Station {
     }
 }
 
+/// Whether a command line is that of `kind` of station `station` in runtime folder
+/// `runtime_dir`: each value must equal the flag's argument exactly (`wxyz` is not
+/// `wxyz-hd2`, `main` is not `main2`).
+fn names_this(args: &[String], runtime_dir: &str, station: &str, kind: &Kind) -> bool {
+    let has = |flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
+    if !(has("--runtime-dir", runtime_dir) && has("--station", station)) {
+        return false;
+    }
+    match kind {
+        Kind::Output(name) => has("--name", name),
+        Kind::EngineA | Kind::EngineB => kind.engine_role().is_some_and(|r| has("--role", r)),
+        Kind::Fallback => args.iter().any(|a| a == "--audio-dir"),
+        Kind::Library => args.iter().any(|a| a == "watch"),
+    }
+}
+
 fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn command_lines_match_only_their_own_station_and_process() {
+        let rt = "/run/aired";
+        let engine = |id: &str, role: &str| {
+            line(&["aired-engine", "--runtime-dir", rt, "--station", id, "--role", role, "--station-dir", "/s"])
+        };
+        let output = |id: &str, name: &str| {
+            line(&["aired-output", "--runtime-dir", rt, "--station", id, "--name", name, "--backend", "null"])
+        };
+        let ids = ["wxyz", "wxyz-hd2"];
+        let roles = [(Kind::EngineA, "a"), (Kind::EngineB, "b")];
+        let outputs = ["main", "main2"];
+        for id in ids {
+            for (kind, _) in &roles {
+                for (other_kind, other_role) in &roles {
+                    for other_id in ids {
+                        let want = id == other_id && kind == other_kind;
+                        assert_eq!(names_this(&engine(other_id, other_role), rt, id, kind), want, "{id} {kind} vs {other_id} {other_role}");
+                    }
+                }
+            }
+            for name in outputs {
+                let kind = Kind::Output(name.into());
+                for other_id in ids {
+                    for other_name in outputs {
+                        let want = id == other_id && name == other_name;
+                        assert_eq!(names_this(&output(other_id, other_name), rt, id, &kind), want, "{id} {name} vs {other_id} {other_name}");
+                    }
+                }
+                // An engine's command line is never an output's, nor the reverse.
+                assert!(!names_this(&engine(id, "a"), rt, id, &kind));
+            }
+            assert!(!names_this(&output(id, "main"), rt, id, &Kind::EngineA));
+        }
+        // Another runtime folder (another supervisor's) never matches, nor a prefix of it.
+        assert!(!names_this(&engine("wxyz", "a"), "/run/aired2", "wxyz", &Kind::EngineA));
+        assert!(!names_this(&engine("wxyz", "a"), "/run", "wxyz", &Kind::EngineA));
+    }
 }
