@@ -2,6 +2,11 @@
 
 ## Read this first
 
+**Newest first: the open issues were fixed on the evening of 2026-12-11 and the proof was run
+a fourth time (18:38 UTC). The next section, "The open issues, fixed", has what changed and
+that run's figures. The rest of this document describes the third run and the reviews
+before it; where the two differ, the next section is the one that holds.**
+
 On 2026-12-11 the finished station runtime was put through its proof on rvc-125, the Linux
 server with no sound card, three times: at 12:54 UTC; at 14:56 UTC after the final review
 of the whole plan had found faults and they had been fixed; and at 16:03 UTC after a second
@@ -33,9 +38,87 @@ played (the "tap").
 ordinary ones: a station in the Americas with no fixed-time item before mid-afternoon would
 have had a jump on air every day. The first fix for it then broke stations east of UTC
 (found by review the same day, before anything ran on a station). Both are fixed, and the
-proof of that is a test that sweeps 27 time zones, not the run described here. One kind of
-log is still not right: a log with no fixed-time item at all jumps once a day (decision 2).
-See "The final review and what it changed".
+proof of that is a test that sweeps time zones, not the run described here. (The one kind
+of log that was still not right that afternoon, a log with no fixed-time item at all, was
+fixed in the evening: next section.) See "The final review and what it changed".
+
+## The open issues, fixed (2026-12-11, evening)
+
+After the third run you said to fix what was known rather than carry it. This is what was
+done, in plain terms, and what the fourth run showed.
+
+**What changed on air**
+
+1. **A station whose logs have no fixed-time item no longer jumps at midnight UTC.** Such a
+   log is now read as if its first item had a fixed time. The day starts at that item's
+   time; whatever is still playing from the day before is closed there with the usual fade.
+   There is nothing left to warn about, so the two warning alarms for such logs are gone.
+2. **Tomorrow's log can be handed in at any time today.** Before, a log that arrived while a
+   run of items was on air had to wait for that run to end by itself, so a playlist-style
+   day could over-run into the next. Now the new log's fixed-time items close what is on
+   air at their time, exactly as if the log had been there all along. Only a log that
+   arrives after its own fixed-time item's time is too late for that item.
+3. **After a silence, the fallback lets go as the real audio comes back.** It used to stay
+   2 s longer and cover the start of the next item, which was then recorded "not aired". In
+   the fourth run the fallback ended 50 ms before the first sound and the next item played
+   whole and is recorded as aired. If the silence returns within 10 s the fallback is back
+   after 2 s, and each return makes the next hand-back wait longer, so it cannot go to and
+   fro.
+4. **A killed output no longer loses up to 5 s of the record.** The output that starts next
+   completes the dead one's record from what it left behind. In the fourth run the item on
+   air at the kill is recorded as aired, 8.79 s of its 9.01 s: 0.13 s is the time the output
+   really was down, and 0.09 s is the margin left uncredited on purpose (it used to be up
+   to 5 s, and the item was recorded "not aired").
+
+**What changed behind the scenes** (each was a real fault the reviewers had found and
+left for Plan 4): the supervisor no longer starts a second copy of a program when it cannot
+tell for a moment whether the first is still there; it no longer kills both engines because
+it could not read their status itself; it no longer makes a kill it cannot mark as its own
+(which used to count against the song on air); it raises an alarm when it is slow all the
+time; the record of what aired no longer leaves an unmarked hole when its place-keeping
+file is damaged, can no longer write rows twice when the disk fills, and can no longer
+claim audio it never read about; the library no longer converts everything again when its
+disk is unmounted; and there is a new warning, `log-runs-out`, 30 minutes before a log
+simply ends with nothing after it.
+
+**How the midnight rule was proved this time.** The test that sweeps time zones was
+extended first, and run against the old rule to see what it caught, before the rule was
+touched. It now covers 38 zones (every whole hour, India, Nepal, Newfoundland, central
+Australia, the Chatham Islands, and days on which the clocks go forward or back), eight
+shapes of log, and handing in the next day's log at six different moments in eight zones.
+The old rule failed exactly where the list of known limits said it would, and in the
+hand-in cases; the new rule passes every cell. The full table is in
+`.superpowers/sdd/2026-12-10-aired-station-runtime/open-issues-fix-report.md`.
+
+**The fourth run** (18:38 UTC, the same 12 minutes of faults, with two checks made
+stricter): **all 35 checks passed.** File:
+`bakeoff-results/rvc-125/station-run-null-default-20261211T183800Z.json`.
+
+| Check | Third run | Fourth run |
+|---|---|---|
+| Engine blocks compared with the reference, two stations | 71 797 + 71 218, 0 differ | 71 787 + 71 426, **0 differ** |
+| Fallback after the silent file | stayed 2.04 s into the next item (allowed: 2.5 s) | ended **0.05 s before** the sound (allowed: 0.3 s after, 0.12 s before) |
+| The item after the silent file | recorded "not aired" (lost 1.77 s) | **aired, whole** |
+| The item on air when the output was killed | recorded "not aired" (allowed: 5 s under-credit) | **aired**; 0.09 s under-credited (allowed: 0.15 s) |
+| What-aired rows checked | 62 + 59, 0 wrong, 0 holes | 62 + 59, **0 wrong, 0 holes, no gap lines** |
+| Commands heard after the request | 402.6–409.0 ms | 400.8–409.2 ms (limit 500 ms) |
+| 300 ppm station, worst distance from the clock | 0.44 ms | 0.42 ms |
+| Supervisor killed twice | every process adopted (9, 10) | every process adopted (9, 10) |
+| Critical alarms nothing explains | none | none |
+
+One new warning appears in the run's alarm list, and is true: `log-runs-out` (the test's
+logs end about 20 minutes after the start, with nothing after them).
+
+**Tests:** 967 pass, 0 fail, 11 ignored as before (they are the long runs), up from 935.
+The Windows programs still build with no warnings; they have still not been run.
+
+**What was not fixed, and why** is under "Carried to Plan 4", further down. In short:
+anything that needs Windows, a Mac or a real sound card; the features of the next plan
+(service, installer, access levels); recording the time replayed after a clock is set
+back; one supervisor thread for all stations; a repeat of a command carried out twice if
+the supervisor is killed in the same instant; two library programs run by hand at once.
+
+## The third run (16:03 UTC), as written that afternoon
 
 | Promised | What the run showed |
 |---|---|
@@ -740,22 +823,20 @@ planning warm, so the time does not grow with the library or the station's age.
 
 ## Known limits and what they mean on air
 
+(Rewritten on 2026-12-11, evening, after the open issues were fixed: see "The open issues,
+fixed" near the top. What was fixed is no longer listed here.)
+
 - **No real sound card.** Drift correction, device loss and the silence watch have only met
   the pretend card. A card whose clock wanders, or a driver that pauses, is untested.
-- **After a silent stretch:**
-  - the fallback plays for about 2 s over the start of the next real item;
-  - that item is recorded "not aired" whatever its length (finding 1).
-- **Hard output crash:** the item on air can be reported as not aired, by up to 5 s of
-  under-credit (finding 2).
-- **Logs with no fixed-time item at all** are played, with a warning alarm, and **jump on air
-  at every UTC midnight, in every time zone** (proven by the sweep test, row (f) of its
-  table above). A log with at least one fixed-time item a day does not, in any of the 27
-  whole-hour zones, for the five shapes swept; zones on a half or quarter hour, and other
-  shapes of log, were not swept.
+- **A log handed in after its own fixed-time item's time** cannot start that item on time:
+  what is on air ends by itself and the new part is joined part-way. Any log handed in
+  before its fixed-time items (even a minute before, even inside the closing fade) is on
+  time.
 - **A clock set back after running ahead:** what plays in the repeated time is not recorded
   (the record says so with a gap line and an alarm).
-- **Deleting published log files** while the station runs can make the engines disagree for
-  up to a second.
+- **Deleting published log files** (or the station's `state` folder) while the station runs
+  can make the engines disagree for up to a second, and a Stop is then forgotten. These
+  files are the station's memory; nothing but Aired should touch them.
 - **A forward clock step of 2–5 s** is corrected over up to about 16 minutes. Until then the
   station is up to that far off the clock. Only 0.5 s was tried.
 - **Commands are not yet guarded by access levels.** Anyone with the token can Stop; there is
@@ -763,128 +844,119 @@ planning warm, so the time does not grow with the library or the station's age.
 - **Nothing restarts the supervisor yet** (the service manager is the next plan's). While it
   is down the stations play on, but nothing restarts a dead process and no alarm is raised.
 - **Two sound outputs on one station** have been tried only with pretend cards, in one test.
-
-- **Tomorrow's log must be in before today's starts, for playlist-style logs.** A log that
-  arrives while a run of items is on air takes over when that run ends by itself. For a log
-  whose only fixed-time item is its first (what the playlist importer makes), the run is the
-  whole day. So if tomorrow's log is handed in during today, today is not cut at midnight: it
-  plays to its own end and tomorrow's first item is joined part-way. Logs with a fixed-time
-  item every hour are not affected (the wait is at most an hour). Found by the last check of
-  the midnight repair; the zone sweep does not cover it, because it publishes every log in
-  advance. Not changed in this plan.
+- **An output killed in the very moment it changes source** (or when no output starts
+  again) can still leave up to 5 s of what it played uncredited. Never over-credited.
+- **A supervisor killed in the instant between carrying a command out and noting it** can
+  carry a repeat of that command out twice (see "Still carried", below).
 
 ## Carried to Plan 4
 
-Everything the reviewers judged real but not needed before the first test on your PC, and
-the two proof findings left as they are. None of these can put wrong audio on air unnoticed.
+Every line that stood here on the morning of 2026-12-11 was gone through that evening and
+either fixed or kept, with the reason. The full table (line by line, with the commit) is in
+`.superpowers/sdd/2026-12-10-aired-station-runtime/open-issues-fix-report.md`.
 
-**The two proof findings not changed in this round**
+**Fixed that evening (no longer carried)**
 
-- **After a silent stretch the fallback keeps playing for about 2 s over the start of the
-  next item**, and that item is recorded "not aired" (finding 1 above; your decision 7).
-- **After the output program is killed or crashes, the item then on air can be recorded
-  "not aired" though it aired** (up to 5 s of it is not credited; finding 2 above). The fix
-  is for the restarted output to note where the dead one had got to.
+- After a silent stretch the fallback now lets go as the real audio comes back; the next
+  item plays whole and is recorded as aired.
+- A killed output no longer loses up to 5 s of its record (about 0.1 s now).
+- Logs with no fixed-time item no longer jump at midnight UTC; the sweep covers half-hour
+  and 45-minute zones, daylight-saving change days and under-running days.
+- A log handed in while a run of items is on air is no longer too late for its fixed-time
+  items: tomorrow's log can be handed in at any time today.
+- A record-place file that cannot be read no longer leaves an unmarked hole.
+- The record can no longer bridge a part of the output's record it never read.
+- A disk that fills in the middle of writing rows no longer leaves rows written twice.
+- The children's log files are now moved aside at 8 MB.
+- "Cannot tell whether that process is ours" no longer starts a second copy.
+- The supervisor being unable to read the engines' status no longer kills both engines.
+- A kill that could not be marked as deliberate is no longer made.
+- A supervisor that is slow all the time now raises an alarm.
+- A fault inside the supervisor no longer prints where a Windows console can hold it up.
+- An unmounted folder of converted audio no longer makes the library convert everything.
+- `play_now` no longer refuses an item past the next midnight UTC.
+- The alarm "the log runs out" now exists (`log-runs-out`, 30 minutes ahead).
+- The silence alarm now says so when the fallback has nothing to play.
 
-**What aired (the record)**
+**Still carried, and why**
 
-- Record properly the time replayed after a clock was set back (today: a gap line).
-- A file that remembers the record's place but cannot be read is taken for a first start,
-  which leaves an unmarked hole.
+*What aired*
+
+- Record properly the time replayed after a clock was set back (today: a gap line and an
+  alarm). Kept: it needs a second row for an item and blocks that already have one, which
+  changes the record's one-row rule and every reader of it. The record is incomplete there
+  and says so; it is not wrong.
 - A row for an item cut short still says `aired: true` (true for the part scheduled to
-  sound); reports should carry the item's full length and count spots by "played in full".
-- Two cases, both needing 50 to 100 MB of events between two looks, where the record could
-  bridge a part of the output's record it never read.
-- The day files and the children's log files are never deleted or rotated.
+  sound). Kept: this is the definition the plan chose; carrying the item's full length for
+  reports is a feature of the reporting work.
+- The day files of what aired are never deleted. Kept on purpose: they are the station's
+  legal record, and how long to keep them is your decision, not a default.
 
-**The supervisor**
+*The supervisor*
 
-- "Cannot tell whether that process is ours" is treated as "it is gone" for a process taken
-  over from an earlier supervisor: a momentary failure to read the system's process table
-  could start a second copy.
-- If the supervisor itself cannot read the engines' status for 5 s, it takes both engines
-  for hung and kills both.
-- A kill of an engine that could not be marked as deliberate (full disk) still goes ahead
-  and counts against the item on air.
-- A supervisor that is slow all the time (every look over a second apart) stops judging
-  hangs without an alarm.
-- All stations are looked at in turn on one thread, and commands read and write files on
-  that thread: a hung disk under one station holds up the others.
+- All stations are looked at in turn on one thread: a hung disk under one station holds up
+  the others. Kept: curing it means one thread per station, a restructuring of the main
+  loop. What changed: a supervisor slowed this way now raises `supervisor-stalled`.
+- A supervisor killed in the instant between carrying a command out and noting it can still
+  carry a repeat out twice. Kept: the cure is to carry the request's id in the command
+  records themselves, which both engines read; that is a change of file format and belongs
+  with the MCP server's work on commands.
 - On Windows and Mac a supervisor killed in the middle of starting a program can start it
   twice; on Linux a tiny window remains between checking a process and signalling it.
-- The Mac code has never been built.
-- The first command after a supervisor start is planned "cold" (a little slower).
-- Nothing restarts the supervisor itself yet (the service), and nothing installs it.
+  Kept: needs Windows and a Mac to build and test.
+- The Mac code has never been built. Kept: no Mac here.
+- The first command after a supervisor start is planned "cold" (a little slower, inside the
+  promise). Kept: speed, not a fault.
+- Nothing restarts the supervisor itself yet (the service), and nothing installs it. Kept:
+  Plan 4's features.
 
-**The engines and the output**
+*The engines and the output*
 
-- The estimator that keeps the card on the clock has three overlapping ways of spotting a
-  clock step; replace them by one (your decision 4), and ramp the correction up instead of
-  going straight to 0.5 % (a small pitch step after a clock change).
-- A Stop is forgotten if someone deletes the station's `state` folder while it runs (the
-  supervisor should write it again).
+- The estimator that keeps the card on the clock: one way of spotting a clock step instead
+  of three, and ramping the correction (your decision 4). Kept until real cards have been
+  measured. With it: whether `clock-drift` comes and goes for a card that truly cannot be
+  held, which needs such a card (or a traced model of one) to settle.
+- A Stop is forgotten if someone deletes the station's `state` folder while it runs. Kept:
+  deleting that folder also deletes the logs in use, the record and the alarms; rewriting
+  one file of it would not make that safe. Listed under Known limits.
 - Two library programs run at once on one station (a manual scan beside the supervisor's)
-  can replace a converted file an engine has open.
+  can replace a converted file an engine has open. Kept: needs a lock between the two
+  programs that works on all three systems; not done in this round.
 - `import-playlist` times its log from the PC clock, which can be a few seconds off the
-  programme while a clock step is being caught up.
+  programme while a clock step is being caught up. Kept: by design it has no other clock.
 - The station's `state` folder must be on a local disk (documented; nothing checks it).
+  Kept: no check tells a network disk from a local one on all three systems.
 - Test gaps: a converted file cut short on disk, a few error paths of the converter, the
-  estimator's tests on more than one random seed.
-- From the second review, small: a fault inside the supervisor prints its message where a
-  clicked Windows console window can hold it up (the event lines no longer can); a
-  supervisor killed in the instant between carrying a command out and noting it can still
-  carry a repeat out twice; a disk that fills in the middle of writing rows of what aired
-  can leave rows written twice; if the folder of converted audio is unmounted, the library
-  converts everything again instead of waiting; the `clock-drift` alarm for a card that
-  truly cannot be held probably clears and returns each time the output jumps back; a
-  cached "nothing on air until…" answer was not re-checked.
-- Logs with no fixed-time item: stop the daily jump (or refuse such logs: decision 2).
-- The sweep covers whole-hour zones and six shapes; half-hour zones (India, Newfoundland)
-  and daylight-saving changes are not in it.
-- Tidying: the output's main file (2,000 lines) and the clock file hold several jobs each;
-  an old way of opening the control file is left; the "how late may a command be" rule is
-  explained in three places.
+  estimator's tests on more than one random seed. Kept.
+- Tidying: long source files, an old way of opening the control file, a rule explained in
+  three places. Kept: tidying, at the start of Plan 4.
 
-**The control side and the page**
+*The control side and the page*
 
-- Windows: the installer must make the token file readable by the station's user only.
-- Where the token lives (today a folder emptied at boot, so it changes at every boot).
-- `play_now` refuses an item that starts after the next UTC midnight although it is in the
-  part of the log on air (no page button uses it yet).
-- Reading a whole day's planned log, or a day of what aired, is done on the connection's
-  thread with no overall time limit; a few hundred lingering connection threads are possible
-  from a local program that misbehaves.
-- The three access levels, "no LLM can stop a station", TLS, and an on-air confirmation
-  come with the MCP server, as planned.
-- An alarm "the log runs out in N minutes" (a valid log that simply ends) does not exist.
-- Old published logs, skips and stops are never pruned from their lists.
+- Windows: the installer must make the token file readable by the station's user only; and
+  where the token lives. Kept: the installer's.
+- Reading a whole day's planned log, or a day of what aired, has no overall time limit.
+  Kept: the number of connections served at once is already capped, so this is bounded.
+- The three access levels, "no LLM can stop a station", TLS, and an on-air confirmation come
+  with the MCP server, as planned.
+- Old published logs, skips and stops are never pruned from their lists. Kept: both engines
+  read these lists and must see the same thing at the same block, so pruning needs its own
+  rule and its own sweep; the lists grow by a line per log or command.
 - The page is untested in Firefox, Safari and Edge, by keyboard only, and with a screen
-  reader; its script is syntax-checked only where `node` is installed (the headless
-  Chromium run covers it here).
-- Three source files are too long to work on comfortably (`api.rs`, `aired.rs`, the
-  harness's `station.rs`); the reviewers advised splitting them at the start of Plan 4, not
-  days before the first real test.
+  reader.
 
 ## Open decisions for you
 
 1. **Should Stop be disabled while the status page is not connected?** Today it stays usable,
    with a warning in its confirmation, because an operator may need Stop exactly when
    something is wrong.
-2. **Should a log whose first item has no fixed time be refused, rather than warned about?**
-   (New, from the final review.) Today it is loaded and played, with the warning alarm
-   `log-first-item-not-hard:<date>`. **The fact to decide on:** a station whose logs have no
-   fixed-time item at all gets a jump on air once a day, at UTC midnight, wherever it is
-   (mid-afternoon to early evening in the Americas), with only that warning to show for it;
-   the tests prove this, it is not a guess. A log with one fixed-time item anywhere in the
-   day is fine; the warning is about the first item because that is the simple rule that
-   guarantees it. The reviewer wanted such logs refused, as a rule for every log
-   handed in. Refusing is the stricter and safer rule for timing, but a refused log means
-   the station plays fill (or the day before's leftovers) until someone fixes the log, and
-   whether a hard cut at each day's first item is the sound you want at local midnight is a
-   programming question, not an engineering one. `import-playlist` already makes every
-   log's first item fixed-time.
-3. *(Settled by the final review: the planner now keeps the part of the log on air across
-   midnight UTC. Nothing to decide; kept here so the numbering of the rest stays readable.)*
+2. *(Settled on 2026-12-11, evening: a log with no fixed-time item no longer needs refusing
+   or warning about. It is read as if its first item had a fixed time, so its day starts
+   on time and nothing jumps. What you may still want to decide is whether the hard cut this
+   gives at each such day's first item is the sound you want; a log that sets its own
+   fixed-time items is not touched.)*
+3. *(Settled by the final review: the planner keeps the part of the log on air across
+   midnight UTC.)*
 4. **The drift-measuring code's complexity.** The card-clock estimator has three overlapping
    ways of spotting a clock step; one search over its whole 2-minute window would be
    simpler. The reviewers judged it correct and safely bounded (whatever it works out, the
@@ -896,17 +968,13 @@ the two proof findings left as they are. None of these can put wrong audio on ai
    is permissive (MIT, Apache-2.0, BSD, MPL-2.0); the list is in
    `docs/engine/dependency-licences.md`.
 6. *(Settled: the false `clock-drift` warning is fixed.)*
-7. **After a silence, should the fallback let go as soon as real audio is back, instead of
-   holding on for about 2 seconds?** (Finding 1; the second half is new, from the final
-   review.) Today the fallback stays until the engines have been audible for 2 s, so it
-   covers the first 2 s of the next item and that item is recorded "not aired". The
-   reviewer's design: let go on the first look that hears the engines (about a tenth of a
-   second), listen a little ahead of air so the hand-back lands on the first audible
-   moment, and for the next 10 s treat 2 s of renewed silence as enough to switch to the
-   fallback again (so a blip in a silent stretch costs 2 s of silence, not another 20). The
-   cost: a file with short sounds in a long silence would go fallback, programme, fallback.
-   The alternative is to keep today's behaviour and only stop the record calling that item
-   "not aired". Not changed in this round because it is your call 11 as approved.
+7. *(Settled on 2026-12-11, evening, as you asked: the fallback now lets go as soon as real
+   audio is back. The cost named before, a file of short sounds in a long silence going to
+   and fro, was designed out: each return to the fallback makes the next hand-back wait
+   longer, so such a file goes back once and then stays on the fallback.)*
+8. **How long to keep the record of what aired.** The day files are never deleted. They are
+   small (one line per item played), but they are the legal record, so the default is to
+   keep everything until you say otherwise.
 
 ## What to run next
 

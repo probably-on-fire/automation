@@ -166,6 +166,37 @@ until Chris overrules it:
   playing output is not killed for a stalled heartbeat for 60 s; a published log or a
   converted file lost in a power cut repairs itself; with two outputs, one left behind and
   silent jumps back to the clock.
+- **The open issues, fixed (2026-12-11, evening).** What the notes above call "not yet
+  changed", "still jumps" and "for Chris to decide" was changed that evening, on Chris's
+  word to fix what was known rather than carry it. Where this design or the notes above say
+  otherwise, this is what holds now:
+  - **Logs with no fixed-time item.** Such a log is read as if its first item had a fixed
+    time: its day starts at that item's time and the day before is closed there with the
+    usual fade. It no longer jumps at midnight UTC, in any zone, and is neither refused nor
+    warned about. Why this rule: it is the only one under which the start of a day does
+    not depend on how far the day before over-ran, and that dependence is what had no
+    stable answer.
+  - **A log handed in while a run of items is on air** no longer has to wait for that run
+    to end by itself. If it plays the same up to the moment it comes into force, it takes
+    over there with nothing to hear, as if it had been there all along; if it does not, the
+    run on air plays on and is cut at the new log's first fixed-time item, which starts on
+    time. So tomorrow's log can be handed in at any time today. Only a log that arrives
+    after its own fixed-time item's time is too late for that item.
+  - **Silence.** The fallback now lets go as the real audio comes back (it listens a tenth
+    of a second ahead of air), instead of 2 s after it; the next item plays whole and is
+    recorded as aired. Silence again within 10 s brings the fallback back after 2 s, and
+    each return makes the next hand-back wait longer, so it cannot go to and fro.
+  - **What aired.** An output that is killed no longer loses up to 5 s of its record: the
+    output that starts next completes it from what the dead one left behind, to within a
+    tenth of a second, and never claims more than was played.
+  - **Processes.** "Cannot tell whether that process is ours" is no longer taken for "it is
+    gone"; an engine whose status the supervisor could not read is not taken for hung; a
+    kill that cannot be marked as the supervisor's own is not made; a supervisor that is
+    slow all the time says so.
+  - The test that sweeps time zones now covers 38 of them (half-hour and 45-minute zones
+    and days on which the clocks change), eight shapes of log, and handing in the next
+    day's log at six moments. Details: `docs/engine/log-format.md`, `docs/engine/station.md`
+    and the results write-up.
 
 ## Goals
 

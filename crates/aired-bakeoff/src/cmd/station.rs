@@ -720,8 +720,9 @@ fn step(
             let frame = frame_at(wall_ns()) + 300 * FRAMES_PER_BLOCK;
             let mut planner = s1.planner()?;
             let on_air = planner.stretch_holding(frame).map_err(|e| e.to_string())?.ok_or("no stretch on air")?;
-            let next = planner.stretch_holding(on_air.to_frame).map_err(|e| e.to_string())?.ok_or("no next stretch")?;
-            let takeover = next.to_frame;
+            // (A stretch's answer is given piece by piece; its own end is its timeline's.)
+            let next = planner.stretch_holding(on_air.timeline.to_frame).map_err(|e| e.to_string())?.ok_or("no next stretch")?;
+            let takeover = next.timeline.to_frame;
             let t = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(takeover) * 1_000_000_000 / 48_000)
                 .map_err(|e| e.to_string())?;
             let k = s1.plan.segment_at(t + time::Duration::seconds(1)).ok_or("takeover before the log")?;

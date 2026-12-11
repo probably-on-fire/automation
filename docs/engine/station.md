@@ -167,7 +167,9 @@ A change to the settings takes effect the next time the supervisor starts.
 <runtime dir>/aired-station.lock          held by the running supervisor; holds its pid
 <runtime dir>/api-token                   the control API's token (made at the first start)
 <runtime dir>/api-port                    the port the control API listens on (each start)
-<runtime dir>/logs/<station>-<process>.log each process's own messages (appended)
+<runtime dir>/logs/<station>-<process>.log each process's own messages (appended; over 8 MB
+                                          when the process is started, it is first moved
+                                          to <name>.log.1, replacing the one before)
 <runtime dir>/<station>/                  the audio hand-over: rings (engine-a.ring, ...),
                                           each output's control file and events
 <runtime dir>/<station>/fallback.pid      the fallback player's pid (while it runs)
@@ -272,7 +274,20 @@ process that is still running and healthy, and starts only what is missing.
   PC slept, or was frozen), it times every heartbeat afresh from that moment and moves every
   hang check (and what was left of a start-up grace) on by the time it lost, rather than
   killing processes that were held up along with it. It reports this as a `watch_gap` event
-  (with `ms`), at most once a minute, so a supervisor that is always held up shows.
+  (with `ms` and `gaps_in_last_minute`), at most once a minute, and once more for the third
+  such gap within a minute, which also raises `supervisor-stalled`: a supervisor that is
+  slow all the time judges no hang, and must say so.
+- **"Cannot tell" is never "gone".** Whether a process taken over from an earlier
+  supervisor is still the one recorded is asked of the operating system. If that cannot be
+  read at some moment (out of file handles or memory), the process is taken to be still
+  there: no second copy is started beside it, and it is not signalled. Likewise an engine
+  whose status record the supervisor itself could not open is not taken for hung, and a hung
+  process is counted dead only once its kill was sent or it is known gone.
+- **A kill it cannot mark as its own is not made.** Before it kills an engine on purpose (to
+  make it render a late command) it writes that to `kills.jsonl`, so the kill does not count
+  as a crash of the item on air. If that cannot be written (a full disk), the kill is not
+  made and is tried again until the restart gives up after 30 s (`late-command`). A station
+  being stopped is stopped all the same.
 - **Nothing it does is in the audio path.** Its children write their messages to files, not
   to the supervisor; they are in a session (Mac, Linux) or process group (Windows) of their
   own; nothing ties their life to the supervisor's.
@@ -280,10 +295,10 @@ process that is still running and healthy, and starts only what is missing.
 The supervisor writes one JSON line per event to its standard output, for example
 `{"event":"died","station":"wxyz-fm","kind":"engine-a","code":null,"wall_ms":...}`. Events:
 `supervisor_started`, `adopted` and `started` (with the pid), `unknown` (with the pid),
-`record_failed` (with the pid and `error`), `watch_gap` (with `ms`, no `kind`), `died` (with the exit code when it is known, and
+`record_failed` (with the pid and `error`), `watch_gap` (with `ms` and `gaps_in_last_minute`, no `kind`), `panic` (a fault caught inside the supervisor: `thread`, `message`, `at`), `died` (with the exit code when it is known, and
 an `error` when a program could not be started), `hang_killed`, `crash_loop`, `restarted`
 (an engine killed on purpose for a late command), `late_command_gave_up` and `clock_moved_back` (no `kind`), `log_loaded` (a reload loaded a
-log: with `date` and `fixed_start`, false when its first item has no fixed time),
+log: with `date` and `fixed_start`, false when its first item has no fixed time; information only),
 `supervisor_error` (with `error`: what failed inside the supervisor and was given up),
 `events_dropped` (with `count`),
 `api_started` (with `address` and `port`) or `api_refused` (with `error`),
@@ -309,12 +324,11 @@ finishes under the log it started with. A file that is not valid raises the `log
 alarm, once (again only if the file changes), and is not loaded; a file larger than 20 MB is
 not even read ("too large to be a log").
 
-**A log should start with a fixed-time item.** A log whose first item is not `"timing":
-"hard"` is still loaded and played, but the supervisor raises the warning
-`log-first-item-not-hard:<date>`: with nothing to pin its day to the clock, the timing of
-what is on air can shift or jump (usually once a day; see `log-format.md`). The alarm clears
-when a version of that date's log whose first item has a fixed time is loaded. (Whether such
-a log should be refused instead is an open decision for the owner.)
+**A log with no fixed-time item.** A log none of whose items is `"timing": "hard"` is read
+as if its first item were: the day starts at that item's time, and whatever of the day
+before is still playing is closed there with the usual fade. No alarm is raised for it (the
+alarms `log-first-item-not-hard:<date>` and `log-no-fixed-time` no longer exist: such a
+station used to jump at every UTC midnight, and no longer does; see `log-format.md`).
 
 Deleting or renaming a bad file clears its alarm
 (a renamed file is a new file, checked once it has settled). A folder that cannot be read
@@ -368,8 +382,7 @@ delay alarms, never the switch.
 | `file-rejected:<path>` | warning | the library cannot use a file in `audio/` (the reason is in the text; at most the 200 newest; a file not converted for lack of room is `disk-low` instead) | the file is taken in, or removed (an index that cannot be read keeps it) |
 | `file-missing:<id>` | warning | an item's file is not in the library (a fill file stood in, the item was left out), or the library's converted copy of it is missing or cannot be read (the fallback played; the library converts it again within the hour) | an hour later |
 | `file-failed:<id>` | warning | the library's converted copy of an item's file could not be read to its end; the fallback played for the rest of the item | an hour later |
-| `log-first-item-not-hard:<date>` | warning | a log was loaded whose first item has no fixed time: it plays, but its timing can shift or jump (not raised for logs dated more than two days back) | a version of that date whose first item has a fixed time is loaded |
-| `log-no-fixed-time` | warning | the engines are playing a part of the log that has no fixed-time item to start from (the same cause, as the engines see it) | an hour later |
+| `log-runs-out` | warning | something is scheduled now, and nothing at all from a moment less than 30 minutes away (the log simply ends and no later log is in); the text gives the time | the schedule goes on again (a log for the time after it is loaded) |
 | `log-unreadable:<date>` | critical | the engines cannot read a published version of that date's log (lost or damaged); the version before it plays | that date's log is loaded again (Reload, or save its file again), or an hour later |
 | `state-unreadable:<list>` | critical | an engine cannot read the list of loaded logs, of skips or of stops; it plays by the one it read before, so a new log, a skip or a stop may not be heard | an hour later |
 | `render-error` | warning | the engines could not look audio up in the library index; the fallback plays for those moments | an hour later |
@@ -384,7 +397,7 @@ delay alarms, never the switch.
 | `record-held` | warning | the record of what aired cannot be written (the reason is in the text) | it works again |
 | `record-gap` | warning | the record of what aired had to leave a gap (it was too far behind, or the computer's clock was set back behind what was already recorded) | a day later |
 | `record-failed:<process>` | warning | the supervisor could not write a process's child record | that process is next started with one |
-| `supervisor-stalled` | warning | the supervisor itself was held up for over 5 s | 10 minutes later |
+| `supervisor-stalled` | warning | the supervisor itself was held up for over 5 s, or for over a second three times within a minute (slow all the time: while that lasts it cannot tell a hung program from one it was slow to look at, so hung programs are not restarted) | 10 minutes later |
 | `clock-moved-back` | warning | a command found the computer's clock had moved back more than 2 s; commands sent just before it moved may take effect later than ones sent after it | an hour later |
 | `late-command` | warning | a command came too late for what the engines had rendered, and they could not be restarted safely within 30 s (see *The control API*) | 30 minutes later |
 | `supervisor-error` | critical | a part of the supervisor (the record of what aired, a watcher, a look at the processes, a command) failed and was restarted or given up | an hour later |
@@ -402,8 +415,15 @@ free space of the store's disk, every 10 s.
 and source. When the loudest peak of every second has been below `silence_dbfs` for
 `silence_seconds` while the output plays an engine, it switches every output of the station
 to the fallback audio and raises `silence`. While the fallback plays, it reads the engines'
-own level from the audio they prepare (engine A's, or B's when A is not running), and once
-that has been above `silence_dbfs` for 2 s it switches back and clears the alarm. A stopped
+own level from the audio they prepare (engine A's, or B's when A is not running), a tenth
+of a second ahead of the air, and at the first look that finds it above `silence_dbfs` it
+switches back and clears the alarm: the fallback is gone as the real audio reaches the air
+(it may end up to a tenth of a second before it), so the next item plays whole and is
+recorded as aired. For 10 s after switching back, 2 s of silence (not `silence_seconds`) is
+enough to switch to the fallback again; and each such return makes the next switch back wait
+for the engines to stay audible (0.25 s, then 0.5 s, 1 s, 2 s at most), so a file of short
+sounds in a long silence switches back once and then stays on the fallback: it does not go
+to and fro. If the fallback itself has nothing to play, the alarm's text says so. A stopped
 station is silent on purpose: a stop suspends the watch (and switches back at once). The
 list of stops is read from disk by another part of the supervisor once a second; the watch
 begins a switch only while that list was checked in the last 3 seconds. On a disk too slow
@@ -453,8 +473,15 @@ item, for example:
 A row is written a few seconds after its item ends, once, and never changed afterwards
 (when saving the record's place fails after a row went into the file, as when another
 program holds the file for a moment, the row is not written a second time). The record
-claims nothing it cannot back: up to 5 s that the output played just before it was killed
-hard is not credited.
+claims nothing it cannot back. When the output is killed hard, the output that starts next
+completes the dead one's record from what it left in its control file, up to a tenth of a
+second before it stopped (what it had fetched in that last tenth may not have left the
+sound card): at most about 0.1 s of what played just before the kill is not credited. (Until
+an output starts again, or if the source changed in the dead output's last moments, up to
+5 s is not credited: never more than was played.)
+A cursor file that cannot be read is not taken for a first start: the record goes on from
+the last row in the day files. A write of rows that fails part-way (a full disk) leaves none
+of them behind, so none is written twice.
 
 If the computer's clock was ahead and is set back (a wrong clock at start-up, a clock set
 by hand), the rows for the time in between were written while it was ahead, mostly as not
@@ -489,19 +516,13 @@ as anywhere else.
 
 ### Known limits
 
-- A log with no fixed-time item at all has nothing to pin it to the clock: its timing is
-  counted from the first item of the oldest log the engines still read, which moves on as
-  days pass. Once such a station is more than a week old, **what is on air jumps at every UTC
-  midnight, in every time zone** (mid-afternoon to early evening in the Americas, 1 or 2 am
-  in western Europe, mid-morning in east Asia and Australia). The supervisor warns
-  (`log-first-item-not-hard:<date>`, `log-no-fixed-time`); the cure is a fixed-time first
-  item in every day's log. (Until the final review of this plan, *any* station whose log
-  had no fixed-time item between its local midnight and the next UTC midnight, which is
-  mid-afternoon to early evening in the Americas, jumped at that moment every day. That is
-  fixed: the part of the log on air now plays on over a UTC midnight to its own end, and
-  the item that ends a day is read a day ahead so that the same holds east of UTC. A test
-  sweeps every whole-hour time zone and five shapes of log for this; zones on a half hour
-  were not swept.)
+- A log handed in too late for its own fixed-time item (it comes into force after that
+  item's time) cannot start that item on time: the stretch on air ends by itself and the new
+  one is joined part-way. Every other case is on time: a test sweeps 38 time zones (whole
+  hours, the half-hour and 45-minute ones, and days on which the clocks change), eight
+  shapes of log (with no fixed-time item, one a day, one an hour, a missing day, days that
+  under-run) and six moments of handing in the next day's log (a day early, mid-day, a
+  minute before midnight, inside the closing fade, at the item's own block, and too late).
 - With two or more outputs on one station, an output that falls more than about a third of
   a second behind the others (its process was held up) has nothing to play until it is back
   in step: it now jumps back to the clock within about 3 seconds (a `clock_jump` event with
@@ -691,8 +712,7 @@ record was written can differ, and the engines' own `late-state` alarm reports t
   identical to the version in use changes nothing: the answer says "that log is already the
   one in use" with its version, `"unchanged": true`, and `from_block` is the block that
   version has been in use from (if that version's file was lost or damaged, the log is
-  loaded as a new version instead, which repairs it). A log whose first item has no fixed
-  time is loaded with the `log-first-item-not-hard:<date>` warning. The answer's `date` says
+  loaded as a new version instead, which repairs it). The answer's `date` says
   which date was loaded. **Without a `date`** the station's current log date is
   reloaded, decided by Aired (not by the clock of whoever sends it): of the log versions in
   force for yesterday, today and tomorrow (by UTC), the date of the item on air (the item that started last at or before now), so that

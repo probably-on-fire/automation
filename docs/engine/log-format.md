@@ -96,11 +96,21 @@ be replaced while the station is on air.)
   block. Item times must lie within a day of their log's date, so these four are exactly the
   logs that can hold an item scheduled for the block's UTC day or the next: the hard item
   that ends the stretch on air is known from the stretch's first block, in every time zone.
-  This holds only for a log that was published before that stretch began. A log published
-  while a stretch is on air takes over when the stretch ends by itself, so its first hard item
-  does not cut the stretch short and may be joined part-way. For a log whose only hard item is
-  its first (the import-playlist shape) the stretch is the whole day: publish day N+1's log
-  before day N's first hard item, or day N over-runs into day N+1.
+  **A log published while a stretch is on air** (the stretch being what plays from one hard
+  item to the next) is treated as if it had been there all along wherever that can be done
+  without changing what is already playing:
+  - if the new version plays the same as the old up to the block it comes into force (same
+    start, same items so far), it takes over at that block with nothing to hear: an edit
+    further down the log is played, and a hard item it adds closes the stretch on time, with
+    fill before it if there is room;
+  - if it does not (it would have dropped or moved something that has already played or is
+    playing), the stretch on air plays on as it is and is cut, with the hard fade, at the new
+    version's first hard item, which starts on time;
+  - only a version that comes into force after its own hard item's time is too late: the
+    stretch ends by itself and the new one is joined part-way.
+  Nothing inside the engines' look-ahead ever changes, the item on air is never jumped
+  mid-file, and the answer does not depend on when an engine was started. So tomorrow's log
+  can be handed in at any time today, playlist-style logs included.
   (Until the second review of 2026-12-11 only three dates were read, and east of UTC the
   evening did not yet read the next local day's log.)
 - **At a UTC midnight nothing changes on air.** The dates read move on by a day there, but
@@ -133,16 +143,16 @@ be replaced while the station is on air.)
   by time into one running order. The merge sorts by time, so the merged order can never go
   backwards, hard items included.
 - **Hard items anchor segments.** Each stretch from one `hard` item to the next is planned as a
-  unit. A segment with no hard item at its start is reported once (`no_hard_anchor`) and
-  anchored on its first item. `import-playlist` makes the first item of every day's log hard.
-- **Make the first item of every log hard.** A log is valid without it, and is loaded and
-  played, but the supervisor warns (`log-first-item-not-hard:<date>`): a stretch with no hard
-  item is timed from the first item of the oldest log the engines still read, and that
-  moves on as days pass. A station whose logs have no hard item at all, once it is more than
-  a week old, **jumps on air at every UTC midnight, in every time zone** (the same sweep
-  records this as what happens; it is not fixed). One hard item anywhere in each day's log
-  is enough to avoid it. `aired_log::check_for_air` is the check; whether to refuse such logs outright
-  is an open decision.
+  unit. `import-playlist` makes the first item of every day's log hard.
+- **A log with no hard item is read as if its first item were hard.** Its day starts at its
+  first item's time; what is still playing from the day before is cut there with the hard
+  fade. (This is the only rule under which such a day's start does not depend on how far the
+  day before over-ran, which is what made such stations jump at every UTC midnight until
+  2026-12-11.) A log that has a hard item later in the day is left as it is: what comes
+  before that item runs on from the day before. Only a station's very first stretch, when
+  the oldest log read starts with soft items before a hard one, has nothing to pin it: it
+  is counted from its first item (the engines' event `no_hard_anchor`, information only).
+  `aired_log::check_for_air` still says whether a log's first item is hard, as information.
 - **`command` items do nothing yet.** They take no time in the running order and are otherwise
   ignored. What commands mean comes with the station runtime (Plan 3).
 
