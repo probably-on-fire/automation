@@ -59,7 +59,15 @@ pub fn aired_running() -> Result<Vec<(u32, String)>, String> {
             .args(["/FO", "CSV", "/NH"])
             .output()
             .map_err(|e| format!("tasklist: {e}"))?;
+        // A tasklist that failed, or printed nothing (every Windows has processes), did not
+        // list the processes: that is an error, never "no Aired program is running".
+        if !out.status.success() {
+            return Err(format!("tasklist failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
+        }
         let text = String::from_utf8_lossy(&out.stdout);
+        if !text.lines().any(|l| l.split("\",\"").nth(1).is_some_and(|p| p.trim_matches('"').parse::<u32>().is_ok())) {
+            return Err("tasklist listed no process at all".to_owned());
+        }
         Ok(text
             .lines()
             .filter_map(|l| {

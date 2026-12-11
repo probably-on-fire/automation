@@ -623,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn heard_is_timed_from_the_answer() {
+    fn heard_is_timed_from_the_request_and_from_the_answer() {
         let taps = engine_taps(100);
         // Answered at 300 ms; block 70 played at 700 ms.
         let h = heard(&taps, 70, 250_000_000, 300_000_000);

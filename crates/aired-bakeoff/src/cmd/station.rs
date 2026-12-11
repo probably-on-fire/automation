@@ -64,11 +64,22 @@ const STEP_UP_NS: i64 = 500_000_000;
 const STEP_DOWN_NS: i64 = STEP_UP_NS - 8_000_000_000;
 /// Within this of the clock counts as on it.
 const ON_CLOCK_NS: u64 = 20_000_000;
-/// A command must be heard within this of its request.
-const HEARD_MS: f64 = 500.0;
+/// A command must be heard within the station's look-ahead plus this of its request: the
+/// supervisor puts it 100 ms past what the engines can have rendered, and has 100 ms to take
+/// it, plan it and write it. 500 ms in all at the usual look-ahead of 300 ms.
+const HEARD_PAST_LOOKAHEAD_MS: f64 = 200.0;
+const SKIP_CHECK: &str = "skip heard within the look-ahead + 200 ms of the request";
+const PLAY_NOW_CHECK: &str = "play now starts the item within the look-ahead + 200 ms of the request";
+const STOP_CHECK: &str = "stop is engine-written silence (after a 50 ms fade) until the resume; both heard within the look-ahead + 200 ms";
 const CRASH_CHECK: &str = "crash item skipped under the supervisor after two crash episodes; air goes on";
 /// The silence watch lets the fallback go after 2 s of sound: allowed 2.5 s.
 const SILENCE_RELEASE_BLOCKS: u64 = 250;
+/// Whether engine `role`'s status record in `state_dir` has a heartbeat under 2 s old at
+/// `wall_ms`.
+fn aired_engine_status_fresh(state_dir: &Path, role: &str, wall_ms: u64) -> bool {
+    aired_station::status::engine_heartbeat_ms(state_dir, role).is_some_and(|hb| wall_ms.abs_diff(hb) <= 2_000)
+}
+
 /// Why a check that needs a count of the running processes is not judged.
 const NO_PROCESS_LIST: &str = "the running processes cannot be listed on this system (Linux reads /proc, Windows asks tasklist)";
 
@@ -985,6 +996,17 @@ fn analyse(
     // --- commands --------------------------------------------------------------------------------
     let mut cmd_fig = serde_json::Map::new();
     let s1dir = &stations[0].dir;
+    // The limit comes from the look-ahead station one is configured with (the settings file
+    // this run wrote, read as the supervisor reads it), not from a figure assumed here.
+    let lookahead_blocks = s1dir
+        .parent()
+        .and_then(|root| aired_station::settings::load(&root.join("aired.json")).ok())
+        .and_then(|s| s.stations.iter().find(|st| st.id == S1).map(|st| st.lookahead_blocks));
+    let heard_limit_ms = lookahead_blocks.map(|b| b as f64 * 10.0 + HEARD_PAST_LOOKAHEAD_MS);
+    // (No limit known: nothing passes.)
+    let in_time = |h: &Heard| h.from_engine && heard_limit_ms.is_some_and(|limit| h.ms_after_request.is_some_and(|m| m <= limit));
+    cmd_fig.insert("lookahead_blocks".into(), json!(lookahead_blocks));
+    cmd_fig.insert("heard_limit_ms".into(), json!(heard_limit_ms));
     if let (Some(skip), Some(again)) = (&facts.skip, &facts.skip_again) {
         let from = skip.from_block().unwrap_or(0);
         let next = aired_render::Planner::open(s1dir, aired_render::Settings::default()).ok().and_then(|mut p| {
@@ -992,8 +1014,8 @@ fn analyse(
             st.timeline.placed.iter().find(|x| x.start_frame >= from * FRAMES_PER_BLOCK).map(|x| (x.item_id.clone(), x.start_frame / FRAMES_PER_BLOCK))
         });
         let h = next.as_ref().map(|n| heard(t1, n.1, skip.answer.sent_ns, skip.answer.answered_ns));
-        let ok = next.as_ref().is_some_and(|n| n.1 <= from + 5) && h.as_ref().is_some_and(|h| h.from_engine && h.ms_after_request.is_some_and(|m| m <= HEARD_MS));
-        checks.push(Check::judge("skip heard within 500 ms of the request", ok, format!("from_block {from}, next item {next:?}, {h:?}")));
+        let ok = next.as_ref().is_some_and(|n| n.1 <= from + 5) && h.as_ref().is_some_and(in_time);
+        checks.push(Check::judge(SKIP_CHECK, ok, format!("limit {heard_limit_ms:?} ms; from_block {from}, next item {next:?}, {h:?}")));
         let skips = aired_render::read_skips(&s1dir.join("state")).unwrap_or_default();
         let at_from = skips.iter().filter(|x| x.from_block == from).count();
         let audit = read_events(s1dir.join("state").join("audit.jsonl"));
@@ -1006,7 +1028,7 @@ fn analyse(
         ));
         cmd_fig.insert("skip".into(), json!({ "from_block": from, "next": next, "heard": h }));
     } else {
-        checks.push(Check::judge("skip heard within 500 ms of the request", false, "the skip was not sent"));
+        checks.push(Check::judge(SKIP_CHECK, false, "the skip was not sent"));
     }
     if let Some((c, item)) = &facts.play_now {
         let from = c.from_block().unwrap_or(0);
@@ -1015,11 +1037,11 @@ fn analyse(
             st.timeline.placed.iter().find(|x| &x.item_id == item).map(|x| x.start_frame / FRAMES_PER_BLOCK)
         });
         let h = heard(t1, from, c.answer.sent_ns, c.answer.answered_ns);
-        let ok = placed.is_some_and(|b| b.abs_diff(from) <= 1) && h.from_engine && h.ms_after_request.is_some_and(|m| m <= HEARD_MS);
-        checks.push(Check::judge("play now starts the item within 500 ms of the request", ok, format!("{item} placed at {placed:?}, from_block {from}, {h:?}")));
+        let ok = placed.is_some_and(|b| b.abs_diff(from) <= 1) && in_time(&h);
+        checks.push(Check::judge(PLAY_NOW_CHECK, ok, format!("limit {heard_limit_ms:?} ms; {item} placed at {placed:?}, from_block {from}, {h:?}")));
         cmd_fig.insert("play_now".into(), json!({ "item": item, "from_block": from, "placed_block": placed, "heard": h }));
     } else {
-        checks.push(Check::judge("play now starts the item within 500 ms of the request", false, "play now was not sent"));
+        checks.push(Check::judge(PLAY_NOW_CHECK, false, "play now was not sent"));
     }
     match (&facts.stop, &facts.resume) {
         (Some(stop), Some(resume)) => {
@@ -1032,11 +1054,11 @@ fn analyse(
             let ok = bad.is_empty()
                 && n + 5 >= rf.saturating_sub(5).saturating_sub(sf)
                 && fade_ok
-                && [&hs, &hr].iter().all(|h| h.from_engine && h.ms_after_request.is_some_and(|m| m <= HEARD_MS));
+                && [&hs, &hr].iter().all(|h| in_time(h));
             checks.push(Check::judge(
-                "stop is engine-written silence (after a 50 ms fade) until the resume; both heard within 500 ms",
+                STOP_CHECK,
                 ok,
-                format!("stop {sf}, resume {rf}: {n} blocks, not engine silence {:?}; fade blocks {} ok {fade_ok}; stop {hs:?}; resume {hr:?}", &bad[..bad.len().min(5)], fade.len()),
+                format!("limit {heard_limit_ms:?} ms; stop {sf}, resume {rf}: {n} blocks, not engine silence {:?}; fade blocks {} ok {fade_ok}; stop {hs:?}; resume {hr:?}", &bad[..bad.len().min(5)], fade.len()),
             ));
             cmd_fig.insert("stop".into(), json!({ "from_block": sf, "heard": hs, "silent_blocks": n }));
             cmd_fig.insert("resume".into(), json!({ "from_block": rf, "heard": hr }));
@@ -1374,9 +1396,18 @@ fn crash_run_inner(root: &Path, checks: &mut Vec<Check>) -> Result<Value, String
         std::thread::sleep(Duration::from_millis(100));
     }
     let procs_at_end = rig.processes();
-    let engines_running = procs_at_end.as_ref().map(|p| {
+    let engines_listed = procs_at_end.as_ref().map(|p| {
         ["engine-a", "engine-b"].map(|k| p.iter().any(|x| x.2 == S3 && x.3 == k))
     });
+    // Where the processes cannot be listed with their station and kind, the engines' own
+    // status records say whether each runs: a heartbeat under two seconds old. Never passed
+    // without one or the other.
+    let wall_ms = wall_ns() / 1_000_000;
+    let engines_beating = ["a", "b"].map(|role| aired_engine_status_fresh(&dir.join("state"), role, wall_ms));
+    let (engines_running, engines_by) = match engines_listed {
+        Some(listed) => (listed, "the process list"),
+        None => (engines_beating, "their status heartbeats"),
+    };
     let stopped = rig.stop_supervisor(rig.current(), Duration::from_secs(30));
     let left = wait_until_gone(&rig, Duration::from_secs(10));
     rig.kill_everything();
@@ -1397,12 +1428,12 @@ fn crash_run_inner(root: &Path, checks: &mut Vec<Check>) -> Result<Value, String
     let only_item = skips.len() == 1 && skips[0].item_id == plan::CRASH_ITEM;
     let crash_items_ok = !crashes.is_empty() && crashes.iter().all(|c| c["item_id"] == plan::CRASH_ITEM);
     let fallback = t.iter().filter(|r| !is_engine(r.source)).count();
-    let ok = only_item && crash_items_ok && air_goes_on && rc.mismatched == 0 && engines_running.is_none_or(|e| e == [true, true]) && skipped_alarm;
+    let ok = only_item && crash_items_ok && air_goes_on && rc.mismatched == 0 && engines_running == [true, true] && skipped_alarm;
     checks.push(Check::judge(
         CRASH_CHECK,
         ok,
         format!(
-            "skips {:?}; {} crash records, all of the item: {crash_items_ok}; engine blocks {} compared, {} differ; after the skip {} blocks, all engine: {air_goes_on}; non-engine blocks {fallback}; engines running at the end {engines_running:?}; item-skipped alarm {skipped_alarm}",
+            "skips {:?}; {} crash records, all of the item: {crash_items_ok}; engine blocks {} compared, {} differ; after the skip {} blocks, all engine: {air_goes_on}; non-engine blocks {fallback}; engines running at the end {engines_running:?} (by {engines_by}); item-skipped alarm {skipped_alarm}",
             skips.iter().map(|x| (&x.item_id, x.from_block)).collect::<Vec<_>>(),
             crashes.len(),
             rc.compared,
