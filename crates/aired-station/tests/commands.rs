@@ -6,12 +6,14 @@ use aired_library::{Index, scan_once};
 use aired_log::{Item, Kind, Log, Segue, Timing, publish};
 use aired_media::{Shape, tone, write_wav_i16};
 use aired_render::{FRAMES_PER_BLOCK, Hold, Placed, Planner, Settings as RenderSettings, Stretch, read_holds, read_skips};
-use aired_station::commands::{self, Command, CommandError, OnAir, Request, block_time};
+use aired_station::commands::{self, Command, CommandError, OnAir, RecentIds, Request, block_time};
 use aired_station::settings::{self, StationSettings};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
 use time::macros::datetime;
 use time::OffsetDateTime;
 
@@ -88,11 +90,21 @@ struct Fake {
     playheads: VecDeque<Option<u64>>,
     last: Option<u64>,
     restarts: usize,
+    floor: u64,
+    /// How long each look at the playhead takes.
+    delay: Duration,
 }
 
 impl Fake {
     fn new(settings: &StationSettings, playheads: &[Option<u64>]) -> Fake {
-        Fake { settings: settings.clone(), playheads: playheads.iter().copied().collect(), last: None, restarts: 0 }
+        Fake {
+            settings: settings.clone(),
+            playheads: playheads.iter().copied().collect(),
+            last: None,
+            restarts: 0,
+            floor: 0,
+            delay: Duration::ZERO,
+        }
     }
 
     /// The playhead that makes a command's from_block `from`.
@@ -106,7 +118,12 @@ impl OnAir for Fake {
         &self.settings
     }
 
+    fn last_from_block(&mut self) -> &mut u64 {
+        &mut self.floor
+    }
+
     fn playhead(&mut self) -> Option<u64> {
+        std::thread::sleep(self.delay);
         if let Some(p) = self.playheads.pop_front() {
             self.last = p;
         }
@@ -119,7 +136,7 @@ impl OnAir for Fake {
 }
 
 fn req(command: Command) -> Request {
-    Request { command, who: "Sam".into(), source: "api".into(), reason: "a test".into() }
+    Request { command, who: "Sam".into(), source: "api".into(), reason: "a test".into(), request_id: None }
 }
 
 fn first_stretch(st: &StationSettings) -> Stretch {
@@ -305,16 +322,18 @@ fn stale_playhead_restarts_engines() {
     let mut on_time = Fake::new(&st, &[Some(p), Some(p + 1)]);
     let done = commands::run(&mut on_time, &req(Command::Skip)).unwrap();
     assert_eq!(on_time.restarts, 0, "{}", done.detail);
-    let mut stalled = Fake::new(&st, &[Some(p + 100), Some(p + 120)]);
+    // (The playhead is read for planning, again just before the record is written, and once
+    // more after it.)
+    let mut stalled = Fake::new(&st, &[Some(p + 100), Some(p + 100), Some(p + 120)]);
     let done = commands::run(&mut stalled, &req(Command::Skip)).unwrap();
     assert_eq!(stalled.restarts, 1);
     assert!(done.detail.contains("restarted"), "{}", done.detail);
     // A stop changes blocks from its fade on, 5 blocks before from_block: 4 blocks of stall
     // are enough there (a skip needs 9).
-    let mut stop = Fake::new(&st, &[Some(p + 1_000), Some(p + 1_000 + 4)]);
+    let mut stop = Fake::new(&st, &[Some(p + 1_000), Some(p + 1_000), Some(p + 1_000 + 4)]);
     commands::run(&mut stop, &req(Command::Stop)).unwrap();
     assert_eq!(stop.restarts, 1);
-    let mut resume = Fake::new(&st, &[Some(p + 2_000), Some(p + 2_000 + 2)]);
+    let mut resume = Fake::new(&st, &[Some(p + 2_000), Some(p + 2_000), Some(p + 2_000 + 2)]);
     commands::run(&mut resume, &req(Command::Resume)).unwrap();
     assert_eq!(resume.restarts, 0);
 }
@@ -329,3 +348,164 @@ fn item_ids_are_checked() {
     }
 }
 
+
+/// Planning that took long enough for the playhead to move on is done again at the new
+/// from_block before anything is written: no restart, and the record is at the later block.
+#[test]
+fn playhead_is_read_again_after_planning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let s = first_stretch(&st);
+    let p = (placed(&s, "i001").start_frame + 48_000) / FRAMES_PER_BLOCK;
+    let mut fake = Fake::new(&st, &[Some(p), Some(p + 50)]);
+    let done = commands::run(&mut fake, &req(Command::Skip)).unwrap();
+    let want = p + 50 + LOOKAHEAD + commands::COMMAND_MARGIN_BLOCKS;
+    assert_eq!(done.from_block, want);
+    assert_eq!(skips(&st), vec![("i001".to_owned(), want)]);
+    assert_eq!(fake.restarts, 0, "{}", done.detail);
+}
+
+/// from_block never goes back before an earlier command's.
+#[test]
+fn from_block_never_goes_backwards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let p = frame(T0) / FRAMES_PER_BLOCK + 500;
+    let mut fake = Fake::at(&st, p + LOOKAHEAD + commands::COMMAND_MARGIN_BLOCKS);
+    fake.floor = p + 5_000;
+    let done = commands::run(&mut fake, &req(Command::Stop)).unwrap();
+    assert_eq!(done.from_block, p + 5_000);
+    // A playhead that went back (another output took over) does not take it back either.
+    fake.playheads.push_back(Some(p - 100));
+    let done = commands::run(&mut fake, &req(Command::Resume)).unwrap();
+    assert_eq!(done.from_block, p + 5_000);
+    fake.playheads.push_back(Some(p + 6_000));
+    let done = commands::run(&mut fake, &req(Command::Stop)).unwrap();
+    assert_eq!(done.from_block, p + 6_000 + LOOKAHEAD + commands::COMMAND_MARGIN_BLOCKS);
+    assert_eq!(fake.floor, done.from_block);
+}
+
+/// A log is loaded with no output playing, from the wall clock's block (as the log folder
+/// does); the other commands still need something playing.
+#[test]
+fn reload_works_with_nothing_playing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let mut changed = log("wtst");
+    changed.items[1].title = Some("Changed".into());
+    fs::write(st.dir.join("logs").join("2026-06-01.json"), aired_log::to_json(&changed)).unwrap();
+    let wall = || aired_ring::wall_ns() / 10_000_000;
+    let before = wall();
+    let done = commands::run(&mut Fake::new(&st, &[None]), &req(Command::ReloadLog { date: T0.date() })).unwrap();
+    let after = wall();
+    assert!((before + LOOKAHEAD + 200..=after + LOOKAHEAD + 200).contains(&done.from_block), "{} not near {before}", done.from_block);
+    assert_eq!(commands::run(&mut Fake::new(&st, &[None]), &req(Command::Skip)), Err(CommandError::NothingPlaying));
+}
+
+/// A command the API gave up on (the main loop did not take it within the wait) is never
+/// carried out, only audited as expired.
+#[test]
+fn abandoned_command_never_runs_and_is_audited_expired() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let s = first_stretch(&st);
+    let p = (placed(&s, "i001").start_frame + 48_000) / FRAMES_PER_BLOCK;
+    let (tx, rx) = channel();
+    let began = Instant::now();
+    let answer = commands::send_and_wait(&tx, 0, req(Command::Skip), Duration::from_millis(100));
+    assert_eq!(answer, Err(CommandError::NoAnswer));
+    assert!(began.elapsed() < Duration::from_secs(1));
+    assert!(answer.unwrap_err().to_string().starts_with("not carried out"));
+    // The main loop gets to it late.
+    let msg = rx.recv().unwrap();
+    commands::handle(&mut Fake::at(&st, p), &mut RecentIds::default(), msg);
+    assert!(skips(&st).is_empty(), "an abandoned command was carried out");
+    let lines = audit(&st);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!((lines[0]["result"].as_str(), lines[0]["command"].as_str()), (Some("expired"), Some("skip")));
+}
+
+/// A command the main loop took before the wait ran out is waited for, however long it takes.
+#[test]
+fn claimed_command_is_waited_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let s = first_stretch(&st);
+    let p = (placed(&s, "i001").start_frame + 48_000) / FRAMES_PER_BLOCK;
+    let (tx, rx) = channel();
+    let main = std::thread::spawn(move || {
+        let msg = rx.recv().unwrap();
+        let mut fake = Fake::at(&st, p);
+        // Carrying it out takes longer than the API waits for it to be taken.
+        fake.delay = Duration::from_millis(150);
+        commands::handle(&mut fake, &mut RecentIds::default(), msg);
+        st
+    });
+    let answer = commands::send_and_wait(&tx, 0, req(Command::Skip), Duration::from_millis(100));
+    let st = main.join().unwrap();
+    let done = answer.unwrap();
+    assert_eq!(skips(&st), vec![("i001".to_owned(), done.from_block)]);
+    assert_eq!(audit(&st)[0]["result"], "done");
+}
+
+/// The same request id again (within 10 minutes) gets the first answer back, marked
+/// duplicate, and is not carried out again; another id is.
+#[test]
+fn duplicate_request_id_returns_the_first_result() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let p = frame(T0) / FRAMES_PER_BLOCK + 500;
+    let mut fake = Fake::at(&st, p);
+    let mut recent = RecentIds::default();
+    let send = |fake: &mut Fake, recent: &mut RecentIds, id: &str, command: Command| {
+        let (tx, rx) = channel();
+        let (reply, answer) = channel();
+        let mut r = req(command);
+        r.request_id = Some(id.to_owned());
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(commands::PENDING));
+        tx.send(commands::CommandMsg { station: 0, request: r, state, reply }).unwrap();
+        commands::handle(fake, recent, rx.recv().unwrap());
+        answer.recv().unwrap()
+    };
+    let first = send(&mut fake, &mut recent, "op-1", Command::Stop).unwrap();
+    assert!(!first.duplicate);
+    fake.playheads.push_back(Some(p + 300));
+    let again = send(&mut fake, &mut recent, "op-1", Command::Stop).unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.from_block, first.from_block);
+    let holds = read_holds(&st.dir.join("state")).unwrap();
+    assert_eq!(holds.len(), 1, "the duplicate was carried out: {holds:?}");
+    // A refusal is remembered too; another id is carried out.
+    assert_eq!(send(&mut fake, &mut recent, "op-2", Command::Stop), Err(CommandError::AlreadyStopped));
+    assert_eq!(send(&mut fake, &mut recent, "op-2", Command::Stop), Err(CommandError::AlreadyStopped));
+    assert!(send(&mut fake, &mut recent, "op-3", Command::Resume).is_ok());
+    let results: Vec<String> = audit(&st).iter().map(|l| l["result"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(results, ["done", "duplicate", "refused", "refused", "done"]);
+    assert!(audit(&st).iter().all(|l| l["request_id"].is_string()));
+}
+
+/// An audit line cut short (a crash mid-write) never runs into the next one; errors are cut
+/// to 300 characters.
+#[test]
+fn audit_lines_never_merge_and_errors_are_capped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let state = st.dir.join("state");
+    fs::write(state.join(commands::AUDIT_FILE), "{\"time\":\"2026-").unwrap();
+    let entry = |error: String| commands::AuditEntry {
+        station: "wtst",
+        command: Some("skip"),
+        args: serde_json::json!({}),
+        who: "Sam",
+        source: "api",
+        reason: "x",
+        request_id: None,
+        result: commands::AuditResult::Refused(error),
+    };
+    commands::write_audit(&state, &entry("x".repeat(1000))).unwrap();
+    let text = fs::read_to_string(state.join(commands::AUDIT_FILE)).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let line: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(line["error"].as_str().unwrap().chars().count(), 300);
+}

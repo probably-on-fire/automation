@@ -263,7 +263,9 @@ The supervisor writes one JSON line per event to its standard output, for exampl
 `{"event":"died","station":"wxyz-fm","kind":"engine-a","code":null,"wall_ms":...}`. Events:
 `supervisor_started`, `adopted` and `started` (with the pid), `unknown` (with the pid),
 `record_failed` (with the pid and `error`), `watch_gap` (with `ms`, no `kind`), `died` (with the exit code when it is known, and
-an `error` when a program could not be started), `hang_killed`, `crash_loop`,
+an `error` when a program could not be started), `hang_killed`, `crash_loop`, `restarted`
+(an engine killed on purpose for a late command), `late_command_gave_up` (no `kind`),
+`api_started` (with `address` and `port`) or `api_refused` (with `error`),
 `supervisor_stopped`; from the record of what aired: `aired_gap` (with `from_block` and
 `to_block`), `aired_error` (with `error`, once until it works again), `aired_recovered` (it
 works again), `aired_missing` (with `item_id` and `title`: an item left out because its file
@@ -343,6 +345,7 @@ delay alarms, never the switch.
 | `record-gap` | warning | the record of what aired had to leave a gap | a day later |
 | `record-failed:<process>` | warning | the supervisor could not write a process's child record | that process is next started with one |
 | `supervisor-stalled` | warning | the supervisor itself was held up for over 5 s | 10 minutes later |
+| `late-command` | warning | a command came too late for what the engines had rendered, and they could not be restarted safely within 30 s (see *The control API*) | 30 minutes later |
 | `supervisor-error` | critical | a part of the supervisor (the record of what aired, a watcher) failed and was restarted | an hour later |
 
 Where the alarms come from: the station's processes as the supervisor sees them; each
@@ -470,7 +473,8 @@ holds the port, an address other computers can reach without `allow_lan`): the s
 on either way. `GET /` is a placeholder page for now (the status page arrives with the next
 step).
 
-**The token.** Every other route needs the header `Authorization: Bearer <token>`. The token
+**The token.** Every other route needs the header `Authorization: Bearer <token>` (the word
+`Bearer` in any case, then one or more spaces). The token
 is in `<runtime dir>/api-token`: 64 hex characters (32 random bytes), made at the first start
 and kept. On Mac and Linux the file is readable by its user only (mode 0600). On Windows it
 has the runtime folder's permissions: put the runtime folder where only the station's user
@@ -480,10 +484,16 @@ for a new token. A wrong or missing token is answered 401; the token is never wr
 event lines, the audit or any answer. There is no CORS: a web page from elsewhere cannot use
 the API from a browser.
 
+**This PC's names only.** A request whose `Host` header is not `127.0.0.1`, `localhost`,
+`[::1]` or the address the API listens on (each with no port or the API's own port) is
+refused with 421, the page included, before the token is looked at: a web page that reaches
+the API through a name of its own (DNS rebinding) cannot use it. A request with no `Host`
+(HTTP/1.0, simple scripts) is taken.
+
 | Route | Answers |
 |---|---|
 | `GET /api/v1/stations` | `{"stations": ["wxyz-fm", …]}` |
-| `GET /api/v1/stations/<id>/status` | What is on air now (`now`: item id, kind, title, artist, `started`, `ends` with the log's offset, `progress_ms`), what comes `next`, `next_hard` (the next hard item's time and how far off), `stopped`, the `outputs` (name, device, running, playing from `a`, `b`, `fallback` or `silence`, peaks in dBFS, clock offset and ppm), the `engines` (role, running, pid, restarts), `fallback_ready`, the active `alarms` and `disk_free_bytes`. Made four times a second; 503 until the first is ready. |
+| `GET /api/v1/stations/<id>/status` | What is on air now (`now`: item id, kind, title, artist, `started`, `ends` with the log's offset, `progress_ms`), what comes `next`, `next_hard` (the next hard item's time and how far off), `stopped`, the `outputs` (name, device, running, playing from `a`, `b`, `fallback` or `silence`, peaks in dBFS, clock offset and ppm), the `engines` (role, running, pid, restarts), `fallback_ready`, the active `alarms`, `disk_free_bytes`, and `age_ms` (how old this snapshot is). Made four times a second; 503 until the first is ready, and 503 "status not available" when the newest is over 3 s old (its maker is stuck) rather than an old one served as current. |
 | `GET /api/v1/stations/<id>/log?date=YYYY-MM-DD` | The log of that date in force now, every item with where the engines will play it (`planned_start`, `planned_end`, `outcome`, or `dropped` with why) and the `fill` added. 404 when no log of that date is in force. |
 | `GET /api/v1/stations/<id>/aired?date=YYYY-MM-DD` | `{"date": …, "rows": [...]}`: that day's record of what aired (see *What aired*). 404 when there is none; 413 when the day's file is over 50 MB. |
 | `GET /api/v1/stations/<id>/alarms` | `{"alarms": [...]}`: the active alarms. With `?history=1`, `{"history": [...]}`: the last 500 lines of `alarms.jsonl` (and `alarms.jsonl.1` before it). |
@@ -493,11 +503,13 @@ the API from a browser.
 Errors are `{"error": "<plain words>"}` with the status: 400 for a request that is not well
 formed (bad JSON, an unknown field, a bad date or item id, a missing reason), 401 without the
 token, 404 for an unknown route, station, item or log, 405 for the wrong method (with
-`Allow`), 408 when the request does not arrive within 5 seconds, 409 when the command does not
+`Allow`), 408 when the request line and headers do not arrive within 2 seconds of connecting
+or the whole request within 5, 409 when the command does not
 fit the state (nothing is playing, already stopped, not stopped), 411 for a body without a
 `Content-Length`, 413 for a body over 64 KB, 422 for a log file that cannot be played, 431
-for headers over 16 KB, 500 when something failed inside, 503 when 16 requests are already in
-service or a command was not answered within 2 seconds. Every answer has
+for headers over 16 KB, 421 for another `Host`, 500 when something failed inside, 503 when
+the server is busy (below) or a command was not taken within 2 seconds (it is then not
+carried out). The error text is at most 300 characters. Every answer has
 `Cache-Control: no-store` and `Connection: close`. Station ids, item ids
 (`^[A-Za-z0-9_+-]{1,96}$`) and dates (exactly `YYYY-MM-DD`) are taken only as written: nothing
 in a path or query is decoded.
@@ -514,16 +526,34 @@ in a path or query is decoded.
 
 `reason` is required and `who` is optional (`"unnamed"` when left out); each 1 to 200
 characters with no control characters (no line breaks). The answer is
-`{"from_block": …, "heard_at": "<RFC 3339>", "detail": "<what was done>"}`.
+`{"from_block": …, "heard_at": "<RFC 3339>", "detail": "<what was done>", "duplicate": false}`.
+
+**Sending again safely.** A 503 for a command means it was not carried out and never will be
+(the supervisor's main loop did not take it within 2 seconds; one atomic step decides between
+"taken" and "given up"). A client may also give `"request_id": "<1 to 64 letters, digits, _,
+- or +>"`: the same id again within 10 minutes is answered with the first answer (the same
+`from_block`, `"duplicate": true`; a refusal is answered with the same refusal) and not
+carried out again. The ids are kept in memory: a restarted supervisor forgets them.
 
 **When a command is heard.** A command takes effect at `from_block`: the furthest playhead of
 the station's outputs, plus the engines' lookahead (30 blocks), plus 10 blocks of margin.
 With the usual lookahead that is about 0.4 s after the command arrives, whatever the engines
-had already rendered. With no output playing, a command is refused ("nothing is playing").
+had already rendered. It is never earlier than the station's previous command's
+`from_block`, and the playhead is read again just before the record is written (the command
+planned again if it moved on), so the time spent planning never eats the margin. With no
+output playing, a command is refused ("nothing is playing"), except `reload_log`, which then
+counts from the clock (as a log dropped in the folder does).
+
 If an output's playhead has moved on so far while the command was written that the engines
-may already have rendered past it, the supervisor restarts engine A, waits until it renders
-again, then restarts engine B (the outputs play the other engine, or the fallback, meanwhile);
-the answer's `detail` says so.
+may already have rendered past it, the supervisor restarts the engines one at a time, and
+only ever kills one while the *other* is rendering (its status fresh and past the playhead):
+engine A first, then engine B once A renders again. An engine with no status record of its
+own yet is never killed, only waited for. The answer's `detail` says a restart was started.
+A late command while a restart is under way gets one more round after it. When the engines
+cannot be restarted safely within 30 seconds, the supervisor gives up, says
+`late_command_gave_up` and raises the `late-command` alarm; both engines play on (each reads
+the command's record before every block it renders, so only what was rendered before the
+record was written can differ, and the engines' own `late-state` alarm reports that).
 
 - **skip** skips the item on air at `from_block`: the item whose start is latest at or before
   that moment and still sounding there. An item already past its segue point when the skip
@@ -542,15 +572,22 @@ the answer's `detail` says so.
 
 **The audit.** Every command received, carried out or refused, is one line in
 `<station dir>/state/audit.jsonl`: time, station, who, source (`api`, or `page` for the status
-page), command and arguments, reason, and the result (`done` with `from_block` and `detail`,
-or `refused` with the error). Each line is one write followed by a sync; at 10 MB the file is
+page), command and arguments, reason, `request_id` (or null), and the result (`done` with
+`from_block` and `detail`; `refused` with the error, at most 300 characters; `expired` for a
+command given up before it was taken, never carried out; `duplicate` for a request id seen
+before, with the first `from_block`). Each line is one write followed by a sync; a line left
+unfinished by a crash is ended first, so it never runs into the next one. At 10 MB the file is
 moved to `audit.jsonl.1` (replacing the one before) and a new one is started.
 
 **Limits of the server.** The API is a small HTTP/1.1 server of its own (on the standard
 library), not a library: one request per connection, request line and headers at most 16 KB,
-bodies only with a `Content-Length` of at most 64 KB (refused before reading), the whole
-request within 5 seconds, at most 16 requests in service at once. A panic while answering is
-answered 500 and the server goes on. (`tiny_http`, approved for this, was tried and set aside:
+bodies only with a `Content-Length` of at most 64 KB (refused before reading), the request
+line and headers within 2 seconds and the whole request within 5, at most 16 requests in
+service at once, of which at most 8 that have not shown the token yet. What a client has sent
+by the time its connection is taken is looked at first, so a client that sends its request
+with the token at once is served even while connections that send nothing hold the other
+places; the ones turned away get 503 at once. A panic while answering is answered 500 and the
+server goes on. (`tiny_http`, approved for this, was tried and set aside:
 a request claiming a huge `Content-Length` made it allocate that much and abort the process,
 and it has no read timeouts or limits on header size or threads.)
 

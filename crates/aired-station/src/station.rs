@@ -57,6 +57,7 @@ use crate::procs::{
     remove_spawning_marker, spawn, spawn_marker_wait, spawning_marker_path, write_child_record,
     write_spawning_marker,
 };
+use crate::restart::{Action, Engine, Health, RestartMachine};
 use crate::settings::{Settings, StationSettings};
 use aired_ring::{ControlView, Role, RingView, ctl_path, ring_path};
 use std::path::{Path, PathBuf};
@@ -73,9 +74,6 @@ const WATCH_GAP: Duration = Duration::from_secs(1);
 const PLAYING_HEARTBEAT_MS: u64 = 1_000;
 /// A restarted engine counts as rendering again while its status heartbeat is this fresh.
 const RENDERING_HEARTBEAT_MS: u64 = 1_000;
-/// A deliberate engine restart moves on to the other engine after this long even if the first
-/// is not rendering again (it is then the hang and crash rules' business).
-const RESTART_WAIT: Duration = Duration::from_secs(15);
 
 /// What happened to a station's processes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +103,9 @@ pub enum StationEvent {
     /// Killed on purpose to be started again at once (an engine, so that it renders a command
     /// that arrived late; see [`Station::restart_engines`]). Its start follows.
     Restarted(Kind),
+    /// A deliberate restart of both engines for a late command gave up after 30 s without
+    /// being able to restart them safely (see [`crate::restart`]); both play on as they are.
+    LateCommandGaveUp,
 }
 
 impl StationEvent {
@@ -119,7 +120,7 @@ impl StationEvent {
             | StationEvent::Unknown { kind: k, .. }
             | StationEvent::RecordFailed { kind: k, .. }
             | StationEvent::Died { kind: k, .. } => Some(k),
-            StationEvent::WatchGap { .. } => None,
+            StationEvent::WatchGap { .. } | StationEvent::LateCommandGaveUp => None,
         }
     }
 }
@@ -160,15 +161,6 @@ enum Found {
     Nothing,
 }
 
-/// Where a deliberate restart of both engines is (see [`Station::restart_engines`]).
-#[derive(Debug, Clone, Copy)]
-struct EngineRestart {
-    /// The engine being restarted: [`Kind::EngineA`] first, then [`Kind::EngineB`].
-    kind_b: bool,
-    /// Killed at this instant (None: not yet), waiting for it to render again.
-    killed_at: Option<Instant>,
-}
-
 /// One station's processes.
 pub struct Station {
     settings: StationSettings,
@@ -187,7 +179,9 @@ pub struct Station {
     last_tick: Option<Instant>,
     gap_report: GapReport,
     unknown_repeat: Duration,
-    restart: Option<EngineRestart>,
+    restart: RestartMachine,
+    /// The latest `from_block` of a command (see [`crate::commands`]).
+    last_from_block: u64,
 }
 
 impl Station {
@@ -212,7 +206,8 @@ impl Station {
             last_tick: None,
             gap_report: GapReport::default(),
             unknown_repeat: global.test_unknown_repeat_ms.map_or(UNKNOWN_REPEAT, Duration::from_millis),
-            restart: None,
+            restart: RestartMachine::default(),
+            last_from_block: 0,
         };
         let _ = std::fs::create_dir_all(st.runtime_dir.join(&st.settings.id));
         let now = Instant::now();
@@ -333,49 +328,61 @@ impl Station {
         best
     }
 
-    /// Restarts both engines, one after the other: engine A at the next tick, engine B once A
-    /// is rendering again (its status record fresh and past the playhead; at most 15 s later).
-    /// Each kill is marked deliberate first, so it never counts as a crash. For a command that
-    /// may have met a block an engine had already rendered ([`crate::commands`]): an engine
-    /// started afresh renders everything from the records as they are. Never waits; the
-    /// restart goes on in [`Station::tick`]. Asked again while one is under way, it starts
-    /// again from engine A.
+    /// Restarts both engines, one after the other, never leaving both down: engine A once
+    /// engine B is rendering, then B once A renders again; given up (with
+    /// [`StationEvent::LateCommandGaveUp`]) when that cannot be done within 30 s. Each kill is
+    /// marked deliberate first, so it never counts as a crash. For a command that may have met
+    /// a block an engine had already rendered ([`crate::commands`]): an engine started afresh
+    /// renders everything from the records as they are. Never waits; the restart goes on in
+    /// [`Station::tick`] ([`crate::restart`] has the rules). Asked again while one is under
+    /// way, another follows it.
     pub fn restart_engines(&mut self) {
-        self.restart = Some(EngineRestart { kind_b: false, killed_at: None });
+        self.restart.request(Instant::now());
+    }
+
+    /// The latest `from_block` a command of this station took effect from (0: none yet).
+    pub fn last_from_block(&mut self) -> &mut u64 {
+        &mut self.last_from_block
     }
 
     /// Whether a deliberate engine restart is under way.
     pub fn restarting_engines(&self) -> bool {
-        self.restart.is_some()
+        self.restart.busy()
     }
 
     fn advance_restart(&mut self, now: Instant, events: &mut Vec<StationEvent>) {
-        let Some(r) = self.restart else { return };
-        let kind = if r.kind_b { Kind::EngineB } else { Kind::EngineA };
-        let Some(i) = self.procs.iter().position(|p| *p.kind() == kind) else {
-            self.restart = None;
+        if !self.restart.busy() {
             return;
-        };
-        match r.killed_at {
-            None => {
-                let running = matches!(self.procs[i].state(), ProcState::Starting | ProcState::Running);
-                if let Some(pid) = self.procs[i].pid().filter(|_| running) {
-                    self.mark_deliberate(i, pid);
-                    self.kill_hard(i);
-                    self.procs[i].killed_for_restart(now);
-                    self.probes[i] = None;
-                    self.views[i] = Views::default();
-                    events.push(StationEvent::Restarted(kind));
-                }
-                // One not running is started afresh anyway: only waited for.
-                self.restart = Some(EngineRestart { killed_at: Some(now), ..r });
-            }
-            Some(at) => {
-                if self.engine_rendering(i) || now.saturating_duration_since(at) >= RESTART_WAIT {
-                    self.restart = (!r.kind_b).then_some(EngineRestart { kind_b: true, killed_at: None });
-                }
-            }
         }
+        let (a, b) = (self.engine_health(&Kind::EngineA), self.engine_health(&Kind::EngineB));
+        match self.restart.step(now, a, b) {
+            Some(Action::Kill(engine)) => {
+                let kind = if engine == Engine::A { Kind::EngineA } else { Kind::EngineB };
+                let Some(i) = self.procs.iter().position(|p| *p.kind() == kind) else { return };
+                let Some(pid) = self.procs[i].pid() else { return };
+                self.mark_deliberate(i, pid);
+                self.kill_hard(i);
+                self.procs[i].killed_for_restart(now);
+                self.probes[i] = None;
+                self.views[i] = Views::default();
+                events.push(StationEvent::Restarted(kind));
+            }
+            Some(Action::GaveUp) => events.push(StationEvent::LateCommandGaveUp),
+            Some(Action::Finished) | None => {}
+        }
+    }
+
+    /// How an engine is doing, for the restart rules: rendering (its status record names its
+    /// pid, heartbeat under a second old, past the playhead), behind (a record of its own but
+    /// not that), starting (running with no record of its own yet) or down.
+    fn engine_health(&mut self, kind: &Kind) -> Health {
+        let Some(i) = self.procs.iter().position(|p| p.kind() == kind) else { return Health::Down };
+        let running = matches!(self.procs[i].state(), ProcState::Starting | ProcState::Running);
+        let (Some(pid), Some(role)) = (self.procs[i].pid().filter(|_| running), kind.engine_role()) else { return Health::Down };
+        if aired_engine::read_status(&self.state_dir, role).is_none_or(|s| s.pid != pid) {
+            return Health::Starting;
+        }
+        if self.engine_rendering(i) { Health::Rendering } else { Health::Behind }
     }
 
     /// Whether engine process `i` runs and renders: its status record names its pid, with a

@@ -954,6 +954,12 @@ impl<'c> Live<'c> {
                 );
                 a.raise_for("supervisor-stalled", Severity::Warning, &text, Duration::from_secs(600));
             }
+            StationEvent::LateCommandGaveUp => a.raise_for(
+                "late-command",
+                Severity::Warning,
+                "A command could not be applied cleanly; the engines were not restarted.",
+                Duration::from_secs(1800),
+            ),
             StationEvent::WatchGap { .. } | StationEvent::Restarted(_) => {}
         }
     }

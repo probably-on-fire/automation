@@ -21,6 +21,8 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 struct Fake {
     dir: PathBuf,
     commands: Mutex<Vec<(String, Request)>>,
+    /// How old the status is.
+    status_age: Mutex<Duration>,
 }
 
 impl Backend for Fake {
@@ -36,7 +38,7 @@ impl Backend for Fake {
         assert_ne!(station, "boom", "a handler that panics");
         Some(Arc::new(Status {
             station: station.into(),
-            time: OffsetDateTime::now_utc(),
+            time: OffsetDateTime::now_utc() - *self.status_age.lock().unwrap(),
             playhead_block: Some(1),
             stopped: false,
             now: None,
@@ -55,8 +57,12 @@ impl Backend for Fake {
     }
 
     fn command(&self, station: &str, req: Request) -> Result<Done, CommandError> {
+        let long = req.reason == "a long error";
         self.commands.lock().unwrap().push((station.to_owned(), req));
-        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into() })
+        if long {
+            return Err(CommandError::Io("x".repeat(5000)));
+        }
+        Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate: false })
     }
 
     fn log(&self, _station: &str, _date: time::Date) -> Result<Value, (u16, String)> {
@@ -75,7 +81,7 @@ fn serve(read_timeout: Duration) -> Api {
     for s in ["wtst", "boom"] {
         std::fs::create_dir_all(tmp.path().join(s).join("state")).unwrap();
     }
-    let fake = Arc::new(Fake { dir: tmp.path().to_path_buf(), commands: Mutex::new(Vec::new()) });
+    let fake = Arc::new(Fake { dir: tmp.path().to_path_buf(), commands: Mutex::new(Vec::new()), status_age: Mutex::new(Duration::ZERO) });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     // Never set: the server lives until the test process ends.
@@ -133,11 +139,11 @@ fn send(api: &Api, raw: &[u8]) -> Answer {
 
 fn get(api: &Api, path: &str, token: Option<&str>) -> Answer {
     let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-    send(api, format!("GET {path} HTTP/1.1\r\nHost: x\r\n{auth}\r\n").as_bytes())
+    send(api, format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n").as_bytes())
 }
 
 fn post(api: &Api, path: &str, body: &str) -> Answer {
-    let head = format!("POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+    let head = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
     send(api, format!("{head}{body}").as_bytes())
 }
 
@@ -193,8 +199,15 @@ fn wrong_token_401() {
         assert_eq!(a.status, 401, "{t:?}: {a:?}");
         assert_plain(&a);
     }
-    let a = send(&api, format!("GET /api/v1/stations HTTP/1.1\r\nAuthorization: bearer {TOKEN}\r\n\r\n").as_bytes());
-    assert_eq!(a.status, 401, "the scheme is case-sensitive here: {a:?}");
+    // The scheme in any case, then one or more spaces (RFC 7235).
+    for auth in [format!("bearer {TOKEN}"), format!("BEARER   {TOKEN}"), format!("Bearer {TOKEN}")] {
+        let a = send(&api, format!("GET /api/v1/stations HTTP/1.1\r\nAuthorization: {auth}\r\n\r\n").as_bytes());
+        assert_eq!(a.status, 200, "{auth}: {a:?}");
+    }
+    for auth in [format!("Bearer{TOKEN}"), format!("Bearer {TOKEN} x"), format!("Basic {TOKEN}")] {
+        let a = send(&api, format!("GET /api/v1/stations HTTP/1.1\r\nAuthorization: {auth}\r\n\r\n").as_bytes());
+        assert_eq!(a.status, 401, "{auth}: {a:?}");
+    }
     still_answers(&api);
 }
 
@@ -332,8 +345,10 @@ fn server_survives_a_handler_panic() {
     }
 }
 
-/// A client that stops part-way through its request is answered 408 after the read timeout,
-/// and 16 such clients at once leave the 17th a 503, never a wait.
+/// A client that stops part-way through its head is answered 408 after the head timeout. At
+/// most 8 connections that have not shown the token are in service at once (the next get 503
+/// at once), so a client with the token is still served; 16 in service in all leave the 17th
+/// a 503, never a wait.
 #[test]
 fn stalled_clients_cannot_hold_the_server() {
     let api = serve(Duration::from_millis(800));
@@ -346,19 +361,114 @@ fn stalled_clients_cannot_hold_the_server() {
         })
         .collect();
     std::thread::sleep(Duration::from_millis(200));
+    // Eight are in service, eight were turned away; a client with the token is served.
+    still_answers(&api);
+    let statuses: Vec<u16> = stalled.iter_mut().map(|s| read_answer(s).status).collect();
+    assert_eq!(statuses.iter().filter(|&&c| c == 408).count(), 8, "{statuses:?}");
+    assert_eq!(statuses.iter().filter(|&&c| c == 503).count(), 8, "{statuses:?}");
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    still_answers(&api);
+    // Sixteen with the token whose bodies do not come: the 17th is told the server is busy.
+    let mut slow: Vec<TcpStream> = (0..16)
+        .map(|_| {
+            let mut s = TcpStream::connect(api.addr).unwrap();
+            s.write_all(format!("POST /api/v1/stations/wtst/commands HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 100\r\n\r\n{{").as_bytes()).unwrap();
+            s
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
     let a = get(&api, "/api/v1/stations", Some(TOKEN));
     assert_eq!(a.status, 503, "{a:?}");
     assert_plain(&a);
-    for s in &mut stalled {
+    for s in &mut slow {
         assert_eq!(read_answer(s).status, 408);
     }
-    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
-    still_answers(&api);
-    // A slow body is cut off the same way.
-    let mut s = TcpStream::connect(api.addr).unwrap();
-    s.write_all(format!("POST /api/v1/stations/wtst/commands HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 100\r\n\r\n{{").as_bytes()).unwrap();
-    assert_eq!(read_answer(&mut s).status, 408);
     assert!(api.fake.commands.lock().unwrap().is_empty());
+    still_answers(&api);
+}
+
+/// Connections that send nothing (16 stalled part-way plus 300 that only connect) cannot keep
+/// an operator out: a status request with the token is answered within 3 s, and a command
+/// within its 2 s.
+#[test]
+fn a_flood_cannot_starve_an_operator() {
+    let api = serve(Duration::from_secs(5));
+    let mut idle: Vec<TcpStream> = (0..16)
+        .map(|_| {
+            let mut s = TcpStream::connect(api.addr).unwrap();
+            s.write_all(b"GET /api/v1/stations HTTP/1.1\r\nHost:").unwrap();
+            s
+        })
+        .collect();
+    idle.extend((0..300).map(|_| TcpStream::connect(api.addr).unwrap()));
+    let began = Instant::now();
+    let a = get(&api, "/api/v1/stations/wtst/status", Some(TOKEN));
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(began.elapsed() < Duration::from_secs(3), "status after {:?}", began.elapsed());
+    let began = Instant::now();
+    let a = post(&api, "/api/v1/stations/wtst/commands", r#"{"command": "skip", "reason": "flood"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert!(began.elapsed() < Duration::from_secs(2), "command after {:?}", began.elapsed());
+    drop(idle);
+}
+
+/// Only this PC's names (with no port or the API's own) are answered: a page that reached
+/// the API through a name of its own is refused 421.
+#[test]
+fn other_hosts_are_refused() {
+    let api = serve(Duration::from_secs(5));
+    let port = api.addr.port();
+    let ask = |host: &str| send(&api, format!("GET /api/v1/stations HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes());
+    for host in ["127.0.0.1".to_owned(), format!("127.0.0.1:{port}"), "localhost".into(), format!("LOCALHOST:{port}"), "[::1]".into(), format!("[::1]:{port}")] {
+        assert_eq!(ask(&host).status, 200, "{host}");
+    }
+    for host in ["evil.example".to_owned(), format!("evil.example:{port}"), format!("localhost:{}", port.wrapping_add(1)), "127.0.0.2".into(), "localhost.".into(), "[::1".into(), String::new()] {
+        let a = ask(&host);
+        assert_eq!(a.status, 421, "{host:?}: {a:?}");
+        assert_plain(&a);
+    }
+    // The page too, and before the token is looked at.
+    assert_eq!(send(&api, b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n").status, 421);
+    // No Host at all (HTTP/1.0, scripts) is taken.
+    assert_eq!(send(&api, format!("GET /api/v1/stations HTTP/1.0\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes()).status, 200);
+}
+
+/// A status over 3 s old is not served as current; a fresh one says its age.
+#[test]
+fn a_stale_status_is_503() {
+    let api = serve(Duration::from_secs(5));
+    let a = get(&api, "/api/v1/stations/wtst/status", Some(TOKEN));
+    assert_eq!(a.status, 200);
+    assert!(a.json()["age_ms"].as_i64().is_some_and(|ms| (0..1000).contains(&ms)), "{a:?}");
+    *api.fake.status_age.lock().unwrap() = Duration::from_secs(10);
+    let a = get(&api, "/api/v1/stations/wtst/status", Some(TOKEN));
+    assert_eq!(a.status, 503, "{a:?}");
+    assert!(a.json()["error"].as_str().unwrap().contains("status not available"), "{a:?}");
+}
+
+/// Error texts are cut to 300 characters; a request id is passed on, a bad one refused.
+#[test]
+fn long_errors_are_cut_and_request_ids_pass() {
+    let api = serve(Duration::from_secs(5));
+    let a = post(&api, "/api/v1/stations/wtst/commands", r#"{"command": "skip", "reason": "a long error"}"#);
+    assert_eq!(a.status, 500, "{a:?}");
+    assert_eq!(a.json()["error"].as_str().unwrap().chars().count(), 300);
+    let a = post(&api, "/api/v1/stations/wtst/commands", r#"{"command": "skip", "reason": "x", "request_id": "op-7+a_1"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(a.json()["duplicate"], false);
+    let sent = api.fake.commands.lock().unwrap().clone();
+    assert_eq!(sent.last().unwrap().1.request_id.as_deref(), Some("op-7+a_1"));
+    for id in ["a/b", "", "a b", &"x".repeat(65)] {
+        let body = serde_json::json!({"command": "skip", "reason": "x", "request_id": id}).to_string();
+        let a = post(&api, "/api/v1/stations/wtst/commands", &body);
+        assert_eq!(a.status, 400, "{id:?}: {a:?}");
+        assert!(a.json()["error"].as_str().unwrap().contains("request_id"), "{a:?}");
+    }
+    assert_eq!(api.fake.commands.lock().unwrap().len(), 2);
+    // Refused for the request id: audited with it cut to 64 characters.
+    let lines = audit(&api);
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    assert!(lines.iter().all(|l| l["result"] == "refused"));
 }
 
 /// The token file: 64 hex characters, made once, readable by its user only, read again as is.

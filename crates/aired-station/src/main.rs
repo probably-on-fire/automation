@@ -29,14 +29,16 @@
 //! Commands from it are carried out here, in the main loop, between ticks
 //! ([`aired_station::commands`]); each station's status is made by a producer thread of its
 //! own ([`aired_station::status`]). `restarted` (with `kind`) marks an engine killed and
-//! started again for a command that came too late for what it had rendered.
+//! started again for a command that came too late for what it had rendered, and
+//! `late_command_gave_up` a restart of the engines that could not be done safely within 30 s
+//! (the `late-command` alarm).
 //!
 //! Exit codes: 0 after a stop (or `--check` of good settings), 1 when another supervisor
 //! holds the runtime folder or the lock cannot be taken, 2 for bad arguments or settings.
 
 use aired_station::aired::{RecorderEvent, Runner, run_recorder};
-use aired_station::api::{self, Backend, CommandMsg, StationApi, SupervisorBackend};
-use aired_station::commands;
+use aired_station::api::{self, Backend, StationApi, SupervisorBackend};
+use aired_station::commands::{self, CommandMsg, RecentIds};
 use aired_station::status::{StatusShared, StatusSource, start_producer};
 use aired_station::os::{self, LockError};
 use aired_station::watch::{Watch, WatchMsg};
@@ -123,6 +125,7 @@ fn report(station: &Station, ev: &StationEvent) {
         StationEvent::HangKilled(_) => "hang_killed",
         StationEvent::CrashLoop(_) => "crash_loop",
         StationEvent::Restarted(_) => "restarted",
+        StationEvent::LateCommandGaveUp => "late_command_gave_up",
     };
     line["event"] = json!(event);
     emit(line);
@@ -264,6 +267,7 @@ fn main() -> ExitCode {
         })
         .collect();
     let commands = start_api(&settings, &stations, &watches, &shared, stop);
+    let mut recent: Vec<RecentIds> = stations.iter().map(|_| RecentIds::default()).collect();
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         for ((st, w), sh) in stations.iter_mut().zip(&watches).zip(&shared) {
@@ -276,9 +280,10 @@ fn main() -> ExitCode {
         }
         if let Some(rx) = &commands {
             // Each command answered at once (an engine restart goes on in the ticks).
-            while let Ok((i, req, reply)) = rx.try_recv() {
-                if let Some(st) = stations.get_mut(i) {
-                    let _ = reply.send(commands::run(st, &req));
+            while let Ok(msg) = rx.try_recv() {
+                let i = msg.station;
+                if let (Some(st), Some(ids)) = (stations.get_mut(i), recent.get_mut(i)) {
+                    commands::handle(st, ids, msg);
                 }
             }
         }

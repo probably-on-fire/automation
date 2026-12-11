@@ -26,7 +26,10 @@
 //! constant time and never logged, echoed or written to the audit.
 
 use crate::alarms::{ALARMS_FILE, Alarm, Alarms};
-use crate::commands::{self, Command, CommandError, Done, Request, date_text, parse_date, valid_item_id};
+use crate::commands::{
+    self, AuditEntry, AuditResult, Command, CommandError, CommandMsg, Done, ERROR_MAX_CHARS, Request, date_text, parse_date,
+    valid_item_id,
+};
 use crate::settings::{Settings, StationSettings};
 use crate::status::{Status, StatusShared, alarm_json};
 use aired_render::{FRAMES_PER_BLOCK, FRAMES_PER_DAY, Outcome, Planner, Settings as RenderSettings};
@@ -39,7 +42,7 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Sender, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -56,6 +59,9 @@ pub const BODY_MAX: u64 = 64 * 1024;
 pub const HEAD_MAX: usize = 16 * 1024;
 /// Connections served at once; the next are answered 503.
 pub const MAX_IN_SERVICE: usize = 16;
+/// Of those, at most this many that have not shown the token yet, so that the others are
+/// always there for a client that sends its request with the token at once.
+pub const MAX_UNAUTHENTICATED: usize = 8;
 /// How long a command is waited for.
 pub const COMMAND_WAIT: Duration = Duration::from_secs(2);
 /// Lines answered by `alarms?history=1` and `audit`.
@@ -70,6 +76,8 @@ const PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Aired</title><
 /// Limits that tests shorten.
 #[derive(Debug, Clone, Copy)]
 pub struct ServeOptions {
+    /// The request line and headers must arrive within this (of the connection's accept).
+    pub head_timeout: Duration,
     /// The whole request (line, headers, body) must arrive within this.
     pub read_timeout: Duration,
     /// Each write of the answer must go through within this.
@@ -78,7 +86,7 @@ pub struct ServeOptions {
 
 impl Default for ServeOptions {
     fn default() -> Self {
-        ServeOptions { read_timeout: Duration::from_secs(5), write_timeout: Duration::from_secs(5) }
+        ServeOptions { head_timeout: Duration::from_secs(2), read_timeout: Duration::from_secs(5), write_timeout: Duration::from_secs(5) }
     }
 }
 
@@ -97,10 +105,6 @@ pub trait Backend: Send + Sync + 'static {
     /// The log of `date` in force now, with each item's planned start; or (HTTP status, why).
     fn log(&self, station: &str, date: Date) -> Result<Value, (u16, String)>;
 }
-
-/// A command handed to the supervisor's main loop: the station (its index in the settings),
-/// the request, and where its answer goes.
-pub type CommandMsg = (usize, Request, Sender<Result<Done, CommandError>>);
 
 /// One station as the API sees it.
 pub struct StationApi {
@@ -141,10 +145,8 @@ impl Backend for SupervisorBackend {
 
     fn command(&self, station: &str, req: Request) -> Result<Done, CommandError> {
         let Some((i, _)) = self.find(station) else { return Err(CommandError::BadRequest("no such station".into())) };
-        let (tx, rx) = channel();
-        let sent = self.commands.lock().unwrap_or_else(|e| e.into_inner()).send((i, req, tx));
-        sent.map_err(|_| CommandError::NoAnswer)?;
-        rx.recv_timeout(COMMAND_WAIT).map_err(|_| CommandError::NoAnswer)?
+        let tx = self.commands.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        commands::send_and_wait(&tx, i, req, COMMAND_WAIT)
     }
 
     fn log(&self, station: &str, date: Date) -> Result<Value, (u16, String)> {
@@ -214,7 +216,15 @@ struct Shared {
     token: String,
     backend: Arc<dyn Backend>,
     options: ServeOptions,
+    /// Connections in service (at most [`MAX_IN_SERVICE`]).
     in_service: AtomicUsize,
+    /// Of those, the ones that have not shown the token yet (at most [`MAX_UNAUTHENTICATED`]).
+    unauthenticated: AtomicUsize,
+    /// The `Host` names taken (lower case, without a port), and the port.
+    hosts: Vec<String>,
+    port: u16,
+    /// Connections to answer 503 and close, off the accept thread.
+    rejects: SyncSender<TcpStream>,
 }
 
 /// Serves the API on `listener` until `stop` (see the module docs). Returns the accept thread.
@@ -225,8 +235,46 @@ pub fn serve(
     options: ServeOptions,
     stop: &'static AtomicBool,
 ) -> io::Result<JoinHandle<()>> {
-    listener.set_nonblocking(true)?;
-    let shared = Arc::new(Shared { token, backend, options, in_service: AtomicUsize::new(0) });
+    listener.set_nonblocking(false)?;
+    let addr = listener.local_addr()?;
+    let mut hosts = vec!["127.0.0.1".to_owned(), "localhost".to_owned(), "[::1]".to_owned()];
+    let listen = match addr.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    if !hosts.contains(&listen) {
+        hosts.push(listen);
+    }
+    let (rejects, rejected) = sync_channel::<TcpStream>(64);
+    std::thread::Builder::new().name("api-busy".into()).spawn(move || {
+        // Ends when the accept thread (the only sender) ends.
+        for mut stream in rejected {
+            let _ = write_reply(&mut stream, busy());
+            finish(stream, Duration::from_millis(50));
+        }
+    })?;
+    // A blocking accept is woken for the stop by a connection of our own.
+    let wake = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::from(([127, 0, 0, 1], addr.port())),
+        IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port())),
+        _ => addr,
+    };
+    std::thread::Builder::new().name("api-stop".into()).spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
+    })?;
+    let shared = Arc::new(Shared {
+        token,
+        backend,
+        options,
+        in_service: AtomicUsize::new(0),
+        unauthenticated: AtomicUsize::new(0),
+        hosts,
+        port: addr.port(),
+        rejects,
+    });
     std::thread::Builder::new().name("api-accept".into()).spawn(move || {
         while !stop.load(Ordering::SeqCst) {
             if catch_unwind(AssertUnwindSafe(|| accept_loop(&listener, &shared, stop))).is_ok() {
@@ -239,43 +287,105 @@ pub fn serve(
 }
 
 fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>, stop: &AtomicBool) {
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
+    loop {
+        let accepted = listener.accept();
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match accepted {
             Ok((stream, _)) => dispatch(stream, shared),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
             // Out of file handles, say: tried again shortly.
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
 }
 
-/// Counts a connection in service while it lives.
-struct InService(Arc<Shared>);
+fn busy() -> Reply {
+    Reply::error(503, "the control API is busy; try again in a moment")
+}
 
-impl Drop for InService {
-    fn drop(&mut self) {
-        self.0.in_service.fetch_sub(1, Ordering::SeqCst);
+/// Answers 503 and closes, on the busy thread (or here, without waiting, when it is behind).
+fn reject(stream: TcpStream, shared: &Shared) {
+    if let Err(TrySendError::Full(mut stream)) = shared.rejects.try_send(stream) {
+        let _ = stream.set_nonblocking(true);
+        let _ = write_reply(&mut stream, busy());
     }
 }
 
-fn dispatch(mut stream: TcpStream, shared: &Arc<Shared>) {
+/// A connection's place in service: freed when dropped.
+struct Slot {
+    shared: Arc<Shared>,
+    /// Counted among the connections that have not shown the token.
+    unauthenticated: bool,
+}
+
+impl Slot {
+    /// The token was shown: no longer counted as unauthenticated.
+    fn authenticated(&mut self) {
+        if std::mem::take(&mut self.unauthenticated) {
+            self.shared.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.authenticated();
+        self.shared.in_service.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What has arrived on `stream` already, without waiting (at most the head limit and a byte).
+fn arrived(stream: &mut TcpStream, buf: &mut Vec<u8>) {
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut chunk = [0u8; 4096];
+    while buf.len() <= HEAD_MAX {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
     let _ = stream.set_nonblocking(false);
+}
+
+/// Whether `buf` holds a whole request head carrying the token.
+fn shows_token(buf: &[u8], token: &str) -> bool {
+    head_end(buf).and_then(|end| parse_head(&buf[..end]).ok()).is_some_and(|req| authorized(&req, token))
+}
+
+/// Takes a connection into service, or answers it 503: at most [`MAX_IN_SERVICE`] at once, of
+/// which at most [`MAX_UNAUTHENTICATED`] that have not shown the token yet. Whatever the client
+/// has sent already is looked at first, so a client that sends its request with the token at
+/// once is never turned away for connections that send nothing.
+fn dispatch(mut stream: TcpStream, shared: &Arc<Shared>) {
+    let accepted = Instant::now();
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(shared.options.write_timeout));
     if shared.in_service.fetch_add(1, Ordering::SeqCst) >= MAX_IN_SERVICE {
         shared.in_service.fetch_sub(1, Ordering::SeqCst);
-        let reply = Reply::error(503, "the control API is busy (16 requests in service); try again in a moment");
-        let _ = write_reply(&mut stream, reply);
-        finish(stream, Duration::from_millis(50));
+        reject(stream, shared);
         return;
     }
-    let guard = InService(shared.clone());
+    let mut slot = Slot { shared: shared.clone(), unauthenticated: false };
+    let mut buf = Vec::with_capacity(2048);
+    arrived(&mut stream, &mut buf);
+    if !shows_token(&buf, &shared.token) {
+        if shared.unauthenticated.fetch_add(1, Ordering::SeqCst) >= MAX_UNAUTHENTICATED {
+            shared.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+            drop(slot);
+            reject(stream, shared);
+            return;
+        }
+        slot.unauthenticated = true;
+    }
     let shared = shared.clone();
-    // A thread that cannot be made drops the connection (and, with the guard, its count).
+    // A thread that cannot be made drops the connection (and, with the slot, its count).
     let _ = std::thread::Builder::new().name("api-conn".into()).spawn(move || {
-        let answered = catch_unwind(AssertUnwindSafe(|| serve_connection(stream, &shared)));
+        let answered = catch_unwind(AssertUnwindSafe(|| serve_connection(stream, buf, accepted, &shared, &mut slot)));
         // The answer is out: the slot is free while what the client still sends is drained.
-        drop(guard);
+        drop(slot);
         if let Ok(Some(stream)) = answered {
             finish(stream, Duration::from_millis(200));
         }
@@ -283,9 +393,14 @@ fn dispatch(mut stream: TcpStream, shared: &Arc<Shared>) {
 }
 
 /// Reads and answers one request; the stream back to be finished (None: the client left).
-fn serve_connection(mut stream: TcpStream, shared: &Shared) -> Option<TcpStream> {
-    let deadline = Instant::now() + shared.options.read_timeout;
-    let reply = match read_request(&mut stream, deadline) {
+fn serve_connection(mut stream: TcpStream, buf: Vec<u8>, accepted: Instant, shared: &Shared, slot: &mut Slot) -> Option<TcpStream> {
+    let head_by = accepted + shared.options.head_timeout.min(shared.options.read_timeout);
+    let body_by = accepted + shared.options.read_timeout;
+    let reply = match read_request(&mut stream, buf, head_by, body_by, |req| {
+        if authorized(req, &shared.token) {
+            slot.authenticated();
+        }
+    }) {
         Ok(req) => catch_unwind(AssertUnwindSafe(|| route(&req, shared)))
             .unwrap_or_else(|_| Reply::error(500, "the supervisor failed while answering this request; it is still running")),
         Err(Refused::Status(code, why)) => Reply::error(code, why),
@@ -360,23 +475,17 @@ fn read_some(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Resul
     }
 }
 
-fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<HttpRequest, Refused> {
-    let mut buf: Vec<u8> = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i;
-        }
-        if buf.len() > HEAD_MAX {
-            return Err(HEAD_TOO_LARGE);
-        }
-        let n = read_some(stream, &mut chunk, deadline)?;
-        buf.extend_from_slice(&chunk[..n]);
-    };
-    if head_end > HEAD_MAX {
+/// Where the head ends in `buf` (the index of its blank line), if it has.
+fn head_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// The request line and headers (`head` without its blank line).
+fn parse_head(head: &[u8]) -> Result<HttpRequest, Refused> {
+    if head.len() > HEAD_MAX {
         return Err(HEAD_TOO_LARGE);
     }
-    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| BAD)?;
+    let head = std::str::from_utf8(head).map_err(|_| BAD)?;
     if !head.bytes().all(|b| b == b'\r' || b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b)) {
         return Err(BAD);
     }
@@ -402,7 +511,31 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<HttpRequest
         Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
         None => (target.to_owned(), None),
     };
-    let mut req = HttpRequest { method: method.to_owned(), path, query, headers, body: Vec::new() };
+    Ok(HttpRequest { method: method.to_owned(), path, query, headers, body: Vec::new() })
+}
+
+/// Reads one request: its head (after what already arrived, `buf`) by `head_by`, its body by
+/// `body_by`. `on_head` sees the head as soon as it is read.
+fn read_request(
+    stream: &mut TcpStream,
+    mut buf: Vec<u8>,
+    head_by: Instant,
+    body_by: Instant,
+    on_head: impl FnOnce(&HttpRequest),
+) -> Result<HttpRequest, Refused> {
+    let mut chunk = [0u8; 4096];
+    let end = loop {
+        if let Some(i) = head_end(&buf) {
+            break i;
+        }
+        if buf.len() > HEAD_MAX {
+            return Err(HEAD_TOO_LARGE);
+        }
+        let n = read_some(stream, &mut chunk, head_by)?;
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let mut req = parse_head(&buf[..end])?;
+    on_head(&req);
     if req.header("Transfer-Encoding").is_some() {
         return Err(Refused::Status(411, "send the body with a Content-Length (chunked bodies are not taken)"));
     }
@@ -422,11 +555,11 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<HttpRequest
         return Err(Refused::Status(413, "the request body is larger than 64 KB"));
     }
     let length = length as usize;
-    let mut body: Vec<u8> = buf[head_end + 4..].to_vec();
+    let mut body: Vec<u8> = buf[end + 4..].to_vec();
     body.truncate(length);
     while body.len() < length {
         let want = (length - body.len()).min(chunk.len());
-        let n = read_some(stream, &mut chunk[..want], deadline)?;
+        let n = read_some(stream, &mut chunk[..want], body_by)?;
         body.extend_from_slice(&chunk[..n]);
     }
     req.body = body;
@@ -449,7 +582,8 @@ impl Reply {
 
     fn error(status: u16, why: impl Into<String>) -> Reply {
         let extra = if status == 401 { vec![("WWW-Authenticate", "Bearer")] } else { Vec::new() };
-        Reply::Json { status, body: json!({"error": why.into()}), extra }
+        let why: String = why.into().chars().take(ERROR_MAX_CHARS).collect();
+        Reply::Json { status, body: json!({"error": why}), extra }
     }
 }
 
@@ -462,6 +596,7 @@ fn reason_phrase(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         409 => "Conflict",
+        421 => "Misdirected Request",
         411 => "Length Required",
         413 => "Content Too Large",
         422 => "Unprocessable Content",
@@ -532,10 +667,15 @@ fn stream_aired(stream: &mut TcpStream, date: Date, path: &Path, len: u64) -> io
     out.flush()
 }
 
-/// Whether the request carries the token: `Authorization: Bearer <token>`, compared in
-/// constant time.
+/// Whether the request carries the token: `Authorization: Bearer <token>`, the token compared
+/// in constant time.
 fn authorized(req: &HttpRequest, token: &str) -> bool {
-    let Some(given) = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer ")) else { return false };
+    // `Bearer`, in any case, then one or more spaces (RFC 7235).
+    let Some((scheme, given)) = req.header("Authorization").and_then(|v| v.split_once(' ')) else { return false };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let given = given.trim_start_matches(' ');
     let (a, b) = (given.as_bytes(), token.as_bytes());
     let mut diff = u8::from(a.len() != b.len());
     for (i, t) in b.iter().enumerate() {
@@ -567,7 +707,29 @@ fn date_param(req: &HttpRequest) -> Result<Date, Reply> {
 
 const STATION_ROUTES: [&str; 6] = ["status", "log", "aired", "alarms", "audit", "commands"];
 
+/// Whether the request's `Host` (if it gives one) is this PC by a name the API answers to:
+/// 127.0.0.1, localhost, [::1] or the address it listens on, with no port or its own. A web
+/// page from elsewhere that reaches the API through a name of its own (DNS rebinding) sends
+/// its own name, and is refused.
+fn host_allowed(req: &HttpRequest, hosts: &[String], port: u16) -> bool {
+    let Some(host) = req.header("Host") else { return true };
+    let host = host.to_ascii_lowercase();
+    let name = match host.rsplit_once(':') {
+        Some((name, p)) if !name.is_empty() && (name.starts_with('[') == name.ends_with(']')) && !p.contains(']') => {
+            if p != port.to_string() {
+                return false;
+            }
+            name
+        }
+        _ => host.as_str(),
+    };
+    hosts.iter().any(|h| h == name)
+}
+
 fn route(req: &HttpRequest, shared: &Shared) -> Reply {
+    if !host_allowed(req, &shared.hosts, shared.port) {
+        return Reply::error(421, "this API answers only to 127.0.0.1, localhost, [::1] or its own address (the Host header)");
+    }
     if req.path == "/" {
         return if req.method == "GET" { Reply::Page } else { method_not_allowed("GET") };
     }
@@ -592,10 +754,7 @@ fn route(req: &HttpRequest, shared: &Shared) -> Reply {
                 return Reply::error(404, "no such station");
             };
             match what {
-                "status" => match backend.status(id) {
-                    Some(s) => Reply::ok(s.to_json()),
-                    None => Reply::error(503, "the status is not ready yet; try again in a moment"),
-                },
+                "status" => status_reply(backend.status(id)),
                 "log" => match date_param(req) {
                     Ok(date) => backend.log(id, date).map_or_else(|(code, why)| Reply::error(code, why), Reply::ok),
                     Err(r) => r,
@@ -614,6 +773,22 @@ fn route(req: &HttpRequest, shared: &Shared) -> Reply {
         }
         _ => Reply::error(404, "no such route"),
     }
+}
+
+/// A status older than this is not served as current.
+pub const STATUS_MAX_AGE_MS: i64 = 3_000;
+
+/// The latest status with its age (`age_ms`), or 503 when there is none or it is over 3 s old
+/// (its producer is stuck).
+fn status_reply(status: Option<Arc<Status>>) -> Reply {
+    let Some(s) = status else { return Reply::error(503, "the status is not ready yet; try again in a moment") };
+    let age_ms = i64::try_from((OffsetDateTime::now_utc() - s.time).whole_milliseconds()).unwrap_or(i64::MAX);
+    if age_ms > STATUS_MAX_AGE_MS {
+        return Reply::error(503, format!("status not available: the newest is {} s old", age_ms / 1000));
+    }
+    let mut body = s.to_json();
+    body["age_ms"] = json!(age_ms.max(0));
+    Reply::ok(body)
 }
 
 fn method_not_allowed(allow: &'static str) -> Reply {
@@ -658,61 +833,89 @@ struct CommandBody {
     reason: Option<String>,
     #[serde(default)]
     who: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
-/// Why a body is not a command: its name for the audit (if it got that far), who, reason, why.
-type NotACommand = (Option<&'static str>, String, String, String);
+/// Why a body is not a command: its name for the audit (if it got that far) and why.
+struct NotACommand {
+    command: Option<&'static str>,
+    why: String,
+}
 
-/// The command a body asks for, with who and why.
-fn parse_command(body: &[u8]) -> Result<(Command, String, String), NotACommand> {
-    let b: CommandBody =
-        serde_json::from_slice(body).map_err(|e| (None, String::new(), String::new(), format!("the body is not a command: {e}")))?;
-    let who = b.who.clone().unwrap_or_else(|| "unnamed".to_owned());
-    let reason = b.reason.clone().unwrap_or_default();
-    let fail = |name: &'static str, why: String| (Some(name), who.clone(), reason.clone(), why);
-    let date = |v: &Option<String>, name: &'static str, field: &str| {
-        v.as_deref().and_then(parse_date).ok_or_else(|| fail(name, format!("{field} must be a date such as 2026-12-31")))
+/// The command a body asks for, as a request from the API; or why it is not one, with what
+/// of the request could be read (for its audit line).
+fn parse_command(body: &[u8]) -> Result<Request, (Request, NotACommand)> {
+    let b: CommandBody = match serde_json::from_slice(body) {
+        Ok(b) => b,
+        Err(e) => {
+            let empty = Request { command: Command::Skip, who: String::new(), source: "api".into(), reason: String::new(), request_id: None };
+            return Err((empty, NotACommand { command: None, why: format!("the body is not a command: {e}") }));
+        }
     };
-    let command = match b.command.as_str() {
+    let mut req = Request {
+        command: Command::Skip,
+        who: b.who.clone().unwrap_or_else(|| "unnamed".to_owned()),
+        source: "api".to_owned(),
+        reason: b.reason.clone().unwrap_or_default(),
+        request_id: b.request_id.clone(),
+    };
+    let fail = |req: &Request, name: Option<&'static str>, why: String| Err((req.clone(), NotACommand { command: name, why }));
+    let date = |v: &Option<String>| v.as_deref().and_then(parse_date);
+    req.command = match b.command.as_str() {
         "skip" => Command::Skip,
         "stop" => Command::Stop,
         "resume" => Command::Resume,
         "play_now" => {
             let id = b.item_id.clone().unwrap_or_default();
             if !valid_item_id(&id) {
-                return Err(fail("play_now", "item_id must be 1 to 96 letters, digits, '_', '-' or '+'".to_owned()));
+                return fail(&req, Some("play_now"), "item_id must be 1 to 96 letters, digits, '_', '-' or '+'".to_owned());
             }
-            Command::PlayNow { item_id: id, log_date: date(&b.log_date, "play_now", "log_date")? }
+            let Some(log_date) = date(&b.log_date) else {
+                return fail(&req, Some("play_now"), "log_date must be a date such as 2026-12-31".to_owned());
+            };
+            Command::PlayNow { item_id: id, log_date }
         }
-        "reload_log" => Command::ReloadLog { date: date(&b.date, "reload_log", "date")? },
-        _ => {
-            return Err((None, who, reason, "command must be one of skip, stop, resume, play_now, reload_log".to_owned()));
-        }
+        "reload_log" => match date(&b.date) {
+            Some(date) => Command::ReloadLog { date },
+            None => return fail(&req, Some("reload_log"), "date must be a date such as 2026-12-31".to_owned()),
+        },
+        _ => return fail(&req, None, "command must be one of skip, stop, resume, play_now, reload_log".to_owned()),
     };
-    Ok((command, who, reason))
+    Ok(req)
 }
 
 fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Path) -> Reply {
     if query(req, &[]).is_none() {
         return Reply::error(400, "commands take no query parameters");
     }
-    let refuse = |name: Option<&'static str>, args: Value, who: &str, reason: &str, why: String| {
-        let _ = commands::write_audit(state, id, name, args, who, "api", reason, Err(why.clone()));
+    let refuse = |r: &Request, command: Option<&'static str>, why: String| {
+        let entry = AuditEntry {
+            station: id,
+            command,
+            args: if command.is_some() { r.command.args() } else { json!({}) },
+            who: &r.who,
+            source: "api",
+            reason: &r.reason,
+            request_id: r.request_id.as_deref(),
+            result: AuditResult::Refused(why.clone()),
+        };
+        let _ = commands::write_audit(state, &entry);
         Reply::error(400, why)
     };
-    let (command, who, reason) = match parse_command(&req.body) {
-        Ok(c) => c,
-        Err((name, who, reason, why)) => return refuse(name, json!({}), &who, &reason, why),
+    let request = match parse_command(&req.body) {
+        Ok(r) => r,
+        Err((r, not)) => return refuse(&r, not.command, not.why),
     };
-    let request = Request { command, who, source: "api".to_owned(), reason };
     if let Err(e) = commands::check_request(&request) {
-        return refuse(Some(request.command.name()), request.command.args(), &request.who, &request.reason, e.to_string());
+        return refuse(&request, Some(request.command.name()), e.to_string());
     }
     match backend.command(id, request) {
         Ok(done) => Reply::ok(json!({
             "from_block": done.from_block,
             "heard_at": done.heard_at.format(&Rfc3339).unwrap_or_default(),
             "detail": done.detail,
+            "duplicate": done.duplicate,
         })),
         Err(e) => {
             let status = match e {
