@@ -60,7 +60,7 @@ pub fn version_path(state_dir: &Path, date: Date, version: u32) -> PathBuf {
 ///
 /// `from_block` is the caller's business: it must lie ahead of anything the engines have
 /// already rendered (the supervisor uses the playhead plus the look-ahead plus a margin).
-/// Nothing here can check it.
+/// Nothing here can check it; [`publish_checked`] refuses one below a floor the caller gives.
 ///
 /// Several writers may publish at once: N is taken by creating the version file with
 /// `create_new`, counting up past any that exist, so no version file is ever overwritten. A
@@ -104,6 +104,25 @@ pub fn publish_reporting(state_dir: &Path, log: &Log, from_block: u64) -> io::Re
     let published = Published { date: log.date, version, from_block, fnv };
     append_line(state_dir, &published)?;
     Ok((published, true))
+}
+
+/// [`publish_reporting`], refusing a `from_block` below `floor`: the earliest block the
+/// caller's best evidence says the station may not yet have played or made ready (its PC
+/// clock, the playhead of its sound outputs, what its engines have rendered). A version in
+/// force from a block already played would rewrite what went out. Refused before anything is
+/// written, with a plain error (`InvalidInput`). Every publisher should use this one.
+pub fn publish_checked(state_dir: &Path, log: &Log, from_block: u64, floor: u64) -> io::Result<(Published, bool)> {
+    if from_block < floor {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the log for {} would come into force at block {from_block}, before block {floor}, which the station \
+                 may already have played; nothing was published",
+                log.date
+            ),
+        ));
+    }
+    publish_reporting(state_dir, log, from_block)
 }
 
 fn write_version(path: &Path, log: &Log) -> io::Result<()> {

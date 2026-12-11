@@ -7,7 +7,8 @@ mod validate;
 
 pub use format::{Item, Kind, Log, LogError, Segue, Timing, log_path, parse, to_json};
 pub use publish::{
-    LOGS_LIST, Published, VERSIONS_DIR, in_force, load_version, publish, publish_reporting, read_published,
+    LOGS_LIST, Published, VERSIONS_DIR, in_force, load_version, publish, publish_checked, publish_reporting,
+    read_published,
     version_path,
 };
 pub use validate::{check_for_air, valid_station_id};

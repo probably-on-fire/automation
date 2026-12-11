@@ -1008,6 +1008,28 @@ fn import_with_an_engine_running_goes_past_what_it_made_ready() {
     assert!(out.contains("past what the station's engines have made ready"), "{out}");
 }
 
+/// An engine that has just started (or opened its ring again) says it has rendered nothing
+/// (0), and one back from a stall can be far behind the clock: neither may take a log into
+/// force in the past. The PC clock's 8 s is the least, always.
+#[test]
+fn import_never_goes_before_the_clock_whatever_an_engine_says() {
+    let (_tmp, dir) = scanned_station();
+    // A different log each time, so each import publishes a new version.
+    for (a, b, song) in [(0, 0, "songs/a.wav"), (0, now_block() - 100_000, "songs/b.wav")] {
+        let _a = Beating::engine(&dir, "a", a);
+        let _b = Beating::engine(&dir, "b", b);
+        fs::write(dir.join("p.m3u"), format!("{song}\n")).unwrap();
+        let today = OffsetDateTime::now_utc().date();
+        let start = format!("{today}T12:00:00Z");
+        let before = now_block();
+        let out = ok(&run(&dir, &["import-playlist", "p.m3u", "--start", &start, "--replace"]));
+        let from = aired_log::read_published(&dir.join("state")).unwrap().last().unwrap().from_block;
+        let after = now_block();
+        assert!((before + 800..=after + 800).contains(&from), "{a}/{b}: {from} not in {before}+800..={after}+800");
+        assert!(out.contains("8 s from now by this PC's clock"), "{out}");
+    }
+}
+
 /// No engine running at all: 8 s past the PC clock, and it says so.
 #[test]
 fn import_with_no_engine_running_goes_by_the_clock() {

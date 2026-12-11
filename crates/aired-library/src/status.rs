@@ -85,19 +85,40 @@ pub fn status_path(station_dir: &Path) -> PathBuf {
     station_dir.join("state").join(STATUS_FILE)
 }
 
-/// Replaces the status file (temporary file in the same folder, sync, rename). The state
+/// `<path>.<pid>.tmp`: a temporary file of this process's own, so two writers never write
+/// into one file.
+fn own_tmp(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// Writes `bytes` to a temporary file of this process's own beside `path`, syncs it and
+/// renames it over `path`; the temporary file is removed when anything fails.
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = own_tmp(path);
+    let written = (|| {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Replaces the status file (temporary file of this process's own in the same folder, sync,
+/// rename, so a reader sees a whole file however many write it). The state
 /// folder is made when missing, inside a station folder that exists.
 pub fn write_status(station_dir: &Path, status: &LibraryStatus) -> io::Result<()> {
     let path = status_path(station_dir);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let mut f = File::create(&tmp)?;
-    f.write_all(&serde_json::to_vec(status).map_err(io::Error::other)?)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, &path)
+    replace_file(&path, &serde_json::to_vec(status).map_err(io::Error::other)?)
 }
 
 /// The status file, None when there is none (no watch has finished a pass) or it is not one.
@@ -112,18 +133,12 @@ pub fn read_status(station_dir: &Path) -> io::Result<Option<LibraryStatus>> {
 /// The file naming the runtime folder a watch was started with, in `<station-dir>/state`.
 pub const RUNTIME_DIR_FILE: &str = "library-runtime-dir";
 
-/// Records the runtime folder (temporary file, sync, rename).
+/// Records the runtime folder (temporary file of this process's own, sync, rename).
 pub fn write_runtime_dir(station_dir: &Path, runtime_dir: &Path) -> io::Result<()> {
     let dir = station_dir.join("state");
     fs::create_dir_all(&dir)?;
-    let path = dir.join(RUNTIME_DIR_FILE);
-    let tmp = path.with_extension("tmp");
-    let mut f = File::create(&tmp)?;
     let text = runtime_dir.to_str().ok_or_else(|| io::Error::other("the runtime folder's name is not text"))?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, &path)
+    replace_file(&dir.join(RUNTIME_DIR_FILE), text.as_bytes())
 }
 
 /// The runtime folder a watch of this station was last started with, if any was recorded.
@@ -157,13 +172,37 @@ mod tests {
         assert_eq!(read_status(dir.path()).unwrap(), Some(s));
         let text = fs::read_to_string(status_path(dir.path())).unwrap();
         assert!(text.contains("\"held_removals\":12"), "{text}");
-        assert!(!status_path(dir.path()).with_extension("json.tmp").exists());
+        assert!(!own_tmp(&status_path(dir.path())).exists());
         // A file from before `store_away` was written reads as 0 of them.
         fs::write(status_path(dir.path()), r#"{"held_removals":1,"disk_full":0,"last_pass_wall_ms":5}"#).unwrap();
         let old = read_status(dir.path()).unwrap().unwrap();
         assert_eq!((old.held_removals, old.store_away, old.store_is_away, old.last_pass_wall_ms), (1, 0, false, 5));
         assert_eq!((old.alive_wall_ms, old.pass_files_done, old.pass_files_total, old.alive_at_wall_ms()), (0, 0, 0, 5));
         assert_eq!((old.waiting_for_lock, old.lock_holder_pid), (false, None));
+    }
+
+    /// Two writers (a second watch started by hand) each write their own temporary file: one
+    /// never truncates or renames the other's half-written file into place.
+    #[test]
+    fn another_writers_temporary_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let theirs = [state.join("library-status.json.tmp"), state.join("library-runtime-dir.tmp")];
+        for t in &theirs {
+            fs::write(t, b"half written by another process").unwrap();
+        }
+        let s = LibraryStatus { held_removals: 3, ..LibraryStatus::default() };
+        write_status(dir.path(), &s).unwrap();
+        write_runtime_dir(dir.path(), Path::new("/run/aired")).unwrap();
+        assert_eq!(read_status(dir.path()).unwrap(), Some(s));
+        assert_eq!(read_runtime_dir(dir.path()).as_deref(), Some(Path::new("/run/aired")));
+        for t in &theirs {
+            assert_eq!(fs::read(t).unwrap(), b"half written by another process");
+        }
+        // Ours are gone once renamed into place.
+        let left: Vec<_> = fs::read_dir(&state).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 4, "{left:?}");
     }
 
     #[test]

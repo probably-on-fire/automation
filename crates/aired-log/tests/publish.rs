@@ -6,7 +6,7 @@ use std::path::Path;
 
 use aired_log::{
     Item, Kind, LOGS_LIST, Log, LogError, Published, Segue, Timing, in_force, load_version, publish,
-    publish_reporting, read_published, version_path,
+    publish_checked, publish_reporting, read_published, version_path,
 };
 use time::Date;
 use time::macros::date;
@@ -199,4 +199,21 @@ fn check_for_air_wants_a_hard_first_item() {
     // Still a valid log: it can be published.
     let tmp = tempfile::tempdir().unwrap();
     assert!(publish(&tmp.path().join("state"), &none, 1).is_ok());
+}
+
+/// A version in force from a block the station may already have played is refused, before
+/// anything is written; at or past the floor it is published as by `publish_reporting`.
+#[test]
+fn publish_checked_refuses_a_block_below_the_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let a = log(DAY, &["a"]);
+    let e = publish_checked(&state, &a, 250, 1_000).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(e.to_string().contains("may already have played"), "{e}");
+    assert!(read_published(&state).unwrap().is_empty());
+    assert!(!state.join("logs").exists());
+    let (p, wrote) = publish_checked(&state, &a, 1_000, 1_000).unwrap();
+    assert!(wrote);
+    assert_eq!((p.version, p.from_block), (1, 1_000));
 }
