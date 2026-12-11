@@ -48,7 +48,7 @@
 //! to be started again.
 
 use aired_station::aired::{RecorderEvent, Runner, run_recorder};
-use aired_station::access::AccessShared;
+use aired_station::access::{self, AccessShared};
 use aired_station::api::{self, AccessRoutes, Backend, LibraryRoutes, RouteSet, RunMode, SetupRoutes, StationApi, SupervisorBackend, SystemInfo};
 use aired_station::commands::{self, CommandMsg, RecentIds};
 use aired_station::emit::Emitter;
@@ -262,9 +262,11 @@ fn join_recorders(recorders: Vec<Option<std::thread::JoinHandle<()>>>) {
 }
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().collect();
-    if argv.get(1).map(String::as_str) == Some("service") {
-        return service::run(&argv[2..]);
+    // Read as OS strings: an argument that is not text (a file name in another encoding) is
+    // clap's plain error below, never a crash here.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "service") {
+        let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
+        return service::run(&rest);
     }
     let args = Args::parse();
     let settings: Settings = match settings::load(&args.settings) {
@@ -275,7 +277,12 @@ fn main() -> ExitCode {
         }
     };
     if args.check {
-        let _ = write!(std::io::stdout(), "{}", settings.summary());
+        let mut text = settings.summary();
+        for warning in access::key_warnings(&settings) {
+            text.push_str(&warning);
+            text.push('\n');
+        }
+        let _ = write!(std::io::stdout(), "{text}");
         return ExitCode::SUCCESS;
     }
     // A fault inside the supervisor (a panic on any of its threads) is caught where it
@@ -344,6 +351,19 @@ fn main() -> ExitCode {
     let data_dir = std::path::absolute(&args.settings).ok().and_then(|p| p.parent().map(PathBuf::from));
     let system = SystemInfo { data_dir, run_mode: RunMode::ByHand };
     let commands = start_api(&settings, system, &stations, &watches, &shared, &access, stop);
+    // The key files exist now. One the person's key that others can read is an alarm on every
+    // station (and an event, for a supervisor with none); the file itself is left as it is.
+    let key_alarm = access::operator_key_alarm(&settings);
+    if let Some(text) = &key_alarm {
+        emit(json!({"event": "key_readable", "error": text.one_line()}));
+    }
+    for w in &watches {
+        let mut alarms = w.alarms.lock().unwrap_or_else(|e| e.into_inner());
+        match &key_alarm {
+            Some(text) => alarms.raise_text(access::OPERATOR_KEY_ALARM, aired_station::alarms::Severity::Warning, text),
+            None => alarms.clear(access::OPERATOR_KEY_ALARM),
+        }
+    }
     // The request ids of the commands done in the last 10 minutes, read back from each
     // station's audit: a retry sent after this supervisor was started again is not carried out
     // a second time.

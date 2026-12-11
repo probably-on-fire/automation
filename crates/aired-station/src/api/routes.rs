@@ -5,6 +5,7 @@ use super::auth::origin_allowed;
 use super::history::{aired_reply, tail_lines};
 use super::http::{Body, HttpRequest, Reply, query};
 use super::{Backend, Principal, Shared, TAIL_LINES};
+use crate::access::{self, Gate};
 use crate::alarms::ALARMS_FILE;
 use crate::commands::{self, AuditEntry, AuditResult, Command, CommandError, Request, date_text, parse_date, source_of, valid_item_id};
 use crate::status::{Status, alarm_json};
@@ -262,7 +263,7 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
     if query(req, &[]).is_none() {
         return Reply::error(400, "commands take no query parameters");
     }
-    let refuse = |r: &Request, command: Option<&'static str>, why: String| {
+    let audit_refusal = |r: &Request, command: Option<&'static str>, result: AuditResult| {
         let entry = AuditEntry {
             station: id,
             command,
@@ -273,9 +274,12 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
             request_id: r.request_id.as_deref(),
             principal: r.principal,
             confirmed_by: r.confirmed_by.as_deref(),
-            result: AuditResult::Refused(why.clone()),
+            result,
         };
         let _ = commands::write_audit(state, &entry);
+    };
+    let refuse = |r: &Request, command: Option<&'static str>, why: String| {
+        audit_refusal(r, command, AuditResult::Refused(why.clone()));
         Reply::error(400, why)
     };
     let request = match parse_command(&req.body, who) {
@@ -284,6 +288,15 @@ fn command_reply(req: &HttpRequest, backend: &dyn Backend, id: &str, state: &Pat
     };
     if let Err(e) = commands::check_request(&request) {
         return refuse(&request, Some(request.command.name()), e.to_string());
+    }
+    // Who may send it: the one place every command is checked against its key.
+    match access::gate(&request, backend.access(id).as_deref()) {
+        Gate::Go => {}
+        Gate::Refuse { status, code, words } => {
+            audit_refusal(&request, Some(request.command.name()), AuditResult::RefusedCode { code, error: words.clone() });
+            return Reply::refused(status, code, words);
+        }
+        Gate::Answer { status, body } => return Reply::json(status, body),
     }
     match backend.command(id, request) {
         Ok(done) => Reply::ok(json!({

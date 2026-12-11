@@ -31,6 +31,11 @@ pub struct Settings {
     /// old single key in `<runtime dir>/api-token`, the person's, as before.
     #[serde(default)]
     pub keys_dir: Option<PathBuf>,
+    /// The assistant's key file, when it is not `<keys_dir>/assistant.key` (needs `keys_dir`).
+    /// It lets the person's key sit in a folder the assistant's account cannot read, while the
+    /// assistant's key sits where it can.
+    #[serde(default)]
+    pub assistant_key: Option<PathBuf>,
     /// None (or empty): no station yet. The supervisor then runs the control API and nothing
     /// else, waiting for setup ([`Settings::setup_needed`]).
     #[serde(default)]
@@ -189,6 +194,15 @@ pub fn parse(text: &str, base_dir: &Path) -> Result<Settings, SettingsError> {
             return Err(invalid("keys_dir", "must name a folder (or be left out)"));
         }
         *k = resolve(k);
+    }
+    if let Some(a) = &mut s.assistant_key {
+        if s.keys_dir.is_none() {
+            return Err(invalid("assistant_key", "needs keys_dir (the person's key goes there)"));
+        }
+        if a.as_os_str().is_empty() || a.file_name().is_none() {
+            return Err(invalid("assistant_key", "must name a file (or be left out)"));
+        }
+        *a = resolve(a);
     }
     for (i, st) in s.stations.iter_mut().enumerate() {
         if !st.dir.as_os_str().is_empty() {
@@ -379,6 +393,22 @@ impl Settings {
         self.stations.is_empty()
     }
 
+    /// The person's key file: `<keys_dir>/operator.key`, or `<runtime dir>/api-token` without
+    /// a keys folder.
+    pub fn operator_key_path(&self) -> PathBuf {
+        match &self.keys_dir {
+            Some(k) => k.join(crate::access::OPERATOR_KEY_FILE),
+            None => self.runtime_dir.join(crate::api::TOKEN_FILE),
+        }
+    }
+
+    /// The assistant's key file: `assistant_key`, else `<keys_dir>/assistant.key`; None without a
+    /// keys folder (there is no assistant's key then).
+    pub fn assistant_key_path(&self) -> Option<PathBuf> {
+        let dir = self.keys_dir.as_ref()?;
+        Some(self.assistant_key.clone().unwrap_or_else(|| dir.join(crate::access::ASSISTANT_KEY_FILE)))
+    }
+
     /// The settings in plain English, for `--check`. Warns about station folders that do not
     /// exist (yet).
     pub fn summary(&self) -> String {
@@ -391,7 +421,11 @@ impl Settings {
             },
             format!("Crash dumps: {}", if self.crash_dumps { "on" } else { "off" }),
             match &self.keys_dir {
-                Some(k) => format!("Keys: the person's and the assistant's, in {}", k.display()),
+                Some(_) => format!(
+                    "Keys: the person's in {}; the assistant's in {}",
+                    self.operator_key_path().display(),
+                    self.assistant_key_path().unwrap_or_default().display()
+                ),
                 None => "Key: one, in api-token in the runtime folder".to_string(),
             },
         ];

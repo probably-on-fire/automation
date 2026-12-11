@@ -66,7 +66,7 @@ mod routes_library;
 mod routes_setup;
 
 pub use crate::access::{Keys, Principal};
-pub use auth::{TOKEN_FILE, load_or_create_key, load_or_create_token};
+pub use auth::{TOKEN_FILE, is_superuser, load_or_create_key, load_or_create_token, readable_by_others};
 pub use history::planned_log;
 pub use http::Reply;
 pub use routes::STATUS_MAX_AGE_MS;
@@ -289,8 +289,9 @@ pub struct ApiRequest<'a> {
     pub segments: Vec<&'a str>,
     /// The query's `key=value` pairs in order, percent-decoded (`+` is a space; a key without
     /// `=` has an empty value): at most [`QUERY_PAIRS_MAX`] pairs, each key and value at most
-    /// [`QUERY_TEXT_MAX`] characters, no control characters. A query that breaks these rules
-    /// is answered 400 before any route set is asked.
+    /// [`QUERY_TEXT_MAX`] characters, no control characters, no name given twice. A query that
+    /// breaks these rules is answered 400 before any route set is asked. A `token` parameter is
+    /// never in it (a key is not handed on).
     pub query: Vec<(String, String)>,
     /// The body (at most [`BODY_MAX`] bytes).
     pub body: &'a [u8],
@@ -300,7 +301,7 @@ pub struct ApiRequest<'a> {
 }
 
 impl ApiRequest<'_> {
-    /// The first value of the query parameter `name`.
+    /// The value of the query parameter `name` (each is given at most once).
     pub fn param(&self, name: &str) -> Option<&str> {
         self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
@@ -325,7 +326,7 @@ pub fn start(
             "{ip} can be reached from other computers; the control API listens only on this PC (such as 127.0.0.1) unless the settings say \"api\": {{\"allow_lan\": true}}"
         ));
     }
-    let keys = load_or_create_keys(settings).map_err(|e| format!("its key files cannot be made: {e}"))?;
+    let keys = load_or_create_keys(settings).map_err(|e| format!("its keys cannot be used: {e}"))?;
     let listener = TcpListener::bind((ip, settings.api.port)).map_err(|e| format!("cannot listen on {ip} port {}: {e}", settings.api.port))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let port_file = settings.runtime_dir.join(PORT_FILE);
@@ -706,7 +707,16 @@ fn route(req: &HttpRequest, shared: &Shared, peer_is_loopback: bool) -> Reply {
         }
     }
     let Some(who) = who(req, &shared.keys) else {
-        return Reply::error(401, "this needs the API token: Authorization: Bearer <the token in the runtime folder's api-token file>");
+        // The person's key file: operator.key in the keys folder when there is one, else the
+        // old api-token in the runtime folder.
+        return Reply::error(
+            401,
+            if shared.keys.assistant.is_some() {
+                "this needs a key: Authorization: Bearer <the person's key, in operator.key in the keys folder>"
+            } else {
+                "this needs a key: Authorization: Bearer <the key in the api-token file in the runtime folder>"
+            },
+        );
     };
     let segments: Vec<&str> = req.path.split('/').collect();
     if let Some(reply) = routes::station_routes(req, &segments, shared, who) {

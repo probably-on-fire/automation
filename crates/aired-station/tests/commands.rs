@@ -950,6 +950,11 @@ fn audit_line_has_principal() {
     assert_eq!(lines[3]["by"], "Sam");
     assert_eq!(lines[5]["error"], "the item has ended");
     assert!(lines[2..].iter().all(|l| l["principal"] == "assistant"));
+    // `source` is what the client says it is; only `principal` (from the key) is known.
+    assert!(lines.iter().all(|l| l["source_claimed"] == true), "{lines:#?}");
+    commands::write_audit(&state, &entry(commands::AuditResult::RefusedCode { code: "never_for_assistant", error: "no".into() })).unwrap();
+    let last = audit(&st).pop().unwrap();
+    assert_eq!((last["result"].as_str(), last["code"].as_str(), last["error"].as_str()), (Some("refused"), Some("never_for_assistant"), Some("no")));
     // A source outside page, api, cli and mcp is refused by the main loop; a confirmed_by
     // with a control character too.
     let odd = Request { source: "elsewhere".into(), ..req(Command::Stop) };

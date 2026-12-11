@@ -638,20 +638,24 @@ fn a_skip_can_name_its_item() {
     still_answers(&api);
 }
 
-/// A token file that others can read, or that is not this user's, is not trusted: a new token
-/// replaces it.
+/// A key file that others can read is kept as it is, never removed or remade (an installer may
+/// have set it so); who can read the person's key is warned about instead (`--check`, an alarm).
 #[cfg(unix)]
 #[test]
-fn a_token_file_others_can_read_is_replaced() {
+fn a_key_file_others_can_read_is_kept() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let t1 = api::load_or_create_token(tmp.path()).unwrap();
     let path = tmp.path().join(api::TOKEN_FILE);
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "made private");
+    assert!(!api::readable_by_others(&path));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let t2 = api::load_or_create_token(tmp.path()).unwrap();
-    assert_ne!(t1, t2, "a token file readable by everyone was trusted");
-    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-    assert_eq!(api::load_or_create_token(tmp.path()).unwrap(), t2);
+    assert_eq!(api::load_or_create_token(tmp.path()).unwrap(), t1);
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+    assert!(api::readable_by_others(&path));
+    // A file that does not hold a key is still replaced.
+    std::fs::write(&path, "not a key\n").unwrap();
+    assert_ne!(api::load_or_create_token(tmp.path()).unwrap(), t1);
 }
 
 /// A route set of its own: `GET /api/v1/x` answers who asked and what it saw; any other method
@@ -812,20 +816,17 @@ fn assistant_key_is_assistant() {
         let head = format!("POST /api/v1/stations/wtst/commands HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n", body.len());
         send(&api, format!("{head}{body}").as_bytes())
     };
-    let a = send_as(ASSISTANT, r#"{"command":"reload_log","who":"the assistant","reason":"new log","source":"mcp"}"#);
-    assert_eq!(a.status, 200, "{a:?}");
     let a = send_as(TOKEN, r#"{"command":"resume","who":"Sam","reason":"back","source":"cli"}"#);
     assert_eq!(a.status, 200, "{a:?}");
     {
         let seen = api.fake.commands.lock().unwrap();
-        assert_eq!((seen[0].1.principal, seen[0].1.source.as_str(), &seen[0].1.confirmed_by), (api::Principal::Assistant, "mcp", &None));
-        assert_eq!((seen[1].1.principal, seen[1].1.source.as_str()), (api::Principal::Operator, "cli"));
+        assert_eq!((seen[0].1.principal, seen[0].1.source.as_str(), &seen[0].1.confirmed_by), (api::Principal::Operator, "cli", &None));
     }
     let a = send_as(ASSISTANT, r#"{"command":"skip","who":"x","reason":"y","confirmed_by":"Sam"}"#);
     assert_eq!(a.status, 400, "{a:?}");
     let refused = audit(&api);
     assert_eq!(refused.last().unwrap()["principal"], "assistant", "{refused:#?}");
-    assert_eq!(api.fake.commands.lock().unwrap().len(), 2);
+    assert_eq!(api.fake.commands.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -973,4 +974,83 @@ fn a_supervisor_with_no_station_waits_for_setup() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_aired-station")).args(["service", "status"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not built yet"));
+}
+
+/// Until track A decides what the assistant may do, its key may send no command at all: each
+/// is refused 403 with a code, audited as the assistant's, and never reaches the station. The
+/// person's key is unaffected, and the assistant can still read.
+#[test]
+fn assistant_key_cannot_send_any_command() {
+    let api = serve_keys(ServeOptions::default(), Keys { operator: TOKEN.into(), assistant: Some(ASSISTANT.into()) }, Vec::new());
+    let send_as = |key: &str, body: &str| {
+        let head = format!("POST /api/v1/stations/wtst/commands HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n", body.len());
+        send(&api, format!("{head}{body}").as_bytes())
+    };
+    let bodies = [
+        ("stop", r#"{"command":"stop","who":"the assistant","reason":"quiet","source":"mcp"}"#, "never_for_assistant"),
+        ("skip", r#"{"command":"skip","who":"the assistant","reason":"r"}"#, "not_for_assistant"),
+        ("skip", r#"{"command":"skip","who":"the assistant","reason":"r","item_id":"i001","log_date":"2026-06-01"}"#, "not_for_assistant"),
+        ("resume", r#"{"command":"resume","who":"the assistant","reason":"r","source":"page"}"#, "not_for_assistant"),
+        ("play_now", r#"{"command":"play_now","who":"the assistant","reason":"r","item_id":"i002","log_date":"2026-06-01"}"#, "not_for_assistant"),
+        ("reload_log", r#"{"command":"reload_log","who":"the assistant","reason":"r"}"#, "not_for_assistant"),
+    ];
+    for (name, body, code) in bodies {
+        let a = send_as(ASSISTANT, body);
+        assert_eq!(a.status, 403, "{name}: {a:?}");
+        assert_plain(&a);
+        let v = a.json();
+        assert_eq!(v["code"], code, "{name}: {v}");
+        let words = v["error"].as_str().unwrap();
+        let start = if code == "never_for_assistant" { "An assistant can never stop a station." } else { "Not done." };
+        assert!(words.starts_with(start) && !words.contains("token"), "{name}: {words}");
+    }
+    assert!(api.fake.commands.lock().unwrap().is_empty(), "nothing reached the station");
+    let lines = audit(&api);
+    assert_eq!(lines.len(), bodies.len(), "{lines:#?}");
+    for (l, (name, _, code)) in lines.iter().zip(bodies) {
+        assert_eq!((l["result"].as_str(), l["principal"].as_str(), l["code"].as_str()), (Some("refused"), Some("assistant"), Some(code)), "{l}");
+        assert_eq!(l["command"], name);
+    }
+    // The assistant still reads.
+    for path in ["/api/v1/stations", "/api/v1/stations/wtst/status", "/api/v1/stations/wtst/audit", "/api/v1/system"] {
+        assert_eq!(get(&api, path, Some(ASSISTANT)).status, 200, "{path}");
+    }
+    // The person's key is unaffected.
+    let a = send_as(TOKEN, r#"{"command":"stop","who":"Sam","reason":"news"}"#);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(api.fake.commands.lock().unwrap().len(), 1);
+}
+
+/// The 401 says where the person's key is: the keys folder's operator.key when there is one.
+#[test]
+fn the_401_names_the_key_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (keys, file) in [("", "api-token"), (r#""keys_dir": "keys","#, "operator.key")] {
+        let text = format!(r#"{{"runtime_dir": "run{}", {keys} "api": {{"port": 0}}}}"#, file.len());
+        let settings = aired_station::settings::parse(&text, tmp.path()).unwrap();
+        let fake = Arc::new(Fake { dir: tmp.path().to_path_buf(), commands: Mutex::new(Vec::new()), status_age: Mutex::new(Duration::ZERO) });
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let addr = api::start(&settings, fake.clone(), Vec::new(), stop).unwrap();
+        let at = Api { addr, fake, _tmp: tempfile::tempdir().unwrap() };
+        let a = get(&at, "/api/v1/stations", None);
+        assert_eq!(a.status, 401);
+        let why = a.json()["error"].as_str().unwrap().to_owned();
+        assert!(why.contains(file), "{why}");
+        if file == "operator.key" {
+            assert!(!why.contains("api-token"), "{why}");
+        }
+    }
+}
+
+/// A parameter named twice is refused (the API and a client could read different ones), and
+/// `token` is never handed to a route set.
+#[test]
+fn duplicate_and_token_query_parameters() {
+    let api = serve_routes(ServeOptions::default(), vec![Box::new(Who)]);
+    let a = get(&api, "/api/v1/who?q=a&q=b", Some(TOKEN));
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["error"].as_str().unwrap().contains("twice"));
+    let v = get(&api, &format!("/api/v1/who?token={TOKEN}&q=1"), Some(TOKEN)).json();
+    assert_eq!(v["query"], serde_json::json!([["q", "1"]]), "{v}");
+    assert!(!v.to_string().contains(TOKEN));
 }

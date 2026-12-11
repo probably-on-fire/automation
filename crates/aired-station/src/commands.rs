@@ -885,6 +885,8 @@ pub enum AuditResult<'a> {
     Done(&'a Done),
     /// Refused; why (cut to 300 characters).
     Refused(String),
+    /// Refused by the access gate, with its code ([`crate::access::gate`]).
+    RefusedCode { code: &'static str, error: String },
     /// Given up by the API before the main loop took it: never carried out.
     Expired,
     /// A request id seen before: answered with the first result, not carried out again.
@@ -924,8 +926,9 @@ pub const ERROR_MAX_CHARS: usize = 300;
 /// file moved to `.1` first when it would pass 10 MB):
 ///
 /// ```text
-/// {"time":"2026-12-11T10:00:00.123Z","station":"wxyz-fm","who":"Sam","source":"api","command":"skip","args":{},"reason":"wrong song","request_id":null,"principal":"operator","confirmed_by":null,"result":"done","from_block":178…,"detail":"skipped item i004"}
+/// {"time":"2026-12-11T10:00:00.123Z","station":"wxyz-fm","who":"Sam","source":"api","source_claimed":true,"command":"skip","args":{},"reason":"wrong song","request_id":null,"principal":"operator","confirmed_by":null,"result":"done","from_block":178…,"detail":"skipped item i004"}
 /// {"time":…,"command":"stop",…,"result":"refused","error":"the station is already stopped"}
+/// {"time":…,"principal":"assistant",…,"result":"refused","code":"never_for_assistant","error":"…"}
 /// {"time":…,"result":"expired","error":"not carried out: …"}
 /// {"time":…,"result":"duplicate","from_block":…,"detail":…}
 /// {"time":…,"principal":"assistant",…,"result":"asked"}
@@ -943,6 +946,8 @@ pub fn write_audit(state_dir: &Path, e: &AuditEntry<'_>) -> Result<(), String> {
         "station": e.station,
         "who": cap(e.who, TEXT_MAX_CHARS),
         "source": cap(e.source, 20),
+        // `source` is what the client said it is; only `principal` (from the key) is known.
+        "source_claimed": true,
         "command": e.command,
         "args": e.args,
         "reason": cap(e.reason, TEXT_MAX_CHARS),
@@ -958,6 +963,11 @@ pub fn write_audit(state_dir: &Path, e: &AuditEntry<'_>) -> Result<(), String> {
         }
         AuditResult::Refused(error) => {
             line["result"] = json!("refused");
+            line["error"] = json!(cap(error, ERROR_MAX_CHARS));
+        }
+        AuditResult::RefusedCode { code, error } => {
+            line["result"] = json!("refused");
+            line["code"] = json!(code);
             line["error"] = json!(cap(error, ERROR_MAX_CHARS));
         }
         AuditResult::Expired => {

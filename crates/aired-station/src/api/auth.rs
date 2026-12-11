@@ -17,13 +17,14 @@ pub fn load_or_create_token(runtime_dir: &Path) -> io::Result<String> {
 }
 
 /// Reads the key in `<dir>/<file>`, or makes one (32 random bytes in hex, the file readable by
-/// its user only) when the file is missing or does not hold one. On Unix a key file that
-/// belongs to another user, or that others can read or write, is not trusted (it may have
-/// been planted, or copied carelessly): it is replaced by a new one.
+/// its user only) when the file is missing or does not hold one. A file that holds a key is
+/// used as it is, whoever can read it: an installer may have widened it on purpose (the
+/// assistant's key, for the account `aired-mcp` runs as). Who can read the person's key is
+/// warned about instead (`--check`, and an alarm): see [`crate::access::key_warnings`].
 pub fn load_or_create_key(dir: &Path, file: &str) -> io::Result<String> {
     let path = dir.join(file);
     match fs::read_to_string(&path) {
-        Ok(text) if valid_token(text.trim()) && private_to_us(&path) => return Ok(text.trim().to_owned()),
+        Ok(text) if valid_token(text.trim()) => return Ok(text.trim().to_owned()),
         Ok(_) => {
             // Removed, not written over: the new one is a new file with its own owner and mode.
             let _ = fs::remove_file(&path);
@@ -49,19 +50,31 @@ pub fn load_or_create_key(dir: &Path, file: &str) -> io::Result<String> {
     Ok(token)
 }
 
-/// Whether the file at `path` belongs to this user and nobody else can read or write it.
+/// Whether the file at `path` exists and someone other than this user may read it: it belongs
+/// to another user, or its group or other bits allow reading or writing.
 #[cfg(unix)]
-fn private_to_us(path: &Path) -> bool {
+pub fn readable_by_others(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    fs::metadata(path).is_ok_and(|m| m.uid() == me && m.mode() & 0o077 == 0)
+    fs::metadata(path).is_ok_and(|m| m.uid() != me || m.mode() & 0o066 != 0)
 }
 
-/// Windows: the file's permissions are the installer's business (see docs/engine/station.md).
+/// Windows: not told from here (the file's access list is set by the installer, see
+/// docs/engine/station.md); always false.
 #[cfg(not(unix))]
-fn private_to_us(_path: &Path) -> bool {
-    true
+pub fn readable_by_others(_path: &Path) -> bool {
+    false
+}
+
+/// Whether this program runs as the superuser (Unix root), who can read every file anyway.
+/// Windows: false.
+pub fn is_superuser() -> bool {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    return unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    false
 }
 
 fn valid_token(t: &str) -> bool {

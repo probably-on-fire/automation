@@ -255,3 +255,77 @@ fn audio_and_logs_dir_default_inside_station_dir() {
     let e = error(&one(&station("wxyz-fm", r#", "audio_dir": """#)));
     assert!(e.contains("stations[0].audio_dir"), "{e}");
 }
+
+/// An argument that is not text (a file name in another encoding) is a plain error, never a
+/// crash.
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_text_is_a_plain_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let odd = std::ffi::OsStr::from_bytes(b"/tmp/\xff\xfe.json");
+    for args in [vec![std::ffi::OsStr::new("--settings"), odd], vec![odd]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_aired-station")).args(&args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(!err.contains("panicked"), "{err}");
+    }
+}
+
+/// `assistant_key` puts the assistant's key in a file of its own choosing (so the person's key
+/// can sit where the assistant's account cannot read it). It needs `keys_dir`.
+#[test]
+fn the_assistant_key_may_live_elsewhere() {
+    let s = parse(r#"{"runtime_dir": "run", "keys_dir": "keys", "assistant_key": "shared/assistant.key", "stations": []}"#).unwrap();
+    assert_eq!(s.assistant_key_path(), Some(base().join("shared").join("assistant.key")));
+    assert_eq!(s.operator_key_path(), base().join("keys").join("operator.key"));
+    let s = parse(r#"{"runtime_dir": "run", "keys_dir": "keys", "stations": []}"#).unwrap();
+    assert_eq!(s.assistant_key_path(), Some(base().join("keys").join("assistant.key")));
+    let s = parse(r#"{"runtime_dir": "run", "stations": []}"#).unwrap();
+    assert_eq!((s.assistant_key_path(), s.operator_key_path()), (None, base().join("run").join("api-token")));
+    let e = error(r#"{"runtime_dir": "run", "assistant_key": "a.key", "stations": []}"#);
+    assert!(e.contains("assistant_key") && e.contains("keys_dir"), "{e}");
+    let e = error(r#"{"runtime_dir": "run", "keys_dir": "keys", "assistant_key": "", "stations": []}"#);
+    assert!(e.contains("assistant_key"), "{e}");
+}
+
+/// `--check` warns when the person's key can be read by other users, and when this account
+/// can read both keys; it never changes or makes a key file.
+#[cfg(unix)]
+#[test]
+fn check_warns_about_who_can_read_the_keys() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let keys = tmp.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let file = tmp.path().join("aired.json");
+    std::fs::write(&file, r#"{"runtime_dir": "run", "keys_dir": "keys", "stations": []}"#).unwrap();
+    let check = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_aired-station")).arg("--settings").arg(&file).arg("--check").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let open = "can be read by other users";
+    let both = "an assistant running as this user could read the person's key";
+    // No key files yet: nothing to warn about, and nothing is made.
+    let text = check();
+    assert!(!text.contains(open) && !text.contains(both), "{text}");
+    assert_eq!(std::fs::read_dir(&keys).unwrap().count(), 0);
+    let put = |name: &str, mode: u32| {
+        let p = keys.join(name);
+        std::fs::write(&p, format!("{}\n", "a".repeat(63) + &(name.len() % 10).to_string())).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    put("operator.key", 0o600);
+    let text = check();
+    assert!(!text.contains(open) && !text.contains(both), "{text}");
+    put("operator.key", 0o644);
+    let text = check();
+    assert!(text.contains(open), "{text}");
+    put("assistant.key", 0o644);
+    put("operator.key", 0o600);
+    let text = check();
+    assert!(!text.contains(open) && text.contains(both), "{text}");
+    for (name, mode) in [("operator.key", 0o600), ("assistant.key", 0o644)] {
+        assert_eq!(std::fs::metadata(keys.join(name)).unwrap().permissions().mode() & 0o777, mode, "{name} untouched");
+    }
+}

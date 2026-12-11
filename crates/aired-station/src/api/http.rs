@@ -167,6 +167,11 @@ impl Reply {
         Reply(Body::Json { status: 200, body, extra: Vec::new() })
     }
 
+    /// `status` with `body` (such as 202 with a request waiting for a person).
+    pub fn json(status: u16, body: Value) -> Reply {
+        Reply(Body::Json { status, body, extra: Vec::new() })
+    }
+
     /// `{"error": why}` with `status` (`why` cut to [`ERROR_MAX_CHARS`]; a 401 also says
     /// `WWW-Authenticate: Bearer`).
     pub fn error(status: u16, why: impl Into<String>) -> Reply {
@@ -300,15 +305,25 @@ pub const QUERY_PAIRS_MAX: usize = 32;
 /// The longest key or value of those, in characters, once decoded.
 pub const QUERY_TEXT_MAX: usize = 1024;
 
-/// The query's pairs, percent-decoded (`+` a space), for a route set; or why it is refused.
+/// The query's pairs, percent-decoded (`+` a space), for a route set, without `token`; or why
+/// it is refused (a name given twice is refused: a client and the API could read different ones).
 pub(super) fn decoded_query(query: Option<&str>) -> Result<Vec<(String, String)>, &'static str> {
-    let mut out = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
     for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
         if out.len() == QUERY_PAIRS_MAX {
             return Err("the query has more than 32 parameters");
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.push((percent_decoded(k)?, percent_decoded(v)?));
+        let (k, v) = (percent_decoded(k)?, percent_decoded(v)?);
+        // A key is never handed on, so it cannot be echoed back.
+        if k == "token" {
+            continue;
+        }
+        // A client and the API could take different ones of the two.
+        if out.iter().any(|(seen, _)| *seen == k) {
+            return Err("the query gives a parameter twice; give each once");
+        }
+        out.push((k, v));
     }
     Ok(out)
 }
@@ -356,8 +371,8 @@ mod tests {
 
     #[test]
     fn query_is_decoded() {
-        let q = decoded_query(Some("q=blue+monday&category=Music%20Old&x&&q=%C3%A9t%C3%A9")).unwrap();
-        let want = [("q", "blue monday"), ("category", "Music Old"), ("x", ""), ("q", "été")];
+        let q = decoded_query(Some("q=blue+monday&category=Music%20Old&x&&r=%C3%A9t%C3%A9&token=abc")).unwrap();
+        let want = [("q", "blue monday"), ("category", "Music Old"), ("x", ""), ("r", "été")];
         assert_eq!(q, want.map(|(k, v)| (k.to_owned(), v.to_owned())));
         assert_eq!(decoded_query(None).unwrap(), Vec::new());
         assert_eq!(decoded_query(Some("")).unwrap(), Vec::new());
@@ -366,7 +381,7 @@ mod tests {
 
     #[test]
     fn bad_queries_are_refused() {
-        for bad in ["q=%", "q=%4", "q=%GG", "q=%zz1", "%=1", "q=%FF", "q=%C3", "q=a%0Ab", "q=%00", "q=%7F"] {
+        for bad in ["q=1&q=2", "q&q", "q=1&%71=2", "q=%", "q=%4", "q=%GG", "q=%zz1", "%=1", "q=%FF", "q=%C3", "q=a%0Ab", "q=%00", "q=%7F"] {
             assert!(decoded_query(Some(bad)).is_err(), "{bad}");
         }
         let many = (0..=QUERY_PAIRS_MAX).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join("&");
