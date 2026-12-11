@@ -409,6 +409,11 @@ impl AlarmOps {
         self.0.is_empty()
     }
 
+    /// How many changes wait.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// Clears what is raised for a while and is due at `now` (see [`Alarms::expire`]).
     pub fn expire(&mut self, now: OffsetDateTime) {
         self.0.push(Op::Expire(now));

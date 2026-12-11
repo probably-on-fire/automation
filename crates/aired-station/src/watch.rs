@@ -1,13 +1,19 @@
 //! One station's watchers: what raises and clears its alarms, the silence watch and the log
-//! folder. They run on two threads of their own, never in [`crate::Station::tick`], which
+//! folder. They run on three threads of their own, never in [`crate::Station::tick`], which
 //! stays about processes only:
 //!
 //! - **the live watch** (about ten looks a second): the main output's level and source and the
-//!   engines' own level at the playhead (read-only views of the control file and the rings),
-//!   the silence watch and its force-fallback lease, `on-fallback`; once a second the outputs'
-//!   and engines' heartbeats and clocks, the stop list, and the new lines of every output's and
-//!   engine's events file (followed from where it last read; on start only the last 60 s);
-//!   and the station's and the record's events the supervisor hands over ([`WatchMsg`]).
+//!   engines' own level at the playhead (read-only mappings of the control files and the
+//!   rings), the silence watch and its force-fallback lease, `on-fallback`; once a second the
+//!   outputs' heartbeats and clocks, the engines' status and `crash-loop`; the events lines
+//!   the reader hands over; and the station's and the record's events the supervisor hands
+//!   over ([`WatchMsg`]). It reads only mapped memory: it never opens or reads a file.
+//! - **the reader**, once a second: every file the live watch needs. It opens (again) the
+//!   outputs' control files and the engines' rings when missing or replaced, reads the stop
+//!   list, the engines' status records and the new lines of every output's and engine's events
+//!   file (followed from where it last read; on start only the last 60 s), and hands them to
+//!   the live watch, which takes the latest without ever waiting for it. When the live watch
+//!   starts (again) the reader hands over every mapping afresh.
 //! - **the slow watch**: the log folder once a second ([`crate::logs`]), and every 10 s the
 //!   library (its index, read-only, and `state/library-status.json`) and the free space of
 //!   the store's disk. Kept apart because a busy index can make it wait for seconds, which
@@ -31,7 +37,9 @@
 //! lease before anything else in that turn of the loop. The slow watch never reads a file or
 //! the library index while it holds the lock either: it reads first, then locks to apply.
 //!
-//! A watcher that panics raises `supervisor-error` and starts again 10 s later.
+//! A watcher that panics raises `supervisor-error` and starts again 10 s later. The live
+//! watch's queued alarm changes and the deaths it has seen outlive its restart ([`Carry`]);
+//! everything else it keeps is either judged again within seconds or cleared when it starts.
 
 use crate::aired::RecorderEvent;
 use crate::alarms::{AlarmOps, AlarmSink, Alarms, LeaseWrite, Look, Seen, Severity, SilenceAction, SilenceGate};
@@ -46,7 +54,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
@@ -111,6 +119,7 @@ pub struct Watch {
     pub alarms: Arc<Mutex<Alarms>>,
     tx: Sender<WatchMsg>,
     threads: Vec<JoinHandle<()>>,
+    read_delay_ms: Arc<AtomicU64>,
 }
 
 /// The alarms, even if a watcher panicked while holding them.
@@ -165,16 +174,28 @@ impl Watch {
         let state_dir = station.dir.join("state");
         let alarms = Arc::new(Mutex::new(Alarms::open(&state_dir, Some(&station.id))));
         let (tx, rx) = channel();
+        let (snap_tx, snap_rx) = channel();
+        let resend = Arc::new(AtomicBool::new(true));
+        let read_delay_ms = Arc::new(AtomicU64::new(0));
         let mut threads = Vec::new();
-        let (st, rt, al) = (station.clone(), runtime_dir.to_path_buf(), alarms.clone());
+        let (st, al, re) = (station.clone(), alarms.clone(), resend.clone());
         let live = std::thread::Builder::new().name(format!("watch-{}", station.id)).spawn(move || {
-            guarded("the live watch", &al, stop, || Live::new(&st, &rt).run(&al, &rx, stop));
+            // Outside the part that can panic: what a restarted live watch carries on with.
+            let mut carry = Carry::default();
+            guarded("the live watch", &al, stop, || {
+                re.store(true, Ordering::SeqCst);
+                Live::new(&st, &mut carry).run(&al, &rx, &snap_rx, stop);
+            });
+        });
+        let (st, rt, al, delay) = (station.clone(), runtime_dir.to_path_buf(), alarms.clone(), read_delay_ms.clone());
+        let reader = std::thread::Builder::new().name(format!("watch-read-{}", station.id)).spawn(move || {
+            guarded("the file reader", &al, stop, || Reader::new(&st, &rt, resend.clone(), delay.clone()).run(&snap_tx, stop));
         });
         let (st, rt, al) = (station.clone(), runtime_dir.to_path_buf(), alarms.clone());
         let slow = std::thread::Builder::new().name(format!("watch-slow-{}", station.id)).spawn(move || {
             guarded("the log folder and library watch", &al, stop, || Slow::new(&st, &rt).run(&al, stop));
         });
-        for t in [live, slow] {
+        for t in [live, reader, slow] {
             match t {
                 Ok(h) => threads.push(h),
                 Err(e) => {
@@ -183,7 +204,12 @@ impl Watch {
                 }
             }
         }
-        Watch { alarms, tx, threads }
+        Watch { alarms, tx, threads, read_delay_ms }
+    }
+
+    /// TEST ONLY: every pass of the file reader takes `d` longer (a slow or hung disk).
+    pub fn set_read_delay(&self, d: Duration) {
+        self.read_delay_ms.store(u64::try_from(d.as_millis()).unwrap_or(u64::MAX), Ordering::SeqCst);
     }
 
     /// Hands the live watch one tick's station events (none: nothing sent).
@@ -241,14 +267,195 @@ fn is_fallback(source: u8) -> bool {
     source == 3 || source == 4
 }
 
+// --- the reader: every file the live watch needs ------------------------------------------
+
+/// What the reader hands the live watch after a pass.
+pub(crate) struct Snapshot {
+    /// Per output: a new mapping of its control file (view, lease) to use from now on.
+    controls: Vec<Option<(ControlView, Option<ControlLease>)>>,
+    /// Per engine: a new mapping of its ring.
+    rings: Vec<Option<RingView>>,
+    /// The stop list, when it changed.
+    holds: Option<Vec<HoldRecord>>,
+    /// Per engine, its status record's heartbeat (None when it cannot be read).
+    engines: Vec<Option<u64>>,
+    /// New lines of the events files in time order, each with its output (None: an engine).
+    lines: Vec<(Option<usize>, Value)>,
+    taken: Instant,
+}
+
+/// Reads, once a second, every file the live watch needs, so the live watch itself never
+/// opens or reads one: it opens (again) the outputs' control files and the engines' rings
+/// when missing or replaced, reads the stop list, the engines' status records and the events
+/// files, and hands the results over ([`Snapshot`]). A slow or hung disk holds up the reader,
+/// never the lease. When the live watch starts (again) it asks for every mapping afresh.
+pub(crate) struct Reader {
+    state_dir: PathBuf,
+    ctls: Vec<Option<PathBuf>>,
+    /// The reader's own mapping of each control file: tells when the file was replaced.
+    probes: Vec<Option<ControlView>>,
+    ring_paths: Vec<Option<PathBuf>>,
+    ring_probes: Vec<Option<RingView>>,
+    tails: Vec<Option<LineTail>>,
+    engine_tails: Vec<LineTail>,
+    first: bool,
+    since_ns: u64,
+    holds_len: Option<u64>,
+    holds: Vec<HoldRecord>,
+    resend: Arc<AtomicBool>,
+    delay_ms: Arc<AtomicU64>,
+}
+
+const ROLES: [(&str, Role); 2] = [("a", Role::EngineA), ("b", Role::EngineB)];
+
+impl Reader {
+    fn new(station: &StationSettings, runtime_dir: &Path, resend: Arc<AtomicBool>, delay_ms: Arc<AtomicU64>) -> Reader {
+        let state_dir = station.dir.join("state");
+        let ctls: Vec<Option<PathBuf>> = station.outputs.iter().map(|o| ctl_path(runtime_dir, &station.id, &o.name).ok()).collect();
+        let ring_paths: Vec<Option<PathBuf>> = ROLES.iter().map(|(_, r)| ring_path(runtime_dir, &station.id, *r).ok()).collect();
+        Reader {
+            probes: ctls.iter().map(|_| None).collect(),
+            ring_probes: ring_paths.iter().map(|_| None).collect(),
+            tails: station
+                .outputs
+                .iter()
+                .map(|o| events_path(runtime_dir, &station.id, &o.name).ok().map(|p| LineTail::new(p, MAX_LINE)))
+                .collect(),
+            engine_tails: ROLES.iter().map(|(role, _)| LineTail::new(aired_engine::engine_events_path(&state_dir, role), MAX_LINE)).collect(),
+            ctls,
+            ring_paths,
+            state_dir,
+            first: true,
+            since_ns: aired_ring::wall_ns().saturating_sub(START_WINDOW_NS),
+            holds_len: None,
+            holds: Vec::new(),
+            resend,
+            delay_ms,
+        }
+    }
+
+    fn run(&mut self, tx: &Sender<Snapshot>, stop: &AtomicBool) {
+        while !stop.load(Ordering::SeqCst) {
+            if tx.send(self.pass()).is_err() || !nap(Duration::from_secs(1), stop) {
+                return;
+            }
+        }
+    }
+
+    /// One pass over the files.
+    fn pass(&mut self) -> Snapshot {
+        let delay = self.delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            // TEST ONLY: a disk on which every read takes this long.
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        let resend = self.resend.swap(false, Ordering::SeqCst);
+        let controls = self
+            .ctls
+            .iter()
+            .zip(&mut self.probes)
+            .map(|(path, probe)| {
+                let path = path.as_ref()?;
+                if resend || !probe.as_ref().is_some_and(|p| p.still_at(path)) {
+                    *probe = ControlView::open(path);
+                    probe.as_ref()?;
+                    return ControlView::open(path).map(|v| (v, ControlLease::open(path)));
+                }
+                None
+            })
+            .collect();
+        let rings = self
+            .ring_paths
+            .iter()
+            .zip(&mut self.ring_probes)
+            .map(|(path, probe)| {
+                let path = path.as_ref()?;
+                if resend || !probe.as_ref().is_some_and(|p| p.still_at(path)) {
+                    *probe = RingView::open(path);
+                    probe.as_ref()?;
+                    return RingView::open(path);
+                }
+                None
+            })
+            .collect();
+        let len = std::fs::metadata(self.state_dir.join(aired_render::COMMANDS_FILE)).ok().map(|m| m.len());
+        let mut holds = None;
+        if len != self.holds_len {
+            if let Ok(h) = read_holds(&self.state_dir) {
+                self.holds = h.clone();
+                self.holds_len = len;
+                holds = Some(h);
+            }
+        }
+        if resend && holds.is_none() {
+            holds = Some(self.holds.clone());
+        }
+        let engines = ROLES.iter().map(|(role, _)| aired_engine::read_status(&self.state_dir, role).map(|s| s.heartbeat_ms)).collect();
+        let lines = self.read_events();
+        Snapshot { controls, rings, holds, engines, lines, taken: Instant::now() }
+    }
+
+    /// The new lines of every events file (on the first pass the last part of each, lines of
+    /// the last 60 s only; after that every new line, whatever its time: after the clock
+    /// steps back they carry times older than the start), in the order they happened.
+    fn read_events(&mut self) -> Vec<(Option<usize>, Value)> {
+        // Most lines are of other kinds: only these are parsed.
+        const WANTED: [&str; 9] = [
+            "device_lost",
+            "first_callback",
+            "clock_jump",
+            "no_log",
+            "item_start",
+            "skip_decided",
+            "late_state",
+            "file_mismatch",
+            "stand_in",
+        ];
+        let first = std::mem::take(&mut self.first);
+        let mut lines = Vec::new();
+        let mut read = |t: &mut LineTail, from: Option<usize>| {
+            let mut sink = |l: &[u8]| lines.push((from, l.to_vec()));
+            let _ = if first { t.read_last(START_TAIL_BYTES, &mut sink) } else { t.read_new(&mut sink) };
+        };
+        for (i, t) in self.tails.iter_mut().enumerate() {
+            if let Some(t) = t.as_mut() {
+                read(t, Some(i));
+            }
+        }
+        for t in &mut self.engine_tails {
+            read(t, None);
+        }
+        let since = first.then_some(self.since_ns);
+        let mut parsed: Vec<(Option<usize>, Value)> = lines
+            .into_iter()
+            .filter(|(_, line)| {
+                let text = String::from_utf8_lossy(line);
+                WANTED.iter().any(|k| text.contains(k))
+            })
+            .filter_map(|(output, line)| serde_json::from_slice::<Value>(&line).ok().map(|v| (output, v)))
+            .filter(|(_, v)| since.is_none_or(|since| v["wall_ns"].as_u64().is_none_or(|w| w >= since)))
+            .collect();
+        // In the order they happened, across files (the engines' `no_log` and `item_start`).
+        parsed.sort_by_key(|(_, v)| v["wall_ns"].as_u64().unwrap_or(0));
+        parsed
+    }
+}
+
 // --- the live watch ------------------------------------------------------------------------
+
+/// What outlives a restart of the live watch (it is kept outside the part that can panic):
+/// the alarm changes not yet applied, and the deaths seen (so `crash-loop` still clears a
+/// minute after the last one).
+#[derive(Default)]
+pub(crate) struct Carry {
+    ops: AlarmOps,
+    deaths: HashMap<String, Instant>,
+}
 
 struct OutputWatch {
     name: String,
-    ctl: Option<PathBuf>,
     view: Option<ControlView>,
     lease: Option<ControlLease>,
-    events: Option<LineTail>,
     device_lost: bool,
     drift_since: Option<Instant>,
 }
@@ -257,18 +464,19 @@ struct EngineWatch {
     role: &'static str,
     /// `engine-a` or `engine-b`.
     label: String,
-    ring_path: Option<PathBuf>,
     ring: Option<RingView>,
-    events: LineTail,
+    /// Its status record's heartbeat at the reader's last pass.
+    heartbeat: Option<u64>,
     down: bool,
 }
 
-struct Live {
+/// The engines' status records are judged only from a pass this recent (a reader held up by
+/// a slow disk must not make running engines look stopped).
+const STATUS_FRESH: Duration = Duration::from_secs(3);
+
+struct Live<'c> {
     station: StationSettings,
-    state_dir: PathBuf,
     started: Instant,
-    /// On start, event lines older than this (wall ns) are not read.
-    since_ns: u64,
     outputs: Vec<OutputWatch>,
     engines: Vec<EngineWatch>,
     gate: SilenceGate,
@@ -278,102 +486,112 @@ struct Live {
     last_playhead: Option<u64>,
     moved_at: Option<Instant>,
     holds: Vec<HoldRecord>,
-    holds_len: Option<u64>,
     fallback_since: Option<Instant>,
     /// `on-fallback` was raised for this time on the fallback.
     fallback_raised: bool,
     engine_since: Option<Instant>,
-    deaths: HashMap<String, Instant>,
     last_second: Option<Instant>,
     block: Vec<f32>,
     /// The first look's instant: the playhead can be "not yet known" for [`MOVED_WITHIN`]
     /// after it.
     first_look: Option<Instant>,
-    /// Alarm changes not yet applied (the live watch never waits for the alarms' lock).
-    ops: AlarmOps,
+    /// When the reader's last snapshot was taken.
+    snapshot_at: Option<Instant>,
+    /// The first snapshot (the mappings) has been taken and the watch resumed.
+    resumed: bool,
+    /// What this watch last asked of each alarm it keeps level by level (Some(text): held,
+    /// None: cleared), so a condition that does not change queues nothing. Empty at a start:
+    /// the first judgement of each is always queued.
+    reported: HashMap<String, Option<String>>,
+    carry: &'c mut Carry,
 }
 
-impl Live {
-    fn new(station: &StationSettings, runtime_dir: &Path) -> Live {
-        let state_dir = station.dir.join("state");
+impl<'c> Live<'c> {
+    fn new(station: &StationSettings, carry: &'c mut Carry) -> Live<'c> {
         let outputs = station
             .outputs
             .iter()
-            .map(|o| OutputWatch {
-                name: o.name.clone(),
-                ctl: ctl_path(runtime_dir, &station.id, &o.name).ok(),
-                view: None,
-                lease: None,
-                events: events_path(runtime_dir, &station.id, &o.name).ok().map(|p| LineTail::new(p, MAX_LINE)),
-                device_lost: false,
-                drift_since: None,
-            })
+            .map(|o| OutputWatch { name: o.name.clone(), view: None, lease: None, device_lost: false, drift_since: None })
             .collect();
-        let engines = [("a", Role::EngineA), ("b", Role::EngineB)]
-            .into_iter()
-            .map(|(role, r)| EngineWatch {
-                role,
-                label: format!("engine-{role}"),
-                ring_path: ring_path(runtime_dir, &station.id, r).ok(),
-                ring: None,
-                events: LineTail::new(aired_engine::engine_events_path(&state_dir, role), MAX_LINE),
-                down: false,
-            })
+        let engines = ROLES
+            .iter()
+            .map(|(role, _)| EngineWatch { role, label: format!("engine-{role}"), ring: None, heartbeat: None, down: false })
             .collect();
-        let mut live = Live {
+        Live {
             gate: SilenceGate::new(station.silence_seconds, station.silence_dbfs),
             station: station.clone(),
-            state_dir,
             started: Instant::now(),
-            since_ns: aired_ring::wall_ns().saturating_sub(START_WINDOW_NS),
             outputs,
             engines,
             window: VecDeque::with_capacity(WINDOW),
             last_playhead: None,
             moved_at: None,
             holds: Vec::new(),
-            holds_len: None,
             fallback_since: None,
             fallback_raised: false,
             engine_since: None,
-            deaths: HashMap::new(),
             last_second: None,
             block: Vec::new(),
             first_look: None,
-            ops: AlarmOps::default(),
-        };
-        live.open_views();
-        live
+            snapshot_at: None,
+            resumed: false,
+            reported: HashMap::new(),
+            carry,
+        }
     }
 
-    /// At the start of the live watch (the supervisor's, or again after a panic): a lease
-    /// still in force on an output (a supervisor restarted within its 5 s) is kept, the watch
-    /// starting forced; otherwise nothing is forced and `silence` is cleared. `on-fallback` is
-    /// cleared: raised afresh if it is still so.
+    /// Holds `key` with `text`, unless that is what was last asked.
+    fn level_hold(&mut self, key: &str, severity: Severity, text: &str) {
+        if self.reported.get(key).is_some_and(|r| r.as_deref() == Some(text)) {
+            return;
+        }
+        self.carry.ops.hold(key, severity, text);
+        self.reported.insert(key.to_owned(), Some(text.to_owned()));
+    }
+
+    /// Clears `key`, unless that is what was last asked.
+    fn level_clear(&mut self, key: &str) {
+        if self.reported.get(key).is_some_and(Option::is_none) {
+            return;
+        }
+        self.carry.ops.clear(key);
+        self.reported.insert(key.to_owned(), None);
+    }
+
+    /// Raises `key` (an occurrence: counted) and remembers it is held.
+    fn level_raise(&mut self, key: &str, severity: Severity, text: &str) {
+        self.carry.ops.raise(key, severity, text);
+        self.reported.insert(key.to_owned(), Some(text.to_owned()));
+    }
+
+    /// At the start of the live watch (the supervisor's, or again after a panic), once the
+    /// reader's first snapshot is in: a lease still in force on an output (a supervisor
+    /// restarted within its 5 s) is kept, the watch starting forced; otherwise nothing is
+    /// forced and `silence` is cleared. `on-fallback` is cleared: raised afresh if it is still so.
     fn resume(&mut self) {
         let wall = wall_ms();
         let in_force = self.outputs.iter().any(|o| o.lease.as_ref().is_some_and(|l| l.in_force(wall)));
-        self.ops.clear("on-fallback");
+        self.level_clear("on-fallback");
         if in_force && self.station.silence_seconds > 0 {
             self.gate.resume_forced();
             let text = self.silence_text();
-            self.ops.hold("silence", Severity::Critical, &text);
+            self.level_hold("silence", Severity::Critical, &text);
         } else {
             if in_force {
                 self.set_leases(0);
             }
-            self.ops.clear("silence");
+            self.level_clear("silence");
         }
     }
 
-    fn run(&mut self, alarms: &Mutex<Alarms>, rx: &Receiver<WatchMsg>, stop: &AtomicBool) {
-        self.resume();
-        self.read_events_start();
-        self.apply_ops(alarms);
+    fn run(&mut self, alarms: &Mutex<Alarms>, rx: &Receiver<WatchMsg>, snapshots: &Receiver<Snapshot>, stop: &AtomicBool) {
         while !stop.load(Ordering::SeqCst) {
             let now = Instant::now();
-            // The lease first: nothing before it in this turn waits for a lock or a disk.
+            // The lease first: nothing before it in this turn waits for a lock, a file or a disk.
             self.look(now);
+            while let Ok(snapshot) = snapshots.try_recv() {
+                self.take(snapshot, now);
+            }
             while let Ok(msg) = rx.try_recv() {
                 self.message(msg, now);
             }
@@ -385,37 +603,54 @@ impl Live {
             std::thread::sleep(LOOK_EVERY);
         }
         // Ending: what is left is applied (waiting for the lock no longer matters).
-        self.ops.apply(&mut lock(alarms));
+        self.carry.ops.apply(&mut lock(alarms));
     }
 
     /// Applies the alarm changes made so far if the alarms' lock is free; else they wait for
     /// the next look, in order.
     fn apply_ops(&mut self, alarms: &Mutex<Alarms>) {
-        if self.ops.is_empty() {
+        if self.carry.ops.is_empty() {
             return;
         }
         match alarms.try_lock() {
-            Ok(mut a) => self.ops.apply(&mut a),
-            Err(TryLockError::Poisoned(p)) => self.ops.apply(&mut p.into_inner()),
+            Ok(mut a) => self.carry.ops.apply(&mut a),
+            Err(TryLockError::Poisoned(p)) => self.carry.ops.apply(&mut p.into_inner()),
             Err(TryLockError::WouldBlock) => {}
         }
     }
 
-    /// Opens what is missing, and again what its path no longer names.
-    fn open_views(&mut self) {
-        for o in &mut self.outputs {
-            let Some(path) = o.ctl.as_ref() else { continue };
-            if !o.view.as_ref().is_some_and(|v| v.still_at(path)) {
-                o.view = ControlView::open(path);
-            }
-            if !o.lease.as_ref().is_some_and(|l| l.still_at(path)) {
-                o.lease = ControlLease::open(path);
+    /// Takes a reader's snapshot: new mappings, the stop list, the engines' status, and the
+    /// events lines. The first one resumes the watch (and looks once, renewing a lease in
+    /// force) before any events line is taken.
+    fn take(&mut self, snapshot: Snapshot, now: Instant) {
+        for (o, c) in self.outputs.iter_mut().zip(snapshot.controls) {
+            if let Some((view, lease)) = c {
+                o.view = Some(view);
+                o.lease = lease;
             }
         }
-        for e in &mut self.engines {
-            let Some(path) = e.ring_path.as_ref() else { continue };
-            if !e.ring.as_ref().is_some_and(|r| r.still_at(path)) {
-                e.ring = RingView::open(path);
+        for (e, r) in self.engines.iter_mut().zip(snapshot.rings) {
+            if r.is_some() {
+                e.ring = r;
+            }
+        }
+        if let Some(h) = snapshot.holds {
+            self.holds = h;
+        }
+        for (e, hb) in self.engines.iter_mut().zip(snapshot.engines) {
+            e.heartbeat = hb;
+        }
+        self.snapshot_at = Some(snapshot.taken);
+        if !self.resumed {
+            self.resumed = true;
+            self.resume();
+            self.look(now);
+        }
+        for (output, v) in snapshot.lines {
+            let kind = v["kind"].as_str().unwrap_or("");
+            match output {
+                Some(i) => self.output_line(i, kind),
+                None => engine_line(&mut self.carry.ops, kind, &v),
             }
         }
     }
@@ -445,6 +680,7 @@ impl Live {
 
     /// One look at the levels: what the silence gate decides, written to the leases and the
     /// `silence` alarm whatever it is (nothing here returns before that), then `on-fallback`.
+    /// Reads only mapped memory.
     fn look(&mut self, now: Instant) {
         let wall = wall_ms();
         let first = *self.first_look.get_or_insert(now);
@@ -508,13 +744,13 @@ impl Live {
         match action {
             SilenceAction::ForceFallback => {
                 let text = self.silence_text();
-                self.ops.raise("silence", Severity::Critical, &text);
+                self.level_raise("silence", Severity::Critical, &text);
             }
-            SilenceAction::Release => self.ops.clear("silence"),
+            SilenceAction::Release => self.level_clear("silence"),
             // Kept true: a lease that opened since, or one that no longer opens.
             SilenceAction::None if lease == LeaseWrite::Renew => {
                 let text = self.silence_text();
-                self.ops.hold("silence", Severity::Critical, &text);
+                self.level_hold("silence", Severity::Critical, &text);
             }
             SilenceAction::None => {}
         }
@@ -538,7 +774,7 @@ impl Live {
                 } else {
                     "The station is playing its fallback audio because the engines have no audio for this moment."
                 };
-                self.ops.raise("on-fallback", Severity::Critical, text);
+                self.level_raise("on-fallback", Severity::Critical, text);
                 self.fallback_raised = true;
             }
         } else if is_engine(source) {
@@ -546,7 +782,7 @@ impl Live {
             self.fallback_raised = false;
             let since = *self.engine_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= OFF_FALLBACK_AFTER {
-                self.ops.clear("on-fallback");
+                self.level_clear("on-fallback");
             }
         } else {
             self.fallback_since = None;
@@ -558,7 +794,7 @@ impl Live {
     /// Whether the process `label` died in the last few seconds (before its heartbeat can
     /// show it).
     fn died_lately(&self, label: &str, now: Instant) -> bool {
-        self.deaths.get(label).is_some_and(|t| now.saturating_duration_since(*t) < DIED_LATELY)
+        self.carry.deaths.get(label).is_some_and(|t| now.saturating_duration_since(*t) < DIED_LATELY)
     }
 
     fn set_leases(&self, until_ms: u64) {
@@ -569,19 +805,20 @@ impl Live {
         }
     }
 
+    /// Once a second, from mapped memory and the reader's last snapshot (no file is read
+    /// here): the outputs' heartbeats and clocks, the engines' status, `crash-loop`. Only
+    /// changes are queued.
     fn every_second(&mut self, now: Instant) {
-        self.open_views();
-        self.refresh_holds();
-        self.read_events();
         let grace_over = now.saturating_duration_since(self.started) >= START_GRACE;
         let wall = wall_ms();
         let fresh = |hb: u64| hb != 0 && wall.saturating_sub(hb) <= HEARTBEAT_FRESH_MS;
-        let mut a = std::mem::take(&mut self.ops);
+        // (key, Some((severity, text)) to hold, None to clear); judged first, asked after.
+        let mut asks: Vec<(String, Option<(Severity, String)>)> = Vec::new();
         for (i, o) in self.outputs.iter_mut().enumerate() {
             let key = format!("output-down:{}", o.name);
             let alive = o.view.as_ref().is_some_and(|v| fresh(v.heartbeat_ms()));
             if alive && !o.device_lost {
-                a.clear(&key);
+                asks.push((key, None));
             } else if grace_over {
                 let (severity, which) = if i == 0 { (Severity::Critical, "main ") } else { (Severity::Warning, "") };
                 let text = if alive {
@@ -589,7 +826,7 @@ impl Live {
                 } else {
                     format!("The {which}sound output {} is not running.", o.name)
                 };
-                a.hold(&key, severity, &text);
+                asks.push((key, Some((severity, text))));
             }
             let ppm = o.view.as_ref().map_or(0.0, |v| v.clock().1);
             let key = format!("clock-drift:{}", o.name);
@@ -600,108 +837,35 @@ impl Live {
                         "The sound card of output {} runs so far from the computer's clock that it cannot be kept in step (corrected by 0.5 %, the most allowed).",
                         o.name
                     );
-                    a.hold(&key, Severity::Warning, &text);
+                    asks.push((key, Some((Severity::Warning, text))));
                 }
             } else {
                 o.drift_since = None;
-                a.clear(&key);
+                asks.push((key, None));
             }
         }
-        for e in &mut self.engines {
-            let key = format!("engine-down:{}", e.role);
-            let alive = aired_engine::read_status(&self.state_dir, e.role).is_some_and(|s| fresh(s.heartbeat_ms));
-            e.down = !alive;
-            if alive {
-                a.clear(&key);
-            } else if grace_over {
-                let text = format!("Engine {} is not running; the supervisor is starting it again.", e.role.to_uppercase());
-                a.hold(&key, Severity::Warning, &text);
+        if self.snapshot_at.is_some_and(|t| now.saturating_duration_since(t) <= STATUS_FRESH) {
+            for e in &mut self.engines {
+                let key = format!("engine-down:{}", e.role);
+                let alive = e.heartbeat.is_some_and(fresh);
+                e.down = !alive;
+                if alive {
+                    asks.push((key, None));
+                } else if grace_over {
+                    let text = format!("Engine {} is not running; the supervisor is starting it again.", e.role.to_uppercase());
+                    asks.push((key, Some((Severity::Warning, text))));
+                }
             }
         }
-        for (label, at) in &self.deaths {
+        for (label, at) in &self.carry.deaths {
             if now.saturating_duration_since(*at) >= CRASH_LOOP_CLEARS {
-                a.clear(&format!("crash-loop:{label}"));
+                asks.push((format!("crash-loop:{label}"), None));
             }
         }
-        a.expire(OffsetDateTime::now_utc());
-        self.ops = a;
-    }
-
-    /// Reads the stop list again when the file's length changed (kept as it was when it
-    /// cannot be read).
-    fn refresh_holds(&mut self) {
-        let path = self.state_dir.join(aired_render::COMMANDS_FILE);
-        let len = std::fs::metadata(&path).ok().map(|m| m.len());
-        if len != self.holds_len {
-            if let Ok(h) = read_holds(&self.state_dir) {
-                self.holds = h;
-                self.holds_len = len;
-            }
-        }
-    }
-
-    // --- events files ---------------------------------------------------------------------
-
-    /// On start: the last part of every events file, lines of the last 60 s only.
-    fn read_events_start(&mut self) {
-        let mut lines = Vec::new();
-        for (i, o) in self.outputs.iter_mut().enumerate() {
-            if let Some(t) = o.events.as_mut() {
-                let _ = t.read_last(START_TAIL_BYTES, &mut |l: &[u8]| lines.push((Some(i), l.to_vec())));
-            }
-        }
-        for e in &mut self.engines {
-            let _ = e.events.read_last(START_TAIL_BYTES, &mut |l: &[u8]| lines.push((None, l.to_vec())));
-        }
-        self.take_lines(lines, Some(self.since_ns));
-    }
-
-    fn read_events(&mut self) {
-        let mut lines = Vec::new();
-        for (i, o) in self.outputs.iter_mut().enumerate() {
-            if let Some(t) = o.events.as_mut() {
-                let _ = t.read_new(&mut |l: &[u8]| lines.push((Some(i), l.to_vec())));
-            }
-        }
-        for e in &mut self.engines {
-            let _ = e.events.read_new(&mut |l: &[u8]| lines.push((None, l.to_vec())));
-        }
-        // Every new line, whatever its time: after the clock steps back they carry times
-        // older than the start.
-        self.take_lines(lines, None);
-    }
-
-    /// Lines read, each with the output it is from (None: an engine); with `since`, lines
-    /// older than it (wall ns) are left out.
-    fn take_lines(&mut self, lines: Vec<(Option<usize>, Vec<u8>)>, since: Option<u64>) {
-        // Most lines are of other kinds: only these are parsed.
-        const WANTED: [&str; 9] = [
-            "device_lost",
-            "first_callback",
-            "clock_jump",
-            "no_log",
-            "item_start",
-            "skip_decided",
-            "late_state",
-            "file_mismatch",
-            "stand_in",
-        ];
-        let mut parsed: Vec<(Option<usize>, Value)> = lines
-            .into_iter()
-            .filter(|(_, line)| {
-                let text = String::from_utf8_lossy(line);
-                WANTED.iter().any(|k| text.contains(k))
-            })
-            .filter_map(|(output, line)| serde_json::from_slice::<Value>(&line).ok().map(|v| (output, v)))
-            .filter(|(_, v)| since.is_none_or(|since| v["wall_ns"].as_u64().is_none_or(|w| w >= since)))
-            .collect();
-        // In the order they happened, across files (the engines' `no_log` and `item_start`).
-        parsed.sort_by_key(|(_, v)| v["wall_ns"].as_u64().unwrap_or(0));
-        for (output, v) in parsed {
-            let kind = v["kind"].as_str().unwrap_or("");
-            match output {
-                Some(i) => self.output_line(i, kind),
-                None => engine_line(&mut self.ops, kind, &v),
+        for (key, ask) in asks {
+            match ask {
+                Some((severity, text)) => self.level_hold(&key, severity, &text),
+                None => self.level_clear(&key),
             }
         }
     }
@@ -717,7 +881,7 @@ impl Live {
                     o.name
                 );
                 // Every output sees the same step: one occurrence.
-                self.ops.hold_for("clock-jump", Severity::Warning, &text, HOUR);
+                self.carry.ops.hold_for("clock-jump", Severity::Warning, &text, HOUR);
             }
             _ => {}
         }
@@ -726,7 +890,6 @@ impl Live {
     // --- the supervisor's events ----------------------------------------------------------
 
     fn message(&mut self, msg: WatchMsg, now: Instant) {
-        let mut a = std::mem::take(&mut self.ops);
         match msg {
             WatchMsg::Station(events) => {
                 let failed: HashSet<String> = events
@@ -737,15 +900,15 @@ impl Live {
                     })
                     .collect();
                 for ev in &events {
-                    self.station_event(&mut a, ev, &failed, now);
+                    self.station_event(ev, &failed, now);
                 }
             }
-            WatchMsg::Recorder(ev) => recorder_event(&mut a, ev),
+            WatchMsg::Recorder(ev) => recorder_event(&mut self.carry.ops, ev),
         }
-        self.ops = a;
     }
 
-    fn station_event(&mut self, a: &mut AlarmOps, ev: &StationEvent, failed: &HashSet<String>, now: Instant) {
+    fn station_event(&mut self, ev: &StationEvent, failed: &HashSet<String>, now: Instant) {
+        let a = &mut self.carry.ops;
         match ev {
             StationEvent::Started { kind, .. } => {
                 a.clear(&format!("unknown-process:{}", kind.label()));
@@ -763,12 +926,12 @@ impl Live {
                 a.hold(&format!("unknown-process:{}", kind.label()), Severity::Critical, &text);
             }
             StationEvent::Died { kind, .. } | StationEvent::HangKilled(kind) => {
-                self.deaths.insert(kind.label(), now);
+                self.carry.deaths.insert(kind.label(), now);
             }
             StationEvent::CrashLoop(kind) => {
-                self.deaths.insert(kind.label(), now);
+                self.carry.deaths.insert(kind.label(), now);
                 let text = format!("{} keeps stopping: it stopped three times within a minute.", capitalised(&what(kind)));
-                a.raise(&format!("crash-loop:{}", kind.label()), Severity::Critical, &text);
+                self.level_raise(&format!("crash-loop:{}", kind.label()), Severity::Critical, &text);
             }
             StationEvent::RecordFailed { kind, error, .. } => {
                 let text = format!(
@@ -936,6 +1099,7 @@ impl Slow {
     fn run(&mut self, alarms: &Mutex<Alarms>, stop: &AtomicBool) {
         while !stop.load(Ordering::SeqCst) {
             let now = Instant::now();
+            lock(alarms).expire(OffsetDateTime::now_utc());
             write_history(alarms);
             self.logs(alarms);
             if self.last_library.is_none_or(|t| now.saturating_duration_since(t) >= LIBRARY_EVERY) {
@@ -1078,6 +1242,11 @@ mod tests {
         crate::settings::parse(&text, dir).unwrap().stations.remove(0)
     }
 
+    /// The station's file reader, as the watch starts it.
+    fn reader_for(st: &StationSettings, dir: &Path) -> Reader {
+        Reader::new(st, &dir.join("run"), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)))
+    }
+
     fn keys(a: &Mutex<Alarms>) -> Vec<String> {
         lock(a).active().into_iter().map(|x| x.key).collect()
     }
@@ -1087,7 +1256,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = station(dir.path());
         let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
-        let mut live = Live::new(&st, &dir.path().join("run"));
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         let now = Instant::now();
         let msg = |v: Vec<StationEvent>| WatchMsg::Station(v);
         live.message(msg(vec![StationEvent::Unknown { kind: Kind::EngineA, pid: 7 }]), now);
@@ -1155,12 +1327,14 @@ mod tests {
         // A said there was no log, then started an item; B's `no_log` came between the two.
         write("a", line(now_ns - 3_000_000_000, "no_log") + &line(now_ns - 1_000_000_000, "item_start"));
         write("b", line(now_ns - 2_000_000_000, "no_log"));
-        let mut live = Live::new(&st, &dir.path().join("run"));
-        live.read_events_start();
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         live.apply_ops(&alarms);
         assert!(keys(&alarms).is_empty(), "{:?}", keys(&alarms));
         write("b", line(aired_ring::wall_ns(), "late_state"));
-        live.read_events();
+        live.take(reader.pass(), Instant::now());
         live.apply_ops(&alarms);
         assert_eq!(keys(&alarms), ["late-state"]);
     }
@@ -1183,8 +1357,10 @@ mod tests {
         let state = st.dir.join("state");
         std::fs::create_dir_all(&state).unwrap();
         let alarms = Mutex::new(Alarms::open(&state, Some("wtst")));
-        let mut live = Live::new(&st, &dir.path().join("run"));
-        live.read_events_start();
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         live.apply_ops(&alarms);
         // The clock was stepped back two minutes: new lines carry older times than the start.
         let back = aired_ring::wall_ns() - 120_000_000_000;
@@ -1194,11 +1370,11 @@ mod tests {
             .open(aired_engine::engine_events_path(&state, "a"))
             .unwrap();
         writeln!(f, "{{\"wall_ns\":{back},\"block\":1,\"kind\":\"no_log\"}}").unwrap();
-        live.read_events();
+        live.take(reader.pass(), Instant::now());
         live.apply_ops(&alarms);
         assert_eq!(keys(&alarms), ["no-log"]);
         writeln!(f, "{{\"wall_ns\":{},\"block\":2,\"kind\":\"item_start\",\"item_id\":\"x\"}}", back + 1).unwrap();
-        live.read_events();
+        live.take(reader.pass(), Instant::now());
         live.apply_ops(&alarms);
         assert!(keys(&alarms).is_empty(), "{:?}", keys(&alarms));
     }
@@ -1212,8 +1388,10 @@ mod tests {
         lock(&alarms).raise("on-fallback", Severity::Critical, "on the fallback");
         // After a panic the watch starts again 10 s later: its lease has run out.
         let _c = main_control(dir.path());
-        let mut live = Live::new(&st, &dir.path().join("run"));
-        live.resume();
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         live.apply_ops(&alarms);
         assert!(!live.gate.forced());
         assert!(keys(&alarms).is_empty(), "{:?}", keys(&alarms));
@@ -1226,17 +1404,26 @@ mod tests {
         let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
         let c = main_control(dir.path());
         c.set_force_fallback_until(wall_ms() + 4_000);
-        let mut live = Live::new(&st, &dir.path().join("run"));
-        live.resume();
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         live.apply_ops(&alarms);
-        assert!(live.gate.forced());
-        assert!(lock(&alarms).is_active("silence"));
-        // The output has no heartbeat: it cannot be judged, so the force ends at once.
-        live.look(Instant::now());
-        live.apply_ops(&alarms);
+        // Resumed forced, then judged at the first look: the output has no heartbeat, so it
+        // cannot be judged and the force ends at once.
         assert!(!c.force_fallback(wall_ms()));
         assert!(!live.gate.forced());
         assert!(!lock(&alarms).is_active("silence"));
+        let mut a = lock(&alarms);
+        a.flush();
+        let silence: Vec<String> = std::fs::read_to_string(a.history_path())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["key"] == "silence")
+            .map(|v| v["event"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(silence, ["raised", "cleared"]);
     }
 
     /// Looks every 100 ms for `n` looks from `t`, the output alive, its playhead moving (or not)
@@ -1260,7 +1447,10 @@ mod tests {
         let st = station(dir.path());
         let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
         let c = main_control(dir.path());
-        let mut live = Live::new(&st, &dir.path().join("run"));
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         let t0 = Instant::now();
         live.started = t0 - START_GRACE;
         let t = looks(&mut live, &alarms, &c, t0, 30, 3, 0.5, true);
@@ -1279,7 +1469,10 @@ mod tests {
         let st = station(dir.path());
         let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
         let c = main_control(dir.path());
-        let mut live = Live::new(&st, &dir.path().join("run"));
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         let t0 = Instant::now();
         // Alive, an engine its source, silent: but its playhead does not move.
         let after = Duration::from_secs(u64::from(st.silence_seconds) + 5);
@@ -1394,32 +1587,35 @@ mod tests {
         true
     }
 
-    /// The alarms held up by another thread for 6 s while the watch forces the fallback: the
-    /// lease keeps being renewed, and the alarm changes made meanwhile land afterwards, in order.
+    /// A whole watch (its three threads) for `st`, and its stop flag.
+    fn start_watch(st: &StationSettings, dir: &Path) -> (Watch, &'static AtomicBool) {
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        (Watch::start(st, &dir.join("run"), stop), stop)
+    }
+
+    /// The history's (event, key) lines, `silence` left out.
+    fn history_of(alarms: &Mutex<Alarms>) -> Vec<(String, String)> {
+        let path = lock(alarms).history_path().to_path_buf();
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .map(|v| (v["event"].as_str().unwrap().to_owned(), v["key"].as_str().unwrap().to_owned()))
+            .filter(|(_, k)| k != "silence")
+            .collect()
+    }
+
+    /// The alarms held up by another thread for 6 s, and the history written to a disk that
+    /// takes 2 s a write, while the watch forces the fallback: the lease keeps being renewed,
+    /// and the alarm changes made meanwhile land afterwards, in order.
     #[test]
     fn the_lease_is_renewed_while_the_alarms_are_held_up() {
         let dir = tempfile::tempdir().unwrap();
         let st = quick_station(dir.path());
-        let state = st.dir.join("state");
-        let alarms = Arc::new(Mutex::new(Alarms::open(&state, Some("wtst"))));
         let out = FakeOutput::start(dir.path());
-        let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
-        let live = {
-            let (st, run, al, stop) = (st.clone(), dir.path().join("run"), alarms.clone(), stop.clone());
-            std::thread::spawn(move || Live::new(&st, &run).run(&al, &rx, &stop))
-        };
-        // The slow watch's part: writes the history, on a disk that takes 2 s for each write.
+        let (watch, stop) = start_watch(&st, dir.path());
+        let alarms = watch.alarms.clone();
         lock(&alarms).set_write_delay(Duration::from_secs(2));
-        let flusher = {
-            let (al, stop) = (alarms.clone(), stop.clone());
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    write_history(&al);
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            })
-        };
         let forced = wait(Duration::from_secs(10), || out.forced.load(Ordering::SeqCst));
         if !forced {
             stop.store(true, Ordering::SeqCst);
@@ -1427,35 +1623,94 @@ mod tests {
         assert!(forced, "the silence was never forced");
         {
             let _held = lock(&alarms);
-            tx.send(WatchMsg::Station(vec![StationEvent::Unknown { kind: Kind::EngineA, pid: 7 }])).unwrap();
+            watch.station_events(&[StationEvent::Unknown { kind: Kind::EngineA, pid: 7 }]);
             std::thread::sleep(Duration::from_millis(300));
-            tx.send(WatchMsg::Station(vec![StationEvent::Adopted { kind: Kind::EngineA, pid: 7 }])).unwrap();
+            watch.station_events(&[StationEvent::Adopted { kind: Kind::EngineA, pid: 7 }]);
             std::thread::sleep(Duration::from_millis(300));
-            tx.send(WatchMsg::Station(vec![StationEvent::CrashLoop(Kind::EngineB)])).unwrap();
+            watch.station_events(&[StationEvent::CrashLoop(Kind::EngineB)]);
             std::thread::sleep(Duration::from_millis(5_400));
         }
         let applied = wait(Duration::from_secs(3), || lock(&alarms).is_active("crash-loop:engine-b"));
         // And while the slow disk writes what that made.
         std::thread::sleep(Duration::from_secs(3));
         stop.store(true, Ordering::SeqCst);
-        live.join().unwrap();
-        flusher.join().unwrap();
+        watch.join();
         let lapsed = out.lapsed.load(Ordering::SeqCst);
         drop(out);
         assert!(!lapsed, "the lease ran out while the alarms were held up");
         assert!(applied, "{:?}", keys(&alarms));
-        let mut a = lock(&alarms);
-        a.set_write_delay(Duration::ZERO);
-        a.flush();
-        let lines: Vec<(String, String)> = std::fs::read_to_string(a.history_path())
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str::<Value>(l).unwrap())
-            .map(|v| (v["event"].as_str().unwrap().to_owned(), v["key"].as_str().unwrap().to_owned()))
-            .filter(|(_, k)| k != "silence")
-            .collect();
         let want = [("raised", "unknown-process:engine-a"), ("cleared", "unknown-process:engine-a"), ("raised", "crash-loop:engine-b")];
-        assert_eq!(lines, want.map(|(e, k)| (e.to_owned(), k.to_owned())));
+        assert_eq!(history_of(&alarms), want.map(|(e, k)| (e.to_owned(), k.to_owned())));
+    }
+
+    /// Every file read of the watch takes 8 s (a slow or hung state disk) while it forces the
+    /// fallback: the lease stays in force for 20 s.
+    #[test]
+    fn a_slow_disk_never_holds_up_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = quick_station(dir.path());
+        let out = FakeOutput::start(dir.path());
+        let (watch, stop) = start_watch(&st, dir.path());
+        let forced = wait(Duration::from_secs(10), || out.forced.load(Ordering::SeqCst));
+        if forced {
+            watch.set_read_delay(Duration::from_secs(8));
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        let lapsed = out.lapsed.load(Ordering::SeqCst);
+        let still = out.forced.load(Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        watch.join();
+        drop(out);
+        assert!(forced, "the silence was never forced");
+        assert!(still && !lapsed, "the lease ran out while the disk was slow");
+    }
+
+    /// A live watch that panics loses none of its queued alarm changes, and the next one
+    /// still clears `crash-loop` a minute after the last death.
+    #[test]
+    fn a_restarted_live_watch_carries_its_changes_and_deaths() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let mut carry = Carry::default();
+        let t0 = Instant::now();
+        let held = lock(&alarms);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let mut live = Live::new(&st, &mut carry);
+            live.message(WatchMsg::Station(vec![StationEvent::CrashLoop(Kind::EngineB)]), t0);
+            live.apply_ops(&alarms);
+            panic!("a test panic in the live watch");
+        }));
+        drop(held);
+        assert!(panicked.is_err());
+        let mut live = Live::new(&st, &mut carry);
+        live.apply_ops(&alarms);
+        assert!(lock(&alarms).is_active("crash-loop:engine-b"), "the queued raise was lost");
+        live.every_second(t0 + Duration::from_secs(59));
+        live.apply_ops(&alarms);
+        assert!(lock(&alarms).is_active("crash-loop:engine-b"));
+        live.every_second(t0 + Duration::from_secs(61));
+        live.apply_ops(&alarms);
+        assert!(!lock(&alarms).is_active("crash-loop:engine-b"), "crash-loop stuck after a restart");
+    }
+
+    /// What lasts queues one change, not one a second.
+    #[test]
+    fn conditions_that_last_queue_only_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let mut carry = Carry::default();
+        let mut live = Live::new(&st, &mut carry);
+        let t0 = Instant::now();
+        live.started = t0 - START_GRACE;
+        // The output is not running (no control file), its clock is not drifting.
+        live.every_second(t0);
+        let first = live.carry.ops.len();
+        assert_eq!(first, 2, "output-down held and clock-drift cleared, once each");
+        for k in 1..10 {
+            live.every_second(t0 + Duration::from_secs(k));
+        }
+        assert_eq!(live.carry.ops.len(), first, "queued again while nothing changed");
     }
 
     /// The main output and engine A as a test drives them look by look.
@@ -1470,7 +1725,11 @@ mod tests {
             let c = main_control(dir);
             let ring = ring_path(&dir.join("run"), "wtst", Role::EngineA).unwrap();
             let w = aired_ring::RingWriter::open(&ring, aired_ring::Geometry::program(48_000)).unwrap();
-            Driven { c, w, block: aired_ring::wall_ns() / 10_000_000 }
+            // Running, as when the watch starts.
+            let block = aired_ring::wall_ns() / 10_000_000;
+            c.heartbeat();
+            c.publish(block, aired_ring::wall_ns());
+            Driven { c, w, block }
         }
 
         /// `n` looks 100 ms apart from `t`: the output alive (or not), its playhead moving (or
@@ -1504,8 +1763,10 @@ mod tests {
         let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
         let mut d = Driven::new(dir.path());
         d.c.set_force_fallback_until(wall_ms() + 4_000);
-        let mut live = Live::new(&st, &dir.path().join("run"));
-        live.resume();
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         live.apply_ops(&alarms);
         // The output plays the fallback (its source while forced); the engines are still silent.
         let t = d.looks(&mut live, &alarms, Instant::now(), 30, true, true, 3, 0.5, 0.0);
@@ -1528,14 +1789,16 @@ mod tests {
         let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
         let mut d = Driven::new(dir.path());
         d.c.set_force_fallback_until(wall_ms() + 4_000);
-        let mut live = Live::new(&st, &dir.path().join("run"));
-        live.resume();
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         live.apply_ops(&alarms);
         let t0 = Instant::now();
         // A fresh heartbeat but a stuck playhead: not yet known for 500 ms, kept meanwhile.
-        let t = d.looks(&mut live, &alarms, t0, 6, true, false, 3, 0.5, 0.0);
+        let t = d.looks(&mut live, &alarms, t0, 5, true, false, 3, 0.5, 0.0);
         assert!(live.gate.forced() && d.c.force_fallback(wall_ms()), "released before 500 ms");
-        d.looks(&mut live, &alarms, t, 1, true, false, 3, 0.5, 0.0);
+        d.looks(&mut live, &alarms, t, 2, true, false, 3, 0.5, 0.0);
         assert!(!live.gate.forced());
         assert!(!d.c.force_fallback(wall_ms()));
         assert!(!lock(&alarms).is_active("silence"));
@@ -1547,7 +1810,10 @@ mod tests {
         let st = station(dir.path());
         let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
         let mut d = Driven::new(dir.path());
-        let mut live = Live::new(&st, &dir.path().join("run"));
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
         let t0 = Instant::now();
         live.started = t0 - START_GRACE;
         let t = d.looks(&mut live, &alarms, t0, 30, true, true, 3, 0.5, 0.0);

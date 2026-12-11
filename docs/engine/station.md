@@ -311,7 +311,10 @@ with the count the alarm had: the active alarms' counts are kept in
 `state/alarms-active.json`) and raises again whatever is still wrong, so no alarm is ever
 stuck. The status page (a later step) shows the active ones. The history is written by the
 supervisor's slow watcher, about once a second, never by the part that keeps the silence
-switch: a slow disk can delay the history, never the switch.
+switch: a slow disk can delay the history, never the switch. That part reads no file at
+all (another thread reads the stop list, the engines' status and the events files, and
+opens the outputs' control files again when they are replaced), so a slow or hung disk can
+delay alarms, never the switch.
 
 | Key | Severity | Raised when | Cleared when |
 |---|---|---|---|
