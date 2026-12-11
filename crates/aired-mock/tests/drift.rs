@@ -1,18 +1,35 @@
-//! The mock against the real thing: one table of requests sent to the mock and to
+//! The mock against the real thing: tables of requests sent to the mock and to
 //! `aired-station`'s own control API server (`api::serve`, on 127.0.0.1 port 0), and the
 //! answers compared: status codes, the headers that matter, error sentences word for word,
 //! and the JSON's shape (its keys, each value's type).
 //!
-//! Behind the real server is a `Backend` that answers from a pretend station of the mock's
-//! own (`aired_mock::world::World`, started at the same moment as the mock's): so what is
-//! compared is everything the mock copies from aired-station (the key, `Host` and `Origin`
-//! rules, the limits, reading and checking a command, the refusals and their words, the
-//! JSON written for a status, a command's answer, an audit line), not the pretend log. The
-//! request-id memory behind the real server is aired-station's own `RecentIds`, used as its
-//! supervisor uses it (`commands::handle`); audit lines are written by its `write_audit`.
+//! What is held to aired-station's own code here, and what is not:
 //!
-//! The clocks are real here (the real server reads the computer's clock), so values that
-//! move with time are compared by type only.
+//! - **Guarded (the real code answers):** the key, `Host` and `Origin` rules; the request
+//!   limits (413, 411, 431, 505, 400, 408 is in limits.rs); routing, 404 and 405 and their
+//!   order; query rules; reading and checking a command body (every 400); the JSON of a
+//!   status, a command's answer, an audit line, an error; and, with nothing playing, the
+//!   command handling itself: aired-station's `commands::handle` (request ids remembered and
+//!   answered again, a refusal answered again, the audit line of each, `duplicate`), its
+//!   `run` and `carry_out` up to "nothing is playing" and "no such log file"
+//!   (`commands_are_answered_as_aired_station_answers_them`).
+//! - **Not guarded (the mock's own code on both sides):** what a command does and the words
+//!   of its refusals while something plays (skip, play_now, stop, resume, reload of a file
+//!   that is there). aired-station carries those out against a real log and library
+//!   (`carry_out` plans with aired-render's planner over the station's folder), which a
+//!   pretend station cannot stand in for; those rows compare the answer's shape only. The
+//!   sentences are copied in station.rs from aired-station's src/commands.rs (see README).
+//! - **Routes:** every route the mock answers (`aired_mock::http::ROUTES`) is checked: a
+//!   route built today must have a row in the table; a route the mock answers "not built"
+//!   (501) or carries out before any station (mock only) must be unknown to aired-station
+//!   (404 or 405), so the day aired-station gains one this test fails and the mock is
+//!   brought into line. Every route of the contract's section 5 tables "Built today" and
+//!   "New for the app" must be one of the mock's routes.
+//!
+//! Behind the real server is a `Backend` that answers from a pretend station of the mock's
+//! own (`aired_mock::world::World`), started at the same moment as the mock's. The clocks are
+//! real here (the real server reads the computer's clock), so values that move with time are
+//! compared by type only.
 
 mod common;
 
@@ -21,17 +38,20 @@ use aired_mock::world::World;
 use aired_mock::{Mock, Options};
 use aired_station::alarms::{Alarm, Severity};
 use aired_station::api::{self, Backend, ServeOptions};
-use aired_station::commands::{self, AuditEntry, AuditResult, CommandError, Done, RecentIds, Request};
+use aired_station::commands::{self, AuditEntry, AuditResult, CommandError, CommandMsg, Done, OnAir, PENDING, RecentIds, Request};
+use aired_station::settings::StationSettings;
+use aired_mock::http::{ROUTES, RouteKind, routes_at};
 use aired_station::status::{EngineState, NowItem, OutputStatus, Status};
 use common::{TOKEN, kind};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
 use tungstenite::client::IntoClientRequest;
@@ -40,8 +60,40 @@ use tungstenite::Message;
 /// The real server's backend: the mock's pretend stations, as the supervisor would serve them.
 struct Pretend {
     world: Mutex<World>,
+    /// aired-station's own request-id memory, one per station, as its supervisor keeps it.
     recent: Mutex<BTreeMap<String, RecentIds>>,
     dir: PathBuf,
+    /// Commands go to aired-station's own `commands::handle` (nothing plays behind it);
+    /// else to the mock's station (what a command does while something plays).
+    real_commands: bool,
+    /// Each station's floor for commands (`OnAir::last_from_block`).
+    floors: Mutex<BTreeMap<String, u64>>,
+}
+
+/// A station as aired-station's command handling sees it, with no output playing: the real
+/// `commands::handle`, `run` and `carry_out` run against it up to their first look at what
+/// plays.
+struct NothingPlays<'a> {
+    settings: StationSettings,
+    floor: &'a mut u64,
+}
+
+impl OnAir for NothingPlays<'_> {
+    fn station_settings(&self) -> &StationSettings {
+        &self.settings
+    }
+
+    fn last_from_block(&mut self) -> &mut u64 {
+        self.floor
+    }
+
+    fn playhead(&mut self) -> Option<u64> {
+        None
+    }
+
+    fn restart_engines(&mut self) {}
+
+    fn clock_moved_back(&mut self) {}
 }
 
 fn time(v: &Value) -> OffsetDateTime {
@@ -215,19 +267,22 @@ impl Backend for Pretend {
         w.station(station).map(|s| s.alarms().iter().map(alarm).collect())
     }
 
-    /// As the supervisor's main loop does (`commands::handle`): a request id seen in the last
-    /// 10 minutes answers its first result, marked duplicate; else carried out and remembered.
+    /// With `real_commands`: aired-station's own `commands::handle`, as its supervisor's main
+    /// loop calls it, against a station where nothing plays. Else the mock's station carries
+    /// it out (no request-id memory: those rows are in the real-commands test), audited by
+    /// aired-station's `write_audit`.
     fn command(&self, station: &str, req: Request) -> Result<Done, CommandError> {
-        let now_i = Instant::now();
-        let mut recent = self.recent.lock().expect("recent");
-        let ids = recent.entry(station.to_owned()).or_default();
-        if let Some(first) = req.request_id.as_deref().and_then(|id| ids.get(id, now_i)) {
-            let again = first.map(|d| Done { duplicate: true, ..d });
-            match &again {
-                Ok(done) => self.audit(station, &req, AuditResult::Duplicate(done)),
-                Err(e) => self.audit(station, &req, AuditResult::Refused(format!("duplicate of an earlier request: {e}"))),
-            }
-            return again;
+        if self.real_commands {
+            let settings: StationSettings =
+                serde_json::from_value(json!({"id": station, "dir": self.dir.join(station)})).expect("station settings");
+            let mut floors = self.floors.lock().expect("floors");
+            let floor = floors.entry(station.to_owned()).or_insert(0);
+            let mut recent = self.recent.lock().expect("recent");
+            let ids = recent.entry(station.to_owned()).or_default();
+            let (reply, answer) = std::sync::mpsc::channel();
+            let msg = CommandMsg { station: 0, request: req, state: Arc::new(AtomicU8::new(PENDING)), reply };
+            commands::handle(&mut NothingPlays { settings, floor }, ids, msg);
+            return answer.recv().unwrap_or(Err(CommandError::NoAnswer));
         }
         let now = OffsetDateTime::now_utc();
         let result = {
@@ -241,9 +296,6 @@ impl Backend for Pretend {
         match &result {
             Ok(done) => self.audit(station, &req, AuditResult::Done(done)),
             Err(e) => self.audit(station, &req, AuditResult::Refused(e.to_string())),
-        }
-        if let Some(id) = &req.request_id {
-            ids.insert(id, now_i, result.clone());
         }
         result
     }
@@ -389,7 +441,7 @@ struct Pair {
 }
 
 impl Pair {
-    fn start() -> Pair {
+    fn start(real_commands: bool) -> Pair {
         let now = OffsetDateTime::now_utc();
         let mock = Mock::start(Options { port: 0, token: Some(TOKEN.into()), app_dir: None, clock: Some(Arc::new(Clock::real())) }).expect("mock");
         let tmp = tempfile::tempdir().expect("temp dir");
@@ -397,7 +449,13 @@ impl Pair {
         for s in world.station_ids() {
             std::fs::create_dir_all(tmp.path().join(&s).join("state")).expect("state dir");
         }
-        let pretend = Arc::new(Pretend { world: Mutex::new(world), recent: Mutex::new(BTreeMap::new()), dir: tmp.path().to_path_buf() });
+        let pretend = Arc::new(Pretend {
+            world: Mutex::new(world),
+            recent: Mutex::new(BTreeMap::new()),
+            dir: tmp.path().to_path_buf(),
+            real_commands,
+            floors: Mutex::new(BTreeMap::new()),
+        });
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let real = listener.local_addr().expect("addr");
         let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
@@ -428,7 +486,11 @@ impl Pair {
             }
             match (m.json(), a.json()) {
                 (Some(mj), Some(aj)) => same_shape(&mj, &aj, r.moving, at, problems),
-                (None, None) => {}
+                (None, None) => {
+                    if m.body != a.body {
+                        problems.push(format!("{at}: the bodies differ (not JSON)"));
+                    }
+                }
                 (mj, aj) => problems.push(format!("{at}: body: mock {mj:?}, aired-station {aj:?}")),
             }
         }
@@ -448,14 +510,11 @@ impl Drop for Pair {
 
 /// The table: every route built today, with and without the key, from another site, too big,
 /// unknown; each command, its refusals and a request id sent twice.
-#[test]
-fn the_mock_answers_as_aired_station_does() {
-    let pair = Pair::start();
-    let st = "/api/v1/stations/wxyz-fm";
-    let today = OffsetDateTime::now_utc().to_offset(time::macros::offset!(-5)).date();
-    let d = aired_mock::station::date_text(today);
-    let far = aired_mock::station::date_text(today.saturating_add(time::Duration::days(30)));
-    let mut rows = vec![
+/// The requests of the table (the commands while something plays).
+fn table(st: &str, d: &str, far: &str) -> Vec<Row> {
+    vec![
+        // The station page (the same file on both sides).
+        row("the station page", "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
         // The key and the Host.
         row("no key", format!("GET {st}/status HTTP/1.1\r\nHost: {{host}}\r\n\r\n")),
         row("wrong key", format!("GET {st}/status HTTP/1.1\r\nHost: {{host}}\r\nAuthorization: Bearer {}\r\n\r\n", &TOKEN[1..])),
@@ -523,29 +582,38 @@ fn the_mock_answers_as_aired_station_does() {
         post("reload with an item", &format!("{st}/commands"), &json!({"command": "reload_log", "item_id": "x", "reason": "r"})),
         post("stop with a date", &format!("{st}/commands"), &json!({"command": "stop", "date": d, "reason": "r"})),
         post("commands of no station", "/api/v1/stations/nope/commands", &json!({"command": "stop", "reason": "r"})),
-        // The commands, in order, with their refusals; a request id twice, a refusal twice.
+        // The commands, in order, with their refusals, while something plays: the answers'
+        // shape only (see the top of this file); request ids are in the real-commands test.
         post("resume, not stopped", &format!("{st}/commands"), &json!({"command": "resume", "reason": "r", "request_id": "r1"})),
-        post("resume, not stopped, again", &format!("{st}/commands"), &json!({"command": "resume", "reason": "r", "request_id": "r1"})),
         post("stop", &format!("{st}/commands"), &json!({"command": "stop", "reason": "r", "who": "Sam", "source": "page", "request_id": "s1"})),
-        post("stop, the same id", &format!("{st}/commands"), &json!({"command": "stop", "reason": "r", "who": "Sam", "source": "page", "request_id": "s1"})),
-        post("stop, the same id, another body", &format!("{st}/commands"), &json!({"command": "resume", "reason": "other", "request_id": "s1"})),
         post("stop again", &format!("{st}/commands"), &json!({"command": "stop", "reason": "r"})),
         post("resume", &format!("{st}/commands"), &json!({"command": "resume", "reason": "r"})),
         Row { moving: &["detail"], ..post("skip", &format!("{st}/commands"), &json!({"command": "skip", "reason": "r", "request_id": "k1"})) },
-        Row { moving: &["detail"], ..post("skip, the same id", &format!("{st}/commands"), &json!({"command": "skip", "reason": "r", "request_id": "k1"})) },
         post("skip a named item not on air", &format!("{st}/commands"), &json!({"command": "skip", "item_id": "zzz", "log_date": d, "reason": "r"})),
         post("play_now, no such item", &format!("{st}/commands"), &json!({"command": "play_now", "item_id": "zzz", "log_date": d, "reason": "r"})),
         Row { moving: &["detail"], ..post("reload today", &format!("{st}/commands"), &json!({"command": "reload_log", "reason": "r"})) },
         Row { moving: &["detail"], ..post("reload a date", &format!("{st}/commands"), &json!({"command": "reload_log", "date": d, "reason": "r"})) },
         post("reload, no such file", &format!("{st}/commands"), &json!({"command": "reload_log", "date": far, "reason": "r"})),
         Row { moving: &["detail", "args"], ..get("audit", &format!("{st}/audit")) },
-    ];
+    ]
+}
+
+#[test]
+fn the_mock_answers_as_aired_station_does() {
+    let pair = Pair::start(false);
+    let st = "/api/v1/stations/wxyz-fm";
+    let today = OffsetDateTime::now_utc().to_offset(time::macros::offset!(-5)).date();
+    let d = aired_mock::station::date_text(today);
+    let far = aired_mock::station::date_text(today.saturating_add(time::Duration::days(30)));
+    let mut rows = table(st, &d, &far);
     let mut problems = Vec::new();
     pair.compare(&rows.drain(..).collect::<Vec<_>>(), &mut problems);
     // The record of what aired: the same rows, read the mock's way and aired-station's way.
     pair.pretend.write_aired("wxyz-fm", today);
     pair.compare(&[Row { moving: &["rows"], ..get("aired", &format!("{st}/aired?date={d}")) }], &mut problems);
-    // The live status: its first message.
+    // The live status: its first message, once the last command has been heard on both sides
+    // (a command is heard 0.4 s after it is taken).
+    std::thread::sleep(Duration::from_millis(800));
     let first: Vec<Value> = [pair.mock.addr(), pair.real]
         .into_iter()
         .map(|addr| {
@@ -572,4 +640,170 @@ fn the_mock_answers_as_aired_station_does() {
     assert_eq!(m.status, 501, "{m:?}");
     assert!(matches!(a.status, 404 | 405), "{a:?}");
     assert!(problems.is_empty(), "the mock differs from aired-station:\n{}", problems.join("\n"));
+}
+
+/// Commands with nothing playing, answered behind the real server by aired-station's own
+/// `commands::handle` (with its `RecentIds`, `run`, `carry_out` and `write_audit`), and by the
+/// mock with its station's output not running: the same statuses, the same words, the same
+/// request-id answers, and audit lines that are equal but for their time.
+#[test]
+fn commands_are_answered_as_aired_station_answers_them() {
+    let pair = Pair::start(true);
+    {
+        let mut w = pair.mock.world();
+        let st = w.station("wxyz-fm").expect("the station");
+        let mut outputs = st.status_json(OffsetDateTime::now_utc(), 0)["outputs"].clone();
+        outputs[0]["running"] = json!(false);
+        outputs[0]["playing"] = json!(false);
+        st.over.outputs = Some(outputs);
+    }
+    let st = "/api/v1/stations/wxyz-fm";
+    let c = format!("{st}/commands");
+    let today = OffsetDateTime::now_utc().to_offset(time::macros::offset!(-5)).date();
+    let d = aired_mock::station::date_text(today);
+    let far = aired_mock::station::date_text(today.saturating_add(time::Duration::days(30)));
+    let rows = vec![
+        post("stop", &c, &json!({"command": "stop", "reason": "r", "who": "Sam", "source": "page", "request_id": "s1"})),
+        post("stop, the same id", &c, &json!({"command": "stop", "reason": "r", "who": "Sam", "source": "page", "request_id": "s1"})),
+        post("the same id, another body", &c, &json!({"command": "resume", "reason": "other", "request_id": "s1"})),
+        post("resume", &c, &json!({"command": "resume", "reason": "r", "request_id": "r1"})),
+        post("skip", &c, &json!({"command": "skip", "reason": "r", "request_id": "k1"})),
+        post("skip, the same id", &c, &json!({"command": "skip", "reason": "r", "request_id": "k1"})),
+        post("skip a named item", &c, &json!({"command": "skip", "item_id": "s0412", "log_date": d, "reason": "r"})),
+        post("play_now", &c, &json!({"command": "play_now", "item_id": "s0414", "log_date": d, "reason": "r", "who": "Ann"})),
+        post("reload, no such file", &c, &json!({"command": "reload_log", "date": far, "reason": "r", "request_id": "l1"})),
+        post("reload, no such file, the same id", &c, &json!({"command": "reload_log", "date": far, "reason": "r", "request_id": "l1"})),
+        post("a body refused", &c, &json!({"command": "stop", "reason": "a\nb"})),
+    ];
+    let mut problems = Vec::new();
+    pair.compare(&rows, &mut problems);
+    // The audit: line by line, every value but the time.
+    let (m, a) = pair.both(&format!("GET {st}/audit HTTP/1.1\r\nHost: {{host}}\r\nAuthorization: Bearer {{key}}\r\n\r\n"));
+    let (mj, aj) = (m.json().unwrap_or_default(), a.json().unwrap_or_default());
+    let lines = |v: &Value| v["audit"].as_array().cloned().unwrap_or_default();
+    let (ml, al) = (lines(&mj), lines(&aj));
+    if ml.len() != al.len() || al.len() != rows.len() {
+        problems.push(format!("audit: {} lines from the mock, {} from aired-station, {} requests", ml.len(), al.len(), rows.len()));
+    }
+    for (i, (x, y)) in ml.iter().zip(&al).enumerate() {
+        let strip = |v: &Value| {
+            let mut v = v.clone();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("time");
+            }
+            v
+        };
+        if strip(x) != strip(y) {
+            problems.push(format!("audit line {i}: mock {x}, aired-station {y}"));
+        }
+    }
+    assert!(problems.is_empty(), "the mock differs from aired-station's own command handling:\n{}", problems.join("\n"));
+}
+
+/// The method and a path of `def`, and a body when it takes one.
+fn request_for(def: &aired_mock::http::RouteDef) -> String {
+    let method = def.methods.first().copied().unwrap_or("GET");
+    let path = def.example_path();
+    if method == "GET" || method == "DELETE" {
+        format!("{method} {path} HTTP/1.1\r\nHost: {{host}}\r\nAuthorization: Bearer {{key}}\r\n\r\n")
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {{host}}\r\nAuthorization: Bearer {{key}}\r\nContent-Length: 2\r\n\r\n{{}}")
+    }
+}
+
+/// The path of a request of the table.
+fn path_of(raw: &str) -> String {
+    let target = raw.split(' ').nth(1).unwrap_or("/");
+    target.split('?').next().unwrap_or("/").to_owned()
+}
+
+/// Every route the mock answers is compared. A route built today must have a row in the table;
+/// every other route of the mock, "not built" (501) or carried out by the mock only, must be
+/// unknown to aired-station (404 or 405): the day aired-station gains it, this fails, and the
+/// mock's route is changed to match (or its "not built" stub replaced by the real thing).
+#[test]
+fn every_route_of_the_mock_is_compared() {
+    let st = "/api/v1/stations/wxyz-fm";
+    let covered: BTreeSet<&str> = table(st, "2026-12-11", "2027-01-10")
+        .iter()
+        .flat_map(|r| {
+            let method = r.raw.split(' ').next().unwrap_or("").to_owned();
+            routes_at(&path_of(&r.raw)).into_iter().filter(move |d| d.methods.contains(&method.as_str())).map(|d| d.name)
+        })
+        .collect();
+    let uncovered: Vec<&str> = ROUTES.iter().filter(|d| d.kind == RouteKind::Built && !covered.contains(d.name)).map(|d| d.name).collect();
+    assert!(uncovered.is_empty(), "routes built today with no row in the table: {uncovered:?}");
+    let pair = Pair::start(false);
+    let mut problems = Vec::new();
+    for def in ROUTES.iter().filter(|d| d.kind != RouteKind::Built && !covered.contains(d.name)) {
+        let (m, a) = pair.both(&request_for(def));
+        let label = match def.kind {
+            RouteKind::NotBuilt => "not built: mock 501",
+            RouteKind::MockOnly => "mock only until the station has it",
+            _ => "a page of the mock only",
+        };
+        if !matches!(a.status, 404 | 405) {
+            problems.push(format!(
+                "{} ({}, {label}): aired-station now answers {} ({}); bring the mock into line",
+                def.name,
+                def.example_path(),
+                a.status,
+                String::from_utf8_lossy(&a.body)
+            ));
+        }
+        let mock_ok = match def.kind {
+            RouteKind::NotBuilt => m.status == 501 && m.json() == Some(json!({"error": "This Aired cannot do that yet.", "code": "not_built"})),
+            RouteKind::MockOnly => !matches!(m.status, 401 | 404 | 405 | 501),
+            // A page answers whatever it answers (`/app/` without a folder: its own 404
+            // page), but never "no such route" or a missing key.
+            _ => m.status != 401 && m.json() != Some(json!({"error": "no such route"})),
+        };
+        if !mock_ok {
+            problems.push(format!("{} ({label}): the mock answers {} ({})", def.name, m.status, String::from_utf8_lossy(&m.body)));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Routes of the contract that the mock deliberately answers as an Aired built today does
+/// (404): `GET /api/v1/me` and the like, while the mock does not carry them out.
+const AS_BUILT_TODAY: &[&str] = &["GET /api/v1/me"];
+
+/// Every route of the contract's section 5 tables "Built today" and "New for the app" is one of
+/// the mock's routes (with its method), or listed in [`AS_BUILT_TODAY`].
+#[test]
+fn the_contracts_routes_are_the_mocks() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/api/control-api-v2.md");
+    let doc = std::fs::read_to_string(&path).expect("the contract");
+    let mut missing = Vec::new();
+    let mut seen = 0;
+    for section in ["### Built today", "### New for the app"] {
+        let start = doc.find(section).expect("the section");
+        let rest = &doc[start + section.len()..];
+        let end = rest.find("\n### ").unwrap_or(rest.len());
+        for line in rest[..end].lines().filter(|l| l.starts_with("| `")) {
+            let cell = line.split('|').nth(1).unwrap_or("");
+            let mut method_of_prev = "GET";
+            for route in cell.split('`').skip(1).step_by(2) {
+                let mut words = route.split_whitespace();
+                let (method, p) = match (words.next(), words.next()) {
+                    (Some(m), Some(p)) => (m, p),
+                    (Some(p), None) => (method_of_prev, p),
+                    _ => continue,
+                };
+                method_of_prev = method;
+                if AS_BUILT_TODAY.contains(&route) {
+                    continue;
+                }
+                let p = if p.starts_with("/app/") { "/app/index.html".to_owned() } else { p.replace('…', "/api/v1/stations/wxyz-fm").replace("<id>", "x1") };
+                let p = p.split(['?', '[']).next().unwrap_or("").to_owned();
+                seen += 1;
+                if !routes_at(&p).iter().any(|d| d.methods.contains(&method)) {
+                    missing.push(format!("{method} {p}"));
+                }
+            }
+        }
+    }
+    assert!(seen > 25, "the tables were read ({seen} routes)");
+    assert!(missing.is_empty(), "routes of the contract the mock does not have: {missing:?}");
 }

@@ -47,9 +47,11 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// and styles, calls to this server, nothing from anywhere else.
 pub const PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /// What the app's files are served with (contract section 5).
-pub const APP_CSP: &str = "default-src 'self'; connect-src 'self'";
-
-const STATION_ROUTES: [&str; 7] = ["status", "log", "aired", "alarms", "audit", "commands", "events"];
+/// Everything under `/app/`: the app's browser build needs WebAssembly (`'wasm-unsafe-eval'`)
+/// and inline styles (Flutter's own style hashes change with each version); scripts only from
+/// this mock. The smallest policy the app runs under, as measured by the board's builder. The
+/// API, `/` and `/mock` keep the stricter [`PAGE_CSP`].
+pub const APP_CSP: &str = "default-src 'self'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'";
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -315,7 +317,8 @@ fn read_request(stream: &mut TcpStream, stop: &AtomicBool) -> Result<HttpRequest
 pub enum Reply {
     Json { status: u16, body: Value, extra: Vec<(&'static str, String)>, length: bool },
     Html { status: u16, body: String, csp: &'static str },
-    File { bytes: Vec<u8>, content_type: &'static str },
+    /// A file of the app: the open handle, its length when opened.
+    File { file: std::fs::File, len: u64, content_type: &'static str },
     /// To this path (301).
     Redirect(&'static str),
     /// The live status, to be upgraded (`accept`: the `Sec-WebSocket-Accept`).
@@ -393,11 +396,17 @@ fn write_reply(stream: &mut TcpStream, reply: Reply) -> io::Result<()> {
             out.extend_from_slice(body.as_bytes());
             out
         }
-        Reply::File { bytes, content_type } => {
+        Reply::File { file, len, content_type } => {
+            // Streamed from the one handle opened, never more than the length it had then.
             let extra = [("Content-Security-Policy", APP_CSP.to_owned()), ("Referrer-Policy", "no-referrer".to_owned())];
-            let mut out = head(200, content_type, Some(bytes.len()), &extra).into_bytes();
-            out.extend_from_slice(&bytes);
-            out
+            let n = usize::try_from(len).unwrap_or(usize::MAX);
+            stream.write_all(head(200, content_type, Some(n), &extra).as_bytes())?;
+            let sent = io::copy(&mut io::Read::take(file, len), stream)?;
+            if sent != len {
+                // The file shrank while it was sent: the answer cannot be finished.
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file shrank while it was sent"));
+            }
+            return stream.flush();
         }
         Reply::Redirect(to) => head(301, "text/plain; charset=utf-8", Some(0), &[("Location", to.to_owned())]).into_bytes(),
         Reply::Upgrade { .. } | Reply::Drop => return Ok(()),
@@ -565,7 +574,7 @@ fn query(req: &HttpRequest, allowed: &[&str]) -> Option<HashMap<String, String>>
     Some(out)
 }
 
-fn method_not_allowed(allow: &'static str) -> Reply {
+fn method_not_allowed(allow: &str) -> Reply {
     Reply::Json { status: 405, body: json!({"error": format!("this route answers {allow} only")}), extra: vec![("Allow", allow.to_owned())], length: true }
 }
 
@@ -580,60 +589,150 @@ fn no_such_route() -> Reply {
 
 // --- the routes ----------------------------------------------------------------------------------
 
+/// What the mock does at a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteKind {
+    /// A route of Aired as built today, answered as aired-station answers it.
+    Built,
+    /// A route the contract adds that this mock does not carry out: 501 "not built".
+    NotBuilt,
+    /// A route the contract adds that the mock carries out before any station does.
+    MockOnly,
+    /// One of the mock's own pages (`/mock`, `/app/`) or the station page (`/`).
+    Page,
+}
+
+/// One route the mock answers. Every request is routed through [`ROUTES`]: a route that is
+/// not listed here is not answered (404 "no such route"), so this list is the whole of what
+/// the mock serves, and `tests/drift.rs` checks it has a row for each.
+#[derive(Debug, Clone, Copy)]
+pub struct RouteDef {
+    /// The name the tests use for it.
+    pub name: &'static str,
+    /// The path, by `/`-parts: `*` stands for any one part (a station, an id), `**` for the
+    /// rest of the path.
+    pub path: &'static [&'static str],
+    pub methods: &'static [&'static str],
+    pub kind: RouteKind,
+    /// Whether it needs the key.
+    pub key: bool,
+}
+
+impl RouteDef {
+    /// Whether `segments` (the path split at `/`, the empty part before the first `/`
+    /// left out) is this route's path.
+    pub fn matches(&self, segments: &[&str]) -> bool {
+        let mut i = 0;
+        for want in self.path {
+            if *want == "**" {
+                return i < segments.len();
+            }
+            match segments.get(i) {
+                Some(got) if *want == "*" || got == want => i += 1,
+                _ => return false,
+            }
+        }
+        i == segments.len()
+    }
+
+    /// A path of this route, with `wxyz-fm` and `x1` for its free parts.
+    pub fn example_path(&self) -> String {
+        let parts: Vec<&str> = self
+            .path
+            .iter()
+            .enumerate()
+            .map(|(i, p)| match *p {
+                "*" if self.path.get(i.wrapping_sub(1)) == Some(&"stations") => "wxyz-fm",
+                "*" if self.path.get(i.wrapping_sub(1)) == Some(&"scenario") => "back-to-normal",
+                "*" => "x1",
+                "**" => "index.html",
+                other => other,
+            })
+            .collect();
+        format!("/{}", parts.join("/"))
+    }
+}
+
+macro_rules! r {
+    ($name:literal, [$($p:literal),*], [$($m:literal),*], $kind:ident, $key:literal) => {
+        RouteDef { name: $name, path: &[$($p),*], methods: &[$($m),*], kind: RouteKind::$kind, key: $key }
+    };
+}
+
+/// Every route the mock answers.
+pub const ROUTES: &[RouteDef] = &[
+    // Pages, without the key.
+    r!("page", [], ["GET"], Page, false),
+    r!("app-redirect", ["app"], ["GET"], Page, false),
+    r!("app-files", ["app", "**"], ["GET"], Page, false),
+    r!("mock-page", ["mock"], ["GET"], Page, false),
+    r!("mock-state", ["mock", "state"], ["GET"], Page, false),
+    r!("mock-scenario", ["mock", "scenario", "*"], ["POST"], Page, false),
+    // Built today.
+    r!("stations", ["api", "v1", "stations"], ["GET"], Built, true),
+    r!("status", ["api", "v1", "stations", "*", "status"], ["GET"], Built, true),
+    r!("log", ["api", "v1", "stations", "*", "log"], ["GET"], Built, true),
+    r!("aired", ["api", "v1", "stations", "*", "aired"], ["GET"], Built, true),
+    r!("alarms", ["api", "v1", "stations", "*", "alarms"], ["GET"], Built, true),
+    r!("audit", ["api", "v1", "stations", "*", "audit"], ["GET"], Built, true),
+    r!("commands", ["api", "v1", "stations", "*", "commands"], ["POST"], Built, true),
+    r!("events", ["api", "v1", "stations", "*", "events"], ["GET"], Built, true),
+    // New for the app (contract section 5), not carried out by the mock.
+    r!("pairing-claim", ["api", "v1", "pairing", "claim"], ["POST"], NotBuilt, false),
+    r!("pairing", ["api", "v1", "pairing"], ["POST"], NotBuilt, true),
+    r!("screens", ["api", "v1", "screens"], ["GET"], NotBuilt, true),
+    r!("screen", ["api", "v1", "screens", "*"], ["PUT", "DELETE"], NotBuilt, true),
+    r!("overview", ["api", "v1", "overview"], ["GET"], NotBuilt, true),
+    r!("alarms-seen", ["api", "v1", "stations", "*", "alarms", "seen"], ["POST"], NotBuilt, true),
+    r!("contact", ["api", "v1", "stations", "*", "contact"], ["GET", "PUT"], NotBuilt, true),
+    r!("log-check", ["api", "v1", "stations", "*", "log", "check"], ["POST"], NotBuilt, true),
+    r!("log-publish", ["api", "v1", "stations", "*", "log"], ["PUT"], NotBuilt, true),
+    r!("log-versions", ["api", "v1", "stations", "*", "log", "versions"], ["GET"], NotBuilt, true),
+    r!("library-audio", ["api", "v1", "stations", "*", "library", "*", "audio"], ["GET"], NotBuilt, true),
+    r!("settings", ["api", "v1", "stations", "*", "settings"], ["GET", "PUT"], NotBuilt, true),
+    r!("assistant", ["api", "v1", "stations", "*", "assistant"], ["GET"], NotBuilt, true),
+    r!("assistant-messages", ["api", "v1", "stations", "*", "assistant", "messages"], ["GET", "POST"], NotBuilt, true),
+];
+
+/// The routes whose path is `path` (whatever the method).
+pub fn routes_at(path: &str) -> Vec<&'static RouteDef> {
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    // "/" is the one path with no parts.
+    let segments: &[&str] = if segments == [""] { &[] } else { &segments };
+    ROUTES.iter().filter(|r| r.matches(segments)).collect()
+}
+
 fn route(req: &HttpRequest, shared: &Arc<Shared>) -> Reply {
     if req.header("Host").is_some_and(|h| !host_name_allowed(h, shared.port)) {
         return Reply::error(421, "this API answers only to 127.0.0.1, localhost, [::1] or its own address (the Host header)");
     }
-    match req.path.as_str() {
-        "/" => return if req.method == "GET" { Reply::Html { status: 200, body: pages::STATION_PAGE.to_owned(), csp: PAGE_CSP } } else { method_not_allowed("GET") },
-        "/app" => return Reply::Redirect("/app/"),
-        _ => {}
-    }
-    if req.is_mock_page() {
-        return mock_route(req, shared);
-    }
-    if req.path.starts_with("/app/") {
-        return if req.method == "GET" { pages::app_file(shared.app_dir.as_deref(), &req.path["/app/".len()..]) } else { method_not_allowed("GET") };
-    }
-    // The one API route that takes no key (NEW, R1; not built in this version).
-    if req.path == "/api/v1/pairing/claim" {
-        return if req.method == "POST" { not_built() } else { method_not_allowed("POST") };
-    }
-    if !authorized(req, &shared.token) {
+    let on_path = routes_at(&req.path);
+    let keyless = on_path.first().is_some_and(|r| !r.key);
+    if !keyless && !authorized(req, &shared.token) {
         return Reply::error(401, "this needs the API token: Authorization: Bearer <the token in the runtime folder's api-token file>");
     }
+    let Some(def) = on_path.iter().find(|r| r.methods.contains(&req.method.as_str())) else {
+        if on_path.is_empty() {
+            // Everything else, `GET /api/v1/me` and Plan 4's and Project 6's routes included:
+            // an Aired as built today has no such route (contract section 4).
+            return no_such_route();
+        }
+        // The methods of the routes built (as Aired names them), else of all of them.
+        let built: Vec<&str> = on_path.iter().filter(|r| r.kind != RouteKind::NotBuilt).flat_map(|r| r.methods.iter().copied()).collect();
+        let all: Vec<&str> = on_path.iter().flat_map(|r| r.methods.iter().copied()).collect();
+        return method_not_allowed(&if built.is_empty() { all } else { built }.join(", "));
+    };
     let segments: Vec<&str> = req.path.split('/').collect();
-    match segments[..] {
-        ["", "api", "v1", "stations"] => {
-            if req.method != "GET" {
-                return method_not_allowed("GET");
-            }
-            Reply::ok(json!({"stations": shared.world_now().station_ids()}))
-        }
-        ["", "api", "v1", "stations", id, what] if STATION_ROUTES.contains(&what) => {
-            let want = if what == "commands" { "POST" } else { "GET" };
-            // NEW (R1): publishing a log is PUT on the log's route.
-            if what == "log" && req.method == "PUT" {
-                return with_station(shared, id, not_built);
-            }
-            if req.method != want {
-                return method_not_allowed(want);
-            }
-            station_route(req, shared, id, what)
-        }
-        // NEW (R1, P7): routes of the app's contract that are not built in this version.
-        ["", "api", "v1", "overview"] | ["", "api", "v1", "pairing"] | ["", "api", "v1", "screens"] | ["", "api", "v1", "screens", _] => not_built(),
-        ["", "api", "v1", "stations", id, "alarms", "seen"]
-        | ["", "api", "v1", "stations", id, "contact"]
-        | ["", "api", "v1", "stations", id, "log", "check"]
-        | ["", "api", "v1", "stations", id, "log", "versions"]
-        | ["", "api", "v1", "stations", id, "library", _, "audio"]
-        | ["", "api", "v1", "stations", id, "settings"]
-        | ["", "api", "v1", "stations", id, "assistant"]
-        | ["", "api", "v1", "stations", id, "assistant", "messages"] => with_station(shared, id, not_built),
-        // Everything else, `GET /api/v1/me` and Plan 4's and Project 6's routes included: an
-        // Aired as built today has no such route (contract section 4, "Finding out what an
-        // Aired can do").
+    let station = if segments.get(3) == Some(&"stations") { segments.get(4).copied() } else { None };
+    match (def.kind, def.name, station) {
+        (_, "page", _) => Reply::Html { status: 200, body: pages::STATION_PAGE.to_owned(), csp: PAGE_CSP },
+        (_, "app-redirect", _) => Reply::Redirect("/app/"),
+        (_, "app-files", _) => pages::app_file(shared.app_dir.as_deref(), &req.path["/app/".len()..]),
+        (RouteKind::Page, _, _) => mock_route(req, shared),
+        (_, "stations", _) => Reply::ok(json!({"stations": shared.world_now().station_ids()})),
+        (RouteKind::Built, what, Some(id)) => station_route(req, shared, id, what),
+        (RouteKind::NotBuilt, _, Some(id)) => with_station(shared, id, not_built),
+        (RouteKind::NotBuilt, _, None) => not_built(),
         _ => no_such_route(),
     }
 }

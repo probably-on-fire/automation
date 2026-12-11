@@ -352,7 +352,7 @@ fn app_from_its_folder() {
     let index = t.request("GET", "/app/", &[], None);
     assert_eq!(index.status, 200);
     assert_eq!(index.text(), "<!DOCTYPE html><title>app</title>");
-    assert_eq!(index.header("Content-Security-Policy").as_deref(), Some("default-src 'self'; connect-src 'self'"));
+    assert_eq!(index.header("Content-Security-Policy").as_deref(), Some(APP_CSP));
     let js = t.request("GET", "/app/assets/main.dart.js", &[], None);
     assert_eq!(js.status, 200);
     assert_eq!(js.text(), "1;");
@@ -446,12 +446,19 @@ fn app_links_out_of_the_folder_are_not_followed() {
     std::os::unix::fs::symlink(root.path().join("secret.txt"), dir.join("link.txt")).expect("link");
     std::os::unix::fs::symlink(root.path().join("outside"), dir.join("assets")).expect("link");
     std::os::unix::fs::symlink(dir.join("real.js"), dir.join("inside.js")).expect("link");
+    std::fs::write(dir.join(".env"), "SECRET").expect("write");
+    std::os::unix::fs::symlink(dir.join(".env"), dir.join("plain.txt")).expect("link");
     let t = T::with_app(Some(dir));
     for path in ["/app/link.txt", "/app/assets/x.js"] {
         let a = t.request("GET", path, &[], None);
         assert_eq!(a.status, 404, "{path}");
         assert!(!a.text().contains("SECRET"), "{path}");
     }
+    // A plain name that resolves to a hidden file (as a Windows short name like ENV~1 would):
+    // the resolved name is checked too.
+    let a = t.request("GET", "/app/plain.txt", &[], None);
+    assert_eq!(a.status, 404);
+    assert!(!a.text().contains("SECRET"));
     // A link that stays in the folder is fine.
     assert_eq!(t.request("GET", "/app/inside.js", &[], None).text(), "ok");
 }
@@ -475,4 +482,52 @@ fn the_mock_page_has_its_buttons() {
     let unknown = t.request("POST", "/mock/scenario/nope", &[], Some(b""));
     assert_eq!(unknown.status, 404);
     assert_eq!(t.request("GET", "/mock/scenario/silent", &[], None).status, 405);
+}
+
+/// A file of the app is sent whole, streamed from the one handle opened; a file with no
+/// extension that is there (Flutter's `assets/NOTICES`) is the file, not the app's page.
+#[test]
+fn app_files_are_sent_whole() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("app");
+    std::fs::create_dir_all(dir.join("assets")).expect("dirs");
+    std::fs::write(dir.join("index.html"), "page").expect("write");
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(dir.join("main.dart.js"), &big).expect("write");
+    std::fs::write(dir.join("assets").join("NOTICES"), "the notices").expect("write");
+    let t = T::with_app(Some(dir));
+    let a = t.request("GET", "/app/main.dart.js", &[], None);
+    assert_eq!(a.status, 200);
+    assert_eq!(a.header("Content-Length").as_deref(), Some("3000000"));
+    assert!(a.body == big, "sent whole");
+    assert_eq!(t.request("GET", "/app/assets/NOTICES", &[], None).text(), "the notices");
+}
+
+/// The policy under `/app/`: exactly the one the app's browser build runs under (WebAssembly,
+/// inline styles), on its files and on its own "no such file" page; `/`, `/mock` and the API
+/// keep the strict one.
+const APP_CSP: &str = "default-src 'self'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'";
+
+#[test]
+fn the_app_and_the_rest_have_their_own_content_policy() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("app");
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(dir.join("index.html"), "page").expect("write");
+    std::fs::write(dir.join("main.dart.js"), "1;").expect("write");
+    let t = T::with_app(Some(dir));
+    for path in ["/app/", "/app/main.dart.js", "/app/board/wxyz-fm", "/app/missing.js"] {
+        let a = t.request("GET", path, &[], None);
+        assert_eq!(a.header("Content-Security-Policy").as_deref(), Some(APP_CSP), "{path}");
+    }
+    let strict = aired_mock::http::PAGE_CSP;
+    assert!(!strict.contains("wasm-unsafe-eval") && !strict.contains("style-src 'self'"));
+    for path in ["/", "/mock"] {
+        assert_eq!(t.request("GET", path, &[], None).header("Content-Security-Policy").as_deref(), Some(strict), "{path}");
+    }
+    let api = t.api("GET", "/api/v1/stations", None);
+    assert!(api.header("Content-Security-Policy").is_none_or(|c| !c.contains("wasm")));
+    // Without a folder, the "not included" page is under /app/ too.
+    let t = T::at_example();
+    assert_eq!(t.request("GET", "/app/", &[], None).header("Content-Security-Policy").as_deref(), Some(APP_CSP));
 }

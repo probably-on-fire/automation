@@ -3,7 +3,7 @@
 //! (`/app/`, from `--app-dir`).
 
 use crate::http::Reply;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// `aired-station`'s status page, built in as it is (read, not changed): it works against the
 /// mock as against a real station.
@@ -75,20 +75,30 @@ fn not_found() -> Reply {
     Reply::Html {
         status: 404,
         body: "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>No such file</title></head><body><p>The app has no file at this address.</p></body></html>\n".to_owned(),
-        csp: crate::http::PAGE_CSP,
+        csp: crate::http::APP_CSP,
     }
 }
 
-/// The file `rel` under `dir`, if it is one and really is in the folder (a link out of it is
-/// not followed): its path and size.
-fn real_file(dir: &Path, rel: &str) -> Option<(PathBuf, u64)> {
+/// The file `rel` under `dir`, opened, if it is one and really is in the folder: its handle,
+/// length and resolved path. The name is resolved first (`canonicalize`) and must lie in the
+/// resolved folder (a link out of it is not followed), and every part of the resolved name
+/// below the folder must pass [`plain_part`] too (so a Windows short name such as `ENV~1`
+/// that resolves to `.env`, or a link named plainly to a hidden file, is refused). Then the
+/// file is opened once and its kind and length are taken from that handle, not from the name.
+fn real_file(dir: &Path, rel: &str) -> Option<(std::fs::File, u64, PathBuf)> {
     let root = dir.canonicalize().ok()?;
     let p = root.join(rel).canonicalize().ok()?;
-    if !p.starts_with(&root) {
+    let below = p.strip_prefix(&root).ok()?;
+    let plain = below.components().all(|c| match c {
+        Component::Normal(part) => part.to_str().is_some_and(plain_part),
+        _ => false,
+    });
+    if !plain {
         return None;
     }
-    let m = std::fs::metadata(&p).ok()?;
-    m.is_file().then(|| (p, m.len()))
+    let file = std::fs::File::open(&p).ok()?;
+    let m = file.metadata().ok()?;
+    m.is_file().then(|| (file, m.len(), p))
 }
 
 /// `GET /app/<rel>`: the file at `rel` under `dir`. An address whose last part has no
@@ -98,7 +108,7 @@ fn real_file(dir: &Path, rel: &str) -> Option<(PathBuf, u64)> {
 /// decoded. Without a folder: a page saying the app is not included.
 pub fn app_file(dir: Option<&Path>, rel: &str) -> Reply {
     let Some(dir) = dir else {
-        return Reply::Html { status: 404, body: NO_APP.to_owned(), csp: crate::http::PAGE_CSP };
+        return Reply::Html { status: 404, body: NO_APP.to_owned(), csp: crate::http::APP_CSP };
     };
     let parts: Vec<&str> = rel.split('/').collect();
     let last = parts.last().copied().unwrap_or_default();
@@ -111,16 +121,13 @@ pub fn app_file(dir: Option<&Path>, rel: &str) -> Reply {
     } else {
         None
     };
-    let Some((path, len)) = wanted else { return not_found() };
+    let Some((file, len, path)) = wanted else { return not_found() };
     if len > APP_FILE_MAX {
         return Reply::Html {
             status: 413,
             body: format!("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>File too large</title></head><body><p>This file of the app is over {} MB, too large for the mock to send.</p></body></html>\n", APP_FILE_MAX / (1024 * 1024)),
-            csp: crate::http::PAGE_CSP,
+            csp: crate::http::APP_CSP,
         };
     }
-    match std::fs::read(&path) {
-        Ok(bytes) => Reply::File { bytes, content_type: content_type(&path) },
-        Err(_) => not_found(),
-    }
+    Reply::File { file, len, content_type: content_type(&path) }
 }

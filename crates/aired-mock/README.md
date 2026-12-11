@@ -25,8 +25,41 @@ rules of `aired-station` are mirrored in aired-mock, so a change to one is a cha
 | `src/commands.rs`, the command body in `src/api.rs`: reading and checking a command, the refusals' words, request ids, the audit line | `src/command.rs`, `src/world.rs`, `src/station.rs` |
 | `src/status.rs` (`Status::to_json`, `alarm_json`), `src/aired.rs` (a row) | `src/station.rs` |
 
-`tests/drift.rs` holds them together: it sends one table of requests to the mock and to
-`aired-station`'s own server (`api::serve`, with the mock's pretend stations behind it) and
-fails on any difference in status, headers, error words or JSON shape. When it fails after a
-change to aired-station, change the mock to match (or the contract, if aired-station is
-wrong).
+### What `tests/drift.rs` guards, and what it does not
+
+It sends tables of requests to the mock and to `aired-station`'s own server (`api::serve`,
+with the mock's pretend stations behind it) and fails on any difference in status, headers,
+error words or JSON shape.
+
+- **Guarded by aired-station's own code:** the key, `Host` and `Origin` rules; the request
+  limits; routing, 404/405 and their order; query rules; reading and checking a command body
+  (every 400); the JSON of a status, a command's answer, an audit line and an error; and, with
+  nothing playing, the command handling itself: `commands::handle` (request ids remembered
+  for 10 minutes and answered again, refusals answered again, `duplicate`, the audit line of
+  each, written by `write_audit`), `run` and `carry_out` up to "nothing is playing" and "no
+  such log file".
+- **Not guarded (the mock's own code on both sides of the comparison):** what a command does
+  and the words of its refusals **while something plays**: skip ("… is no longer the item on
+  air …", "nothing is on air to skip …"), play_now ("… has already started", "… is not in the
+  part of the log on air …"), stop/resume while playing, and a reload of a file that is
+  there. aired-station carries these out against a real station folder (`carry_out` plans
+  with aired-render's planner over the log and library files), which a pretend station cannot
+  stand in for. To guard them, aired-station would have to let a caller give `carry_out` the
+  plan (the stretch on air) instead of planning from files: today `commands::carry_out`,
+  `planned`, `stretch_at` and `warm_planner` are private and work only from the folder. The
+  mock's sentences are copied from aired-station's `src/commands.rs` (`carry_out`: the skip
+  and play_now refusals; `play_now_skips`; the `Display` of `CommandError`).
+- **Routes:** every route of the mock (`http::ROUTES`, through which every request is routed)
+  is checked. A route built today must have a row in the table. A route the mock answers
+  "not built" (501), or carries out before any station does ("mock only"), must be unknown to
+  aired-station (404 or 405): the day aired-station gains it, the test fails, and the mock is
+  brought into line. Every route of the contract's section 5 tables "Built today" and "New
+  for the app" must be one of the mock's routes. aired-station's own list of station routes
+  (`api::STATION_ROUTES`) is private, so a route aired-station adds outside the contract is
+  not seen.
+- **Not compared at all:** the three-part alarms of the scenarios (aired-station cannot give
+  them yet), the live status after its first message, and the WebSocket's own limits (tested
+  against the mock only, in `tests/limits.rs`).
+
+When the test fails after a change to aired-station, change the mock to match (or the
+contract, if aired-station is wrong).

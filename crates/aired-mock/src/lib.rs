@@ -123,6 +123,12 @@ impl Mock {
         &self.shared.token
     }
 
+    /// The pretend stations, moved on to now and held until the guard is dropped: for tests
+    /// and for a program that embeds the mock (`/mock` is the way for people).
+    pub fn world(&self) -> std::sync::MutexGuard<'_, world::World> {
+        self.shared.world_now()
+    }
+
     /// Threads of connections still running.
     pub fn live_threads(&self) -> usize {
         self.shared.live.load(Ordering::SeqCst)
