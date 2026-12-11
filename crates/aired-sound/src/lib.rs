@@ -118,6 +118,10 @@ pub struct NullOptions {
     /// Refuse every channel count but this one (`UnsupportedConfig`), like a shared-mode device
     /// that only offers its mix format's channel count.
     pub only_channels: Option<u16>,
+    /// The pretend card's clock error in parts per million: positive consumes frames that much
+    /// faster than real time, negative slower; clamped to ±100 000. 0 (the default) keeps real
+    /// time exactly, with the same arithmetic as before this option existed.
+    pub rate_ppm: f64,
 }
 
 /// Linux: alsa-lib prints its own error lines to stderr while cpal and PortAudio probe ALSA

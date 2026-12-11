@@ -13,6 +13,8 @@ pub(crate) const NULL_ID: &str = "null:0";
 const DEFAULT_RATES: [u32; 2] = [44_100, 48_000];
 const MAX_CHANNELS: u16 = 8;
 const DEFAULT_LOSS_MS: u64 = 1000;
+/// The largest clock error the pretend card takes (10 %); more is clamped.
+const MAX_RATE_PPM: f64 = 100_000.0;
 
 #[derive(Default)]
 struct Shared {
@@ -113,6 +115,7 @@ impl Backend for NullBackend {
             chunks,
             lose_after: self.opts.lose_device_after_ms.map(Duration::from_millis),
             lose_for: self.loss_for(),
+            rate_ppm: if self.opts.rate_ppm.is_finite() { self.opts.rate_ppm.clamp(-MAX_RATE_PPM, MAX_RATE_PPM) } else { 0.0 },
             shared: self.shared.clone(),
             parts: Some((render, events)),
             stop: Arc::new((Mutex::new(false), Condvar::new())),
@@ -126,6 +129,7 @@ struct NullStream {
     chunks: Vec<usize>,
     lose_after: Option<Duration>,
     lose_for: Duration,
+    rate_ppm: f64,
     shared: Arc<Shared>,
     parts: Option<(RenderFn, EventFn)>,
     stop: Arc<(Mutex<bool>, Condvar)>,
@@ -149,6 +153,7 @@ impl OutputStream for NullStream {
             chunks: self.chunks.clone(),
             lose_after: self.lose_after,
             lose_for: self.lose_for,
+            rate_ppm: self.rate_ppm,
             stop: self.stop.clone(),
         };
         let t = std::thread::Builder::new()
@@ -189,10 +194,29 @@ struct Job {
     chunks: Vec<usize>,
     lose_after: Option<Duration>,
     lose_for: Duration,
+    /// The pretend card's clock error (0: real time exactly).
+    rate_ppm: f64,
     stop: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Job {
+    /// Frames the card has consumed after `elapsed` of real time.
+    fn frames_after(&self, elapsed: Duration) -> u64 {
+        if self.rate_ppm == 0.0 {
+            return (elapsed.as_nanos() * u128::from(self.rate) / 1_000_000_000) as u64;
+        }
+        (elapsed.as_secs_f64() * self.rate as f64 * (1.0 + self.rate_ppm * 1e-6)) as u64
+    }
+
+    /// Real time after which the card has consumed `frames`.
+    fn time_of(&self, frames: u64) -> Duration {
+        if self.rate_ppm == 0.0 {
+            let ns = u128::from(frames) * 1_000_000_000 / u128::from(self.rate);
+            return Duration::from_nanos(ns as u64);
+        }
+        Duration::from_secs_f64((frames as f64 / (self.rate as f64 * (1.0 + self.rate_ppm * 1e-6))).clamp(0.0, 1e9))
+    }
+
     /// Sleeps until `deadline` or until stop is requested; true means stop.
     fn wait_until(&self, deadline: Option<Instant>) -> bool {
         let (m, cv) = &*self.stop;
@@ -234,7 +258,7 @@ impl Job {
                 }
             }
             // Render while we are not ahead of real time.
-            let target = (start.elapsed().as_nanos() * u128::from(self.rate) / 1_000_000_000) as u64;
+            let target = self.frames_after(start.elapsed());
             if rendered <= target {
                 let n = self.chunks[next % self.chunks.len()];
                 next += 1;
@@ -244,8 +268,7 @@ impl Job {
                 continue;
             }
             // Ahead: sleep until the clock catches up (or until the loss time).
-            let ahead_ns = u128::from(rendered) * 1_000_000_000 / u128::from(self.rate);
-            let mut deadline = start + Duration::from_nanos(ahead_ns as u64);
+            let mut deadline = start + self.time_of(rendered);
             if let Some(at) = lose_at {
                 if Instant::now() < at {
                     deadline = deadline.min(at);
@@ -301,6 +324,35 @@ mod tests {
         let n = frames.load(std::sync::atomic::Ordering::SeqCst) as f64;
         let want = 48_000.0 * secs;
         assert!((n - want).abs() <= 2_400.0 * secs, "rendered {n}, expected {want} over {secs} s");
+    }
+
+    /// Frames rendered in about `secs` seconds by a stream with `rate_ppm`, against real time.
+    fn frames_in(rate_ppm: f64, secs: f64) -> (f64, f64) {
+        let b = backend(BackendKind::Null, NullOptions { rate_ppm, ..Default::default() }).unwrap();
+        let frames = Arc::new(AtomicU64::new(0));
+        let f = frames.clone();
+        let render: RenderFn = Box::new(move |buf| {
+            f.fetch_add((buf.len() / 2) as u64, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut s = open(&*b, 48_000, render, no_events()).unwrap();
+        let t0 = Instant::now();
+        s.start().unwrap();
+        std::thread::sleep(Duration::from_secs_f64(secs));
+        let n = frames.load(std::sync::atomic::Ordering::SeqCst) as f64;
+        let elapsed = t0.elapsed().as_secs_f64();
+        s.stop();
+        (n, 48_000.0 * elapsed)
+    }
+
+    #[test]
+    fn null_rate_ppm_runs_fast_or_slow() {
+        // 5 % either way: far beyond the timing noise of one period (480 frames).
+        let (fast, real) = frames_in(50_000.0, 1.0);
+        let want = real * 1.05;
+        assert!((fast - want).abs() <= 1_500.0, "+50000 ppm: rendered {fast}, expected {want}");
+        let (slow, real) = frames_in(-50_000.0, 1.0);
+        let want = real * 0.95;
+        assert!((slow - want).abs() <= 1_500.0, "-50000 ppm: rendered {slow}, expected {want}");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Core logic of the output process: block selection, the device-buffer cursor, the start rule
 //! and tap records. Everything on the audio path here is allocation-free.
 
+pub mod clock;
+
 pub use aired_ring::checksum;
 use aired_ring::{BlockSource, ControlBlock, Geometry, PlayheadSnapshot, RingReader};
 use std::sync::Mutex;
@@ -137,6 +139,26 @@ pub fn start_block(prev: Option<PlayheadSnapshot>, now_ns: u64, block_ns: u64) -
     }
 }
 
+/// Where the programme is at wall time `now_ns`: the block that contains it and the frame
+/// within that block (rounded down). Saturates instead of overflowing.
+pub fn on_clock(now_ns: u64, g: Geometry) -> (u64, usize) {
+    let frame = u128::from(now_ns) * u128::from(g.sample_rate) / 1_000_000_000;
+    let bf = u128::from(g.block_frames.max(1));
+    let block = u64::try_from(frame / bf).unwrap_or(u64::MAX);
+    let skip = usize::try_from(frame % bf).unwrap_or(0);
+    (block, skip)
+}
+
+/// Where a stream starts: the block [`start_block`] chooses and the frame within it. When
+/// that block is the one the wall clock is in (always on a first start), the start is
+/// part-way into it, at the frame matching the clock; otherwise (a previous playhead says
+/// another block, e.g. a clock stepped back, which never rewinds) at its first frame.
+pub fn start_position(prev: Option<PlayheadSnapshot>, now_ns: u64, g: Geometry) -> (u64, usize) {
+    let block = start_block(prev, now_ns, g.block_ns());
+    let (clock_block, skip) = on_clock(now_ns, g);
+    (block, if block == clock_block { skip } else { 0 })
+}
+
 /// Feeds a device buffer of any size from a stream of fixed-size blocks, carrying the
 /// part-used block from one callback to the next.
 pub struct Cursor {
@@ -147,6 +169,8 @@ pub struct Cursor {
     /// Next frame to play from `block`; `>= block_frames` means a new block is needed.
     pos: usize,
     next_index: u64,
+    /// Frames of the next fetched block to skip (a restart part-way into a block).
+    skip: usize,
     device_channels: usize,
     first_channel: usize,
 }
@@ -170,6 +194,7 @@ impl Cursor {
             block_channels: usize::from(g.channels),
             pos: block_frames,
             next_index: first_block,
+            skip: 0,
             device_channels: usize::from(device_channels),
             first_channel: usize::from(first_channel),
         }
@@ -184,27 +209,62 @@ impl Cursor {
         let fc = self.first_channel;
         for frame in out.chunks_exact_mut(self.device_channels) {
             frame.fill(0.0);
-            if self.block_frames == 0 || self.block_channels == 0 {
-                continue;
-            }
-            if self.pos >= self.block_frames {
-                next(self.next_index, &mut self.block);
-                self.next_index = self.next_index.saturating_add(1);
-                self.pos = 0;
-            }
-            let base = self.pos * self.block_channels;
-            let left = self.block.get(base).copied().unwrap_or(0.0);
-            let right = if self.block_channels > 1 {
-                self.block.get(base + 1).copied().unwrap_or(0.0)
-            } else {
-                left
-            };
+            let Some((left, right)) = self.next_frame(next) else { continue };
             if let Some([l, r]) = frame.get_mut(fc..fc + 2) {
                 *l = left;
                 *r = right;
             }
-            self.pos += 1;
         }
+    }
+
+    /// The next programme frame as (left, right), fetching a block when the current one is
+    /// used up; None (and no fetch) for a geometry with no frames or no channels.
+    fn next_frame(&mut self, next: &mut dyn FnMut(u64, &mut [f32])) -> Option<(f32, f32)> {
+        if self.block_frames == 0 || self.block_channels == 0 {
+            return None;
+        }
+        if self.pos >= self.block_frames {
+            next(self.next_index, &mut self.block);
+            self.next_index = self.next_index.saturating_add(1);
+            self.pos = std::mem::take(&mut self.skip).min(self.block_frames - 1);
+        }
+        let base = self.pos * self.block_channels;
+        let left = self.block.get(base).copied().unwrap_or(0.0);
+        let right = if self.block_channels > 1 { self.block.get(base + 1).copied().unwrap_or(0.0) } else { left };
+        self.pos += 1;
+        Some((left, right))
+    }
+
+    /// Fills interleaved stereo `out` with programme frames, calling `next` as [`Cursor::fill`]
+    /// does (a mono block plays on both channels; an empty geometry gives silence). A trailing
+    /// odd sample is left untouched. No allocation.
+    pub fn fill_program(&mut self, out: &mut [f32], next: &mut dyn FnMut(u64, &mut [f32])) {
+        for frame in out.chunks_exact_mut(2) {
+            let (l, r) = self.next_frame(next).unwrap_or((0.0, 0.0));
+            frame[0] = l;
+            frame[1] = r;
+        }
+    }
+
+    /// Writes stereo `program` frames into interleaved `out` (`device_channels` wide) as
+    /// [`Cursor::fill`] places them: left/right on `first_channel`/`first_channel + 1`, zero
+    /// on every other channel, as many frames as both hold. A trailing partial frame of `out`
+    /// is left untouched. No allocation.
+    pub fn route(&self, program: &[f32], out: &mut [f32]) {
+        let fc = self.first_channel;
+        for (frame, p) in out.chunks_exact_mut(self.device_channels).zip(program.chunks_exact(2)) {
+            frame.fill(0.0);
+            if let Some(pair) = frame.get_mut(fc..fc + 2) {
+                pair.copy_from_slice(p);
+            }
+        }
+    }
+
+    /// Like [`Cursor::restart_at`], but block `index` is played from its frame `skip` (a
+    /// skip past its end plays only its last frame). No allocation.
+    pub fn restart_at_frame(&mut self, index: u64, skip: usize) {
+        self.restart_at(index);
+        self.skip = skip;
     }
 
     /// The index the next `next` call will ask for.
@@ -218,6 +278,7 @@ impl Cursor {
     pub fn restart_at(&mut self, index: u64) {
         self.next_index = index;
         self.pos = self.block_frames;
+        self.skip = 0;
     }
 }
 
@@ -734,6 +795,86 @@ mod tests {
         let mut buf = vec![9.0; 3 * 2 + 2];
         cur.fill(&mut buf, &mut next);
         assert_eq!(buf, [0.0, 0.5, 0.5, 0.0, 0.5, 0.5, 9.0, 9.0]);
+    }
+
+    #[test]
+    fn on_clock_finds_the_frame_of_now() {
+        let g = G();
+        // 12.345 678 s: block 1234, frame 5.678 ms * 48 = 272 (rounded down).
+        assert_eq!(on_clock(12_345_678_000, g), (1234, 272));
+        assert_eq!(on_clock(0, g), (0, 0));
+        assert_eq!(on_clock(10_000_000, g), (1, 0));
+        let g44 = Geometry::program(44_100);
+        assert_eq!(on_clock(10_005_000_000, g44), (1000, 220));
+        // No overflow at the end of time.
+        let (b, s) = on_clock(u64::MAX, g);
+        assert_eq!(b, u64::MAX / 10_000_000);
+        assert!(s < 480);
+    }
+
+    #[test]
+    fn start_position_is_on_the_clock_unless_the_playhead_says_otherwise() {
+        let g = G();
+        let now = 1_000_000_000 + 3_456_789;
+        // A first start: part-way into the block of now.
+        assert_eq!(start_position(None, now, g), (100, 165));
+        // A restart whose playhead lands on the same block: on the clock too.
+        let prev = Some(PlayheadSnapshot { playhead_block: 99, playhead_wall_ns: 990_000_000 });
+        assert_eq!(start_position(prev, now, g), (100, 165));
+        // A playhead one block ahead (the restart rule's documented skip): its block, from frame 0.
+        let prev = Some(PlayheadSnapshot { playhead_block: 100, playhead_wall_ns: 990_000_000 });
+        assert_eq!(start_position(prev, now, g), (101, 0));
+        // A clock stepped back never rewinds.
+        let prev = Some(PlayheadSnapshot { playhead_block: 500, playhead_wall_ns: 5_000_000_000 });
+        assert_eq!(start_position(prev, now, g), (500, 0));
+    }
+
+    #[test]
+    fn restart_at_frame_skips_into_the_block() {
+        let g = G();
+        let bf = g.block_frames as usize;
+        let mut cur = Cursor::new(0, g, 2, 0);
+        let calls = RefCell::new(Vec::new());
+        let mut next = |k: u64, block: &mut [f32]| {
+            calls.borrow_mut().push(k);
+            for (i, s) in block.iter_mut().enumerate() {
+                *s = (k * 10_000 + i as u64 / 2) as f32;
+            }
+        };
+        cur.restart_at_frame(7, 100);
+        let mut buf = vec![0.0; (bf - 100 + 2) * 2];
+        cur.fill(&mut buf, &mut next);
+        assert_eq!(calls.into_inner(), vec![7, 8]);
+        assert_eq!(&buf[..2], &[70_100.0, 70_100.0]);
+        assert_eq!(&buf[(bf - 101) * 2..(bf - 100) * 2], &[70_479.0, 70_479.0]);
+        assert_eq!(&buf[(bf - 100) * 2..], &[80_000.0, 80_000.0, 80_001.0, 80_001.0]);
+        // A skip past the end of the block plays its last frame.
+        let mut cur = Cursor::new(0, g, 2, 0);
+        cur.restart_at_frame(3, 10_000);
+        let mut buf = vec![0.0; 2];
+        cur.fill(&mut buf, &mut |k, b: &mut [f32]| b.fill(k as f32));
+        assert_eq!(buf, [3.0, 3.0]);
+        assert_eq!(cur.next_unfetched(), 4);
+    }
+
+    #[test]
+    fn fill_program_and_route_match_fill() {
+        let g = G();
+        let first = 2_000;
+        let mut next = |k: u64, block: &mut [f32]| render_block(Signal::Program, k, g, block);
+        let mut a = Cursor::new(first, g, 4, 1);
+        let mut b = Cursor::new(first, g, 4, 1);
+        for frames in [1usize, 479, 481, 1000, 441] {
+            let mut want = vec![f32::NAN; frames * 4];
+            a.fill(&mut want, &mut next);
+            let mut program = vec![f32::NAN; frames * 2];
+            b.fill_program(&mut program, &mut next);
+            let mut got = vec![f32::NAN; frames * 4 + 3];
+            b.route(&program, &mut got);
+            assert!(want.iter().zip(&got).all(|(x, y)| x.to_bits() == y.to_bits()), "{frames} frames");
+            assert!(got[frames * 4..].iter().all(|x| x.is_nan()), "trailing partial frame untouched");
+        }
+        assert_eq!(a.next_unfetched(), b.next_unfetched());
     }
 
     #[test]

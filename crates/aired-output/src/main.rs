@@ -13,10 +13,21 @@
 //! again. When a path names another file or none (the runtime folder was removed and made
 //! again), it opens it anew (`mapping_reopened`) and hands the new mapping to the audio
 //! callback through [`aired_output::Live`], which swaps it without a lock on the audio path.
+//! The output keeps its playhead on the computer's clock (see [`aired_output::clock`]): every
+//! audio callback publishes the programme position of its first frame with the wall time of
+//! its entry; once a second the main thread feeds that to a [`DriftEstimator`] and hands the
+//! resulting ratio to the callback's resampler, or asks the callback to jump. Events:
+//! `clock` once a minute, `{"offset_ms", "ppm", "card_ppm"}`: the smoothed offset (programme
+//! ahead of the clock positive; measured at callback entry, so the device's own output
+//! latency, a constant, is not in it), the correction in force (exactly 0 when the resampler
+//! is bypassed) and the card's estimated clock error; `clock_jump {"from_block", "to_block"}`
+//! when the offset was over 5 s and the output restarted on the clock.
+//!
 //! It prints only through aired-proc's logger (never the std print macros, which panic on a
 //! closed pipe), and stops cleanly on the shared stop signals (a Windows log-off is ignored).
 
-use aired_output::{Cursor, Live, TAP_RECORD_BYTES, TapRecord, checksum, select_block, start_block};
+use aired_output::clock::{self, ClockLink, Correction, DriftEstimator, Resampler};
+use aired_output::{Cursor, Live, TAP_RECORD_BYTES, TapRecord, checksum, on_clock, select_block, start_position};
 use aired_proc::say;
 use aired_ring::{
     BlockSource, ControlBlock, FileId, Geometry, RingError, RingReader, Role, ctl_path, events_path, ring_path,
@@ -49,6 +60,13 @@ const STREAM_ERROR_EVERY: Duration = Duration::from_secs(1);
 
 /// How often the mapped and appended files are checked against their paths.
 const FILE_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// How often the clock is observed, and the test clock file re-read.
+const CLOCK_EVERY: Duration = Duration::from_secs(1);
+/// How often a `clock` event is logged.
+const CLOCK_REPORT_EVERY: Duration = Duration::from_secs(60);
+/// Programme frames resampled per step of the audio callback (its stereo scratch).
+const PROGRAM_FRAMES: usize = 512;
+
 /// The sources, in `Live` slot order.
 const ROLES: [Role; 4] = [Role::EngineA, Role::EngineB, Role::Fallback, Role::Live];
 
@@ -106,6 +124,30 @@ struct Args {
     /// crashed process must be gone at once so it is restarted at once.
     #[arg(long)]
     crash_dumps: bool,
+    /// TEST ONLY: null backend: its pretend card runs this many parts per million fast
+    /// (negative: slow), at most 100 000 either way. Never set in production.
+    #[arg(long, hide = true, allow_hyphen_values = true, value_parser = parse_ppm)]
+    test_rate_ppm: Option<f64>,
+    /// TEST ONLY: a file holding a signed number of nanoseconds added to the wall clock the
+    /// output reads, re-read once a second (missing or not a number: 0). Used to step the
+    /// clock in tests. Never set in production.
+    #[arg(long, hide = true)]
+    test_clock_file: Option<PathBuf>,
+}
+
+fn parse_ppm(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v.abs() <= 100_000.0 => Ok(v),
+        _ => Err(format!("{s:?} is not a number of ppm between -100000 and 100000")),
+    }
+}
+
+/// Reads the test clock file, if there is one, into the output's clock.
+fn read_test_clock(path: Option<&Path>) {
+    if let Some(p) = path {
+        let ns = std::fs::read_to_string(p).map(|t| clock::parse_test_clock_offset(&t)).unwrap_or(0);
+        clock::set_test_clock_offset_ns(ns);
+    }
 }
 
 fn main() -> ExitCode {
@@ -113,6 +155,7 @@ fn main() -> ExitCode {
     aired_proc::install_panic_hook();
     // clap exits with code 2 on bad arguments.
     let args = Args::parse();
+    read_test_clock(args.test_clock_file.as_deref());
     let paths = ctl_path(&args.runtime_dir, &args.station, &args.name).and_then(|ctl| {
         Ok((
             ctl,
@@ -161,6 +204,7 @@ fn main() -> ExitCode {
             lose_device_after_ms: args.null_lose_device_after_ms,
             lose_device_for_ms: args.null_lose_device_for_ms,
             only_channels: args.null_only_channels,
+            rate_ppm: args.test_rate_ppm.unwrap_or(0.0),
         },
         args,
         geometry,
@@ -181,6 +225,8 @@ fn main() -> ExitCode {
         first: None,
         warned_ambiguous: false,
         stream_errors: StreamErrors::default(),
+        clock: None,
+        clock_file_read_at: Instant::now(),
     };
     out.run();
     finish_process();
@@ -421,7 +467,7 @@ impl Events {
         // Written by hand so the fields keep the documented order: wall_ns, kind, detail.
         let line = format!(
             "{{\"wall_ns\":{},\"kind\":{},\"detail\":{}}}\n",
-            wall_ns(),
+            clock::now_ns(),
             serde_json::Value::from(kind),
             serde_json::Value::from(detail)
         );
@@ -582,39 +628,79 @@ struct Render {
     cursor: Cursor,
     /// True until the first callback has chosen the start block.
     pending_start: bool,
-    block_ns: u64,
+    geometry: Geometry,
     first: Arc<FirstCallback>,
     /// Engine A, engine B, fallback, live, and the control block.
     live: Arc<Live>,
     scratch: Vec<f32>,
     tap: rtrb::Producer<TapRecord>,
     overflow: Arc<AtomicU64>,
+    /// Changes the programme's speed by a few ppm to keep it on the clock.
+    resampler: Resampler,
+    /// Stereo programme frames between the resampler and the device's channels.
+    program: Vec<f32>,
+    device_channels: usize,
+    /// Programme frame (since the epoch) of the resampler's first frame since its reset.
+    origin: u64,
+    /// Position out to the main thread; ratio and jump requests in.
+    link: Arc<ClockLink>,
 }
 
 impl Render {
-    /// The audio callback. No allocation, no locks, no I/O, no panics: `Cursor::fill`,
-    /// `select_block` and `checksum` are allocation-free, the ring reads and the control-block
-    /// publish are plain atomics on mapped memory, `Live::enter` is two atomic counts, and the
-    /// tap push is wait-free.
+    /// The audio callback. No allocation, no locks, no I/O, no panics: `Cursor`,
+    /// `select_block`, `Resampler::process` and `checksum` are allocation-free, the ring reads,
+    /// the control-block publish and the clock link are plain atomics, `Live::enter` is two
+    /// atomic counts, and the tap push is wait-free.
     ///
-    /// The first call chooses the start block from the last published playhead and the wall
-    /// clock now (`start_block`: one bounded snapshot of the control block and a clock read), so
-    /// the time spent opening and starting the device is skipped rather than played late.
+    /// It reads the clock once at entry. The first call chooses where to start from the last
+    /// published playhead and that time (`start_position`: on the clock, part-way into the
+    /// block of now, unless the previous playhead says another block), so the time spent
+    /// opening and starting the device is skipped rather than played late; a jump requested by
+    /// the main thread restarts on the clock the same way. Then it publishes the programme
+    /// position of its first output frame with that time, and plays: blocks are fetched (and
+    /// tapped, and published to the control block, exactly as before) as the resampler pulls
+    /// programme frames, and the resampled stereo frames are routed to the device's channels.
     fn render(&mut self, out: &mut [f32]) {
-        let Render { cursor, pending_start, block_ns, first, live, scratch, tap, overflow } = self;
+        let Render {
+            cursor,
+            pending_start,
+            geometry,
+            first,
+            live,
+            scratch,
+            tap,
+            overflow,
+            resampler,
+            program,
+            device_channels,
+            origin,
+            link,
+        } = self;
+        let now = clock::now_ns();
         let live = live.enter();
         let control = live.control();
-        if *pending_start {
-            *pending_start = false;
-            let now = wall_ns();
-            let start = start_block(control.snapshot(), now, *block_ns);
-            cursor.restart_at(start);
-            first.set(start, now);
+        let jump = link.jump_requested();
+        if *pending_start || jump {
+            let (block, skip) =
+                if *pending_start { start_position(control.snapshot(), now, *geometry) } else { on_clock(now, *geometry) };
+            cursor.restart_at_frame(block, skip);
+            resampler.reset();
+            *origin = block.saturating_mul(u64::from(geometry.block_frames)).saturating_add(skip as u64);
+            if *pending_start {
+                *pending_start = false;
+                first.set(block, now);
+            }
         }
+        let (whole, frac) = resampler.position();
+        link.publish_position(now, origin.saturating_add(whole) as f64 + frac);
+        if jump {
+            link.jump_done();
+        }
+        let ratio = link.ratio();
         let [a, b, fallback, live_src] = [0, 1, 2, 3].map(|i| src(live.source(i)));
-        cursor.fill(out, &mut |index, block| {
+        let mut next = |index: u64, block: &mut [f32]| {
             let source = select_block(index, a, b, fallback, live_src, block, scratch);
-            let now = wall_ns();
+            let now = clock::now_ns();
             let rec = TapRecord { block_index: index, source, checksum: checksum(block), wall_ns: now };
             if tap.push(rec).is_err() {
                 overflow.fetch_add(1, Ordering::Relaxed);
@@ -622,7 +708,13 @@ impl Render {
             // `index` is the block just fetched; the cursor's next_unfetched() only advances
             // after this closure returns, so the next fetch will ask for index + 1.
             control.publish(index.saturating_add(1), now);
-        });
+        };
+        let dc = (*device_channels).max(1);
+        for piece in out.chunks_mut(dc.saturating_mul(PROGRAM_FRAMES)) {
+            let Some(prog) = program.get_mut(..piece.len() / dc * 2) else { continue };
+            resampler.process(ratio, prog, &mut |buf: &mut [f32]| cursor.fill_program(buf, &mut next));
+            cursor.route(prog, piece);
+        }
     }
 }
 
@@ -680,6 +772,28 @@ impl StreamErrors {
     }
 }
 
+/// The main thread's side of one stream's clock.
+struct StreamClock {
+    link: Arc<ClockLink>,
+    estimator: DriftEstimator,
+    /// Sequence of the last position observed.
+    last_seq: u64,
+    observed_at: Instant,
+    reported_at: Instant,
+}
+
+impl StreamClock {
+    fn new(link: Arc<ClockLink>, sample_rate: u32) -> StreamClock {
+        StreamClock {
+            link,
+            estimator: DriftEstimator::for_rate(sample_rate),
+            last_seq: 0,
+            observed_at: Instant::now(),
+            reported_at: Instant::now(),
+        }
+    }
+}
+
 /// Why `play` returned.
 enum Ended {
     Lost,
@@ -715,6 +829,9 @@ struct Output {
     /// `device_ambiguous` is logged once per process.
     warned_ambiguous: bool,
     stream_errors: StreamErrors,
+    /// The current stream's clock (replaced with each stream).
+    clock: Option<StreamClock>,
+    clock_file_read_at: Instant,
 }
 
 impl Output {
@@ -809,17 +926,23 @@ impl Output {
             };
             let first = Arc::new(FirstCallback::new());
             let (producer, consumer) = rtrb::RingBuffer::new(TAP_CAPACITY);
+            let link = Arc::new(ClockLink::new());
             let mut render = Render {
                 // The start block is chosen in the first callback. Cannot panic:
                 // first_channel - 1 + 2 <= wanted <= channels.
                 cursor: Cursor::new(0, self.geometry, channels, first_channel - 1),
                 pending_start: true,
-                block_ns: self.geometry.block_ns(),
+                geometry: self.geometry,
                 first: first.clone(),
                 live: self.live.clone(),
                 scratch: vec![0.0; self.geometry.block_samples()],
                 tap: producer,
                 overflow: self.overflow.clone(),
+                resampler: Resampler::new(),
+                program: vec![0.0; PROGRAM_FRAMES * 2],
+                device_channels: usize::from(channels),
+                origin: 0,
+                link: link.clone(),
             };
             let (tx, rx) = mpsc::channel();
             let opened = backend.open_output(
@@ -843,6 +966,7 @@ impl Output {
             self.taps.push(consumer);
             stream.start().map_err(|e| format!("{name}: starting {:?}: {e}", dev.name))?;
             self.first = Some(first);
+            self.clock = Some(StreamClock::new(link, self.args.sample_rate));
             let detail = serde_json::json!({
                 "backend": name,
                 "host_api": dev.host_api,
@@ -955,7 +1079,57 @@ impl Output {
             self.events.log("tap_overflow", &format!("{{\"delta\":{d},\"total\":{o}}}"));
             self.last_overflow = o;
         }
+        if self.clock_file_read_at.elapsed() >= CLOCK_EVERY {
+            self.clock_file_read_at = Instant::now();
+            read_test_clock(self.args.test_clock_file.as_deref());
+        }
+        self.clock_tick();
         self.live.control().heartbeat();
+    }
+
+    /// Once a second: the callback's last position into the estimator, and its answer to
+    /// the callback (a ratio, or a jump, logged as `clock_jump`); once a minute a `clock`
+    /// event.
+    fn clock_tick(&mut self) {
+        let block_frames = f64::from(self.geometry.block_frames.max(1));
+        let sample_rate = self.args.sample_rate;
+        let Output { clock, events, .. } = self;
+        let Some(c) = clock.as_mut() else { return };
+        if c.observed_at.elapsed() < CLOCK_EVERY {
+            return;
+        }
+        c.observed_at = Instant::now();
+        // A jump not yet made: the position is from before it.
+        if c.link.jump_requested() {
+            return;
+        }
+        // Nothing new (no callback since the last look): no observation.
+        let Some((seq, wall, frame)) = c.link.position() else { return };
+        if seq == c.last_seq {
+            return;
+        }
+        c.last_seq = seq;
+        match c.estimator.observe(frame, wall) {
+            Correction::None => c.link.set_ratio(1.0),
+            Correction::Ratio(r) => c.link.set_ratio(r),
+            Correction::Jump { to_block } => {
+                c.link.set_ratio(1.0);
+                c.link.request_jump();
+                c.estimator = DriftEstimator::for_rate(sample_rate);
+                let from_block = (frame / block_frames) as u64;
+                events.log("clock_jump", &serde_json::json!({ "from_block": from_block, "to_block": to_block }).to_string());
+            }
+        }
+        if c.reported_at.elapsed() >= CLOCK_REPORT_EVERY {
+            c.reported_at = Instant::now();
+            let round = |x: f64| (x * 1000.0).round() / 1000.0;
+            let detail = serde_json::json!({
+                "offset_ms": round(c.estimator.offset_ms()),
+                "ppm": round(c.estimator.ppm()),
+                "card_ppm": round(c.estimator.card_ppm()),
+            });
+            events.log("clock", &detail.to_string());
+        }
     }
 
     /// Once a second: the control file and the rings still at their paths (else opened anew
