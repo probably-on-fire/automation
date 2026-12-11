@@ -1,0 +1,28 @@
+{
+  "example": "commands.skip.409-not-on-air",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The item named is no longer the one on air. Nothing was skipped. The sentence is shown as it is.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "Skip pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "c1Zq8nW4y2"
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": "item s0412 (Blue Sky Morning) is no longer the item on air (it is now item i0413 (Station ID)), so nothing was skipped"
+    }
+  }
+}

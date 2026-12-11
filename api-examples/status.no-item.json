@@ -1,0 +1,65 @@
+{
+  "example": "status.no-item",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Nothing is scheduled for this moment: now is null, next is empty, next_hard is null.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/status",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "station": "wxyz-fm",
+      "time": "2026-12-11T20:14:07.25Z",
+      "playhead_block": 179702004725,
+      "stopped": false,
+      "now": null,
+      "next": [],
+      "next_hard": null,
+      "outputs": [
+        {
+          "name": "main",
+          "device": "Speakers (USB Audio)",
+          "running": true,
+          "playing": true,
+          "source": "fallback",
+          "peak_l": -12.3,
+          "peak_r": -11.8,
+          "offset_ms": 0.4,
+          "ppm": 3.5
+        }
+      ],
+      "engines": [
+        {
+          "role": "a",
+          "running": true,
+          "pid": 4120,
+          "restarts": 0
+        },
+        {
+          "role": "b",
+          "running": true,
+          "pid": 4121,
+          "restarts": 0
+        }
+      ],
+      "fallback_ready": true,
+      "alarms": [
+        {
+          "key": "no-log",
+          "severity": "critical",
+          "text": "There is no log for this moment, so the engines have nothing to play.",
+          "raised": "2026-12-11T20:12:02.5Z",
+          "count": 1
+        }
+      ],
+      "disk_free_bytes": 412316860416,
+      "age_ms": 40
+    }
+  }
+}

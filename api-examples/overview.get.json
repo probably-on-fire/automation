@@ -1,0 +1,82 @@
+{
+  "example": "overview.get",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "One short row per station on this PC, for the Stations screen.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/overview",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "time": "2026-12-11T20:14:07.25Z",
+      "stations": [
+        {
+          "id": "wxyz-fm",
+          "name": "WXYZ-FM",
+          "state": "on_air",
+          "mode": "auto",
+          "live_on_air": false,
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "since": "2026-12-11T15:12:15-05:00",
+          "alarms": {
+            "count": 0,
+            "worst": null
+          },
+          "age_ms": 40
+        },
+        {
+          "id": "kabc-am",
+          "name": "KABC-AM",
+          "state": "fallback",
+          "mode": "auto",
+          "live_on_air": false,
+          "title": null,
+          "artist": null,
+          "since": "2026-12-11T15:12:02-05:00",
+          "alarms": {
+            "count": 1,
+            "worst": "critical"
+          },
+          "age_ms": 110
+        },
+        {
+          "id": "wqqq-fm",
+          "name": "WQQQ-FM",
+          "state": "stale",
+          "mode": null,
+          "live_on_air": null,
+          "title": null,
+          "artist": null,
+          "since": null,
+          "alarms": {
+            "count": 0,
+            "worst": null
+          },
+          "age_ms": 16250
+        },
+        {
+          "id": "klmn-fm",
+          "name": "KLMN-FM",
+          "state": "starting",
+          "mode": null,
+          "live_on_air": null,
+          "title": null,
+          "artist": null,
+          "since": null,
+          "alarms": {
+            "count": 0,
+            "worst": null
+          },
+          "age_ms": null
+        }
+      ]
+    }
+  }
+}

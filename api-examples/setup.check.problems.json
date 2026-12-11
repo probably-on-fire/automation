@@ -1,0 +1,67 @@
+{
+  "example": "setup.check.problems",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "A draft with problems: where each is, and a sentence with the fix.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/check",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "stations": [
+        {
+          "name": "WXYZ-FM",
+          "audio_dir": "D:\\Music",
+          "logs_dir": "D:\\Logs",
+          "fallback": {
+            "from": "audio",
+            "folder": null
+          },
+          "outputs": [
+            {
+              "backend": "cpal",
+              "host_api": "WASAPI",
+              "device": "Speakers (USB Audio)",
+              "first_channel": 1
+            }
+          ]
+        },
+        {
+          "name": "KABC-AM",
+          "audio_dir": "D:\\Music",
+          "logs_dir": "D:\\Logs",
+          "fallback": {
+            "from": "audio",
+            "folder": null
+          },
+          "outputs": [
+            {
+              "backend": "cpal",
+              "host_api": "WASAPI",
+              "device": "Speakers (USB Audio)",
+              "first_channel": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "problems": [
+        {
+          "where": "stations[1].audio_dir",
+          "say": "Choose a different folder: this one is used by wxyz-fm."
+        },
+        {
+          "where": "stations[1].outputs[0]",
+          "say": "Channels 1–2 of this device belong to wxyz-fm. Choose another pair or another device."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "example": "commands.set-after",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R3 (engine: live assist), wired by R1",
+  "about": "Flip 'after it: go on / wait' for an item of the part of the log on air, without publishing a log.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "set_after",
+      "item_id": "s0414",
+      "log_date": "2026-12-11",
+      "after": "wait",
+      "reason": "Wait set on the live assist screen (Studio tablet)",
+      "who": "Sam",
+      "request_id": "t8He1wF1p9"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004765,
+      "heard_at": "2026-12-11T20:14:07.65Z",
+      "detail": "after item s0414 (Take It Slow) Aired waits for Start next",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

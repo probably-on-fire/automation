@@ -1,0 +1,21 @@
+{
+  "example": "screens.delete",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "Remove a screen. Its token stops working at once and its live connections are closed.",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/v1/screens/scr-7f3a09",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "removed": true,
+      "id": "scr-7f3a09"
+    }
+  }
+}

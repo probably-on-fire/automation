@@ -1,0 +1,24 @@
+{
+  "example": "waiting.post.403-assistant",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A2",
+  "about": "The assistant's key tried to answer a request (its own or any other).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/waiting/w-20261211-0007",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "decision": "allow",
+      "who": "Claude Desktop"
+    }
+  },
+  "response": {
+    "status": 403,
+    "body": {
+      "error": "Only a person can answer this. An assistant cannot."
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "example": "assistant.get",
+  "kind": "http",
+  "since": "app",
+  "builds": "Assistant team (Project 7); outline only",
+  "about": "Whether an assistant is connected to this station's Aired. (The on-air switch is …/access.)",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/assistant",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "connected": true,
+      "name": "Claude Desktop",
+      "since": "2026-12-11T14:02:00Z"
+    }
+  }
+}

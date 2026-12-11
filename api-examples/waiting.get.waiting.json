@@ -1,0 +1,22 @@
+{
+  "example": "waiting.get.waiting",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A2",
+  "about": "A request still waiting for a person.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/waiting/w-20261211-0007",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "state": "waiting",
+      "by": null,
+      "result": null
+    }
+  }
+}

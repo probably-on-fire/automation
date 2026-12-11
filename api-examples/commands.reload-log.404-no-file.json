@@ -1,0 +1,26 @@
+{
+  "example": "commands.reload-log.404-no-file",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "There is no file of that date in the log folder.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "reload_log",
+      "date": "2026-12-13",
+      "reason": "load Sunday",
+      "request_id": "n2Nk7cL5j3"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "there is no such log file in the log folder"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "example": "alarms.seen",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "Marking an active alarm as seen. It clears nothing: the alarm stays until Aired clears it.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/alarms/seen",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "key": "silence",
+      "who": "Sam"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "key": "silence",
+      "seen": {
+        "by": "Sam (Studio tablet)",
+        "at": "2026-12-11T20:14:09Z"
+      }
+    }
+  }
+}

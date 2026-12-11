@@ -1,0 +1,41 @@
+{
+  "example": "setup.current",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "The settings in force, as a draft. A device named in the settings but no longer present is marked missing, with the closest present name.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/current",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "stations": [
+        {
+          "name": "WXYZ-FM",
+          "audio_dir": "D:\\Music",
+          "logs_dir": "D:\\Logs",
+          "fallback": {
+            "from": "audio",
+            "folder": null
+          },
+          "outputs": [
+            {
+              "backend": "cpal",
+              "host_api": "WASAPI",
+              "device": "Speakers (USB Audio)",
+              "first_channel": 1,
+              "missing": true,
+              "suggest": "Speakers (2- USB Audio)"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

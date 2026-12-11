@@ -1,0 +1,28 @@
+{
+  "example": "commands.409-nothing-playing",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "No sound output of the station is running, so there is nothing to act on (every command but reload_log).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "Skip pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "p4Li5aJ7l5"
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": "nothing is playing: no sound output of this station is running"
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "example": "alarm.no-log",
+  "kind": "alarm",
+  "since": "plan4",
+  "builds": "Plan 4, Task E1",
+  "about": "One alarm with the three parts Plan 4 pins word for word (the facts in it are examples). needs_person and seen are added by track R1.",
+  "alarm": {
+    "key": "no-log",
+    "severity": "critical",
+    "text": "There is no log for right now (Friday 11 December). Aired is playing the fallback audio. Put today's log in the log folder (D:\\Logs). Aired loads it by itself within a few seconds.",
+    "raised": "2026-12-11T20:12:02.5Z",
+    "count": 1,
+    "happened": "There is no log for right now (Friday 11 December).",
+    "doing": "Aired is playing the fallback audio.",
+    "todo": "Put today's log in the log folder (D:\\Logs). Aired loads it by itself within a few seconds.",
+    "needs_person": true,
+    "seen": null
+  }
+}

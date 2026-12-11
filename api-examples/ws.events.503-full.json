@@ -1,0 +1,23 @@
+{
+  "example": "ws.events.503-full",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "This station already has 8 live status connections (or the PC 32).",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/events?token=<token>",
+    "headers": {
+      "Upgrade": "websocket",
+      "Connection": "Upgrade",
+      "Sec-WebSocket-Version": "13",
+      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="
+    }
+  },
+  "response": {
+    "status": 503,
+    "body": {
+      "error": "this station already has 8 live status connections; close a status page and try again"
+    }
+  }
+}

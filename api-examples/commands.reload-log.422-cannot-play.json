@@ -1,0 +1,26 @@
+{
+  "example": "commands.reload-log.422-cannot-play",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The log file cannot be played; the sentence says why. Nothing was loaded.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "reload_log",
+      "date": "2026-12-11",
+      "reason": "fixed the log",
+      "request_id": "o3Mj6bK6k4"
+    }
+  },
+  "response": {
+    "status": 422,
+    "body": {
+      "error": "the log was not loaded: item s0003: time 2026-12-11T09:00:00-05:00 is before the item above it"
+    }
+  }
+}

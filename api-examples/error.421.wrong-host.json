@@ -1,0 +1,21 @@
+{
+  "example": "error.421.wrong-host",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The request's Host header is a name other than this PC's own. Connect by IP address.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations",
+    "headers": {
+      "Authorization": "Bearer <token>",
+      "Host": "studio-pc.local:8787"
+    }
+  },
+  "response": {
+    "status": 421,
+    "body": {
+      "error": "this API answers only to 127.0.0.1, localhost, [::1] or its own address (the Host header)"
+    }
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "example": "carts.get",
+  "kind": "http",
+  "since": "app",
+  "builds": "list: Project 4 track R1; audio: not owned yet (see the contract, section 17)",
+  "about": "The station's hot buttons (carts).",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/carts",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "version": 7,
+      "carts": [
+        {
+          "cart_id": "c01",
+          "name": "Station ID",
+          "audio": "ids/station-id-1.wav",
+          "seconds": 6.0,
+          "page": 1,
+          "position": 1,
+          "symbol": "tag",
+          "colour": "blue",
+          "usable": true
+        },
+        {
+          "cart_id": "c02",
+          "name": "Jingle 1",
+          "audio": "jingles/jingle-1.wav",
+          "seconds": 4.2,
+          "page": 1,
+          "position": 2,
+          "symbol": "note",
+          "colour": "green",
+          "usable": true
+        },
+        {
+          "cart_id": "c03",
+          "name": "Weather bed",
+          "audio": "beds/weather.wav",
+          "seconds": 60.0,
+          "page": 1,
+          "position": 3,
+          "symbol": "cloud",
+          "colour": "grey",
+          "usable": true
+        },
+        {
+          "cart_id": "c04",
+          "name": "Storm warning",
+          "audio": "alerts/storm.wav",
+          "seconds": null,
+          "page": 1,
+          "position": 4,
+          "symbol": "warning",
+          "colour": "amber",
+          "usable": false
+        }
+      ]
+    }
+  }
+}

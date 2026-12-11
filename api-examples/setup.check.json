@@ -1,0 +1,41 @@
+{
+  "example": "setup.check",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "Check a draft of the settings without saving it.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/check",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "stations": [
+        {
+          "name": "WXYZ-FM",
+          "audio_dir": "D:\\Music",
+          "logs_dir": "D:\\Logs",
+          "fallback": {
+            "from": "audio",
+            "folder": null
+          },
+          "outputs": [
+            {
+              "backend": "cpal",
+              "host_api": "WASAPI",
+              "device": "Speakers (USB Audio)",
+              "first_channel": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "problems": []
+    }
+  }
+}

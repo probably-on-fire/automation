@@ -1,0 +1,29 @@
+{
+  "example": "error.403.not-allowed",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "The screen is paired but does not hold the right this route needs. The sentence is shown as it is.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "Skip pressed on the board",
+      "request_id": "b7Yk2mQ0x1"
+    }
+  },
+  "response": {
+    "status": 403,
+    "body": {
+      "error": "This screen (Wall screen) may look but not change what is on air. A station manager can change that under Screens and people.",
+      "code": "not_allowed",
+      "needs": "air"
+    }
+  }
+}

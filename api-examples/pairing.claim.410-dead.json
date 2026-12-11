@@ -1,0 +1,22 @@
+{
+  "example": "pairing.claim.410-dead",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "The code is over 5 minutes old, was used already, or was tried wrongly too often.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/pairing/claim",
+    "body": {
+      "code": "482913",
+      "name": "Studio tablet"
+    }
+  },
+  "response": {
+    "status": 410,
+    "body": {
+      "error": "That code no longer works. Ask for a new one on a screen that is a station manager.",
+      "code": "code_dead"
+    }
+  }
+}

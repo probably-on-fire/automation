@@ -1,0 +1,28 @@
+{
+  "example": "commands.500-failed-part-way",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Aired failed while carrying the command out: it may or may not have been done. The same request id gets this answer again, never a second go.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "Skip pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "r6Jg3yH9n7"
+    }
+  },
+  "response": {
+    "status": 500,
+    "body": {
+      "error": "the supervisor failed while carrying this out; it may or may not have been done: check the status before sending it again"
+    }
+  }
+}

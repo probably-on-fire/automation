@@ -1,0 +1,25 @@
+{
+  "example": "alarms.seen.404",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "The alarm had already cleared.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/alarms/seen",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "key": "silence",
+      "who": "Sam"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "That alarm has already cleared.",
+      "code": "no_such_alarm"
+    }
+  }
+}

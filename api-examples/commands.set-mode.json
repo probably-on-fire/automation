@@ -1,0 +1,32 @@
+{
+  "example": "commands.set-mode",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R3 (engine: live assist), wired by R1",
+  "about": "Turn live assist on for a station. Leaving it ({\"mode\": \"auto\"}) is the same command.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "set_mode",
+      "mode": "assist",
+      "reason": "Live assist held on (Studio tablet)",
+      "who": "Sam",
+      "request_id": "s7If2xG0o8"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004765,
+      "heard_at": "2026-12-11T20:14:07.65Z",
+      "detail": "live assist is on: Aired waits for a person before each item marked to wait",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

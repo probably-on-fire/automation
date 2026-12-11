@@ -1,0 +1,31 @@
+{
+  "example": "commands.reload-log.unchanged",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The file is identical to the version in use: nothing changed. from_block and heard_at are in the past.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "reload_log",
+      "date": "2026-12-11",
+      "reason": "fixed the log",
+      "request_id": "m1Ol8dM4i2"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179701730000,
+      "heard_at": "2026-12-11T19:28:20Z",
+      "detail": "that log is already the one in use (the 2026-12-11 log, version 3); nothing changed",
+      "duplicate": false,
+      "unchanged": true,
+      "date": "2026-12-11"
+    }
+  }
+}

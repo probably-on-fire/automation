@@ -1,0 +1,19 @@
+{
+  "example": "alarm.disk-low",
+  "kind": "alarm",
+  "since": "plan4",
+  "builds": "Plan 4, Task E1",
+  "about": "One alarm with the three parts Plan 4 pins word for word (the facts in it are examples). needs_person and seen are added by track R1.",
+  "alarm": {
+    "key": "disk-low",
+    "severity": "critical",
+    "text": "The disk Aired keeps its audio on is nearly full (1.6 GB left). Aired keeps playing what it already has, but cannot take in new audio. Free some space on drive D:, or ask for help today.",
+    "raised": "2026-12-11T20:12:02.5Z",
+    "count": 1,
+    "happened": "The disk Aired keeps its audio on is nearly full (1.6 GB left).",
+    "doing": "Aired keeps playing what it already has, but cannot take in new audio.",
+    "todo": "Free some space on drive D:, or ask for help today.",
+    "needs_person": true,
+    "seen": null
+  }
+}

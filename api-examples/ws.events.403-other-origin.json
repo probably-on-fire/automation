@@ -1,0 +1,24 @@
+{
+  "example": "ws.events.403-other-origin",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A browser page of another site (its Origin header) tried to open the live status.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/events?token=<token>",
+    "headers": {
+      "Origin": "http://evil.example",
+      "Upgrade": "websocket",
+      "Connection": "Upgrade",
+      "Sec-WebSocket-Version": "13",
+      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="
+    }
+  },
+  "response": {
+    "status": 403,
+    "body": {
+      "error": "the live status opens only from the status page of this PC (the Origin header)"
+    }
+  }
+}

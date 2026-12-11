@@ -1,0 +1,54 @@
+{
+  "example": "setup.devices",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "This computer's sound devices and which station uses each.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/devices",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "devices": [
+        {
+          "backend": "cpal",
+          "host_api": "WASAPI",
+          "name": "Speakers (USB Audio)",
+          "channels": 2,
+          "usual": true,
+          "used_by": [
+            {
+              "station": "wxyz-fm",
+              "output": "main",
+              "first_channel": 1,
+              "on_air": true
+            }
+          ]
+        },
+        {
+          "backend": "cpal",
+          "host_api": "WASAPI",
+          "name": "Line Out (8ch Interface)",
+          "channels": 8,
+          "usual": true,
+          "used_by": []
+        },
+        {
+          "backend": "cpal",
+          "host_api": "ASIO",
+          "name": "8ch Interface ASIO",
+          "channels": 8,
+          "usual": false,
+          "used_by": []
+        }
+      ],
+      "problems": []
+    }
+  }
+}

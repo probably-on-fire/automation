@@ -1,0 +1,28 @@
+{
+  "example": "commands.assistant.400-name-the-item",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A1",
+  "about": "An assistant's skip that does not name its item.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "reason": "listener complaint",
+      "who": "Claude Desktop",
+      "source": "mcp",
+      "request_id": "mcp-53"
+    }
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": "Say which item to skip (its id and log date, from what is on air now), so that nothing else is skipped by mistake.",
+      "code": "name_the_item"
+    }
+  }
+}

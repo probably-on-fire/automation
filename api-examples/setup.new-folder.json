@@ -1,0 +1,25 @@
+{
+  "example": "setup.new-folder",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "Make a folder.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/new-folder",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "parent": "D:\\",
+      "name": "Logs"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "name": "Logs",
+      "path": "D:\\Logs"
+    }
+  }
+}

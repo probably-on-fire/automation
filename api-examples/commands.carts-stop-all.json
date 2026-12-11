@@ -1,0 +1,31 @@
+{
+  "example": "commands.carts-stop-all",
+  "kind": "http",
+  "since": "app",
+  "builds": "list: Project 4 track R1; audio: not owned yet (see the contract, section 17)",
+  "about": "Stop every playing cart. A safe direction: one tap, and it works while the display is not live.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "carts_stop_all",
+      "reason": "Stop carts pressed (Studio tablet)",
+      "who": "Sam",
+      "request_id": "a5Ax4pY8w6"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702005500,
+      "heard_at": "2026-12-11T20:14:15Z",
+      "detail": "stopped 2 carts",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

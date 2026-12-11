@@ -1,0 +1,24 @@
+{
+  "example": "waiting.get.withdrawn",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A2",
+  "about": "Allow was pressed, but the item had ended by then: nothing was skipped. result is Aired's own refusal.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/waiting/w-20261211-0007",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "state": "withdrawn",
+      "by": "Sam",
+      "result": {
+        "error": "item s0412 (Blue Sky Morning) is no longer the item on air (it is now item i0413 (Station ID)), so nothing was skipped"
+      }
+    }
+  }
+}

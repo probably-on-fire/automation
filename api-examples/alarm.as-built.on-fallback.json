@@ -1,0 +1,14 @@
+{
+  "example": "alarm.as-built.on-fallback",
+  "kind": "alarm",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The fallback alarm as Aired writes it today (both engines stopped).",
+  "alarm": {
+    "key": "on-fallback",
+    "severity": "critical",
+    "text": "The station is playing its fallback audio because both engines stopped.",
+    "raised": "2026-12-11T20:12:02.5Z",
+    "count": 1
+  }
+}

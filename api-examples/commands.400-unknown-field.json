@@ -1,0 +1,25 @@
+{
+  "example": "commands.400-unknown-field",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A body field this Aired does not know. Unknown request fields are refused, never ignored.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "after": "x",
+      "reason": "wrong song"
+    }
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": "the body is not a command: unknown field `after`, expected one of `command`, `item_id`, `log_date`, `date`, `reason`, `who`, `request_id`, `source` at line 1 column 28"
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "example": "setup.progress",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "How far each station's library has got.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/progress",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "stations": [
+        {
+          "station": "wxyz-fm",
+          "files_seen": 1243,
+          "files_ready": 312,
+          "files_refused": 2,
+          "fallback_ready": false
+        }
+      ]
+    }
+  }
+}

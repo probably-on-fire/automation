@@ -1,0 +1,57 @@
+{
+  "example": "me.assistant",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "The assistant's key. It holds no rights of a screen: what it may do is the Plan 4 table (section 3.4 of the contract).",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/me",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "contract": 2,
+      "kind": "assistant",
+      "id": null,
+      "name": "Assistant",
+      "pinned_simple": false,
+      "this_pc": true,
+      "stations": [
+        {
+          "id": "wxyz-fm",
+          "name": "WXYZ-FM",
+          "rights": []
+        },
+        {
+          "id": "kabc-am",
+          "name": "KABC-AM",
+          "rights": []
+        }
+      ],
+      "capabilities": [
+        "roles",
+        "pairing",
+        "overview",
+        "events_short",
+        "alarm_parts",
+        "alarm_seen",
+        "contact",
+        "settings",
+        "setup",
+        "assistant_requests",
+        "library",
+        "library_audio",
+        "log_edit",
+        "log_versions",
+        "live_assist",
+        "carts",
+        "assistant",
+        "app_served"
+      ]
+    }
+  }
+}

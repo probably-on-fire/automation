@@ -1,0 +1,24 @@
+{
+  "example": "error.405.wrong-method",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The wrong method. The Allow header names the right one.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/status",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 405,
+    "headers": {
+      "Allow": "GET"
+    },
+    "body": {
+      "error": "this route answers GET only"
+    }
+  }
+}

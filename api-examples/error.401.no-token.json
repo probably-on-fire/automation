@@ -1,0 +1,20 @@
+{
+  "example": "error.401.no-token",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "No token, or a wrong one. Also what an open screen gets after the token changed or the screen was removed.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations"
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "WWW-Authenticate": "Bearer"
+    },
+    "body": {
+      "error": "this needs the API token: Authorization: Bearer <the token in the runtime folder's api-token file>"
+    }
+  }
+}

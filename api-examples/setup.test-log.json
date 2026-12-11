@@ -1,0 +1,26 @@
+{
+  "example": "setup.test-log",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "Make a test log for today and tomorrow from the audio folder.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/test-log",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "station": "wxyz-fm"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "made": [
+        "2026-12-11",
+        "2026-12-12"
+      ]
+    }
+  }
+}

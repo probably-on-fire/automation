@@ -1,0 +1,33 @@
+{
+  "example": "commands.play-now",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Play an item of the part of the log on air that has not started: everything before it is skipped.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "play_now",
+      "item_id": "p0415",
+      "log_date": "2026-12-11",
+      "reason": "Play now pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "i7Sp2hQ0e8"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004765,
+      "heard_at": "2026-12-11T20:14:07.65Z",
+      "detail": "item p0415 (Weather sponsor) plays now (3 item(s) skipped)",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

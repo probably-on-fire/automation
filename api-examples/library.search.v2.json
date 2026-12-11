@@ -1,0 +1,58 @@
+{
+  "example": "library.search.v2",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R4 (library), wired by R1",
+  "about": "The same search once track R4 has added id (for the audio route), intro_seconds and last_aired to each item.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/library?q=harbour+lights&limit=20",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "items": [
+        {
+          "path": "music/harbour-lights/blue-sky-morning.wav",
+          "category": "music",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "seconds": 239.0,
+          "usable": true,
+          "why_not": null,
+          "id": "f-3k9x0a2m",
+          "intro_seconds": 11.0,
+          "last_aired": "2026-12-08T15:22:00-05:00"
+        },
+        {
+          "path": "music/harbour-lights/night-ferry.wav",
+          "category": "music",
+          "title": "Night Ferry",
+          "artist": "The Harbour Lights",
+          "seconds": 252.0,
+          "usable": true,
+          "why_not": null,
+          "id": "f-7c1d5e8q",
+          "intro_seconds": 4.5,
+          "last_aired": null
+        },
+        {
+          "path": "promos/harbour-lights-promo.wav",
+          "category": "promos",
+          "title": null,
+          "artist": null,
+          "seconds": null,
+          "usable": false,
+          "why_not": "the file is cut off",
+          "id": null,
+          "intro_seconds": null,
+          "last_aired": null
+        }
+      ],
+      "more": false
+    }
+  }
+}

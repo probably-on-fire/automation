@@ -1,0 +1,22 @@
+{
+  "example": "setup.403-not-this-pc",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "Every setup route is refused unless the connection comes from the station PC itself.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/devices",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 403,
+    "body": {
+      "error": "Setting up Aired can only be done on the station PC itself.",
+      "code": "not_this_pc"
+    }
+  }
+}

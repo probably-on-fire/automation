@@ -1,0 +1,78 @@
+{
+  "example": "settings.get",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "The settings a station manager can change from a screen, each with its words and whether it takes effect when Aired next starts. Secrets are never here.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/settings",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "settings": [
+        {
+          "key": "name",
+          "value": "WXYZ-FM",
+          "kind": "text",
+          "needs_restart": false,
+          "label": "Station name",
+          "says": "The name shown on every screen."
+        },
+        {
+          "key": "silence_seconds",
+          "value": 20,
+          "kind": "whole_number",
+          "min": 0,
+          "max": 600,
+          "needs_restart": true,
+          "label": "Silence time",
+          "says": "How long the programme may be silent before Aired plays the fallback audio. 0 turns this off."
+        },
+        {
+          "key": "target_lufs",
+          "value": -16.0,
+          "kind": "number",
+          "min": -30.0,
+          "max": -8.0,
+          "needs_restart": true,
+          "label": "Loudness target",
+          "says": "How loud Aired makes every item."
+        },
+        {
+          "key": "lookahead_blocks",
+          "value": 30,
+          "kind": "whole_number",
+          "min": 10,
+          "max": 50,
+          "needs_restart": true,
+          "label": "Look-ahead",
+          "says": "How far ahead of the air Aired prepares audio, in hundredths of a second. A button is heard this much later, plus 0.2 seconds."
+        },
+        {
+          "key": "assist_auto_start_seconds",
+          "value": 10,
+          "kind": "whole_number",
+          "min": 0,
+          "max": 600,
+          "needs_restart": false,
+          "label": "Live assist: start by itself after",
+          "says": "In live assist, how long Aired waits for you before it starts the next item itself. 0 means it waits for ever: the station is silent until someone presses Start next."
+        },
+        {
+          "key": "allow_lan",
+          "value": true,
+          "kind": "yes_no",
+          "needs_restart": true,
+          "whole_pc": true,
+          "label": "Allow screens on this network",
+          "says": "Lets other devices in this building use Aired. Only on a network you trust."
+        }
+      ]
+    }
+  }
+}

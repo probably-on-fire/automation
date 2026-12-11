@@ -1,0 +1,132 @@
+{
+  "example": "log.check.problems",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "A dry run of a draft that would not play. Each problem is a sentence to show beside its item. Still 200: the check itself worked.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/log/check?date=2026-12-11",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "aired_log": 1,
+      "station": "wxyz-fm",
+      "date": "2026-12-11",
+      "items": [
+        {
+          "id": "i0400",
+          "kind": "id",
+          "audio": "ids/top-of-hour.wav",
+          "time": "2026-12-11T15:00:00-05:00",
+          "timing": "hard",
+          "segue": "cut",
+          "droppable": false,
+          "hour": 15,
+          "title": "Top-of-hour ID"
+        },
+        {
+          "id": "s0412",
+          "kind": "song",
+          "audio": "music/harbour-lights/blue-sky-morning.wav",
+          "time": "2026-12-11T15:12:10-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 15,
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights"
+        },
+        {
+          "id": "i0413",
+          "kind": "id",
+          "audio": "ids/station-id-9.wav",
+          "time": "2026-12-11T15:16:10-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 15,
+          "title": "Station ID"
+        },
+        {
+          "id": "s0414",
+          "kind": "song",
+          "audio": "music/marta-reyes/take-it-slow.wav",
+          "time": "2026-12-11T15:10:00-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 15,
+          "title": "Take It Slow",
+          "artist": "Marta Reyes"
+        },
+        {
+          "id": "p0415",
+          "kind": "spot",
+          "audio": "spots/weather-sponsor.wav",
+          "time": "2026-12-11T15:19:44-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 15,
+          "break_id": "B1520",
+          "title": "Weather sponsor"
+        },
+        {
+          "id": "n0500",
+          "kind": "spot",
+          "audio": "news/news-1600.wav",
+          "time": "2026-12-11T16:00:00-05:00",
+          "timing": "hard",
+          "segue": "cut",
+          "droppable": false,
+          "hour": 16,
+          "title": "News"
+        },
+        {
+          "id": "s0501",
+          "kind": "song",
+          "audio": "music/harbour-lights/night-ferry.wav",
+          "time": "2026-12-11T16:03:00-05:00",
+          "timing": "soft",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 16,
+          "title": "Night Ferry",
+          "artist": "The Harbour Lights"
+        },
+        {
+          "id": "p0502",
+          "kind": "spot",
+          "audio": "spots/acme-tyres-30.wav",
+          "time": "2026-12-11T16:07:12-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 16,
+          "break_id": "B1607",
+          "title": "Acme Tyres 30s"
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "ok": false,
+      "problems": [
+        {
+          "item_id": "i0413",
+          "say": "\"Station ID\" uses a file that is not in the audio folder (ids/station-id-9.wav)."
+        },
+        {
+          "item_id": "s0414",
+          "say": "\"Take It Slow\" is timed before the item above it. Times must not go backwards."
+        }
+      ],
+      "warnings": [],
+      "plan": null
+    }
+  }
+}

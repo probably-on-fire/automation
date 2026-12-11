@@ -1,0 +1,20 @@
+{
+  "example": "status.503.not-ready",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Aired has not made its first status yet (it is starting).",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/status",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 503,
+    "body": {
+      "error": "the status is not ready yet; try again in a moment"
+    }
+  }
+}

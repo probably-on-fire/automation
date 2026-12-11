@@ -1,0 +1,21 @@
+{
+  "example": "error.413.body-too-large",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A body over 64 KB (refused from its Content-Length, without being read).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>",
+      "Content-Length": "70000"
+    }
+  },
+  "response": {
+    "status": 413,
+    "body": {
+      "error": "the request body is larger than 64 KB"
+    }
+  }
+}

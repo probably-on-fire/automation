@@ -1,0 +1,33 @@
+{
+  "example": "commands.start-next",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R3 (engine: live assist), wired by R1",
+  "about": "Start the item Aired is waiting on. It names the item it expects to start.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "start_next",
+      "item_id": "i0413",
+      "log_date": "2026-12-11",
+      "reason": "Start next pressed (Studio tablet)",
+      "who": "Sam",
+      "request_id": "u9Gd0vE2q0"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702017765,
+      "heard_at": "2026-12-11T20:16:17.65Z",
+      "detail": "started item i0413 (Station ID)",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

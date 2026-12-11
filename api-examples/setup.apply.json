@@ -1,0 +1,41 @@
+{
+  "example": "setup.apply",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "Save the draft. Aired then starts itself again (stations on air are not touched); the app loses its connection for a few seconds and connects again.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/apply",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "stations": [
+        {
+          "name": "WXYZ-FM",
+          "audio_dir": "D:\\Music",
+          "logs_dir": "D:\\Logs",
+          "fallback": {
+            "from": "audio",
+            "folder": null
+          },
+          "outputs": [
+            {
+              "backend": "cpal",
+              "host_api": "WASAPI",
+              "device": "Speakers (USB Audio)",
+              "first_channel": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "restarting": true
+    }
+  }
+}

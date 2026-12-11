@@ -1,0 +1,31 @@
+{
+  "example": "commands.reload-log",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Reload the station's current log (no date given: Aired chooses the date and says which).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "reload_log",
+      "reason": "fixed today's log",
+      "who": "Sam",
+      "request_id": "l0Pm9eN3h1"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702005000,
+      "heard_at": "2026-12-11T20:14:10Z",
+      "detail": "the 2026-12-11 log was loaded as version 4",
+      "duplicate": false,
+      "unchanged": false,
+      "date": "2026-12-11"
+    }
+  }
+}

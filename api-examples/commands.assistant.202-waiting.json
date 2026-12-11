@@ -1,0 +1,31 @@
+{
+  "example": "commands.assistant.202-waiting",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A2",
+  "about": "An on-air command from the assistant's key with the switch on: nothing happens yet; it waits for a person.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "This song is on the do-not-play list for today.",
+      "who": "Claude Desktop",
+      "source": "mcp",
+      "request_id": "mcp-51"
+    }
+  },
+  "response": {
+    "status": 202,
+    "body": {
+      "waiting_id": "w-20261211-0007",
+      "expires_at": "2026-12-11T20:14:50Z",
+      "say": "Waiting for a person at the station to press Allow. Nothing has changed on air."
+    }
+  }
+}

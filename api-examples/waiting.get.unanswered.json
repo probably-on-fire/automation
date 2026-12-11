@@ -1,0 +1,22 @@
+{
+  "example": "waiting.get.unanswered",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A2",
+  "about": "Nobody answered within 45 seconds. Nothing was done.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/waiting/w-20261211-0007",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "state": "unanswered",
+      "by": null,
+      "result": null
+    }
+  }
+}

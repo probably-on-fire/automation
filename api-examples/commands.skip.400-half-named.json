@@ -1,0 +1,25 @@
+{
+  "example": "commands.skip.400-half-named",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "item_id without log_date (or the other way round).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "reason": "wrong song"
+    }
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": "a skip that names its item needs both item_id and log_date"
+    }
+  }
+}

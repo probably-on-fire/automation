@@ -1,0 +1,28 @@
+{
+  "example": "assistant.messages.post",
+  "kind": "http",
+  "since": "app",
+  "builds": "Assistant team (Project 7); outline only",
+  "about": "Ask the assistant something. The answer arrives later, in the conversation.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/assistant/messages",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "text": "What aired at 3:15?",
+      "about": {
+        "alarm_key": null
+      },
+      "who": "Sam",
+      "request_id": "ask-6Dw3oX9x7"
+    }
+  },
+  "response": {
+    "status": 202,
+    "body": {
+      "message_id": "m-0042"
+    }
+  }
+}

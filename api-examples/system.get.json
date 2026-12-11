@@ -1,0 +1,28 @@
+{
+  "example": "system.get",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task 0.2",
+  "about": "What this Aired is. Either key may ask.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/system",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "version": "0.4.0",
+      "os": "windows",
+      "setup_needed": false,
+      "stations": [
+        "wxyz-fm",
+        "kabc-am"
+      ],
+      "data_dir": "C:\\ProgramData\\Aired",
+      "run_mode": "background"
+    }
+  }
+}

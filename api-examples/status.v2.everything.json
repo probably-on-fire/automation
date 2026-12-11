@@ -1,0 +1,150 @@
+{
+  "example": "status.v2.everything",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "Every field this contract adds to the status, in one answer: assistant_on_air, waiting, summary (Plan 4); name, local_time, log_date, log_version, alarm needs_person and seen (R1); assist (R3); carts. Fields owned by Project 6 (live, streams, outputs[].live_class) are not shown here.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/status",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "station": "wxyz-fm",
+      "time": "2026-12-11T20:14:07.25Z",
+      "playhead_block": 179702004725,
+      "stopped": false,
+      "now": {
+        "item_id": "s0412",
+        "log_date": "2026-12-11",
+        "kind": "song",
+        "title": "Blue Sky Morning",
+        "artist": "The Harbour Lights",
+        "started": "2026-12-11T15:12:15-05:00",
+        "ends": "2026-12-11T15:16:14-05:00",
+        "progress_ms": 112250
+      },
+      "next": [
+        {
+          "item_id": "i0413",
+          "log_date": "2026-12-11",
+          "kind": "id",
+          "title": "Station ID",
+          "artist": null,
+          "started": "2026-12-11T15:16:14-05:00",
+          "ends": "2026-12-11T15:16:20-05:00",
+          "progress_ms": 0
+        },
+        {
+          "item_id": "s0414",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Take It Slow",
+          "artist": "Marta Reyes",
+          "started": "2026-12-11T15:16:20-05:00",
+          "ends": "2026-12-11T15:19:48-05:00",
+          "progress_ms": 0
+        },
+        {
+          "item_id": "p0415",
+          "log_date": "2026-12-11",
+          "kind": "spot",
+          "title": "Weather sponsor",
+          "artist": null,
+          "started": "2026-12-11T15:19:48-05:00",
+          "ends": "2026-12-11T15:20:18-05:00",
+          "progress_ms": 0
+        }
+      ],
+      "next_hard": {
+        "time": "2026-12-11T16:00:00-05:00",
+        "in_ms": 2752750
+      },
+      "outputs": [
+        {
+          "name": "main",
+          "device": "Speakers (USB Audio)",
+          "running": true,
+          "playing": true,
+          "source": "a",
+          "peak_l": -12.3,
+          "peak_r": -11.8,
+          "offset_ms": 0.4,
+          "ppm": 3.5
+        }
+      ],
+      "engines": [
+        {
+          "role": "a",
+          "running": true,
+          "pid": 4120,
+          "restarts": 0
+        },
+        {
+          "role": "b",
+          "running": true,
+          "pid": 4121,
+          "restarts": 0
+        }
+      ],
+      "fallback_ready": true,
+      "alarms": [
+        {
+          "key": "file-missing:p0415",
+          "severity": "warning",
+          "text": "The log asked for \"Acme Tyres 30s\", but that file is not in the audio folder. Aired played another item in its place and recorded this one as not aired. Add the file to the audio folder (D:\\Music) before it is next due.",
+          "raised": "2026-12-11T20:12:02.5Z",
+          "count": 1,
+          "happened": "The log asked for \"Acme Tyres 30s\", but that file is not in the audio folder.",
+          "doing": "Aired played another item in its place and recorded this one as not aired.",
+          "todo": "Add the file to the audio folder (D:\\Music) before it is next due.",
+          "needs_person": true,
+          "seen": {
+            "by": "Sam (Studio tablet)",
+            "at": "2026-12-11T20:13:40Z"
+          }
+        }
+      ],
+      "disk_free_bytes": 412316860416,
+      "age_ms": 40,
+      "assistant_on_air": true,
+      "waiting": [
+        {
+          "id": "w-20261211-0007",
+          "command": "skip",
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "sentence": "Skip \"Blue Sky Morning\" by The Harbour Lights, which is on air now",
+          "reason": "This song is on the do-not-play list for today.",
+          "asked_by": "Claude Desktop",
+          "asked_at": "2026-12-11T20:14:05Z",
+          "expires_at": "2026-12-11T20:14:50Z"
+        }
+      ],
+      "summary": {
+        "colour": "amber",
+        "text": "ON AIR — 1 thing needs attention"
+      },
+      "name": "WXYZ-FM",
+      "local_time": "2026-12-11T15:14:07.25-05:00",
+      "log_date": "2026-12-11",
+      "log_version": 3,
+      "assist": {
+        "mode": "auto",
+        "auto_start_seconds": 10,
+        "waiting_for_start": null
+      },
+      "carts": [
+        {
+          "cart_id": "c03",
+          "name": "Weather bed",
+          "remaining_ms": 21400
+        }
+      ]
+    }
+  }
+}

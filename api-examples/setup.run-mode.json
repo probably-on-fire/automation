@@ -1,0 +1,24 @@
+{
+  "example": "setup.run-mode",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "Switch between running in the background and starting when a person signs in.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/run-mode",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "mode": "signed-in",
+      "user": "studio"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "changed": true
+    }
+  }
+}

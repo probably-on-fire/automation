@@ -1,0 +1,34 @@
+{
+  "example": "access.get",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A1",
+  "about": "Whether an assistant may ask to change what is on air, how long a request waits, and the requests waiting now.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/access",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "assistant_on_air": true,
+      "confirm_seconds": 45,
+      "waiting": [
+        {
+          "id": "w-20261211-0007",
+          "command": "skip",
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "sentence": "Skip \"Blue Sky Morning\" by The Harbour Lights, which is on air now",
+          "reason": "This song is on the do-not-play list for today.",
+          "asked_by": "Claude Desktop",
+          "asked_at": "2026-12-11T20:14:05Z",
+          "expires_at": "2026-12-11T20:14:50Z"
+        }
+      ]
+    }
+  }
+}

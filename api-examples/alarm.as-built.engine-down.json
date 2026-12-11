@@ -1,0 +1,14 @@
+{
+  "example": "alarm.as-built.engine-down",
+  "kind": "alarm",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "One engine not running, as written today.",
+  "alarm": {
+    "key": "engine-down:a",
+    "severity": "warning",
+    "text": "Engine A is not running; the supervisor is starting it again.",
+    "raised": "2026-12-11T20:12:02.5Z",
+    "count": 1
+  }
+}

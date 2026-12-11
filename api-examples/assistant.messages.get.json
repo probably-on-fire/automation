@@ -1,0 +1,48 @@
+{
+  "example": "assistant.messages.get",
+  "kind": "http",
+  "since": "app",
+  "builds": "Assistant team (Project 7); outline only",
+  "about": "The conversation since a message, oldest first: what was asked, what the assistant answered, what it looked at and what it did.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/assistant/messages?after=m-0041",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "messages": [
+        {
+          "id": "m-0042",
+          "from": "person",
+          "who": "Sam (Studio tablet)",
+          "time": "2026-12-11T20:14:20Z",
+          "text": "What aired at 3:15?",
+          "looked_at": [],
+          "did": []
+        },
+        {
+          "id": "m-0043",
+          "from": "assistant",
+          "who": "Claude Desktop",
+          "time": "2026-12-11T20:14:24Z",
+          "text": "At 3:15 pm Blue Sky Morning by The Harbour Lights was on air. It started at 3:12:15 pm.",
+          "looked_at": [
+            {
+              "what": "aired",
+              "date": "2026-12-11",
+              "from": "15:00",
+              "to": "15:30",
+              "label": "what aired, 3:00 to 3:30 pm"
+            }
+          ],
+          "did": []
+        }
+      ],
+      "more": false
+    }
+  }
+}

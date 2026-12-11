@@ -1,0 +1,17 @@
+{
+  "example": "ws.events.400-unknown-query",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Today the live status route takes only token= in its query. An app must not send rate= or short= unless the capability events_short is listed.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/events?rate=1&short=1&token=<token>"
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": "the only query parameter here is token=<the API token>"
+    }
+  }
+}

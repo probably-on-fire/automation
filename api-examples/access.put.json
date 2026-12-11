@@ -1,0 +1,27 @@
+{
+  "example": "access.put",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A1",
+  "about": "Turning the assistant's on-air switch on. A person only; audited as command set_access.",
+  "request": {
+    "method": "PUT",
+    "path": "/api/v1/stations/wxyz-fm/access",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "assistant_on_air": true,
+      "who": "Sam",
+      "reason": "trying the assistant this afternoon"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "assistant_on_air": true,
+      "confirm_seconds": 45,
+      "waiting": []
+    }
+  }
+}

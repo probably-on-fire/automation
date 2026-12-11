@@ -1,0 +1,33 @@
+{
+  "example": "commands.skip",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A skip that names the item meant, with a request id. This is the only form of skip an app sends.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "Skip pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "b7Yk2mQ0x1"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004765,
+      "heard_at": "2026-12-11T20:14:07.65Z",
+      "detail": "skipped item s0412 (Blue Sky Morning)",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

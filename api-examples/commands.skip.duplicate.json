@@ -1,0 +1,33 @@
+{
+  "example": "commands.skip.duplicate",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The same request id again within 10 minutes: the first answer again, marked duplicate, and nothing done a second time.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "Skip pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "b7Yk2mQ0x1"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004765,
+      "heard_at": "2026-12-11T20:14:07.65Z",
+      "detail": "skipped item s0412 (Blue Sky Morning)",
+      "duplicate": true,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

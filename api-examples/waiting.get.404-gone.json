@@ -1,0 +1,20 @@
+{
+  "example": "waiting.get.404-gone",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A2",
+  "about": "The request is more than 10 minutes over, or Aired was restarted meanwhile.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/waiting/w-20261211-0007",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "that request is gone; nothing was done"
+    }
+  }
+}

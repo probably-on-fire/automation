@@ -1,0 +1,14 @@
+{
+  "example": "alarm.as-built.no-log",
+  "kind": "alarm",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "No log for this moment, as written today.",
+  "alarm": {
+    "key": "no-log",
+    "severity": "critical",
+    "text": "There is no log for this moment, so the engines have nothing to play.",
+    "raised": "2026-12-11T20:12:02.5Z",
+    "count": 4
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "example": "commands.400-unknown-command",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A command this Aired does not know. An app must check the capabilities before sending a new command (section 4 of the contract).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "start_next",
+      "item_id": "i0413",
+      "log_date": "2026-12-11",
+      "reason": "Start next pressed"
+    }
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": "command must be one of skip, stop, resume, play_now, reload_log"
+    }
+  }
+}

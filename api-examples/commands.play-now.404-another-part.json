@@ -1,0 +1,28 @@
+{
+  "example": "commands.play-now.404-another-part",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The item is not in the part of the log on air now.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "play_now",
+      "item_id": "n0500",
+      "log_date": "2026-12-11",
+      "reason": "Play now pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "k9Qn0fO2g0"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "item n0500 of the 2026-12-11 log is not in the part of the log on air now (up to its next timed event)"
+    }
+  }
+}

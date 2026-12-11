@@ -1,0 +1,25 @@
+{
+  "example": "access.put.403-assistant",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A1",
+  "about": "The assistant's key tried to change the switch.",
+  "request": {
+    "method": "PUT",
+    "path": "/api/v1/stations/wxyz-fm/access",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "assistant_on_air": true,
+      "who": "Claude Desktop",
+      "reason": "to be helpful"
+    }
+  },
+  "response": {
+    "status": 403,
+    "body": {
+      "error": "Only a person can change this. An assistant cannot."
+    }
+  }
+}

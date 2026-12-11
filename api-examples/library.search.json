@@ -1,0 +1,49 @@
+{
+  "example": "library.search",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A3",
+  "about": "Search the station's library. Words are joined with + (nothing else is decoded); all must match title, artist or path.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/library?q=harbour+lights&limit=20",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "items": [
+        {
+          "path": "music/harbour-lights/blue-sky-morning.wav",
+          "category": "music",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "seconds": 239.0,
+          "usable": true,
+          "why_not": null
+        },
+        {
+          "path": "music/harbour-lights/night-ferry.wav",
+          "category": "music",
+          "title": "Night Ferry",
+          "artist": "The Harbour Lights",
+          "seconds": 252.0,
+          "usable": true,
+          "why_not": null
+        },
+        {
+          "path": "promos/harbour-lights-promo.wav",
+          "category": "promos",
+          "title": null,
+          "artist": null,
+          "seconds": null,
+          "usable": false,
+          "why_not": "the file is cut off"
+        }
+      ],
+      "more": false
+    }
+  }
+}

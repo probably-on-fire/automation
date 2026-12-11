@@ -1,0 +1,458 @@
+{
+  "example": "scenario.engines-stopped",
+  "kind": "scenario",
+  "since": "app",
+  "builds": "Project 4, track R2 (mock server)",
+  "about": "Both engines stop. Within about a third of a second the output plays the fallback audio; after a second on it the on-fallback alarm is raised; Aired restarts the engines and the programme returns. (The three parts of engine-down here are an illustration: Plan 4 task E1 writes the real words.)",
+  "mock_button": "Stop the engines",
+  "steps": [
+    {
+      "at_ms": 0,
+      "what": "Normal.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:14:07.25Z",
+        "playhead_block": 179702004725,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 112250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 10
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "ON AIR",
+        "top_line": "EVERYTHING IS FINE",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ]
+      }
+    },
+    {
+      "at_ms": 500,
+      "what": "The engines are gone and the output has run out of prepared audio: it plays the fallback. No alarm yet.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:14:07.75Z",
+        "playhead_block": 179702004775,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 112250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "fallback",
+            "peak_l": -16.0,
+            "peak_r": -16.2,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": false,
+            "pid": null,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": false,
+            "pid": null,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 10
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "FALLBACK",
+        "headline_line": "Fallback audio is on air",
+        "under_headline": "The log is at: Blue Sky Morning",
+        "progress_bar": false,
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ]
+      }
+    },
+    {
+      "at_ms": 2000,
+      "what": "Over a second on the fallback: on-fallback is raised, and engine-down for each engine.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:14:09.25Z",
+        "playhead_block": 179702004925,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 112250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "fallback",
+            "peak_l": -16.0,
+            "peak_r": -16.2,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": false,
+            "pid": null,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": false,
+            "pid": null,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [
+          {
+            "key": "on-fallback",
+            "severity": "critical",
+            "text": "The station's programme stopped reaching the air. Aired is playing the fallback audio and restarting its players. This usually takes a few seconds. Nothing yet. If this is still here in two minutes, press Copy a report and send it to whoever looks after Aired.",
+            "raised": "2026-12-11T20:14:09.2Z",
+            "count": 1,
+            "happened": "The station's programme stopped reaching the air.",
+            "doing": "Aired is playing the fallback audio and restarting its players. This usually takes a few seconds.",
+            "todo": "Nothing yet. If this is still here in two minutes, press Copy a report and send it to whoever looks after Aired.",
+            "needs_person": false,
+            "seen": null
+          },
+          {
+            "key": "engine-down:a",
+            "severity": "warning",
+            "text": "One of Aired's two players stopped. Aired is starting it again. You do not need to do anything.",
+            "raised": "2026-12-11T20:14:09.2Z",
+            "count": 1,
+            "happened": "One of Aired's two players stopped.",
+            "doing": "Aired is starting it again.",
+            "todo": "You do not need to do anything.",
+            "needs_person": false,
+            "seen": null
+          },
+          {
+            "key": "engine-down:b",
+            "severity": "warning",
+            "text": "One of Aired's two players stopped. Aired is starting it again. You do not need to do anything.",
+            "raised": "2026-12-11T20:14:09.2Z",
+            "count": 1,
+            "happened": "One of Aired's two players stopped.",
+            "doing": "Aired is starting it again.",
+            "todo": "You do not need to do anything.",
+            "needs_person": false,
+            "seen": null
+          }
+        ],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 5
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": "URGENT: The station's programme stopped reaching the air.",
+        "headline": "FALLBACK",
+        "top_line": "AIRED IS HANDLING A PROBLEM — nothing for you to do",
+        "alarm_button": "URGENT: 1",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ]
+      }
+    },
+    {
+      "at_ms": 6000,
+      "what": "The engines run again and the output plays engine A. on-fallback clears 2 seconds later.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:14:15.25Z",
+        "playhead_block": 179702005525,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 120250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 5210,
+            "restarts": 1
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 5214,
+            "restarts": 1
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 5
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "ON AIR",
+        "top_line": "EVERYTHING IS FINE",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ]
+      }
+    }
+  ]
+}

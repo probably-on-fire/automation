@@ -1,0 +1,30 @@
+{
+  "example": "commands.assistant.429-too-many-waiting",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A2",
+  "about": "Three requests are already waiting for a person on this station (or six were asked in ten minutes: code asked_too_often).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "This song is on the do-not-play list for today.",
+      "who": "Claude Desktop",
+      "source": "mcp",
+      "request_id": "mcp-58"
+    }
+  },
+  "response": {
+    "status": 429,
+    "body": {
+      "error": "Not done. Too many requests are already waiting for a person. Wait a minute.",
+      "code": "too_many_waiting"
+    }
+  }
+}

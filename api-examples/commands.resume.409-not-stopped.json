@@ -1,0 +1,25 @@
+{
+  "example": "commands.resume.409-not-stopped",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A resume when the station is not stopped.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "resume",
+      "reason": "all clear",
+      "request_id": "h6Tq3iR9d7"
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": "the station is not stopped"
+    }
+  }
+}

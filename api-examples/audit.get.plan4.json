@@ -1,0 +1,85 @@
+{
+  "example": "audit.get.plan4",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task 0.2",
+  "about": "Audit lines once Plan 4 has landed: each also says principal and confirmed_by; an assistant's request is 'asked', then 'done' with the person who pressed Allow (or declined, unanswered, withdrawn).",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/audit",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "audit": [
+        {
+          "time": "2026-12-11T20:14:05.0Z",
+          "station": "wxyz-fm",
+          "who": "Claude Desktop",
+          "source": "mcp",
+          "principal": "assistant",
+          "confirmed_by": null,
+          "command": "skip",
+          "args": {
+            "item_id": "s0412",
+            "log_date": "2026-12-11"
+          },
+          "reason": "This song is on the do-not-play list for today.",
+          "request_id": "mcp-51",
+          "result": "asked"
+        },
+        {
+          "time": "2026-12-11T20:14:19.3Z",
+          "station": "wxyz-fm",
+          "who": "Claude Desktop",
+          "source": "mcp",
+          "principal": "assistant",
+          "confirmed_by": "Sam",
+          "command": "skip",
+          "args": {
+            "item_id": "s0412",
+            "log_date": "2026-12-11"
+          },
+          "reason": "This song is on the do-not-play list for today.",
+          "request_id": "mcp-51",
+          "result": "done",
+          "from_block": 179702005980,
+          "detail": "skipped item s0412 (Blue Sky Morning)"
+        },
+        {
+          "time": "2026-12-11T20:20:00.0Z",
+          "station": "wxyz-fm",
+          "who": "Claude Desktop",
+          "source": "mcp",
+          "principal": "assistant",
+          "confirmed_by": null,
+          "command": "stop",
+          "args": {},
+          "reason": "asked to",
+          "request_id": "mcp-52",
+          "result": "refused",
+          "error": "An assistant can never stop a station. A person can press Stop on the Aired page.",
+          "code": "never_for_assistant"
+        },
+        {
+          "time": "2026-12-11T20:21:00.0Z",
+          "station": "wxyz-fm",
+          "who": "Sam",
+          "source": "page",
+          "principal": "operator",
+          "confirmed_by": null,
+          "command": "set_access",
+          "args": {
+            "assistant_on_air": false
+          },
+          "reason": "end of shift",
+          "request_id": null,
+          "result": "done"
+        }
+      ]
+    }
+  }
+}

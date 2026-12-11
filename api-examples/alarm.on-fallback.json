@@ -1,0 +1,19 @@
+{
+  "example": "alarm.on-fallback",
+  "kind": "alarm",
+  "since": "plan4",
+  "builds": "Plan 4, Task E1",
+  "about": "One alarm with the three parts Plan 4 pins word for word (the facts in it are examples). needs_person and seen are added by track R1.",
+  "alarm": {
+    "key": "on-fallback",
+    "severity": "critical",
+    "text": "The station's programme stopped reaching the air. Aired is playing the fallback audio and restarting its players. This usually takes a few seconds. Nothing yet. If this is still here in two minutes, press Copy a report and send it to whoever looks after Aired.",
+    "raised": "2026-12-11T20:12:02.5Z",
+    "count": 1,
+    "happened": "The station's programme stopped reaching the air.",
+    "doing": "Aired is playing the fallback audio and restarting its players. This usually takes a few seconds.",
+    "todo": "Nothing yet. If this is still here in two minutes, press Copy a report and send it to whoever looks after Aired.",
+    "needs_person": false,
+    "seen": null
+  }
+}

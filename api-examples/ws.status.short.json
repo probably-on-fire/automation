@@ -1,0 +1,90 @@
+{
+  "example": "ws.status.short",
+  "kind": "ws",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "The short form, asked for with ?rate=1&short=1 (phones, the relay): once a second, without engine, disk or clock detail.",
+  "route": "GET /api/v1/stations/wxyz-fm/events (WebSocket; one JSON text message from Aired)",
+  "message": {
+    "station": "wxyz-fm",
+    "time": "2026-12-11T20:14:07.25Z",
+    "stopped": false,
+    "now": {
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "kind": "song",
+      "title": "Blue Sky Morning",
+      "artist": "The Harbour Lights",
+      "started": "2026-12-11T15:12:15-05:00",
+      "ends": "2026-12-11T15:16:14-05:00",
+      "progress_ms": 112250
+    },
+    "next": [
+      {
+        "item_id": "i0413",
+        "log_date": "2026-12-11",
+        "kind": "id",
+        "title": "Station ID",
+        "artist": null,
+        "started": "2026-12-11T15:16:14-05:00",
+        "ends": "2026-12-11T15:16:20-05:00",
+        "progress_ms": 0
+      },
+      {
+        "item_id": "s0414",
+        "log_date": "2026-12-11",
+        "kind": "song",
+        "title": "Take It Slow",
+        "artist": "Marta Reyes",
+        "started": "2026-12-11T15:16:20-05:00",
+        "ends": "2026-12-11T15:19:48-05:00",
+        "progress_ms": 0
+      },
+      {
+        "item_id": "p0415",
+        "log_date": "2026-12-11",
+        "kind": "spot",
+        "title": "Weather sponsor",
+        "artist": null,
+        "started": "2026-12-11T15:19:48-05:00",
+        "ends": "2026-12-11T15:20:18-05:00",
+        "progress_ms": 0
+      }
+    ],
+    "next_hard": {
+      "time": "2026-12-11T16:00:00-05:00",
+      "in_ms": 2752750
+    },
+    "outputs": [
+      {
+        "name": "main",
+        "running": true,
+        "playing": true,
+        "source": "a",
+        "peak_l": -12.3,
+        "peak_r": -11.8
+      }
+    ],
+    "fallback_ready": true,
+    "alarms": [],
+    "age_ms": 310,
+    "name": "WXYZ-FM",
+    "local_time": "2026-12-11T15:14:07.25-05:00",
+    "log_date": "2026-12-11",
+    "log_version": 3,
+    "assistant_on_air": false,
+    "waiting": [],
+    "summary": {
+      "colour": "green",
+      "text": "ON AIR — everything is normal"
+    },
+    "assist": {
+      "mode": "auto",
+      "auto_start_seconds": 10,
+      "waiting_for_start": null
+    },
+    "carts": [],
+    "short": true
+  },
+  "route_query": "?rate=1&short=1"
+}

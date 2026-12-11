@@ -1,0 +1,21 @@
+{
+  "example": "error.501.not-built",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "A route of this contract that this Aired does not carry out yet (the first step of track R1 answers every new route this way).",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/carts",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 501,
+    "body": {
+      "error": "This Aired cannot do that yet.",
+      "code": "not_built"
+    }
+  }
+}

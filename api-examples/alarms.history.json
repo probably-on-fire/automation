@@ -1,0 +1,52 @@
+{
+  "example": "alarms.history",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The last lines of the alarm history (at most 500), oldest first: every raise and every clear.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/alarms?history=1",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "history": [
+        {
+          "time": "2026-12-11T15:00:00Z",
+          "event": "raised",
+          "key": "on-fallback",
+          "station": "wxyz-fm",
+          "severity": "critical",
+          "text": "The station is playing its fallback audio because both engines stopped."
+        },
+        {
+          "time": "2026-12-11T15:00:04Z",
+          "event": "cleared",
+          "key": "on-fallback",
+          "station": "wxyz-fm",
+          "count": 1
+        },
+        {
+          "time": "2026-12-11T18:30:00Z",
+          "event": "raised",
+          "key": "no-log",
+          "station": "wxyz-fm",
+          "severity": "critical",
+          "text": "There is no log for this moment, so the engines have nothing to play."
+        },
+        {
+          "time": "2026-12-11T18:30:09Z",
+          "event": "cleared",
+          "key": "no-log",
+          "station": "wxyz-fm",
+          "count": 3,
+          "reason": "supervisor restarted"
+        }
+      ]
+    }
+  }
+}

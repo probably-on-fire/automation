@@ -1,0 +1,30 @@
+{
+  "example": "commands.assistant.403-on-air-off",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A1",
+  "about": "An on-air command from the assistant with the switch off.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "This song is on the do-not-play list for today.",
+      "who": "Claude Desktop",
+      "source": "mcp",
+      "request_id": "mcp-51"
+    }
+  },
+  "response": {
+    "status": 403,
+    "body": {
+      "error": "Not done. On this station an assistant may not ask to change what is on air. A person can turn that on from the Aired page, under Assistant. Even then a person must press Allow each time.",
+      "code": "on_air_off"
+    }
+  }
+}

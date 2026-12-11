@@ -1,0 +1,19 @@
+{
+  "example": "alarm.file-missing-p0415",
+  "kind": "alarm",
+  "since": "plan4",
+  "builds": "Plan 4, Task E1",
+  "about": "One alarm with the three parts Plan 4 pins word for word (the facts in it are examples). needs_person and seen are added by track R1.",
+  "alarm": {
+    "key": "file-missing:p0415",
+    "severity": "warning",
+    "text": "The log asked for \"Acme Tyres 30s\", but that file is not in the audio folder. Aired played another item in its place and recorded this one as not aired. Add the file to the audio folder (D:\\Music) before it is next due.",
+    "raised": "2026-12-11T20:12:02.5Z",
+    "count": 1,
+    "happened": "The log asked for \"Acme Tyres 30s\", but that file is not in the audio folder.",
+    "doing": "Aired played another item in its place and recorded this one as not aired.",
+    "todo": "Add the file to the audio folder (D:\\Music) before it is next due.",
+    "needs_person": true,
+    "seen": null
+  }
+}

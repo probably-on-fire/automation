@@ -1,0 +1,30 @@
+{
+  "example": "commands.skip.unnamed",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A skip that names nothing: whatever is on air when it lands is skipped. Allowed by the API; an app never sends it.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "reason": "wrong song",
+      "who": "Sam"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004765,
+      "heard_at": "2026-12-11T20:14:07.65Z",
+      "detail": "skipped item s0412 (Blue Sky Morning)",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

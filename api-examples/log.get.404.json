@@ -1,0 +1,20 @@
+{
+  "example": "log.get.404",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "No log of that date is in force.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/log?date=2026-12-13",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "no log for 2026-12-13 is in force now"
+    }
+  }
+}

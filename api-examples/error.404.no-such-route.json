@@ -1,0 +1,20 @@
+{
+  "example": "error.404.no-such-route",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A path the API does not have. An app talking to an older Aired gets this for every route that Aired does not have yet.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/me",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "no such route"
+    }
+  }
+}

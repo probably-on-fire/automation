@@ -1,0 +1,20 @@
+{
+  "example": "log.get.400",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The date is missing or not written exactly YYYY-MM-DD.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/log?date=11-12-2026",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": "date must be a date such as 2026-12-31 (date=YYYY-MM-DD)"
+    }
+  }
+}

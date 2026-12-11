@@ -1,0 +1,23 @@
+{
+  "example": "stations.list",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The stations this PC runs, in settings order.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "stations": [
+        "wxyz-fm",
+        "kabc-am"
+      ]
+    }
+  }
+}

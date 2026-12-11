@@ -1,0 +1,25 @@
+{
+  "example": "commands.stop.409-already-stopped",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A second stop.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "stop",
+      "reason": "emergency",
+      "request_id": "f4Vs5kT7b5"
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": "the station is already stopped"
+    }
+  }
+}

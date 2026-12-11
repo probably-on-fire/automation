@@ -1,0 +1,91 @@
+{
+  "example": "audit.get",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The last commands received (at most 500), oldest first: done, duplicate, refused, a body that was not a command, expired.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/audit",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "audit": [
+        {
+          "time": "2026-12-11T20:10:01.2Z",
+          "station": "wxyz-fm",
+          "who": "Sam",
+          "source": "page",
+          "command": "skip",
+          "args": {
+            "item_id": "s0409",
+            "log_date": "2026-12-11"
+          },
+          "reason": "wrong song",
+          "request_id": "k3J9x0Qm",
+          "result": "done",
+          "from_block": 179701980160,
+          "detail": "skipped item s0409 (Harbour Town)"
+        },
+        {
+          "time": "2026-12-11T20:10:02.0Z",
+          "station": "wxyz-fm",
+          "who": "Sam",
+          "source": "page",
+          "command": "skip",
+          "args": {
+            "item_id": "s0409",
+            "log_date": "2026-12-11"
+          },
+          "reason": "wrong song",
+          "request_id": "k3J9x0Qm",
+          "result": "duplicate",
+          "from_block": 179701980160,
+          "detail": "skipped item s0409 (Harbour Town)"
+        },
+        {
+          "time": "2026-12-11T20:11:30.4Z",
+          "station": "wxyz-fm",
+          "who": "unnamed",
+          "source": "api",
+          "command": "resume",
+          "args": {},
+          "reason": "all clear",
+          "request_id": null,
+          "result": "refused",
+          "error": "the station is not stopped"
+        },
+        {
+          "time": "2026-12-11T20:12:00.0Z",
+          "station": "wxyz-fm",
+          "who": "",
+          "source": "api",
+          "command": null,
+          "args": {},
+          "reason": "",
+          "request_id": null,
+          "result": "refused",
+          "error": "the body is not a command: expected value at line 1 column 1"
+        },
+        {
+          "time": "2026-12-11T20:12:44.9Z",
+          "station": "wxyz-fm",
+          "who": "Sam",
+          "source": "page",
+          "command": "reload_log",
+          "args": {
+            "date": null
+          },
+          "reason": "fixed today's log",
+          "request_id": "a8Lw2Zr1",
+          "result": "expired",
+          "error": "not carried out: the supervisor had not taken it within 2 seconds"
+        }
+      ]
+    }
+  }
+}

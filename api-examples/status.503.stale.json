@@ -1,0 +1,20 @@
+{
+  "example": "status.503.stale",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The newest status is over 3 seconds old (its maker is stuck): refused rather than served as current.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/status",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 503,
+    "body": {
+      "error": "status not available: the newest is 7 s old"
+    }
+  }
+}

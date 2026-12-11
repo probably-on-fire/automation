@@ -1,0 +1,31 @@
+{
+  "example": "commands.resume",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Back to the log, wherever it is by then. The command is called resume; screens say Back to log.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "resume",
+      "reason": "Back to log pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "g5Ur4jS8c6"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702010765,
+      "heard_at": "2026-12-11T20:15:07.65Z",
+      "detail": "back to the log",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

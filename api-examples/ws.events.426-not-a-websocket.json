@@ -1,0 +1,24 @@
+{
+  "example": "ws.events.426-not-a-websocket",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A plain request to the live status route.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/events",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 426,
+    "headers": {
+      "Upgrade": "websocket",
+      "Sec-WebSocket-Version": "13"
+    },
+    "body": {
+      "error": "this route is the live status: open it as a WebSocket (version 13)"
+    }
+  }
+}

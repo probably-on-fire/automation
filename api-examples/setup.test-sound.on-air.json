@@ -1,0 +1,28 @@
+{
+  "example": "setup.test-sound.on-air",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "A test sound is refused on an output that is on air.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/test-sound",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "backend": "cpal",
+      "host_api": "WASAPI",
+      "device": "Speakers (USB Audio)",
+      "first_channel": 1
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "played": false,
+      "why": "This output is on air right now for wxyz-fm; a test sound would go to air.",
+      "hint": "on_air"
+    }
+  }
+}

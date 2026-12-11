@@ -1,0 +1,35 @@
+{
+  "example": "pairing.create.409-lan-off",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "Screens on the network are not allowed yet (api.allow_lan is off), so a code would be of no use.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/pairing",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "stations": [
+        {
+          "id": "wxyz-fm",
+          "rights": [
+            "look",
+            "air"
+          ]
+        }
+      ],
+      "valid_until": null,
+      "who": "Pat",
+      "reason": "new studio tablet"
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": "Other screens cannot reach Aired yet. Turn on \"Allow screens on this network\" in Settings first.",
+      "code": "lan_off"
+    }
+  }
+}

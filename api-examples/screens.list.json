@@ -1,0 +1,62 @@
+{
+  "example": "screens.list",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "Every paired screen. Tokens are never returned.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/screens",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "screens": [
+        {
+          "id": "scr-7f3a09",
+          "name": "Studio tablet",
+          "pinned_simple": true,
+          "stations": [
+            {
+              "id": "wxyz-fm",
+              "rights": [
+                "look",
+                "air"
+              ]
+            }
+          ],
+          "paired_at": "2026-12-11T20:14:30Z",
+          "paired_by": "Pat",
+          "last_seen": "2026-12-11T20:14:31Z",
+          "valid_until": null
+        },
+        {
+          "id": "scr-22b1c4",
+          "name": "Wall screen",
+          "pinned_simple": false,
+          "stations": [
+            {
+              "id": "wxyz-fm",
+              "rights": [
+                "look"
+              ]
+            },
+            {
+              "id": "kabc-am",
+              "rights": [
+                "look"
+              ]
+            }
+          ],
+          "paired_at": "2026-12-01T14:00:00Z",
+          "paired_by": "Pat",
+          "last_seen": "2026-12-11T20:14:06Z",
+          "valid_until": null
+        }
+      ]
+    }
+  }
+}

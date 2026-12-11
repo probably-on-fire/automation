@@ -1,0 +1,35 @@
+{
+  "example": "pairing.claim",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "The new device hands in the code and its name. No token is needed for this one route. The token in the answer is shown once and never again.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/pairing/claim",
+    "body": {
+      "code": "482913",
+      "name": "Studio tablet"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "token": "9f2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e0b2d4f6a8c0e1a3b5d7f9c1e3a5b7d9f",
+      "screen": {
+        "id": "scr-7f3a09",
+        "name": "Studio tablet",
+        "stations": [
+          {
+            "id": "wxyz-fm",
+            "name": "WXYZ-FM",
+            "rights": [
+              "look",
+              "air"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

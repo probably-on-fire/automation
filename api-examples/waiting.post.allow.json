@@ -1,0 +1,33 @@
+{
+  "example": "waiting.post.allow",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A2",
+  "about": "A person presses Allow. The command is carried out; result is the command's own answer.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/waiting/w-20261211-0007",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "decision": "allow",
+      "who": "Sam"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "state": "allowed",
+      "by": "Sam",
+      "result": {
+        "from_block": 179702005980,
+        "heard_at": "2026-12-11T20:14:19.8Z",
+        "detail": "skipped item s0412 (Blue Sky Morning)",
+        "duplicate": false,
+        "unchanged": false,
+        "date": null
+      }
+    }
+  }
+}

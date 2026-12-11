@@ -1,0 +1,42 @@
+{
+  "example": "alarms.active",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The active alarms, as Aired writes them today: one sentence each.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/alarms",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "alarms": [
+        {
+          "key": "on-fallback",
+          "severity": "critical",
+          "text": "The station is playing its fallback audio because both engines stopped.",
+          "raised": "2026-12-11T20:12:02.5Z",
+          "count": 1
+        },
+        {
+          "key": "engine-down:a",
+          "severity": "warning",
+          "text": "Engine A is not running; the supervisor is starting it again.",
+          "raised": "2026-12-11T20:12:02.5Z",
+          "count": 1
+        },
+        {
+          "key": "engine-down:b",
+          "severity": "warning",
+          "text": "Engine B is not running; the supervisor is starting it again.",
+          "raised": "2026-12-11T20:12:02.5Z",
+          "count": 1
+        }
+      ]
+    }
+  }
+}

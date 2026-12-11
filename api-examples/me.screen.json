@@ -1,0 +1,51 @@
+{
+  "example": "me.screen",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "A paired screen: its name and what it may do on each station. Stations it holds no right on are not listed.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/me",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "contract": 2,
+      "kind": "screen",
+      "id": "scr-7f3a09",
+      "name": "Studio tablet",
+      "pinned_simple": true,
+      "this_pc": false,
+      "stations": [
+        {
+          "id": "wxyz-fm",
+          "name": "WXYZ-FM",
+          "rights": [
+            "look",
+            "air"
+          ]
+        }
+      ],
+      "capabilities": [
+        "roles",
+        "pairing",
+        "overview",
+        "events_short",
+        "alarm_parts",
+        "alarm_seen",
+        "contact",
+        "settings",
+        "setup",
+        "assistant_requests",
+        "library",
+        "log_edit",
+        "log_versions",
+        "app_served"
+      ]
+    }
+  }
+}

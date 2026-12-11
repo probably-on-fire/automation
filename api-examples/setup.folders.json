@@ -1,0 +1,37 @@
+{
+  "example": "setup.folders",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "One folder and the folders in it, for the folder chooser. path null: where the chooser starts.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/folders",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "path": "D:\\Music"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "path": "D:\\Music",
+      "parent": "D:\\",
+      "folders": [
+        {
+          "name": "harbour-lights",
+          "path": "D:\\Music\\harbour-lights"
+        },
+        {
+          "name": "marta-reyes",
+          "path": "D:\\Music\\marta-reyes"
+        }
+      ],
+      "audio_files": 1243,
+      "kind": "local",
+      "problems": []
+    }
+  }
+}

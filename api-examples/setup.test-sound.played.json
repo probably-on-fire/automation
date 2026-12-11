@@ -1,0 +1,26 @@
+{
+  "example": "setup.test-sound.played",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "A five-second test sound: left, then right.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/test-sound",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "backend": "cpal",
+      "host_api": "WASAPI",
+      "device": "Line Out (8ch Interface)",
+      "first_channel": 3
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "played": true
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "example": "commands.start-next.409-not-waiting",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R3 (engine: live assist), wired by R1",
+  "about": "Aired is not waiting on that item (it started it itself, or another item is next). Nothing was started.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "start_next",
+      "item_id": "i0413",
+      "log_date": "2026-12-11",
+      "reason": "Start next pressed (Studio tablet)",
+      "who": "Sam",
+      "request_id": "v0Fc9uD3r1"
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": "\"Station ID\" had already started (Aired started it itself after 10 seconds), so nothing was started.",
+      "code": "not_waiting"
+    }
+  }
+}

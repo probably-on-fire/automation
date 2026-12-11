@@ -1,0 +1,98 @@
+{
+  "example": "aired.get",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A day's record of what aired (five rows of it, in file order: oldest first): a gap line, a fill row (no kind, title or artist), a spot that did not air, an item played in full, and a song cut short by a skip.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/aired?date=2026-12-11",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Length": "(none: the end of the connection ends the answer)"
+    },
+    "body": {
+      "date": "2026-12-11",
+      "rows": [
+        {
+          "gap": true,
+          "from_block": 179701700000,
+          "to_block": 179701760000,
+          "reason": "no record kept"
+        },
+        {
+          "item_id": "w0399+fill1",
+          "log_date": "2026-12-11",
+          "path": "fill/bed-3.wav",
+          "start": "2026-12-11T19:59:31Z",
+          "end": "2026-12-11T20:00:00Z",
+          "start_block": 179701917100,
+          "end_block": 179701920000,
+          "played_as": "fill",
+          "ended": "complete",
+          "on_air_ms": 29000,
+          "aired": true,
+          "faults": []
+        },
+        {
+          "item_id": "p0398",
+          "log_date": "2026-12-11",
+          "kind": "spot",
+          "title": "Acme Tyres",
+          "artist": null,
+          "path": "spots/acme.wav",
+          "start": "2026-12-11T20:07:00Z",
+          "end": "2026-12-11T20:07:30Z",
+          "start_block": 179701962000,
+          "end_block": 179701965000,
+          "played_as": "scheduled",
+          "ended": "not_aired",
+          "on_air_ms": 28800,
+          "aired": false,
+          "faults": [
+            "fallback 1200 ms"
+          ]
+        },
+        {
+          "item_id": "i0410",
+          "log_date": "2026-12-11",
+          "kind": "id",
+          "title": "Station ID",
+          "artist": null,
+          "path": "ids/station-id-1.wav",
+          "start": "2026-12-11T20:07:30Z",
+          "end": "2026-12-11T20:07:36Z",
+          "start_block": 179701965000,
+          "end_block": 179701965600,
+          "played_as": "scheduled",
+          "ended": "complete",
+          "on_air_ms": 6000,
+          "aired": true,
+          "faults": []
+        },
+        {
+          "item_id": "s0409",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Harbour Town",
+          "artist": "Marta Reyes",
+          "path": "music/marta-reyes/harbour-town.wav",
+          "start": "2026-12-11T20:07:36Z",
+          "end": "2026-12-11T20:10:01.6Z",
+          "start_block": 179701965600,
+          "end_block": 179701980160,
+          "played_as": "scheduled",
+          "ended": "cut",
+          "on_air_ms": 145600,
+          "aired": true,
+          "faults": []
+        }
+      ]
+    }
+  }
+}

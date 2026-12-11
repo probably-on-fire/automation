@@ -1,0 +1,21 @@
+{
+  "example": "library.search.400",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A3",
+  "about": "Words the query cannot carry (a letter outside A to Z, a to z, 0 to 9, - and _).",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/library?q=caf%C3%A9",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": "Search words can use only the letters A to Z, digits, - and _, joined with +. Try the word without its accent or symbol.",
+      "code": "invalid"
+    }
+  }
+}

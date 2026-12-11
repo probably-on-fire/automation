@@ -1,0 +1,139 @@
+{
+  "example": "log.get",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The log of a date in force now, shortened to nine items. One item was dropped to stay on time, one was cut, one is a stand-in for a missing file, and fill was added before the next timed item.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/log?date=2026-12-11",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "date": "2026-12-11",
+      "version": 3,
+      "from_block": 179701730000,
+      "items": [
+        {
+          "item_id": "i0400",
+          "kind": "id",
+          "title": "Top-of-hour ID",
+          "artist": null,
+          "time": "2026-12-11T15:00:00-05:00",
+          "timing": "hard",
+          "planned_start": "2026-12-11T15:00:00-05:00",
+          "planned_end": "2026-12-11T15:00:10-05:00",
+          "outcome": "as_scheduled",
+          "dropped": null
+        },
+        {
+          "item_id": "s0412",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "time": "2026-12-11T15:12:10-05:00",
+          "timing": "none",
+          "planned_start": "2026-12-11T15:12:15-05:00",
+          "planned_end": "2026-12-11T15:16:14-05:00",
+          "outcome": "as_scheduled",
+          "dropped": null
+        },
+        {
+          "item_id": "i0413",
+          "kind": "id",
+          "title": "Station ID",
+          "artist": null,
+          "time": "2026-12-11T15:16:10-05:00",
+          "timing": "none",
+          "planned_start": "2026-12-11T15:16:14-05:00",
+          "planned_end": "2026-12-11T15:16:20-05:00",
+          "outcome": "as_scheduled",
+          "dropped": null
+        },
+        {
+          "item_id": "s0414",
+          "kind": "song",
+          "title": "Take It Slow",
+          "artist": "Marta Reyes",
+          "time": "2026-12-11T15:16:16-05:00",
+          "timing": "none",
+          "planned_start": "2026-12-11T15:16:20-05:00",
+          "planned_end": "2026-12-11T15:19:48-05:00",
+          "outcome": "as_scheduled",
+          "dropped": null
+        },
+        {
+          "item_id": "p0415",
+          "kind": "spot",
+          "title": "Weather sponsor",
+          "artist": null,
+          "time": "2026-12-11T15:19:44-05:00",
+          "timing": "none",
+          "planned_start": "2026-12-11T15:19:48-05:00",
+          "planned_end": "2026-12-11T15:20:18-05:00",
+          "outcome": "as_scheduled",
+          "dropped": null
+        },
+        {
+          "item_id": "w0458",
+          "kind": "sweeper",
+          "title": "Sweeper 4",
+          "artist": null,
+          "time": "2026-12-11T15:59:50-05:00",
+          "timing": "none",
+          "planned_start": null,
+          "planned_end": null,
+          "outcome": null,
+          "dropped": "droppable"
+        },
+        {
+          "item_id": "n0500",
+          "kind": "spot",
+          "title": "News",
+          "artist": null,
+          "time": "2026-12-11T16:00:00-05:00",
+          "timing": "hard",
+          "planned_start": "2026-12-11T16:00:00-05:00",
+          "planned_end": "2026-12-11T16:03:00-05:00",
+          "outcome": "as_scheduled",
+          "dropped": null
+        },
+        {
+          "item_id": "s0501",
+          "kind": "song",
+          "title": "Night Ferry",
+          "artist": "The Harbour Lights",
+          "time": "2026-12-11T16:03:00-05:00",
+          "timing": "soft",
+          "planned_start": "2026-12-11T16:03:00-05:00",
+          "planned_end": "2026-12-11T16:07:02-05:00",
+          "outcome": "cut",
+          "dropped": null
+        },
+        {
+          "item_id": "p0502",
+          "kind": "spot",
+          "title": "Acme Tyres 30s",
+          "artist": null,
+          "time": "2026-12-11T16:07:12-05:00",
+          "timing": "none",
+          "planned_start": "2026-12-11T16:07:02-05:00",
+          "planned_end": "2026-12-11T16:07:32-05:00",
+          "outcome": "stand_in",
+          "dropped": null
+        }
+      ],
+      "fill": [
+        {
+          "item_id": "w0458+fill1",
+          "planned_start": "2026-12-11T15:59:31-05:00",
+          "planned_end": "2026-12-11T16:00:00-05:00"
+        }
+      ]
+    }
+  }
+}

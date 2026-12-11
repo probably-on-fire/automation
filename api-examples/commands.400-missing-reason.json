@@ -1,0 +1,23 @@
+{
+  "example": "commands.400-missing-reason",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Every command needs a reason of 1 to 200 characters.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "stop"
+    }
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": "reason is required (1 to 200 characters)"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "example": "commands.503-not-taken",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Aired did not take the command within 2 seconds, and never will: it was NOT carried out. Try again with a new request id.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "Skip pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "q5Kh4zI8m6"
+    }
+  },
+  "response": {
+    "status": 503,
+    "body": {
+      "error": "not carried out: the supervisor did not take the command within 2 seconds; it is safe to send it again"
+    }
+  }
+}

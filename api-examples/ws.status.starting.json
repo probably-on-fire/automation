@@ -1,0 +1,14 @@
+{
+  "example": "ws.status.starting",
+  "kind": "ws",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Before Aired has made its first status: time and age_ms are null. The screen says 'Aired is starting…'.",
+  "route": "GET /api/v1/stations/wxyz-fm/events (WebSocket; one JSON text message from Aired)",
+  "message": {
+    "station": "wxyz-fm",
+    "time": null,
+    "age_ms": null,
+    "alarms": []
+  }
+}

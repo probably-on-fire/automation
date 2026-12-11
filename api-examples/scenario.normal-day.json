@@ -1,0 +1,300 @@
+{
+  "example": "scenario.normal-day",
+  "kind": "scenario",
+  "since": "app",
+  "builds": "Project 4, track R2 (mock server)",
+  "about": "The pretend station on an ordinary afternoon: a song ends and the next items start. Between the steps the mock sends the status four times a second with time, playhead_block and progress_ms moving on.",
+  "mock_button": null,
+  "steps": [
+    {
+      "at_ms": 0,
+      "what": "A song is on air.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:14:07.25Z",
+        "playhead_block": 179702004725,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 112250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 10
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "ON AIR",
+        "top_line": "EVERYTHING IS FINE",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ]
+      }
+    },
+    {
+      "at_ms": 127000,
+      "what": "Blue Sky Morning ends; the Station ID starts.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:16:14.25Z",
+        "playhead_block": 179702017425,
+        "stopped": false,
+        "now": {
+          "item_id": "i0413",
+          "log_date": "2026-12-11",
+          "kind": "id",
+          "title": "Station ID",
+          "artist": null,
+          "started": "2026-12-11T15:16:14-05:00",
+          "ends": "2026-12-11T15:16:20-05:00",
+          "progress_ms": 250
+        },
+        "next": [
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0416",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Old Road",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:20:18-05:00",
+            "ends": "2026-12-11T15:24:01-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2625750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 10
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "ON AIR",
+        "top_line": "EVERYTHING IS FINE",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ],
+        "on_air_title": "Station ID"
+      }
+    },
+    {
+      "at_ms": 128000,
+      "what": "The operator presses SKIP THIS on the Station ID: the mock answers as commands.skip does, and the next status shows Take It Slow on air.",
+      "http_example": "commands.skip",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:16:15.75Z",
+        "playhead_block": 179702017575,
+        "stopped": false,
+        "now": {
+          "item_id": "s0414",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Take It Slow",
+          "artist": "Marta Reyes",
+          "started": "2026-12-11T15:16:15-05:00",
+          "ends": "2026-12-11T15:19:43-05:00",
+          "progress_ms": 750
+        },
+        "next": [
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:43-05:00",
+            "ends": "2026-12-11T15:20:13-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2624250
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 10
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "ON AIR",
+        "top_line": "EVERYTHING IS FINE",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ],
+        "on_air_title": "Take It Slow",
+        "result_line": "Aired answered: Skipped. You will hear the next item in under a second."
+      }
+    }
+  ]
+}

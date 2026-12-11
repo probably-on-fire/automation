@@ -1,0 +1,29 @@
+{
+  "example": "settings.put.400",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "A value outside its range. Nothing was changed.",
+  "request": {
+    "method": "PUT",
+    "path": "/api/v1/stations/wxyz-fm/settings",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "changes": {
+        "lookahead_blocks": 5
+      },
+      "who": "Pat",
+      "reason": "faster buttons"
+    }
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": "Look-ahead must be between 10 and 50.",
+      "code": "invalid",
+      "key": "lookahead_blocks"
+    }
+  }
+}

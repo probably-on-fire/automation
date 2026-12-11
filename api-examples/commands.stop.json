@@ -1,0 +1,31 @@
+{
+  "example": "commands.stop",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "Stop: silence from the engines until a resume; the log moves on underneath.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "stop",
+      "reason": "Stop held on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "e3Wt6lU6a4"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702004765,
+      "heard_at": "2026-12-11T20:14:07.65Z",
+      "detail": "stopped (silence; the log moves on underneath)",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

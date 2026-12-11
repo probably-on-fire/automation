@@ -1,0 +1,20 @@
+{
+  "example": "aired.get.404",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "No record for that date (or, without a date, no log was ever published).",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/aired?date=2026-11-01",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "there is no record of what aired for that date"
+    }
+  }
+}

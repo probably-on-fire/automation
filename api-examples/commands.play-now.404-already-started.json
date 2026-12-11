@@ -1,0 +1,28 @@
+{
+  "example": "commands.play-now.404-already-started",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The item has started (or played) already.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "play_now",
+      "item_id": "s0412",
+      "log_date": "2026-12-11",
+      "reason": "Play now pressed on the board (Studio tablet)",
+      "who": "Sam",
+      "request_id": "j8Ro1gP1f9"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "item s0412 has already started"
+    }
+  }
+}

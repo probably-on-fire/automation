@@ -1,0 +1,21 @@
+{
+  "example": "contact.get",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "Who to call when something goes wrong. Either may be null.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/contact",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "name": "Pat",
+      "phone": "555-0142"
+    }
+  }
+}

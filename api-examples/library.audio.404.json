@@ -1,0 +1,21 @@
+{
+  "example": "library.audio.404",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R4 (library), wired by R1",
+  "about": "No such file, or one Aired cannot use.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/library/f-0000000000/audio",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "That file is not in the library any more.",
+      "code": "no_such_file"
+    }
+  }
+}

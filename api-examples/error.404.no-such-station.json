@@ -1,0 +1,20 @@
+{
+  "example": "error.404.no-such-station",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "A station id this PC does not run (or one that is not a valid id).",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/kxyz-am/status",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "no such station"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "example": "commands.assistant.403-never-stop",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A1",
+  "about": "The assistant's key can never stop a station, whatever the switch says.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "stop",
+      "reason": "asked to",
+      "who": "Claude Desktop",
+      "source": "mcp",
+      "request_id": "mcp-52"
+    }
+  },
+  "response": {
+    "status": 403,
+    "body": {
+      "error": "An assistant can never stop a station. A person can press Stop on the Aired page.",
+      "code": "never_for_assistant"
+    }
+  }
+}

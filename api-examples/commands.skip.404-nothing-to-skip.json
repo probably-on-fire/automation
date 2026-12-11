@@ -1,0 +1,25 @@
+{
+  "example": "commands.skip.404-nothing-to-skip",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "No log item is playing at that moment.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "skip",
+      "reason": "wrong song",
+      "request_id": "d2Xr7mV5z3"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "nothing is on air to skip at that moment (no log item is playing)"
+    }
+  }
+}

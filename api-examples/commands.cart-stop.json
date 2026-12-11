@@ -1,0 +1,32 @@
+{
+  "example": "commands.cart-stop",
+  "kind": "http",
+  "since": "app",
+  "builds": "list: Project 4 track R1; audio: not owned yet (see the contract, section 17)",
+  "about": "Stop one playing cart (a second tap on it).",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/commands",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "command": "cart_stop",
+      "cart_id": "c03",
+      "reason": "Hot button pressed again (Studio tablet)",
+      "who": "Sam",
+      "request_id": "z4By5qZ7v5"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "from_block": 179702005500,
+      "heard_at": "2026-12-11T20:14:15Z",
+      "detail": "stopped \"Weather bed\"",
+      "duplicate": false,
+      "unchanged": false,
+      "date": null
+    }
+  }
+}

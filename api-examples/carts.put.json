@@ -1,0 +1,109 @@
+{
+  "example": "carts.put",
+  "kind": "http",
+  "since": "app",
+  "builds": "list: Project 4 track R1; audio: not owned yet (see the contract, section 17)",
+  "about": "Replace the whole list, saying which version it was edited from (409 newer_version if someone else saved first).",
+  "request": {
+    "method": "PUT",
+    "path": "/api/v1/stations/wxyz-fm/carts",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "base_version": 7,
+      "who": "Pat",
+      "reason": "new weather bed",
+      "carts": [
+        {
+          "cart_id": "c01",
+          "name": "Station ID",
+          "audio": "ids/station-id-1.wav",
+          "page": 1,
+          "position": 1,
+          "symbol": "tag",
+          "colour": "blue"
+        },
+        {
+          "cart_id": "c02",
+          "name": "Jingle 1",
+          "audio": "jingles/jingle-1.wav",
+          "page": 1,
+          "position": 2,
+          "symbol": "note",
+          "colour": "green"
+        },
+        {
+          "cart_id": "c03",
+          "name": "Weather bed",
+          "audio": "beds/weather.wav",
+          "page": 1,
+          "position": 3,
+          "symbol": "cloud",
+          "colour": "grey"
+        },
+        {
+          "cart_id": "c04",
+          "name": "Storm warning",
+          "audio": "alerts/storm.wav",
+          "page": 1,
+          "position": 4,
+          "symbol": "warning",
+          "colour": "amber"
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "version": 8,
+      "carts": [
+        {
+          "cart_id": "c01",
+          "name": "Station ID",
+          "audio": "ids/station-id-1.wav",
+          "seconds": 6.0,
+          "page": 1,
+          "position": 1,
+          "symbol": "tag",
+          "colour": "blue",
+          "usable": true
+        },
+        {
+          "cart_id": "c02",
+          "name": "Jingle 1",
+          "audio": "jingles/jingle-1.wav",
+          "seconds": 4.2,
+          "page": 1,
+          "position": 2,
+          "symbol": "note",
+          "colour": "green",
+          "usable": true
+        },
+        {
+          "cart_id": "c03",
+          "name": "Weather bed",
+          "audio": "beds/weather.wav",
+          "seconds": 60.0,
+          "page": 1,
+          "position": 3,
+          "symbol": "cloud",
+          "colour": "grey",
+          "usable": true
+        },
+        {
+          "cart_id": "c04",
+          "name": "Storm warning",
+          "audio": "alerts/storm.wav",
+          "seconds": null,
+          "page": 1,
+          "position": 4,
+          "symbol": "warning",
+          "colour": "amber",
+          "usable": false
+        }
+      ]
+    }
+  }
+}

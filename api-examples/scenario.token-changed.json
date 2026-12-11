@@ -1,0 +1,135 @@
+{
+  "example": "scenario.token-changed",
+  "kind": "scenario",
+  "since": "app",
+  "builds": "Project 4, track R2 (mock server)",
+  "about": "The screen's token stops working under an open app (the PC was restarted and made a new token; or a station manager removed this screen).",
+  "mock_button": "Change the token",
+  "steps": [
+    {
+      "at_ms": 0,
+      "what": "Normal.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:14:07.25Z",
+        "playhead_block": 179702004725,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 112250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 10
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "ON AIR",
+        "top_line": "EVERYTHING IS FINE",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ]
+      }
+    },
+    {
+      "at_ms": 1000,
+      "what": "The mock closes the WebSocket and answers every request 401 from now on.",
+      "ws_drop": true,
+      "http_example": "error.401.no-token"
+    },
+    {
+      "at_ms": 2100,
+      "what": "The app's reconnect gets 401.",
+      "app_must_show": {
+        "full_screen": "This screen is no longer paired with WXYZ-FM.",
+        "offers": "Pair again",
+        "controls_on": [],
+        "controls_off": [
+          "skip",
+          "play_now",
+          "stop",
+          "back_to_log",
+          "hot_buttons"
+        ],
+        "on_station_pc": "the app reads the key file again by itself before showing this"
+      }
+    }
+  ]
+}

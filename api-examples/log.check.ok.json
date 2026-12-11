@@ -1,0 +1,190 @@
+{
+  "example": "log.check.ok",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "A dry run of a draft (Sweeper 4 removed). Nothing is published. The answer is what Aired would play.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/log/check?date=2026-12-11",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "aired_log": 1,
+      "station": "wxyz-fm",
+      "date": "2026-12-11",
+      "items": [
+        {
+          "id": "i0400",
+          "kind": "id",
+          "audio": "ids/top-of-hour.wav",
+          "time": "2026-12-11T15:00:00-05:00",
+          "timing": "hard",
+          "segue": "cut",
+          "droppable": false,
+          "hour": 15,
+          "title": "Top-of-hour ID"
+        },
+        {
+          "id": "s0412",
+          "kind": "song",
+          "audio": "music/harbour-lights/blue-sky-morning.wav",
+          "time": "2026-12-11T15:12:10-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 15,
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights"
+        },
+        {
+          "id": "i0413",
+          "kind": "id",
+          "audio": "ids/station-id-2.wav",
+          "time": "2026-12-11T15:16:10-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 15,
+          "title": "Station ID"
+        },
+        {
+          "id": "s0414",
+          "kind": "song",
+          "audio": "music/marta-reyes/take-it-slow.wav",
+          "time": "2026-12-11T15:16:16-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 15,
+          "title": "Take It Slow",
+          "artist": "Marta Reyes"
+        },
+        {
+          "id": "p0415",
+          "kind": "spot",
+          "audio": "spots/weather-sponsor.wav",
+          "time": "2026-12-11T15:19:44-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 15,
+          "break_id": "B1520",
+          "title": "Weather sponsor"
+        },
+        {
+          "id": "n0500",
+          "kind": "spot",
+          "audio": "news/news-1600.wav",
+          "time": "2026-12-11T16:00:00-05:00",
+          "timing": "hard",
+          "segue": "cut",
+          "droppable": false,
+          "hour": 16,
+          "title": "News"
+        },
+        {
+          "id": "s0501",
+          "kind": "song",
+          "audio": "music/harbour-lights/night-ferry.wav",
+          "time": "2026-12-11T16:03:00-05:00",
+          "timing": "soft",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 16,
+          "title": "Night Ferry",
+          "artist": "The Harbour Lights"
+        },
+        {
+          "id": "p0502",
+          "kind": "spot",
+          "audio": "spots/acme-tyres-30.wav",
+          "time": "2026-12-11T16:07:12-05:00",
+          "timing": "none",
+          "segue": "cue",
+          "droppable": false,
+          "hour": 16,
+          "break_id": "B1607",
+          "title": "Acme Tyres 30s"
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "problems": [],
+      "warnings": [],
+      "plan": {
+        "date": "2026-12-11",
+        "items": [
+          {
+            "item_id": "i0400",
+            "planned_start": "2026-12-11T15:00:00-05:00",
+            "planned_end": "2026-12-11T15:00:10-05:00",
+            "outcome": "as_scheduled",
+            "dropped": null
+          },
+          {
+            "item_id": "s0412",
+            "planned_start": "2026-12-11T15:12:15-05:00",
+            "planned_end": "2026-12-11T15:16:14-05:00",
+            "outcome": "as_scheduled",
+            "dropped": null
+          },
+          {
+            "item_id": "i0413",
+            "planned_start": "2026-12-11T15:16:14-05:00",
+            "planned_end": "2026-12-11T15:16:20-05:00",
+            "outcome": "as_scheduled",
+            "dropped": null
+          },
+          {
+            "item_id": "s0414",
+            "planned_start": "2026-12-11T15:16:20-05:00",
+            "planned_end": "2026-12-11T15:19:48-05:00",
+            "outcome": "as_scheduled",
+            "dropped": null
+          },
+          {
+            "item_id": "p0415",
+            "planned_start": "2026-12-11T15:19:48-05:00",
+            "planned_end": "2026-12-11T15:20:18-05:00",
+            "outcome": "as_scheduled",
+            "dropped": null
+          },
+          {
+            "item_id": "n0500",
+            "planned_start": "2026-12-11T16:00:00-05:00",
+            "planned_end": "2026-12-11T16:03:00-05:00",
+            "outcome": "as_scheduled",
+            "dropped": null
+          },
+          {
+            "item_id": "s0501",
+            "planned_start": "2026-12-11T16:03:00-05:00",
+            "planned_end": "2026-12-11T16:07:02-05:00",
+            "outcome": "cut",
+            "dropped": null
+          },
+          {
+            "item_id": "p0502",
+            "planned_start": "2026-12-11T16:07:02-05:00",
+            "planned_end": "2026-12-11T16:07:32-05:00",
+            "outcome": "stand_in",
+            "dropped": null
+          }
+        ],
+        "fill": [
+          {
+            "item_id": "p0415+fill1",
+            "planned_start": "2026-12-11T15:59:22-05:00",
+            "planned_end": "2026-12-11T16:00:00-05:00"
+          }
+        ]
+      }
+    }
+  }
+}

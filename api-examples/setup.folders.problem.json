@@ -1,0 +1,30 @@
+{
+  "example": "setup.folders.problem",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task D2",
+  "about": "A folder that cannot work: the answer is still 200, with the sentence and its fix.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/setup/folders",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "path": "M:\\Music"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "path": "M:\\Music",
+      "parent": "M:\\",
+      "folders": [],
+      "audio_files": 0,
+      "kind": "network",
+      "problems": [
+        "Aired cannot see drive letters that point to another computer. Type the network name instead, like \\\\server\\music."
+      ]
+    }
+  }
+}

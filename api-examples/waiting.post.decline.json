@@ -1,0 +1,26 @@
+{
+  "example": "waiting.post.decline",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task A2",
+  "about": "A person presses No (Don't allow). Nothing changes on air.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/stations/wxyz-fm/waiting/w-20261211-0007",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "decision": "decline",
+      "who": "Sam"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "state": "declined",
+      "by": "Sam",
+      "result": null
+    }
+  }
+}

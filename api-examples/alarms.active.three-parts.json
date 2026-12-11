@@ -1,0 +1,48 @@
+{
+  "example": "alarms.active.three-parts",
+  "kind": "http",
+  "since": "plan4",
+  "builds": "Plan 4, Task E1",
+  "about": "The active alarms once Plan 4 has landed: each also says what happened, what Aired is doing and what to do. needs_person and seen are added by track R1.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/alarms",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "alarms": [
+        {
+          "key": "silence",
+          "severity": "critical",
+          "text": "The programme was silent for 20 seconds. Aired switched to the fallback audio and will switch back as soon as the programme has sound again. Check the item that was on air (\"Blue Sky Morning\"): its file may be silent.",
+          "raised": "2026-12-11T20:12:02.5Z",
+          "count": 1,
+          "happened": "The programme was silent for 20 seconds.",
+          "doing": "Aired switched to the fallback audio and will switch back as soon as the programme has sound again.",
+          "todo": "Check the item that was on air (\"Blue Sky Morning\"): its file may be silent.",
+          "needs_person": true,
+          "seen": null
+        },
+        {
+          "key": "file-missing:p0415",
+          "severity": "warning",
+          "text": "The log asked for \"Acme Tyres 30s\", but that file is not in the audio folder. Aired played another item in its place and recorded this one as not aired. Add the file to the audio folder (D:\\Music) before it is next due.",
+          "raised": "2026-12-11T20:12:02.5Z",
+          "count": 1,
+          "happened": "The log asked for \"Acme Tyres 30s\", but that file is not in the audio folder.",
+          "doing": "Aired played another item in its place and recorded this one as not aired.",
+          "todo": "Add the file to the audio folder (D:\\Music) before it is next due.",
+          "needs_person": true,
+          "seen": {
+            "by": "Sam (Studio tablet)",
+            "at": "2026-12-11T20:13:40Z"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "example": "error.503.busy",
+  "kind": "http",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "16 requests are already being served. Nothing was done; try again in a moment.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/stations/wxyz-fm/status",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 503,
+    "body": {
+      "error": "the control API is busy; try again in a moment"
+    }
+  }
+}

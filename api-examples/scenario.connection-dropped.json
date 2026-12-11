@@ -1,0 +1,306 @@
+{
+  "example": "scenario.connection-dropped",
+  "kind": "scenario",
+  "since": "app",
+  "builds": "Project 4, track R2 (mock server)",
+  "about": "The network between the screen and Aired goes away: the mock closes the WebSocket without a close frame and refuses new connections for 70 seconds. The station plays on throughout.",
+  "mock_button": "Drop the connection",
+  "steps": [
+    {
+      "at_ms": 0,
+      "what": "Normal.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:14:07.25Z",
+        "playhead_block": 179702004725,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 112250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 10
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "ON AIR",
+        "top_line": "EVERYTHING IS FINE",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ]
+      }
+    },
+    {
+      "at_ms": 1000,
+      "what": "The mock drops the socket and stops answering.",
+      "ws_drop": true,
+      "refuse_connections_ms": 70000,
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "ON AIR",
+        "top_line": "EVERYTHING IS FINE",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ],
+        "note": "nothing has changed on screen yet"
+      }
+    },
+    {
+      "at_ms": 2600,
+      "what": "1.6 s since the last status.",
+      "app_must_show": {
+        "mark": "SLOW",
+        "band": null,
+        "meters": "faded to their last value, marked (slow)",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ]
+      }
+    },
+    {
+      "at_ms": 4100,
+      "what": "Over 3 s since the last status.",
+      "app_must_show": {
+        "mark": "NOT LIVE",
+        "band": "NOT LIVE — showing what was on air at 3:14:07 pm. Losing this screen does not stop the station.",
+        "headline": "greyed, headed 'as of 3:14:07 pm'",
+        "controls_on": [
+          "stop",
+          "back_to_log"
+        ],
+        "controls_off": [
+          "skip",
+          "play_now",
+          "hot_buttons"
+        ],
+        "line": "Not connected: these are off until the live display is back.",
+        "countdowns": "stopped, showing the time they were last right"
+      }
+    },
+    {
+      "at_ms": 4200,
+      "what": "The operator holds STOP while not live: the question adds the not-live line; the command is sent and gets no answer.",
+      "app_must_show": {
+        "stop_sentence": "Stop the station? It will be SILENT until someone presses Back to log. The display is not live. Aired will still be asked to stop the station.",
+        "after_10_s": "Aired did not answer, so it may not have been done.",
+        "offers": "Try again (the same request_id)"
+      }
+    },
+    {
+      "at_ms": 4300,
+      "what": "A 'Skip?' question that was open when the display stopped being live.",
+      "app_must_show": {
+        "question_becomes": "Not sent: the display is not live."
+      }
+    },
+    {
+      "at_ms": 61500,
+      "what": "Over 60 s.",
+      "app_must_show": {
+        "mark": "NOT LIVE",
+        "band": "Can't reach the station PC at 127.0.0.1. Losing this screen does not stop the station.",
+        "removed": [
+          "progress bar",
+          "countdowns",
+          "meters"
+        ],
+        "offers": "Try now",
+        "on_station_pc_adds": "If you can hear the station, it is still playing. Open the safe board: http://127.0.0.1:8787/"
+      }
+    },
+    {
+      "at_ms": 71000,
+      "what": "The mock answers again. The app's next try (it tries after 1 s, then more slowly, up to every 10 s) connects, and the first message makes it live.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:15:18.25Z",
+        "playhead_block": 179702011825,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 183250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2681750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 10
+      },
+      "app_must_show": {
+        "mark": "LIVE",
+        "band": null,
+        "headline": "ON AIR",
+        "top_line": "EVERYTHING IS FINE",
+        "controls_on": [
+          "skip",
+          "play_now",
+          "stop",
+          "hot_buttons"
+        ],
+        "controls_off": [
+          "back_to_log"
+        ],
+        "note": "controls come back by themselves; nothing that could not be sent is sent now"
+      }
+    }
+  ]
+}

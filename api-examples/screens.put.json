@@ -1,0 +1,50 @@
+{
+  "example": "screens.put",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "Change a screen's name, rights or 'keep this screen simple'. Fields left out stay as they are.",
+  "request": {
+    "method": "PUT",
+    "path": "/api/v1/screens/scr-7f3a09",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "stations": [
+        {
+          "id": "wxyz-fm",
+          "rights": [
+            "look",
+            "air",
+            "log"
+          ]
+        }
+      ],
+      "who": "Pat",
+      "reason": "Sam edits logs now"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": "scr-7f3a09",
+      "name": "Studio tablet",
+      "pinned_simple": true,
+      "stations": [
+        {
+          "id": "wxyz-fm",
+          "rights": [
+            "look",
+            "air",
+            "log"
+          ]
+        }
+      ],
+      "paired_at": "2026-12-11T20:14:30Z",
+      "paired_by": "Pat",
+      "last_seen": "2026-12-11T20:14:31Z",
+      "valid_until": null
+    }
+  }
+}

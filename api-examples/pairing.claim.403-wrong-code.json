@@ -1,0 +1,23 @@
+{
+  "example": "pairing.claim.403-wrong-code",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "A wrong code. A code dies after 5 wrong tries.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/pairing/claim",
+    "body": {
+      "code": "482931",
+      "name": "Studio tablet"
+    }
+  },
+  "response": {
+    "status": 403,
+    "body": {
+      "error": "That code is not right. Check it and try again (4 tries left).",
+      "code": "code_wrong",
+      "tries_left": 4
+    }
+  }
+}

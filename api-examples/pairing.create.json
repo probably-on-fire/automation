@@ -1,0 +1,48 @@
+{
+  "example": "pairing.create",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "A station manager asks for a pairing code: good for 5 minutes, works once.",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/pairing",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    },
+    "body": {
+      "stations": [
+        {
+          "id": "wxyz-fm",
+          "rights": [
+            "look",
+            "air"
+          ]
+        }
+      ],
+      "valid_until": null,
+      "who": "Pat",
+      "reason": "new studio tablet"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "code": "482913",
+      "expires_at": "2026-12-11T20:19:07Z",
+      "addresses": [
+        "192.168.1.5"
+      ],
+      "port": 8787,
+      "stations": [
+        {
+          "id": "wxyz-fm",
+          "rights": [
+            "look",
+            "air"
+          ]
+        }
+      ]
+    }
+  }
+}

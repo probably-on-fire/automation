@@ -1,0 +1,19 @@
+{
+  "example": "alarm.output-down-main",
+  "kind": "alarm",
+  "since": "plan4",
+  "builds": "Plan 4, Task E1",
+  "about": "One alarm with the three parts Plan 4 pins word for word (the facts in it are examples). needs_person and seen are added by track R1.",
+  "alarm": {
+    "key": "output-down:main",
+    "severity": "critical",
+    "text": "The sound device \"Speakers (USB Audio)\" has gone: it may be unplugged or switched off. Aired tries to reconnect every second and carries on by itself when the device is back. The log keeps moving meanwhile. Check that the device is plugged in and switched on.",
+    "raised": "2026-12-11T20:12:02.5Z",
+    "count": 1,
+    "happened": "The sound device \"Speakers (USB Audio)\" has gone: it may be unplugged or switched off.",
+    "doing": "Aired tries to reconnect every second and carries on by itself when the device is back. The log keeps moving meanwhile.",
+    "todo": "Check that the device is plugged in and switched on.",
+    "needs_person": true,
+    "seen": null
+  }
+}

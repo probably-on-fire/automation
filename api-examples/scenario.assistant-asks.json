@@ -1,0 +1,341 @@
+{
+  "example": "scenario.assistant-asks",
+  "kind": "scenario",
+  "since": "app",
+  "builds": "Project 4, track R2 (mock server)",
+  "about": "An assistant asks to skip the song on air. First nobody answers; then it asks again and a person allows it.",
+  "mock_button": "Make the assistant ask",
+  "steps": [
+    {
+      "at_ms": 0,
+      "what": "The request appears in the status at once.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:14:07.25Z",
+        "playhead_block": 179702004725,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 112250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 5,
+        "assistant_on_air": true,
+        "waiting": [
+          {
+            "id": "w-20261211-0007",
+            "command": "skip",
+            "item_id": "s0412",
+            "log_date": "2026-12-11",
+            "sentence": "Skip \"Blue Sky Morning\" by The Harbour Lights, which is on air now",
+            "reason": "This song is on the do-not-play list for today.",
+            "asked_by": "Claude Desktop",
+            "asked_at": "2026-12-11T20:14:05Z",
+            "expires_at": "2026-12-11T20:14:50Z"
+          }
+        ],
+        "summary": {
+          "colour": "green",
+          "text": "ON AIR — everything is normal"
+        }
+      },
+      "http_example": "access.get",
+      "app_must_show": {
+        "full_screen": "THE ASSISTANT IS ASKING",
+        "wants": "SKIP \"Blue Sky Morning\"",
+        "why": "This song is on the do-not-play list for today.",
+        "asked_by": "Claude Desktop",
+        "lapses_in": "0:43 (from expires_at, never a fixed number)",
+        "buttons": [
+          "HOLD TO ALLOW",
+          "NO"
+        ]
+      }
+    },
+    {
+      "at_ms": 45000,
+      "what": "45 seconds pass: the request leaves the status. Nothing was done.",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:14:52.25Z",
+        "playhead_block": 179702009225,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 157250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 5,
+        "assistant_on_air": true,
+        "waiting": [],
+        "summary": {
+          "colour": "green",
+          "text": "ON AIR — everything is normal"
+        }
+      },
+      "http_example": "waiting.get.unanswered",
+      "app_must_show": {
+        "prompt_becomes": "This no longer applies. Nothing was done."
+      }
+    },
+    {
+      "at_ms": 60000,
+      "what": "It asks again (a new id).",
+      "ws_message": {
+        "station": "wxyz-fm",
+        "time": "2026-12-11T20:15:07.25Z",
+        "playhead_block": 179702010725,
+        "stopped": false,
+        "now": {
+          "item_id": "s0412",
+          "log_date": "2026-12-11",
+          "kind": "song",
+          "title": "Blue Sky Morning",
+          "artist": "The Harbour Lights",
+          "started": "2026-12-11T15:12:15-05:00",
+          "ends": "2026-12-11T15:16:14-05:00",
+          "progress_ms": 172250
+        },
+        "next": [
+          {
+            "item_id": "i0413",
+            "log_date": "2026-12-11",
+            "kind": "id",
+            "title": "Station ID",
+            "artist": null,
+            "started": "2026-12-11T15:16:14-05:00",
+            "ends": "2026-12-11T15:16:20-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "s0414",
+            "log_date": "2026-12-11",
+            "kind": "song",
+            "title": "Take It Slow",
+            "artist": "Marta Reyes",
+            "started": "2026-12-11T15:16:20-05:00",
+            "ends": "2026-12-11T15:19:48-05:00",
+            "progress_ms": 0
+          },
+          {
+            "item_id": "p0415",
+            "log_date": "2026-12-11",
+            "kind": "spot",
+            "title": "Weather sponsor",
+            "artist": null,
+            "started": "2026-12-11T15:19:48-05:00",
+            "ends": "2026-12-11T15:20:18-05:00",
+            "progress_ms": 0
+          }
+        ],
+        "next_hard": {
+          "time": "2026-12-11T16:00:00-05:00",
+          "in_ms": 2752750
+        },
+        "outputs": [
+          {
+            "name": "main",
+            "device": "Speakers (USB Audio)",
+            "running": true,
+            "playing": true,
+            "source": "a",
+            "peak_l": -12.3,
+            "peak_r": -11.8,
+            "offset_ms": 0.4,
+            "ppm": 3.5
+          }
+        ],
+        "engines": [
+          {
+            "role": "a",
+            "running": true,
+            "pid": 4120,
+            "restarts": 0
+          },
+          {
+            "role": "b",
+            "running": true,
+            "pid": 4121,
+            "restarts": 0
+          }
+        ],
+        "fallback_ready": true,
+        "alarms": [],
+        "disk_free_bytes": 412316860416,
+        "age_ms": 5,
+        "assistant_on_air": true,
+        "waiting": [
+          {
+            "id": "w-20261211-0008",
+            "command": "skip",
+            "item_id": "s0412",
+            "log_date": "2026-12-11",
+            "sentence": "Skip \"Blue Sky Morning\" by The Harbour Lights, which is on air now",
+            "reason": "This song is on the do-not-play list for today.",
+            "asked_by": "Claude Desktop",
+            "asked_at": "2026-12-11T20:15:07Z",
+            "expires_at": "2026-12-11T20:15:52Z"
+          }
+        ],
+        "summary": {
+          "colour": "green",
+          "text": "ON AIR — everything is normal"
+        }
+      },
+      "app_must_show": {
+        "full_screen": "THE ASSISTANT IS ASKING"
+      }
+    },
+    {
+      "at_ms": 64000,
+      "what": "Sam holds ALLOW for a second; the mock answers as waiting.post.allow does. Other screens show 'Sam allowed it'.",
+      "http_example": "waiting.post.allow",
+      "app_must_show": {
+        "prompt_becomes": "Allowed: skipped.",
+        "other_screens": "Sam allowed it"
+      }
+    }
+  ]
+}

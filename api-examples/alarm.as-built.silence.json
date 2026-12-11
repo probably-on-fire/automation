@@ -1,0 +1,14 @@
+{
+  "example": "alarm.as-built.silence",
+  "kind": "alarm",
+  "since": "built",
+  "builds": "as built (aired-station today)",
+  "about": "The silence alarm as Aired writes it today: text only.",
+  "alarm": {
+    "key": "silence",
+    "severity": "critical",
+    "text": "The station was silent for 20 seconds, so it is playing its fallback audio until the programme is heard again.",
+    "raised": "2026-12-11T20:12:02.5Z",
+    "count": 1
+  }
+}

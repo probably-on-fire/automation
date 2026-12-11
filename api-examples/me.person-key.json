@@ -1,0 +1,67 @@
+{
+  "example": "me.person-key",
+  "kind": "http",
+  "since": "app",
+  "builds": "Project 4, track R1 (Station API)",
+  "about": "The person's key (operator.key, or today's single api-token): station manager of every station on this PC.",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/me",
+    "headers": {
+      "Authorization": "Bearer <token>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "contract": 2,
+      "kind": "person_key",
+      "id": null,
+      "name": "This computer",
+      "pinned_simple": false,
+      "this_pc": true,
+      "stations": [
+        {
+          "id": "wxyz-fm",
+          "name": "WXYZ-FM",
+          "rights": [
+            "look",
+            "air",
+            "log",
+            "admin"
+          ]
+        },
+        {
+          "id": "kabc-am",
+          "name": "KABC-AM",
+          "rights": [
+            "look",
+            "air",
+            "log",
+            "admin"
+          ]
+        }
+      ],
+      "capabilities": [
+        "roles",
+        "pairing",
+        "overview",
+        "events_short",
+        "alarm_parts",
+        "alarm_seen",
+        "contact",
+        "settings",
+        "setup",
+        "assistant_requests",
+        "library",
+        "library_audio",
+        "log_edit",
+        "log_versions",
+        "live_assist",
+        "carts",
+        "assistant",
+        "app_served"
+      ]
+    }
+  }
+}
