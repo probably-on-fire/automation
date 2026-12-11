@@ -151,6 +151,11 @@ fn report(station: &Station, ev: &StationEvent) {
             line["error"] = json!(what);
             "supervisor_error"
         }
+        StationEvent::HangKillWithheld(_) => "hang_kill_withheld",
+        StationEvent::StatusUnreadable { secs, .. } => {
+            line["seconds"] = json!(secs);
+            "status_unreadable"
+        }
     };
     line["event"] = json!(event);
     emit(line);

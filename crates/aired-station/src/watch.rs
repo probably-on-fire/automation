@@ -42,7 +42,7 @@
 //! everything else it keeps is either judged again within seconds or cleared when it starts.
 
 use crate::aired::RecorderEvent;
-use crate::alarms::{AlarmOps, AlarmSink, Alarms, LeaseWrite, Look, Seen, Severity, SilenceAction, SilenceGate};
+use crate::alarms::{AlarmOps, AlarmSink, Alarms, AudibleRun, LeaseWrite, Look, Seen, Severity, SilenceAction, SilenceGate};
 use crate::logs::{LogFolder, LogFolderEvent};
 use crate::procs::Kind;
 use crate::settings::StationSettings;
@@ -76,11 +76,13 @@ const OBSERVE_HEARTBEAT_MS: u64 = 1_000;
 /// ...and its playhead moved this recently (it moves every 10 ms block while it plays; a few
 /// looks' worth, so one late look does not restart the silence count).
 const MOVED_WITHIN: Duration = Duration::from_millis(500);
-/// While the fallback is forced, the engines' level is read from the playhead to this many
-/// blocks past it (one look's worth: looks are 100 ms apart, and the engines keep at least
-/// 100 ms ready), so that the fallback is released as the first audible block reaches the
-/// air, not a look after it.
-const RELEASE_AHEAD_BLOCKS: u64 = 10;
+/// The engines' level "now" is read from the playhead to this many blocks past it (one
+/// look's worth: looks are 100 ms apart, and the engines keep at least 100 ms ready): what
+/// goes on air before the next look.
+const RELEASE_AHEAD_BLOCKS: u64 = crate::alarms::RELEASE_LEAD_BLOCKS;
+/// While the fallback is forced, every block the engines have ready is looked at, up to this
+/// far past the playhead (more than the longest look-ahead a station can be set to).
+const SCAN_AHEAD_BLOCKS: u64 = aired_ring::MAX_LOOKAHEAD_BLOCKS + 14;
 /// At most this many `file-rejected` alarms are read from the library index at a time.
 const REJECTED_LIMIT: usize = 200;
 /// The source of the main output must be the fallback (or silence) this long for
@@ -557,8 +559,10 @@ struct Live<'c> {
     outputs: Vec<OutputWatch>,
     engines: Vec<EngineWatch>,
     gate: SilenceGate,
-    /// (output level, engines' level or None when unreadable) of the last looks, dBFS.
+    /// The main output's level at each of the last looks, dBFS.
     window: VecDeque<f32>,
+    /// While the fallback is forced: the engines' run of audible blocks ahead of the air.
+    run: AudibleRun,
     /// The main output's playhead at the last look, and when it last moved.
     last_playhead: Option<u64>,
     moved_at: Option<Instant>,
@@ -614,6 +618,7 @@ impl<'c> Live<'c> {
             outputs,
             engines,
             window: VecDeque::with_capacity(WINDOW),
+            run: AudibleRun::default(),
             last_playhead: None,
             moved_at: None,
             holds: Vec::new(),
@@ -777,6 +782,37 @@ impl<'c> Live<'c> {
         None
     }
 
+    /// While the fallback is forced: looks at every block the engines have ready from the
+    /// playhead on that was not looked at yet (each once, in order; either engine's ring,
+    /// they hold the same audio), and gives the run of audible blocks that counts for a
+    /// release ([`AudibleRun::blocks`]). Not forced: nothing is read, 0.
+    fn engine_run(&mut self, playhead: u64) -> u32 {
+        if !self.gate.forced() {
+            self.run.reset();
+            return 0;
+        }
+        let now = wall_ms();
+        let threshold = self.station.silence_dbfs;
+        let first = self.run.next(playhead, SCAN_AHEAD_BLOCKS);
+        'blocks: for b in first..=playhead + SCAN_AHEAD_BLOCKS {
+            for e in &self.engines {
+                let Some(r) = e.ring.as_ref() else { continue };
+                if now.abs_diff(r.writer_heartbeat_ms()) > HEARTBEAT_FRESH_MS {
+                    continue;
+                }
+                self.block.resize(r.geometry().block_samples(), 0.0);
+                if r.read_block(b, &mut self.block) {
+                    let peak = self.block.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                    self.run.block(b, db(peak) >= threshold);
+                    continue 'blocks;
+                }
+            }
+            // Not rendered yet (or no ring): looked at again at the next look.
+            break;
+        }
+        self.run.blocks(playhead)
+    }
+
     /// The `silence` alarm's text for the leases this watch holds.
     /// `playing`: whether the main output is seen to play the fallback (false while a force
     /// has been in place for a look or more and it still plays something else).
@@ -813,9 +849,10 @@ impl<'c> Live<'c> {
             Seen::No
         };
         let observable = seen == Seen::Yes;
-        let (peak_db, engine_peak_db) = match (observable, levels, playhead) {
+        let (peak_db, engine_peak_db, engine_audible_blocks) = match (observable, levels, playhead) {
             (true, Some((pl, pr, _)), Some(p)) => {
                 let engine = self.engine_peak(p).map(db);
+                let run = self.engine_run(p);
                 if self.window.len() == WINDOW {
                     self.window.pop_front();
                 }
@@ -825,13 +862,13 @@ impl<'c> Live<'c> {
                 } else {
                     self.window.iter().copied().fold(f32::NEG_INFINITY, f32::max)
                 };
-                // The engines' level is taken as it is now (not over the last second): the
-                // first look that hears them lets the fallback go.
-                (out, engine)
+                // The engines' level is taken as it is now (not over the last second).
+                (out, engine, run)
             }
             _ => {
                 self.window.clear();
-                (f32::NAN, None)
+                self.run.reset();
+                (f32::NAN, None, 0)
             }
         };
         let source = levels.map(|l| l.2);
@@ -842,6 +879,7 @@ impl<'c> Live<'c> {
             observable: seen,
             peak_db,
             engine_peak_db,
+            engine_audible_blocks,
             now,
         };
         let (action, lease) = self.gate.decide(&look);
@@ -1086,7 +1124,7 @@ impl<'c> Live<'c> {
             StationEvent::Adopted { kind, .. } => a.clear(&format!("unknown-process:{}", kind.label())),
             StationEvent::Unknown { kind, pid } => {
                 let text = format!(
-                    "A copy of {} (process {pid}) is running that this supervisor did not start; nothing is started in its place while it runs. If it is stuck, end it by hand.",
+                    "A copy of {} (process {pid}) is running that this supervisor cannot confirm it started; nothing is started in its place while it runs. If it is stuck, end it by hand.",
                     what(kind)
                 );
                 // Reported again while it lasts: one occurrence.
@@ -1134,6 +1172,23 @@ impl<'c> Live<'c> {
             StationEvent::SupervisorError(what) => {
                 let text = format!("Part of the supervisor ({what}) failed and carried on.");
                 a.raise_for("supervisor-error", Severity::Critical, &text, HOUR);
+            }
+            // Both are said again every minute while they last; each alarm outlasts two
+            // reports and clears itself after the last.
+            StationEvent::HangKillWithheld(kind) => {
+                let text = format!(
+                    "{} has stopped responding, but the supervisor cannot confirm that the process is its own, so it has not ended it and has started nothing in its place. If it stays stuck, end it by hand.",
+                    capitalised(&what(kind))
+                );
+                a.hold_for(&format!("hung-not-killed:{}", kind.label()), Severity::Critical, &text, Duration::from_secs(150));
+            }
+            StationEvent::StatusUnreadable { kind, secs } => {
+                let text = format!(
+                    "The supervisor has not been able to read the status of {} for {} seconds, so it cannot tell whether it has hung (it is not restarted meanwhile).",
+                    what(kind),
+                    secs
+                );
+                a.hold_for(&format!("status-unreadable:{}", kind.label()), Severity::Warning, &text, Duration::from_secs(150));
             }
             StationEvent::WatchGap { .. } | StationEvent::Restarted(_) => {}
         }
@@ -1429,6 +1484,15 @@ impl Slow {
             } else {
                 a.clear("library-held-removals");
             }
+            if s.store_away > 0 {
+                let text = format!(
+                    "{} new or changed audio files are not being made ready to play: the folder the library keeps its converted audio in is not there (is a drive or share missing?). Nothing is converted until it is back.",
+                    s.store_away
+                );
+                a.hold("store-away", Severity::Critical, &text);
+            } else {
+                a.clear("store-away");
+            }
         }
         disk_alarms(&mut a, free, disk_full);
     }
@@ -1560,6 +1624,25 @@ mod tests {
         live.every_second(now + Duration::from_secs(61));
         live.apply_ops(&alarms);
         assert!(!lock(&alarms).is_active("crash-loop:engine-b"));
+        // A hang that could not be killed, and a status that cannot be read: said, and held
+        // (one occurrence) while the supervisor repeats them; each clears itself after.
+        for _ in 0..2 {
+            live.message(msg(vec![StationEvent::HangKillWithheld(Kind::EngineA)]), now);
+            live.message(msg(vec![StationEvent::StatusUnreadable { kind: Kind::EngineB, secs: 60 }]), now);
+            live.apply_ops(&alarms);
+        }
+        let held: Vec<(String, u32, Severity)> = lock(&alarms)
+            .active()
+            .into_iter()
+            .filter(|a| a.key.starts_with("hung-not-killed") || a.key.starts_with("status-unreadable"))
+            .map(|a| (a.key, a.count, a.severity))
+            .collect();
+        assert_eq!(
+            held,
+            [("hung-not-killed:engine-a".to_owned(), 1, Severity::Critical), ("status-unreadable:engine-b".to_owned(), 1, Severity::Warning)]
+        );
+        lock(&alarms).expire(OffsetDateTime::now_utc() + Duration::from_secs(151));
+        assert!(!lock(&alarms).is_active("hung-not-killed:engine-a") && !lock(&alarms).is_active("status-unreadable:engine-b"));
     }
 
     #[test]
@@ -2008,12 +2091,18 @@ mod tests {
         assert_eq!(live.carry.ops.len(), first, "queued again while nothing changed");
     }
 
-    /// The main output and engine A as a test drives them look by look.
+    /// The main output and engine A as a test drives them look by look. The engine renders
+    /// as a real one does: every block, 300 ms ahead of the playhead.
     struct Driven {
         c: aired_ring::ControlBlock,
         w: aired_ring::RingWriter,
         block: u64,
+        /// The next block engine A has not rendered.
+        next: u64,
     }
+
+    /// How far ahead of the playhead `Driven`'s engine renders.
+    const DRIVEN_AHEAD: u64 = 30;
 
     impl Driven {
         fn new(dir: &Path) -> Driven {
@@ -2024,20 +2113,30 @@ mod tests {
             let block = aired_ring::wall_ns() / 10_000_000;
             c.heartbeat();
             c.publish(block, aired_ring::wall_ns());
-            Driven { c, w, block }
+            Driven { c, w, block, next: block }
         }
 
         /// `n` looks 100 ms apart from `t`: the output alive (or not), its playhead moving (or
-        /// not), playing `source` at `out` while the engines' audio at the playhead is at
-        /// `engine` (peak). The instant after the last look.
+        /// not), playing `source` at `out`, while the engine renders what it has not yet
+        /// rendered up to 300 ms ahead of the playhead at `engine` (peak). The instant after
+        /// the last look.
         #[allow(clippy::too_many_arguments)]
         fn looks(&mut self, live: &mut Live, alarms: &Mutex<Alarms>, t: Instant, n: u32, alive: bool, moving: bool, source: u8, out: f32, engine: f32) -> Instant {
-            let samples = vec![engine; aired_ring::Geometry::program(48_000).block_samples()];
+            self.looks_with(live, alarms, t, n, alive, moving, source, out, &|_| engine)
+        }
+
+        /// [`Driven::looks`] with the engine's level given block by block.
+        #[allow(clippy::too_many_arguments)]
+        fn looks_with(&mut self, live: &mut Live, alarms: &Mutex<Alarms>, t: Instant, n: u32, alive: bool, moving: bool, source: u8, out: f32, engine: &dyn Fn(u64) -> f32) -> Instant {
+            let len = aired_ring::Geometry::program(48_000).block_samples();
             for k in 0..n {
                 if moving {
                     self.block += 10;
                 }
-                self.w.write_block(self.block, &samples);
+                while self.next < self.block + DRIVEN_AHEAD {
+                    self.w.write_block(self.next, &vec![engine(self.next); len]);
+                    self.next += 1;
+                }
                 self.w.heartbeat();
                 if alive {
                     self.c.heartbeat();
@@ -2069,14 +2168,48 @@ mod tests {
         assert!(live.gate.forced(), "released though the output plays and the programme is silent");
         assert!(lock(&alarms).is_active("silence"));
         assert!(d.c.force_fallback(wall_ms() + 4_500), "the lease was not renewed");
-        // The programme is back, 100 ms ahead of the air (the block at the playhead is still
-        // silent): released at that look, so the fallback is gone as the sound reaches the air.
-        let loud = vec![0.5f32; aired_ring::Geometry::program(48_000).block_samples()];
-        d.w.write_block(d.block + 20, &loud);
-        d.looks(&mut live, &alarms, t, 1, true, true, 3, 0.5, 0.0);
+        // The programme is back: the engine renders it from here on, 300 ms ahead of the air.
+        // Nothing is released while its first block is more than a look away from the air...
+        let back = d.next;
+        let t = d.looks(&mut live, &alarms, t, 1, true, true, 3, 0.5, 0.5);
+        assert!(live.gate.forced(), "released {} blocks before the sound", back - d.block);
+        // ...and it is at the look that finds it within 100 ms of the air: the fallback is
+        // gone as the sound reaches the air, not after it.
+        d.looks(&mut live, &alarms, t, 1, true, true, 3, 0.5, 0.5);
         assert!(!live.gate.forced());
+        assert!((d.block..=d.block + 10).contains(&back), "released {} blocks from the sound", back as i64 - d.block as i64);
         assert!(!d.c.force_fallback(wall_ms()));
         assert!(!lock(&alarms).is_active("silence"));
+    }
+
+    /// A single loud block, a click of a few blocks, or a short sound whose end the engines
+    /// have already rendered is not the programme coming back: the fallback is held through
+    /// all of them, with no dead air at all.
+    #[test]
+    fn a_click_or_a_short_sound_in_a_silence_never_lets_the_fallback_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let mut d = Driven::new(dir.path());
+        d.c.set_force_fallback_until(wall_ms() + 4_000);
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
+        live.apply_ops(&alarms);
+        let mut t = d.looks(&mut live, &alarms, Instant::now(), 10, true, true, 3, 0.5, 0.0);
+        assert!(live.gate.forced());
+        // One loud block, then 30 ms, 90 ms and 190 ms of sound, each followed by silence.
+        for blocks in [1u64, 3, 9, 19] {
+            let from = d.next + 5;
+            let level = move |b: u64| if (from..from + blocks).contains(&b) { 0.5 } else { 0.0 };
+            for _ in 0..12 {
+                t = d.looks_with(&mut live, &alarms, t, 1, true, true, 3, 0.5, &level);
+                assert!(live.gate.forced(), "a sound of {blocks} blocks released the fallback");
+                assert!(d.c.force_fallback(wall_ms() + 3_000), "the lease lapsed");
+            }
+        }
+        assert!(lock(&alarms).is_active("silence"));
     }
 
     #[test]

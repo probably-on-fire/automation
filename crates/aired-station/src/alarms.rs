@@ -525,6 +525,10 @@ pub struct Look {
     /// output's playhead to a little ahead of it (what they have ready to go on air in the
     /// next tenth of a second); None when it cannot be read.
     pub engine_peak_db: Option<f32>,
+    /// How many blocks in a row the engines have audible, up to the last block they have
+    /// ready, in a run that reaches the air within the next tenth of a second or is on air
+    /// already ([`AudibleRun::blocks`]); 0 when there is no such run.
+    pub engine_audible_blocks: u32,
     pub now: Instant,
 }
 
@@ -590,8 +594,8 @@ impl SilenceGate {
     /// - not forced: counted only while the output plays an engine; a force begins only on a
     ///   stop list checked in the last few seconds (`stop_list_fresh`); a force in place is
     ///   never ended by a stale list;
-    /// - forced: judged by the engines' own level whatever the output plays (released by the
-    ///   first look that finds it audible, see [`SilenceWatch`]); that level unreadable (or
+    /// - forced: judged by the engines' own audio whatever the output plays (released once
+    ///   they have enough of it in a row, see [`SilenceWatch`]); their level unreadable (or
     ///   NaN) for over [`UNREADABLE_RELEASE_AFTER`] ends the force, and the count starts
     ///   again.
     ///
@@ -612,9 +616,9 @@ impl SilenceGate {
             }
         } else if self.watch.forced() {
             match engine {
-                Some(e) => {
+                Some(_) => {
                     self.unreadable_since = None;
-                    self.watch.observe(look.peak_db, e, now)
+                    self.watch.observe(look.peak_db, engine, look.engine_audible_blocks, now)
                 }
                 None => {
                     let since = *self.unreadable_since.get_or_insert(now);
@@ -622,14 +626,14 @@ impl SilenceGate {
                         self.unreadable_since = None;
                         self.watch.pause()
                     } else {
-                        // Not audible: the release count starts again.
-                        self.watch.observe(look.peak_db, f32::NEG_INFINITY, now)
+                        // Not audible: nothing to release on.
+                        self.watch.observe(look.peak_db, None, 0, now)
                     }
                 }
             }
         } else if look.engine_source {
             if look.stop_list_fresh {
-                self.watch.observe(look.peak_db, engine.unwrap_or(f32::NEG_INFINITY), now)
+                self.watch.observe(look.peak_db, engine, look.engine_audible_blocks, now)
             } else {
                 // The silence is counted, but nothing is forced on a stop list that may be old.
                 // Once it is fresh again: forced at once if the silence has lasted (and the
@@ -660,17 +664,96 @@ impl SilenceGate {
 }
 
 /// After a forced fallback is released, the programme is on probation this long: silent
-/// again for [`REFORCE_AFTER`] (not `silence_seconds`), the fallback is forced again.
+/// again for a short while (see [`REFORCE_AFTER`], not `silence_seconds`), the fallback is
+/// forced again.
 pub const PROBATION: Duration = Duration::from_secs(10);
-/// Silence this long during the probation forces the fallback again.
+/// The longest silence during the probation before the fallback is forced again: what it
+/// takes once the programme has played for this long or longer since the release.
 pub const REFORCE_AFTER: Duration = Duration::from_secs(2);
+/// The shortest: what it takes when the programme fell silent again within this long of the
+/// release (the release was wrong: a short sound in a long silence). In between, the silence
+/// allowed is as long as the programme had played since the release.
+pub const REFORCE_MIN: Duration = Duration::from_millis(500);
+/// The engines must have this many blocks (of 10 ms) audible in a row, with no silent block
+/// ready after them, before a forced fallback is released: a click, a pop or a single loud
+/// block is not the programme coming back.
+pub const RETURN_BLOCKS: u32 = 10;
 /// The first time the fallback is forced again during a probation, the engines must then be
-/// audible this long before it is released; twice as long each further time, up to
+/// audible this long in a row before it is released; twice as long each further time, up to
 /// [`RELEASE_AFTER`]. (So a stretch of short sounds in a long silence cannot switch the
 /// station to and fro for long: after a few returns the fallback holds through them.)
 pub const FIRST_HOLD: Duration = Duration::from_millis(250);
 /// The longest the engines must be audible before a forced fallback is released.
 pub const RELEASE_AFTER: Duration = Duration::from_secs(2);
+/// A run of audible blocks counts for a release once its first block is at most this far
+/// ahead of the playhead (one look's worth: looks are 100 ms apart), so that the fallback is
+/// let go as the first audible block reaches the air, not a look after it.
+pub const RELEASE_LEAD_BLOCKS: u64 = 10;
+
+/// The engines' audio ahead of the air, block by block: the unbroken run of audible blocks
+/// that ends at the last block looked at. Pure; the live watch feeds it every block the
+/// engines have ready from the playhead on, once each, in order, while the fallback is
+/// forced.
+///
+/// This is the evidence a release needs ([`SilenceWatch::observe`]): because the engines
+/// render ahead of the air (300 ms by default), a short sound is seen to end before it is
+/// heard, and never counts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AudibleRun {
+    /// The first block of the run; None when the last block looked at was silent (or none
+    /// was looked at).
+    from: Option<u64>,
+    /// The last block looked at.
+    to: Option<u64>,
+}
+
+impl AudibleRun {
+    /// Nothing looked at: the next block fed starts afresh.
+    pub fn reset(&mut self) {
+        *self = AudibleRun::default();
+    }
+
+    /// The first block to look at now, the playhead being at `playhead`: the one after the
+    /// last looked at, or the playhead if that is later (blocks already played and never
+    /// looked at are not looked for: the run starts afresh) or if what was looked at lies
+    /// more than `ahead` past the playhead (the playhead moved back: afresh too).
+    pub fn next(&mut self, playhead: u64, ahead: u64) -> u64 {
+        match self.to {
+            Some(to) if to >= playhead.saturating_add(ahead) => {
+                self.reset();
+                playhead
+            }
+            Some(to) if to + 1 >= playhead => to + 1,
+            _ => playhead,
+        }
+    }
+
+    /// Block `block` was looked at: `audible` or not. A block that does not follow the last
+    /// one looked at starts the run afresh.
+    pub fn block(&mut self, block: u64, audible: bool) {
+        if self.to.is_none_or(|to| to + 1 != block) {
+            self.from = None;
+        }
+        self.to = Some(block);
+        if !audible {
+            self.from = None;
+        } else if self.from.is_none() {
+            self.from = Some(block);
+        }
+    }
+
+    /// How many audible blocks in a row end at the last block looked at, when that run is on
+    /// air or reaches it within [`RELEASE_LEAD_BLOCKS`] of `playhead`; 0 otherwise (no run, a
+    /// run that is still further ahead, or one that lies wholly behind the playhead).
+    pub fn blocks(&self, playhead: u64) -> u32 {
+        match (self.from, self.to) {
+            (Some(from), Some(to)) if from <= playhead.saturating_add(RELEASE_LEAD_BLOCKS) && to >= playhead => {
+                u32::try_from(to - from + 1).unwrap_or(u32::MAX)
+            }
+            _ => 0,
+        }
+    }
+}
 
 /// What the supervisor must do after a look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -683,14 +766,24 @@ pub enum SilenceAction {
 }
 
 /// One station's silence rule: the programme quieter than `silence_dbfs` for
-/// `silence_seconds` forces the fallback; once forced, the first look that finds the engines'
-/// own level at or above it releases it, so that the fallback is gone when real audio is
-/// back (the engines' level is read a little ahead of air, so the release lands on the first
-/// audible moment, not after it). For [`PROBATION`] after a release, [`REFORCE_AFTER`] of
-/// silence is enough to force the fallback again (a blip in a silent stretch costs 2 s of
-/// silence, not `silence_seconds`), and each such return makes the next release wait for the
-/// engines to stay audible ([`FIRST_HOLD`], doubling up to [`RELEASE_AFTER`]): it does not
-/// go to and fro. Pure: driven by levels and instants.
+/// `silence_seconds` forces the fallback. Pure: driven by levels, block counts and instants.
+///
+/// **Letting go.** Once forced, the fallback is released only when the programme has
+/// demonstrably come back: the engines have at least [`RETURN_BLOCKS`] audible blocks in a
+/// row, up to the last block they have ready (no silence seen after them), and the first of
+/// them is on air or within a tenth of a second of it. The engines render ahead of the air,
+/// so this is known before the sound is heard: the release lands on the first audible
+/// moment, and a single loud block, a click, or any sound that is seen to end inside the
+/// look-ahead never releases.
+///
+/// **A wrong release is short.** A sound longer than the look-ahead can still be a stray one
+/// in a silent stretch. For [`PROBATION`] after a release the watch therefore goes by the
+/// engines' own level at the playhead (not the output's last second, which still holds the
+/// fallback), and silence forces the fallback again after as long as the programme had
+/// played since the release, at least [`REFORCE_MIN`] and at most [`REFORCE_AFTER`]: half a
+/// second of dead air after a short stray sound, never `silence_seconds`. Each such return
+/// makes the next release wait for a longer run ([`FIRST_HOLD`], doubling up to
+/// [`RELEASE_AFTER`]), so it does not go to and fro.
 ///
 /// The supervisor calls [`SilenceWatch::observe`] about ten times a second while the main
 /// output plays an engine (or while forced), with the loudest peak of the last second, and
@@ -700,11 +793,11 @@ pub struct SilenceWatch {
     after: Option<Duration>,
     threshold_db: f32,
     quiet_since: Option<Instant>,
-    loud_since: Option<Instant>,
     forced: bool,
     /// When the last force was released (until the probation is over).
     released_at: Option<Instant>,
-    /// How long the engines must be audible before the force in place is released.
+    /// How long a run of audible blocks the engines must have before the force in place is
+    /// released, when that is longer than [`RETURN_BLOCKS`].
     hold: Duration,
 }
 
@@ -712,49 +805,61 @@ impl SilenceWatch {
     /// `silence_seconds` 0 switches the watch off.
     pub fn new(silence_seconds: u32, silence_dbfs: f32) -> SilenceWatch {
         let after = (silence_seconds > 0).then(|| Duration::from_secs(u64::from(silence_seconds)));
-        SilenceWatch { after, threshold_db: silence_dbfs, quiet_since: None, loud_since: None, forced: false, released_at: None, hold: Duration::ZERO }
+        SilenceWatch { after, threshold_db: silence_dbfs, quiet_since: None, forced: false, released_at: None, hold: Duration::ZERO }
     }
 
-    /// One look: `peak_db` is the main output's level, `engine_peak_db` the engines' own (read
-    /// from their ring at and just ahead of the playhead), both in dBFS (digital silence is
-    /// minus infinity). Not forced, only the output's level counts; forced, the output plays
-    /// the fallback, so only the engines' level does.
-    pub fn observe(&mut self, peak_db: f32, engine_peak_db: f32, now: Instant) -> SilenceAction {
+    /// One look. `peak_db` is the main output's level over the last second;
+    /// `engine_peak_db` the engines' own at and just ahead of the playhead (None: cannot be
+    /// read), both in dBFS (digital silence is minus infinity); `engine_audible_blocks` the
+    /// engines' run of audible blocks ([`AudibleRun::blocks`]).
+    ///
+    /// Forced, the output plays the fallback, so only the engines' audio counts. Not forced,
+    /// the output's level does, except during the probation after a release, when the
+    /// engines' own level is what is about to be on air and the output's last second is not
+    /// (it still holds the fallback).
+    pub fn observe(&mut self, peak_db: f32, engine_peak_db: Option<f32>, engine_audible_blocks: u32, now: Instant) -> SilenceAction {
         let Some(after) = self.after else { return SilenceAction::None };
         if self.forced {
-            if engine_peak_db >= self.threshold_db {
-                let since = *self.loud_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= self.hold {
-                    self.forced = false;
-                    self.loud_since = None;
-                    self.quiet_since = None;
-                    self.released_at = Some(now);
-                    return SilenceAction::Release;
-                }
-            } else {
-                self.loud_since = None;
+            let audible = engine_peak_db.is_some_and(|e| e >= self.threshold_db);
+            if audible && engine_audible_blocks >= self.blocks_to_release() {
+                self.forced = false;
+                self.quiet_since = None;
+                self.released_at = Some(now);
+                return SilenceAction::Release;
             }
             return SilenceAction::None;
         }
-        let probation = self.released_at.is_some_and(|t| now.saturating_duration_since(t) <= PROBATION);
-        if !probation && self.released_at.take().is_some() {
+        let released = self.released_at.filter(|t| now.saturating_duration_since(*t) <= PROBATION);
+        if released.is_none() && self.released_at.take().is_some() {
             // The programme held for the whole probation: the next silence is a new one.
             self.hold = Duration::ZERO;
         }
-        if peak_db < self.threshold_db {
+        let quiet = match (released, engine_peak_db) {
+            (Some(_), Some(e)) => e < self.threshold_db,
+            _ => peak_db < self.threshold_db,
+        };
+        if quiet {
             let since = *self.quiet_since.get_or_insert(now);
-            let after = if probation { after.min(REFORCE_AFTER) } else { after };
+            let after = match released {
+                // As long as the programme had played since the release, within the limits.
+                Some(t) => after.min(since.saturating_duration_since(t).clamp(REFORCE_MIN, REFORCE_AFTER)),
+                None => after,
+            };
             if now.saturating_duration_since(since) >= after {
                 self.forced = true;
                 self.quiet_since = None;
-                self.loud_since = None;
-                self.hold = if probation { (self.hold * 2).clamp(FIRST_HOLD, RELEASE_AFTER) } else { Duration::ZERO };
+                self.hold = if released.is_some() { (self.hold * 2).clamp(FIRST_HOLD, RELEASE_AFTER) } else { Duration::ZERO };
                 return SilenceAction::ForceFallback;
             }
         } else {
             self.quiet_since = None;
         }
         SilenceAction::None
+    }
+
+    /// How many audible blocks in a row release the force in place.
+    pub fn blocks_to_release(&self) -> u32 {
+        RETURN_BLOCKS.max(u32::try_from(self.hold.as_millis() / 10).unwrap_or(u32::MAX))
     }
 
     /// The not-forced half of [`SilenceWatch::observe`] without the force: the silence is
@@ -774,7 +879,6 @@ impl SilenceWatch {
     /// again, and a forced fallback is released.
     pub fn pause(&mut self) -> SilenceAction {
         self.quiet_since = None;
-        self.loud_since = None;
         self.released_at = None;
         self.hold = Duration::ZERO;
         if std::mem::take(&mut self.forced) { SilenceAction::Release } else { SilenceAction::None }
@@ -784,7 +888,6 @@ impl SilenceWatch {
     fn force(&mut self) {
         self.forced = self.after.is_some();
         self.quiet_since = None;
-        self.loud_since = None;
         self.released_at = None;
         self.hold = Duration::ZERO;
     }

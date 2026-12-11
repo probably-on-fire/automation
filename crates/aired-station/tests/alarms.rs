@@ -3,8 +3,8 @@
 
 use aired_log::{Item, Kind, Log, Segue, Timing, to_json};
 use aired_station::alarms::{
-    ALARMS_FILE, AlarmOps, AlarmSink, Alarms, LeaseWrite, Look, Seen, Severity, SilenceAction, SilenceGate, SilenceWatch,
-    UNREADABLE_RELEASE_AFTER,
+    ALARMS_FILE, AlarmOps, AlarmSink, Alarms, AudibleRun, LeaseWrite, Look, RELEASE_LEAD_BLOCKS, RETURN_BLOCKS, Seen, Severity,
+    SilenceAction, SilenceGate, SilenceWatch, UNREADABLE_RELEASE_AFTER,
 };
 use aired_station::logs::{LogFolder, LogFolderEvent};
 use serde_json::Value;
@@ -203,10 +203,17 @@ fn the_restart_clear_writes_the_real_count() {
 
 // --- the silence watch ------------------------------------------------------------------------
 
+/// What the live watch gives the silence watch for an engine level in these tests: a level
+/// at or above the threshold stands for a programme that goes on (a long run of audible
+/// blocks, as long as any release asks for); below it, none.
+fn run_for(engine: f32) -> u32 {
+    if engine >= -60.0 { 200 } else { 0 }
+}
+
 fn tick(w: &mut SilenceWatch, t0: Instant, from_s: u64, to_s: u64, peak: f32, engine: f32) -> Vec<(u64, SilenceAction)> {
     (from_s..to_s)
         .flat_map(|s| (0..10).map(move |k| s * 1000 + k * 100))
-        .filter_map(|ms| match w.observe(peak, engine, t0 + Duration::from_millis(ms)) {
+        .filter_map(|ms| match w.observe(peak, Some(engine), run_for(engine), t0 + Duration::from_millis(ms)) {
             SilenceAction::None => None,
             a => Some((ms, a)),
         })
@@ -214,7 +221,7 @@ fn tick(w: &mut SilenceWatch, t0: Instant, from_s: u64, to_s: u64, peak: f32, en
 }
 
 #[test]
-fn silence_forces_after_20_s_and_releases_at_the_first_audible_look() {
+fn silence_forces_after_20_s_and_releases_when_the_programme_is_back() {
     let t0 = Instant::now();
     let mut w = SilenceWatch::new(20, -60.0);
     assert_eq!(tick(&mut w, t0, 0, 5, -20.0, -20.0), []);
@@ -222,81 +229,205 @@ fn silence_forces_after_20_s_and_releases_at_the_first_audible_look() {
     let forced = tick(&mut w, t0, 5, 30, f32::NEG_INFINITY, f32::NEG_INFINITY);
     assert_eq!(forced, [(25_000, SilenceAction::ForceFallback)]);
     assert!(w.forced());
-    // While forced, only the engines' own level counts: the output's (the fallback) does not.
+    // While forced, only the engines' own audio counts: the output's (the fallback) does not.
     assert_eq!(tick(&mut w, t0, 30, 40, -20.0, -90.0), []);
-    // The engines are audible again from 40 s: released at that very look.
+    // The engines are audible again from 40 s, and go on: released at that very look.
     let released = tick(&mut w, t0, 40, 45, -20.0, -20.0);
     assert_eq!(released, [(40_000, SilenceAction::Release)]);
     assert!(!w.forced());
 }
 
-/// After a release the programme is on probation for 10 s: 2 s of silence forces the
-/// fallback again (not `silence_seconds`). After the probation, a silence is a new one.
+/// Not the first loud block: the engines must have 10 audible blocks in a row (100 ms) with
+/// nothing silent rendered after them. A level above the threshold with a shorter run (one
+/// block, a click) releases nothing, however often it is seen.
 #[test]
-fn silent_again_soon_after_a_release_forces_again_after_2_s() {
+fn one_loud_block_or_a_click_does_not_release() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut w = SilenceWatch::new(20, -60.0);
+    tick(&mut w, t0, 0, 21, -100.0, -100.0);
+    assert!(w.forced());
+    assert_eq!(w.blocks_to_release(), RETURN_BLOCKS);
+    for (k, run) in [1u32, 1, 3, 9, 0, 9].into_iter().enumerate() {
+        assert_eq!(w.observe(-20.0, Some(-6.0), run, at(21_000 + 100 * k as u64)), SilenceAction::None, "a run of {run} blocks");
+    }
+    assert!(w.forced());
+    // The level itself must be there too (a run counted from blocks further ahead does not
+    // release while what is about to air is silent).
+    assert_eq!(w.observe(-20.0, Some(-100.0), 30, at(21_700)), SilenceAction::None);
+    assert_eq!(w.observe(-20.0, None, 30, at(21_800)), SilenceAction::None);
+    assert_eq!(w.observe(-20.0, Some(-6.0), 10, at(21_900)), SilenceAction::Release);
+}
+
+/// After a release the programme is on probation for 10 s: silence forces the fallback again
+/// after as long as the programme had played since the release, at least 0.5 s and at most
+/// 2 s (never `silence_seconds`). After the probation, a silence is a new one.
+#[test]
+fn silent_again_soon_after_a_release_forces_again_quickly() {
     let t0 = Instant::now();
     let mut w = SilenceWatch::new(20, -60.0);
     tick(&mut w, t0, 0, 21, -100.0, -100.0);
     assert!(w.forced());
-    // A blip at 21 s releases...
+    // The programme comes back at 21 s, plays 1 s...
     assert_eq!(tick(&mut w, t0, 21, 22, -20.0, -20.0), [(21_000, SilenceAction::Release)]);
-    // ...and silence from 22 s forces again 2 s later, not 20.
-    assert_eq!(tick(&mut w, t0, 22, 30, -100.0, -100.0), [(24_000, SilenceAction::ForceFallback)]);
-    // The programme comes back for good at 30 s and stays 12 s: the probation is over, and a
+    // ...and is silent from 22 s: forced again 1 s later, not 20. The output's own level
+    // (still loud: its last second holds the fallback) does not delay it.
+    assert_eq!(tick(&mut w, t0, 22, 30, -20.0, -100.0), [(23_000, SilenceAction::ForceFallback)]);
+    // Back for 5 s from 30 s, silent from 35 s: 2 s, the most.
+    assert_eq!(tick(&mut w, t0, 30, 35, -20.0, -20.0).len(), 1);
+    assert_eq!(tick(&mut w, t0, 35, 40, -100.0, -100.0), [(37_000, SilenceAction::ForceFallback)]);
+    // The programme comes back for good at 40 s and stays 12 s: the probation is over, and a
     // silence after it needs the full 20 s again.
-    let back = tick(&mut w, t0, 30, 42, -20.0, -20.0);
+    let back = tick(&mut w, t0, 40, 52, -20.0, -20.0);
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].1, SilenceAction::Release);
-    assert_eq!(tick(&mut w, t0, 42, 61, -100.0, -100.0), []);
-    assert_eq!(tick(&mut w, t0, 61, 63, -100.0, -100.0), [(62_000, SilenceAction::ForceFallback)]);
+    assert_eq!(tick(&mut w, t0, 52, 71, -100.0, -100.0), []);
+    assert_eq!(tick(&mut w, t0, 71, 73, -100.0, -100.0), [(72_000, SilenceAction::ForceFallback)]);
+    // During the probation, an engine level that cannot be read leaves it to the output's.
+    let mut w = SilenceWatch::new(20, -60.0);
+    tick(&mut w, t0, 0, 21, -100.0, -100.0);
+    assert_eq!(tick(&mut w, t0, 21, 22, -20.0, -20.0), [(21_000, SilenceAction::Release)]);
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    for ms in (22_000..30_000).step_by(100) {
+        assert_eq!(w.observe(-20.0, None, 0, at(ms)), SilenceAction::None, "forced at {ms} on an unreadable level");
+    }
+}
+
+/// The station as the live watch sees it, block by block: `level(block)` is the engines'
+/// audio (dBFS), rendered `lookahead` blocks ahead of the air; looks are 10 blocks apart.
+/// Gives every action with its block, and the dead air: blocks on air while not forced in
+/// which the engines were silent, counted only inside `[count_from, count_to)`.
+fn simulate(
+    w: &mut SilenceWatch,
+    level: &dyn Fn(u64) -> f32,
+    lookahead: u64,
+    blocks: std::ops::Range<u64>,
+    count: std::ops::Range<u64>,
+) -> (Vec<(u64, SilenceAction)>, u64) {
+    let t0 = Instant::now();
+    let mut run = AudibleRun::default();
+    let mut actions = Vec::new();
+    let mut dead = 0;
+    // What the output played in each of the last 100 blocks (its one-second window).
+    let mut played: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+    for p in blocks.step_by(10) {
+        let ahead = (p..=p + RELEASE_LEAD_BLOCKS.min(lookahead - 1)).map(level).fold(f32::NEG_INFINITY, f32::max);
+        let audible = if w.forced() {
+            for b in run.next(p, 64)..p + lookahead {
+                run.block(b, level(b) >= -60.0);
+            }
+            run.blocks(p)
+        } else {
+            run.reset();
+            0
+        };
+        let out = played.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        match w.observe(out, Some(ahead), audible, t0 + Duration::from_millis(p * 10)) {
+            SilenceAction::None => {}
+            a => actions.push((p, a)),
+        }
+        // The ten blocks until the next look go on air as decided: the fallback (loud) while
+        // forced, else the engines.
+        for b in p..p + 10 {
+            let on_air = if w.forced() { -12.0 } else { level(b) };
+            if !w.forced() && level(b) < -60.0 && count.contains(&b) {
+                dead += 1;
+            }
+            played.push_back(on_air);
+            if played.len() > 100 {
+                played.pop_front();
+            }
+        }
+    }
+    (actions, dead)
+}
+
+const QUIET: f32 = -100.0;
+const LOUD: f32 = -20.0;
+
+/// The rule the station needs. In a long silence with the fallback forced:
+/// a loud block, clicks and sounds shorter than the engines' look-ahead never release it (no
+/// dead air at all); the programme coming back releases it within a tenth of a second
+/// before its first audible block, never after; a longer stray sound does release it, and
+/// the dead air that follows is over in about half a second, not three.
+#[test]
+fn the_fallback_lets_go_only_for_the_programme_and_a_wrong_release_is_short() {
+    for lookahead in [30u64, 50] {
+        // Silent from block 0; clicks and short sounds from block 3 000 on, one every 3 s:
+        // 1, 2, 5, 10 and 15 blocks long, at every phase of the look.
+        let stray = |b: u64| {
+            let k = b / 300;
+            let len = [1u64, 2, 5, 10, 15][(k % 5) as usize];
+            let from = k * 300 + 100 + k % 10;
+            if b >= 3_000 && (from..from + len).contains(&b) { LOUD } else { QUIET }
+        };
+        let mut w = SilenceWatch::new(20, -60.0);
+        let (actions, dead) = simulate(&mut w, &stray, lookahead, 0..30_000, 2_000..30_000);
+        assert_eq!(actions, [(2_000, SilenceAction::ForceFallback)], "look-ahead {lookahead}");
+        assert_eq!(dead, 0, "look-ahead {lookahead}");
+        assert!(w.forced());
+
+        // The programme comes back at block `back` and stays: released at the look that
+        // finds it within 100 ms of the air, at every phase of the look.
+        for phase in 0..10u64 {
+            let back = 6_000 + phase;
+            let returns = |b: u64| if b >= back { LOUD } else { QUIET };
+            let mut w = SilenceWatch::new(20, -60.0);
+            let (actions, dead) = simulate(&mut w, &returns, lookahead, 0..9_000, 2_000..9_000);
+            assert_eq!(actions.len(), 2, "{actions:?}");
+            let (at, action) = actions[1];
+            assert_eq!(action, SilenceAction::Release);
+            assert!(at <= back && back - at <= 10, "look-ahead {lookahead}, phase {phase}: released at {at}, the sound is at {back}");
+            assert!(dead <= 10, "{dead} silent blocks on air");
+        }
+    }
+
+    // A stray sound longer than the look-ahead (0.4 s here, every 10 s of a silence) does release:
+    // nothing can tell it from the programme when it starts. The fallback is back half a
+    // second after it ends, and after two such returns it holds through the third.
+    let long_stray = |b: u64| if b >= 3_000 && (b - 3_000) % 1_000 < 40 { LOUD } else { QUIET };
+    let mut w = SilenceWatch::new(20, -60.0);
+    let (actions, dead) = simulate(&mut w, &long_stray, 30, 0..8_000, 2_000..8_000);
+    let releases: Vec<u64> = actions.iter().filter(|a| a.1 == SilenceAction::Release).map(|a| a.0).collect();
+    let forces: Vec<u64> = actions.iter().filter(|a| a.1 == SilenceAction::ForceFallback).map(|a| a.0).collect();
+    assert_eq!(releases.len(), 2, "{actions:?}");
+    assert_eq!(forces.len(), 3, "{actions:?}");
+    for (release, force) in releases.iter().zip(&forces[1..]) {
+        // The sound ends 40 blocks after it began; forced again within 0.6 s of that.
+        let sound_from = (release / 1_000) * 1_000 + if release % 1_000 > 900 { 1_000 } else { 0 };
+        let sound_end = sound_from + 40;
+        assert!(*force >= sound_end && force - sound_end <= 60, "released {release}, sound over at {sound_end}, forced again at {force}");
+    }
+    assert!(dead <= 120, "{dead} blocks of dead air for two wrong releases");
+    assert!(w.forced());
 }
 
 /// Short sounds in a long silence cannot switch the station to and fro for long: each time
 /// the fallback is forced again during a probation, the engines must be audible longer
-/// before it is released (0.25 s, 0.5 s, 1 s, then 2 s), so 100 ms blips every 3 s release
-/// it once and never again; and sustained sound after that releases within 2 s.
+/// before it is released (0.25 s, 0.5 s, 1 s, then 2 s).
 #[test]
-fn blips_in_a_long_silence_do_not_flap() {
+fn each_return_to_the_fallback_makes_the_next_release_wait_longer() {
     let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
     let mut w = SilenceWatch::new(20, -60.0);
     tick(&mut w, t0, 0, 21, -100.0, -100.0);
-    assert!(w.forced());
-    let mut actions = Vec::new();
-    // From 21 s to 81 s: a 100 ms blip at the start of every third second, silence between.
-    for ms in (21_000..81_000u64).step_by(100) {
-        let blip = ms % 3_000 == 0;
-        let level = if blip { -20.0 } else { -100.0 };
-        // (While not forced the output plays the engines: the same level.)
-        match w.observe(level, level, t0 + Duration::from_millis(ms)) {
-            SilenceAction::None => {}
-            a => actions.push((ms, a)),
-        }
-    }
-    let releases = actions.iter().filter(|a| a.1 == SilenceAction::Release).count();
-    assert_eq!(releases, 1, "{actions:?}");
-    assert!(w.forced(), "{actions:?}");
-    // The escalation: sound that stays is released after the hold then in force, 0.25 s.
-    let back = tick(&mut w, t0, 81, 90, -20.0, -20.0);
-    assert_eq!(back, [(81_300, SilenceAction::Release)]);
-    // Each return to the fallback during a probation doubles the hold, to 2 s at most.
-    let mut w = SilenceWatch::new(20, -60.0);
-    tick(&mut w, t0, 0, 21, -100.0, -100.0);
-    let mut waits = Vec::new();
+    let mut needed = vec![w.blocks_to_release()];
     let mut ms = 21_000u64;
-    for _ in 0..6 {
-        // Sound until released, then silence until forced again.
-        let from = ms;
-        while w.observe(-20.0, -20.0, t0 + Duration::from_millis(ms)) != SilenceAction::Release {
+    for _ in 0..5 {
+        // A programme that goes on until released, then silence until forced again.
+        let mut run = 0;
+        while w.observe(-20.0, Some(-20.0), run, at(ms)) != SilenceAction::Release {
             ms += 100;
-        }
-        waits.push(ms - from);
-        ms += 100;
-        while w.observe(-100.0, -100.0, t0 + Duration::from_millis(ms)) != SilenceAction::ForceFallback {
-            ms += 100;
+            run += 10;
         }
         ms += 100;
+        while w.observe(-100.0, Some(-100.0), 0, at(ms)) != SilenceAction::ForceFallback {
+            ms += 100;
+        }
+        ms += 100;
+        needed.push(w.blocks_to_release());
     }
-    assert_eq!(waits, [0, 300, 500, 1_000, 2_000, 2_000]);
+    assert_eq!(needed, [10, 25, 50, 100, 200, 200]);
 }
 
 #[test]
@@ -333,6 +464,42 @@ fn stopped_station_is_not_silence() {
     assert_eq!(w.pause(), SilenceAction::None);
 }
 
+/// The run of audible blocks as the live watch counts it.
+#[test]
+fn the_audible_run_counts_blocks_in_a_row_up_to_the_last_one_ready() {
+    let mut r = AudibleRun::default();
+    // Playhead 100, the engines have 100..130 ready: silent to 119, audible from 120.
+    assert_eq!(r.next(100, 64), 100);
+    for b in 100..130 {
+        r.block(b, b >= 120);
+    }
+    // Ten audible blocks, but the first is 200 ms ahead: not yet.
+    assert_eq!(r.blocks(100), 0);
+    // A look later: 130..140 audible too; the run starts 100 ms ahead: it counts, all 20.
+    assert_eq!(r.next(110, 64), 130);
+    for b in 130..140 {
+        r.block(b, true);
+    }
+    assert_eq!(r.blocks(110), 20);
+    // A silent block ends it, whatever came before.
+    r.block(140, false);
+    assert_eq!(r.blocks(110), 0);
+    r.block(141, true);
+    assert_eq!(r.blocks(140), 1);
+    // A block that does not follow the last one starts afresh.
+    r.block(150, true);
+    assert_eq!(r.blocks(150), 1);
+    // The watch fell behind (the playhead passed what was looked at): from the playhead.
+    assert_eq!(r.next(400, 64), 400);
+    r.block(400, true);
+    assert_eq!(r.blocks(400), 1);
+    // A run that lies wholly behind the playhead (the engines stopped rendering) is none.
+    assert_eq!(r.blocks(401), 0);
+    // The playhead moved back a long way: afresh, from the playhead.
+    assert_eq!(r.next(200, 64), 200);
+    assert_eq!(r.blocks(200), 0);
+}
+
 // --- the silence gate: every decision of a look ------------------------------------------------
 
 /// A look at `ms` after `t0`, the programme playing an engine and observable.
@@ -344,6 +511,7 @@ fn look(t0: Instant, ms: u64, peak: f32, engine: Option<f32>) -> Look {
         observable: Seen::Yes,
         peak_db: peak,
         engine_peak_db: engine,
+        engine_audible_blocks: engine.map_or(0, run_for),
         now: t0 + Duration::from_millis(ms),
     }
 }

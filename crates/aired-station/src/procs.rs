@@ -164,7 +164,41 @@ pub struct UnknownCheck {
     /// The record it published (status, control file, ring, pid file) names it and has a
     /// heartbeat newer than [`ADOPT_HEARTBEAT_WITHIN`].
     pub fresh: bool,
+    /// The process could not be looked at this time (see `os::Presence::Unknown`: it could
+    /// not be opened, or its name not read, and the system did not say it is gone). Nothing
+    /// is judged from such a look: it stays waited for, and the time without evidence is
+    /// counted from now. Never a reason to start this kind beside it.
+    pub cannot_tell: bool,
 }
+
+/// What a supervisor does with a process named by a child record, by what can be said of it
+/// (`os::identity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// It is the recorded process: adopt it.
+    Adopt,
+    /// It is gone (or its pid is another process's now): forget the record, start the kind.
+    Forget,
+    /// Cannot tell at this moment: keep the record, wait, start nothing of this kind, look
+    /// again every [`WAIT_CHECK_EVERY`].
+    Wait,
+}
+
+/// See [`Recorded`]. The whole decision, apart from every system call.
+pub fn recorded(identity: crate::os::Identity) -> Recorded {
+    match identity {
+        crate::os::Identity::Ours => Recorded::Adopt,
+        crate::os::Identity::NotOurs => Recorded::Forget,
+        crate::os::Identity::Unknown => Recorded::Wait,
+    }
+}
+
+/// How long a condition that is reported again and again while it lasts (a hang kill that
+/// cannot be made, a status record that cannot be read) waits between two reports.
+pub const REPEAT_EVERY: Duration = Duration::from_secs(60);
+/// An engine's status record unreadable to the supervisor for this long is reported (its hang
+/// check is suspended meanwhile).
+pub const UNREADABLE_REPORT_AFTER: Duration = Duration::from_secs(60);
 
 /// What [`Proc::judge_unknown`] decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +306,12 @@ pub struct Proc {
     restart_at: Option<Instant>,
     in_crash_loop: bool,
     last_error: Option<String>,
+    /// Since when every look found its record unreadable to the supervisor.
+    unreadable_since: Option<Instant>,
+    /// When the unreadable record was last reported.
+    unreadable_reported: Option<Instant>,
+    /// When a hang kill that could not be made was last reported.
+    withheld_reported: Option<Instant>,
 }
 
 /// What happened to a process at one look.
@@ -306,6 +346,9 @@ impl Proc {
             restart_at: None,
             in_crash_loop: false,
             last_error: None,
+            unreadable_since: None,
+            unreadable_reported: None,
+            withheld_reported: None,
         }
     }
 
@@ -422,11 +465,13 @@ impl Proc {
     pub fn judge_unknown(&mut self, now: Instant, check: UnknownCheck, repeat: Duration) -> UnknownVerdict {
         self.wait_checked_at = Some(now);
         let Some(u) = self.unknown.as_mut() else { return UnknownVerdict::Wait };
-        if !check.alive_named {
+        if check.cannot_tell {
+            // Not looked at: nothing judged, as after a gap in watching.
+            u.evidence_at = now;
+        } else if !check.alive_named {
             self.unknown_gone();
             return UnknownVerdict::Gone;
-        }
-        if check.names_this || check.fresh {
+        } else if check.names_this || check.fresh {
             u.evidence_at = now;
         } else if now.saturating_duration_since(u.evidence_at) > HANG_AFTER {
             self.unknown_gone();
@@ -488,6 +533,31 @@ impl Proc {
         self.activity = None;
         self.restart_at = None;
         self.last_error = None;
+        self.unreadable_since = None;
+        self.unreadable_reported = None;
+        self.withheld_reported = None;
+    }
+
+    /// The record of this process has been unreadable to the supervisor at every look for
+    /// [`UNREADABLE_REPORT_AFTER`] or more (so no hang of it can be judged): for how long, when
+    /// that is due to be reported (once it has lasted that long, then every [`REPEAT_EVERY`]).
+    pub fn unreadable_to_report(&mut self, now: Instant) -> Option<Duration> {
+        let lasted = now.saturating_duration_since(self.unreadable_since?);
+        let due = self.unreadable_reported.is_none_or(|t| now.saturating_duration_since(t) >= REPEAT_EVERY);
+        (lasted >= UNREADABLE_REPORT_AFTER && due).then(|| {
+            self.unreadable_reported = Some(now);
+            lasted
+        })
+    }
+
+    /// A hang kill of this process could not be made (it could not be verified at this
+    /// moment): whether that is due to be reported (at once, then every [`REPEAT_EVERY`]).
+    pub fn withheld_kill_to_report(&mut self, now: Instant) -> bool {
+        let due = self.withheld_reported.is_none_or(|t| now.saturating_duration_since(t) >= REPEAT_EVERY);
+        if due {
+            self.withheld_reported = Some(now);
+        }
+        due
     }
 
     /// Looks at the process: has it exited, or hung? `alive` judges an adopted pid; `probe`
@@ -516,8 +586,11 @@ impl Proc {
             if let Some((v, _)) = self.heartbeat {
                 self.heartbeat = Some((v, now));
             }
+            self.unreadable_since.get_or_insert(now);
             return None;
         }
+        self.unreadable_since = None;
+        self.unreadable_reported = None;
         if p.names_it && self.kind.grace().is_none() {
             self.state = ProcState::Running;
         }
@@ -912,8 +985,8 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let repeat = Duration::from_secs(600);
-        let none = UnknownCheck { alive_named: true, names_this: false, fresh: false };
-        let fresh = UnknownCheck { alive_named: true, names_this: false, fresh: true };
+        let none = UnknownCheck { alive_named: true, names_this: false, fresh: false, cannot_tell: false };
+        let fresh = UnknownCheck { alive_named: true, names_this: false, fresh: true, cannot_tell: false };
         let mut p = Proc::new(Kind::EngineA);
         p.wait_for_unknown(77, t0);
         assert_eq!(p.judge_unknown(t0 + ms(1_000), fresh, repeat), UnknownVerdict::Wait);
@@ -1012,10 +1085,10 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let repeat = Duration::from_secs(60);
-        let both = UnknownCheck { alive_named: true, names_this: true, fresh: true };
-        let cmdline = UnknownCheck { alive_named: true, names_this: true, fresh: false };
-        let none = UnknownCheck { alive_named: true, names_this: false, fresh: false };
-        let gone = UnknownCheck { alive_named: false, names_this: true, fresh: true };
+        let both = UnknownCheck { alive_named: true, names_this: true, fresh: true, cannot_tell: false };
+        let cmdline = UnknownCheck { alive_named: true, names_this: true, fresh: false, cannot_tell: false };
+        let none = UnknownCheck { alive_named: true, names_this: false, fresh: false, cannot_tell: false };
+        let gone = UnknownCheck { alive_named: false, names_this: true, fresh: true, cannot_tell: false };
 
         let mut p = Proc::new(Kind::EngineA);
         p.wait_for_unknown(77, t0);
@@ -1041,6 +1114,63 @@ mod tests {
         q.wait_for_unknown(78, t0);
         assert_eq!(q.judge_unknown(t0 + ms(1_000), gone, repeat), UnknownVerdict::Gone);
         assert!(q.due(t0 + ms(1_000)));
+    }
+
+    /// A process that cannot be looked at (its child record names it, or it published its
+    /// pid, but the system will not say whether it is there) is waited for however long that
+    /// lasts: this kind is never started beside it. It is reported again every minute.
+    #[test]
+    fn a_process_that_cannot_be_looked_at_is_waited_for_and_never_given_up() {
+        use crate::os::Identity;
+        assert_eq!(recorded(Identity::Ours), Recorded::Adopt);
+        assert_eq!(recorded(Identity::NotOurs), Recorded::Forget);
+        assert_eq!(recorded(Identity::Unknown), Recorded::Wait);
+
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let repeat = Duration::from_secs(60);
+        let cannot_tell = UnknownCheck { cannot_tell: true, ..UnknownCheck::default() };
+        let none = UnknownCheck { alive_named: true, names_this: false, fresh: false, cannot_tell: false };
+        let mut p = Proc::new(Kind::EngineA);
+        p.wait_for_unknown(77, t0);
+        let mut reports = 0;
+        for k in 1..=600 {
+            match p.judge_unknown(t0 + s(k), cannot_tell, repeat) {
+                UnknownVerdict::Gone => panic!("given up after {k} s of not being able to tell"),
+                UnknownVerdict::Report(77) => reports += 1,
+                _ => {}
+            }
+            assert!(!p.due(t0 + s(k)), "due to start at {k} s");
+        }
+        assert_eq!(reports, 10);
+        // It can be looked at again and shows nothing: given up only after 5 s of that.
+        assert_eq!(p.judge_unknown(t0 + s(605), none, repeat), UnknownVerdict::Wait);
+        assert_eq!(p.judge_unknown(t0 + s(606), none, repeat), UnknownVerdict::Gone);
+    }
+
+    /// An engine's record unreadable to the supervisor suspends its hang check; that is said
+    /// once it has lasted a minute, and every minute after, and no more once it reads again.
+    #[test]
+    fn a_record_unreadable_for_a_minute_is_reported_every_minute() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut p = adopted(Kind::EngineA, t0);
+        let unreadable = || Probe { unreadable: true, ..Probe::default() };
+        assert_eq!(p.look(t0, |_| true, || hb(1)), None);
+        let mut reported = Vec::new();
+        for k in 1..=200u64 {
+            assert_eq!(p.look(t0 + s(k), |_| true, unreadable), None);
+            if let Some(d) = p.unreadable_to_report(t0 + s(k)) {
+                reported.push((k, d.as_secs()));
+            }
+        }
+        assert_eq!(reported, [(61, 60), (121, 120), (181, 180)]);
+        // Read again: over.
+        assert_eq!(p.look(t0 + s(201), |_| true, || hb(2)), None);
+        assert_eq!(p.unreadable_to_report(t0 + s(300)), None);
+        // A hang kill that cannot be made: said at once, then once a minute.
+        let said: Vec<u64> = (0..130).filter(|k| p.withheld_kill_to_report(t0 + s(*k))).collect();
+        assert_eq!(said, [0, 60, 120]);
     }
 
     #[test]

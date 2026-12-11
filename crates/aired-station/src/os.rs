@@ -26,16 +26,77 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::time::SystemTime;
 
-/// Whether process `pid` exists (on Linux: and has not already exited as a zombie).
+/// Whether a process exists, as far as this process can tell at this moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// It exists (on Linux: and has not already exited as a zombie).
+    Alive,
+    /// There is no such process: the system said so.
+    Gone,
+    /// The system could not say (Windows: the process could not be opened for a reason other
+    /// than "no such process": access denied for a process of another account or elevation,
+    /// no handles or memory left, held by a virus scanner; Unix: an error other than "no such
+    /// process"). Never a reason to take it for gone, to start another copy, or to signal it.
+    Unknown,
+}
+
+/// Whether process `pid` exists, in three values. Pid 0 is never a process of ours: `Gone`.
+pub fn presence(pid: u32) -> Presence {
+    if pid == 0 { Presence::Gone } else { imp::presence(pid) }
+}
+
+/// Whether process `pid` is known to exist ([`Presence::Alive`]). False is not "gone" (see
+/// [`presence`]): use this only where a process must be shown to be there.
 pub fn alive(pid: u32) -> bool {
-    pid != 0 && imp::alive(pid)
+    presence(pid) == Presence::Alive
 }
 
 /// Whether process `pid` runs `program` (e.g. `aired-engine`, no extension): Linux
 /// `/proc/<pid>/comm` or the name of `/proc/<pid>/exe`; macOS the process's command name;
-/// Windows the image file's name.
+/// Windows the image file's name. False also when the name could not be read (see
+/// [`name_check`]).
 pub fn name_is(pid: u32, program: &str) -> bool {
-    pid != 0 && imp::name_is(pid, program)
+    name_check(pid, program) == Some(true)
+}
+
+/// [`name_is`] in three values: None when the name could not be read at this moment and the
+/// process is not known to be gone (so it may well be `program`).
+pub fn name_check(pid: u32, program: &str) -> Option<bool> {
+    if pid == 0 { Some(false) } else { imp::name_check(pid, program) }
+}
+
+/// What a failed or successful `OpenProcess` + `GetExitCodeProcess` on Windows says about a
+/// process. `opened` is `Err(HRESULT)` when the process could not be opened, else the exit
+/// code read from it (None when reading it failed). Only "no such process"
+/// (`ERROR_INVALID_PARAMETER`, which is what Windows answers for a pid nobody has) and an
+/// exit code other than "still running" say it is gone; every other failure is "cannot tell".
+///
+/// Kept apart from the Windows calls so the rule is tested on every system.
+#[cfg(any(windows, test))]
+fn windows_presence(opened: Result<Option<u32>, i32>) -> Presence {
+    /// HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER): 0x80070057.
+    const NO_SUCH_PROCESS: i32 = 0x8007_0057_u32 as i32;
+    /// GetExitCodeProcess's answer for a process still running.
+    const STILL_ACTIVE: u32 = 259;
+    match opened {
+        Err(NO_SUCH_PROCESS) => Presence::Gone,
+        Err(_) | Ok(None) => Presence::Unknown,
+        Ok(Some(STILL_ACTIVE)) => Presence::Alive,
+        Ok(Some(_)) => Presence::Gone,
+    }
+}
+
+/// What `kill(pid, 0)` on Unix says about a process: `errno` None when it succeeded. It
+/// exists when the call succeeds or is refused (`EPERM`: someone else's process); only
+/// `ESRCH` says there is none.
+#[cfg(any(unix, test))]
+fn unix_presence(errno: Option<i32>, eperm: i32, esrch: i32) -> Presence {
+    match errno {
+        None => Presence::Alive,
+        Some(e) if e == eperm => Presence::Alive,
+        Some(e) if e == esrch => Presence::Gone,
+        Some(_) => Presence::Unknown,
+    }
 }
 
 /// The process's start time in the system's own units (Linux: clock ticks since boot;
@@ -70,20 +131,21 @@ pub enum Identity {
 }
 
 /// [`is_ours`] in three values, for a caller that would start a second copy on "not ours":
-/// a failed read of the process table is [`Identity::Unknown`], never "gone".
+/// a process that could not be looked at ([`Presence::Unknown`]) or a failed read of the
+/// process table is [`Identity::Unknown`], never "gone". The same on every system.
 pub fn identity(pid: u32, program: &str, recorded_start: u64) -> Identity {
-    judge(alive(pid), || start_time(pid), || name_is(pid, program), recorded_start, || alive(pid))
+    judge(presence(pid), || start_time(pid), || name_is(pid, program), recorded_start, || presence(pid))
 }
 
 /// The rule of [`identity`], on what was read.
 fn judge(
-    alive: bool,
+    presence: Presence,
     start: impl FnOnce() -> Option<u64>,
     name_matches: impl FnOnce() -> bool,
     recorded_start: u64,
-    still_alive: impl FnOnce() -> bool,
+    presence_after: impl FnOnce() -> Presence,
 ) -> Identity {
-    if !alive {
+    if presence == Presence::Gone {
         return Identity::NotOurs;
     }
     match start() {
@@ -97,12 +159,13 @@ fn judge(
                 Identity::Unknown
             }
         }
-        // No start time: it ended since the first look, or it could not be read.
+        // No start time: it ended since the first look (only if the system now says so), or
+        // it could not be read.
         None => {
-            if still_alive() {
-                Identity::Unknown
-            } else {
+            if presence_after() == Presence::Gone {
                 Identity::NotOurs
+            } else {
+                Identity::Unknown
             }
         }
     }
@@ -181,7 +244,7 @@ pub fn append(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 mod imp {
-    use super::LockError;
+    use super::{LockError, Presence};
     use std::fs::{File, OpenOptions};
     use std::io::{self, Read};
     use std::os::unix::io::AsRawFd;
@@ -202,13 +265,27 @@ mod imp {
         Ok(())
     }
 
-    pub fn alive(pid: u32) -> bool {
-        let exists = match signal(pid, 0) {
-            Ok(()) => true,
-            // It exists but belongs to someone else.
-            Err(e) => e.raw_os_error() == Some(libc::EPERM),
+    pub fn presence(pid: u32) -> Presence {
+        let errno = match signal(pid, 0) {
+            Ok(()) => None,
+            // A pid no process can have.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Presence::Gone,
+            Err(e) => Some(e.raw_os_error().unwrap_or(0)),
         };
-        exists && !sys::zombie(pid)
+        match super::unix_presence(errno, libc::EPERM, libc::ESRCH) {
+            Presence::Alive if sys::zombie(pid) => Presence::Gone,
+            p => p,
+        }
+    }
+
+    /// The name is read apart from the process's existence: a failed read is "cannot tell"
+    /// unless the process is gone.
+    pub fn name_check(pid: u32, program: &str) -> Option<bool> {
+        match sys::name_is(pid, program) {
+            Some(named) => Some(named),
+            None if presence(pid) == Presence::Gone => Some(false),
+            None => None,
+        }
     }
 
     pub fn kill_hard(pid: u32) -> io::Result<()> {
@@ -234,7 +311,7 @@ mod imp {
     use macos as sys;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     use other as sys;
-    pub use sys::{command_line, name_is, start_time, start_wall};
+    pub use sys::{command_line, start_time, start_wall};
 
     #[cfg(target_os = "linux")]
     mod linux {
@@ -251,16 +328,22 @@ mod imp {
             stat_fields(pid).and_then(|f| f.first().cloned()).as_deref() == Some("Z")
         }
 
-        pub fn name_is(pid: u32, program: &str) -> bool {
+        /// None when neither the name nor the program file's link could be read.
+        pub fn name_is(pid: u32, program: &str) -> Option<bool> {
             // comm is cut to 15 bytes; every Aired program name fits.
             let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
             if comm.as_deref().map(str::trim) == Some(program) {
-                return true;
+                return Some(true);
             }
-            std::fs::read_link(format!("/proc/{pid}/exe"))
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
                 .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .is_some_and(|n| n == program || n.strip_suffix(" (deleted)") == Some(program))
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            match (comm, exe) {
+                (_, Some(n)) => Some(n == program || n.strip_suffix(" (deleted)") == Some(program)),
+                // Another name, and the link not readable (another user's process).
+                (Some(_), None) => Some(false),
+                (None, None) => None,
+            }
         }
 
         pub fn command_line(pid: u32) -> Option<Vec<String>> {
@@ -317,8 +400,8 @@ mod imp {
             String::from_utf8_lossy(&bytes).into_owned()
         }
 
-        pub fn name_is(pid: u32, program: &str) -> bool {
-            info(pid).is_some_and(|i| text(&i.pbi_comm) == program || text(&i.pbi_name) == program)
+        pub fn name_is(pid: u32, program: &str) -> Option<bool> {
+            info(pid).map(|i| text(&i.pbi_comm) == program || text(&i.pbi_name) == program)
         }
 
         pub fn start_time(pid: u32) -> Option<u64> {
@@ -340,8 +423,8 @@ mod imp {
         }
         // Without a start time nothing can be verified, so nothing is ever adopted or
         // signalled by pid here.
-        pub fn name_is(_pid: u32, _program: &str) -> bool {
-            false
+        pub fn name_is(_pid: u32, _program: &str) -> Option<bool> {
+            Some(false)
         }
         pub fn start_time(_pid: u32) -> Option<u64> {
             None
@@ -390,7 +473,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::LockError;
+    use super::{LockError, Presence};
     use std::fs::{File, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::process::CommandExt;
@@ -405,8 +488,6 @@ mod imp {
     };
     use windows::core::PWSTR;
 
-    /// GetExitCodeProcess's answer for a process still running.
-    const STILL_ACTIVE: u32 = 259;
     /// CREATE_NEW_PROCESS_GROUP.
     const NEW_GROUP: u32 = 0x0000_0200;
     /// ERROR_SHARING_VIOLATION.
@@ -414,35 +495,50 @@ mod imp {
     /// 100 ns intervals from 1601-01-01 to 1970-01-01.
     const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
-    /// Runs `f` on a handle of `pid` opened with `access`; None if it cannot be opened.
-    fn with_process<T>(pid: u32, access: PROCESS_ACCESS_RIGHTS, f: impl FnOnce(HANDLE) -> T) -> Option<T> {
+    /// Runs `f` on a handle of `pid` opened with `access`; the HRESULT of the failure if it
+    /// cannot be opened.
+    fn try_process<T>(pid: u32, access: PROCESS_ACCESS_RIGHTS, f: impl FnOnce(HANDLE) -> T) -> Result<T, i32> {
         // SAFETY: OpenProcess returns an owned handle (or an error); it is closed below.
-        let h = unsafe { OpenProcess(access, false, pid) }.ok()?;
+        let h = unsafe { OpenProcess(access, false, pid) }.map_err(|e| e.code().0)?;
         let out = f(h);
         // SAFETY: `h` is a handle we own and close once.
         let _ = unsafe { CloseHandle(h) };
-        Some(out)
+        Ok(out)
+    }
+
+    /// Runs `f` on a handle of `pid` opened with `access`; None if it cannot be opened.
+    fn with_process<T>(pid: u32, access: PROCESS_ACCESS_RIGHTS, f: impl FnOnce(HANDLE) -> T) -> Option<T> {
+        try_process(pid, access, f).ok()
+    }
+
+    /// `h`'s (query access) exit code; None when it cannot be read.
+    fn exit_code_h(h: HANDLE) -> Option<u32> {
+        let mut code = 0u32;
+        // SAFETY: `h` is a valid process handle with query access; `code` is ours.
+        unsafe { GetExitCodeProcess(h, &mut code) }.is_ok().then_some(code)
     }
 
     /// `h` (query access) has not exited.
     fn alive_h(h: HANDLE) -> bool {
-        let mut code = 0u32;
-        // SAFETY: `h` is a valid process handle with query access; `code` is ours.
-        unsafe { GetExitCodeProcess(h, &mut code) }.is_ok() && code == STILL_ACTIVE
+        super::windows_presence(Ok(exit_code_h(h))) == Presence::Alive
+    }
+
+    /// The name of the program `h` (query access) runs, without `.exe`; None when it cannot
+    /// be read.
+    fn name_of_h(h: HANDLE) -> Option<String> {
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` u16s; the call writes at most that many and sets `len`.
+        unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or("");
+        let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+        Some(stem.to_owned())
     }
 
     /// `h` (query access) runs `program`.exe.
     fn name_is_h(h: HANDLE, program: &str) -> bool {
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        // SAFETY: `buf` holds `len` u16s; the call writes at most that many and sets `len`.
-        if unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_err() {
-            return false;
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        let file = path.rsplit(['\\', '/']).next().unwrap_or("");
-        let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
-        stem.eq_ignore_ascii_case(program)
+        name_of_h(h).is_some_and(|n| n.eq_ignore_ascii_case(program))
     }
 
     /// `h`'s (query access) creation time.
@@ -454,12 +550,18 @@ mod imp {
         Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
     }
 
-    pub fn alive(pid: u32) -> bool {
-        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, alive_h).unwrap_or(false)
+    /// The whole of the Windows-only part of "alive, gone or cannot tell": the two calls,
+    /// handed to [`super::windows_presence`].
+    pub fn presence(pid: u32) -> Presence {
+        super::windows_presence(try_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, exit_code_h))
     }
 
-    pub fn name_is(pid: u32, program: &str) -> bool {
-        with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| name_is_h(h, program)).unwrap_or(false)
+    pub fn name_check(pid: u32, program: &str) -> Option<bool> {
+        match try_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| name_of_h(h).map(|n| n.eq_ignore_ascii_case(program))) {
+            Ok(named) => named,
+            // Not opened: no such process, or cannot tell.
+            Err(e) => (super::windows_presence(Err(e)) == Presence::Gone).then_some(false),
+        }
     }
 
     pub fn start_time(pid: u32) -> Option<u64> {
@@ -514,18 +616,19 @@ mod imp {
 
 #[cfg(not(any(unix, windows)))]
 mod imp {
-    use super::LockError;
+    use super::{LockError, Presence};
     use std::fs::{File, OpenOptions};
     use std::io;
     use std::path::Path;
     use std::process::Command;
     use std::time::SystemTime;
 
-    pub fn alive(_pid: u32) -> bool {
-        false
+    // Nothing can be looked at here: never "gone", so nothing is started beside it.
+    pub fn presence(_pid: u32) -> Presence {
+        Presence::Unknown
     }
-    pub fn name_is(_pid: u32, _program: &str) -> bool {
-        false
+    pub fn name_check(_pid: u32, _program: &str) -> Option<bool> {
+        None
     }
     pub fn start_time(_pid: u32) -> Option<u64> {
         None
@@ -556,20 +659,21 @@ mod tests {
     use super::*;
 
     /// A process table that cannot be read is "unknown", never "gone": only a different
-    /// start time, or a pid that no longer exists, says the process is not ours.
+    /// start time, or a pid the system says no longer exists, says the process is not ours.
     #[test]
     fn identity_tells_cannot_tell_from_gone() {
         use Identity::{NotOurs, Ours, Unknown};
-        assert_eq!(judge(true, || Some(7), || true, 7, || true), Ours);
-        assert_eq!(judge(false, || Some(7), || true, 7, || false), NotOurs);
+        use Presence::{Alive, Gone};
+        assert_eq!(judge(Alive, || Some(7), || true, 7, || Alive), Ours);
+        assert_eq!(judge(Gone, || Some(7), || true, 7, || Gone), NotOurs);
         // Another start time: a pid reused.
-        assert_eq!(judge(true, || Some(8), || true, 7, || true), NotOurs);
+        assert_eq!(judge(Alive, || Some(8), || true, 7, || Alive), NotOurs);
         // The start time could not be read, the pid still exists: cannot tell.
-        assert_eq!(judge(true, || None, || true, 7, || true), Unknown);
+        assert_eq!(judge(Alive, || None, || true, 7, || Alive), Unknown);
         // It ended between the two looks.
-        assert_eq!(judge(true, || None, || true, 7, || false), NotOurs);
+        assert_eq!(judge(Alive, || None, || true, 7, || Gone), NotOurs);
         // The same start time but the name could not be read: cannot tell.
-        assert_eq!(judge(true, || Some(7), || false, 7, || true), Unknown);
+        assert_eq!(judge(Alive, || Some(7), || false, 7, || Alive), Unknown);
         // The real thing: this process, and a pid that is not.
         let me = std::process::id();
         let start = start_time(me).unwrap();
@@ -580,11 +684,72 @@ mod tests {
         assert_eq!(identity(0, &name, start), NotOurs);
     }
 
+    /// A process that could not even be looked at (Windows: OpenProcess refused or failed;
+    /// anywhere: no handles left) is "cannot tell" all the way through: never "not ours",
+    /// which would start a second copy beside it or count a hung one dead without a kill.
+    #[test]
+    fn a_process_that_cannot_be_looked_at_is_never_taken_for_gone() {
+        use Identity::{NotOurs, Unknown};
+        use Presence::{Gone, Unknown as CannotTell};
+        // Nothing can be read of it: cannot tell, at the first look and at the second.
+        assert_eq!(judge(CannotTell, || None, || false, 7, || CannotTell), Unknown);
+        // Its start time can be read after all and is the recorded one, the name not: still
+        // cannot tell (never "another program").
+        assert_eq!(judge(CannotTell, || Some(7), || false, 7, || CannotTell), Unknown);
+        // Only the system saying so makes it gone...
+        assert_eq!(judge(CannotTell, || None, || false, 7, || Gone), NotOurs);
+        // ...or another start time (the pid was given to another process).
+        assert_eq!(judge(CannotTell, || Some(8), || false, 7, || CannotTell), NotOurs);
+    }
+
+    /// The Windows mapping, checked on every system: of all the ways OpenProcess can fail,
+    /// only "no such process" is gone.
+    #[test]
+    fn on_windows_only_no_such_process_is_gone() {
+        use Presence::{Alive, Gone, Unknown};
+        let hresult = |win32: u32| (0x8007_0000 | win32) as i32;
+        // ERROR_INVALID_PARAMETER: what OpenProcess answers for a pid no process has.
+        assert_eq!(windows_presence(Err(hresult(87))), Gone);
+        // ERROR_ACCESS_DENIED (another account, elevation, a protected process).
+        assert_eq!(windows_presence(Err(hresult(5))), Unknown);
+        // Out of handles, memory or quota; a transient failure.
+        for win32 in [4, 8, 14, 1450, 1455, 1816, 31, 6, 299] {
+            assert_eq!(windows_presence(Err(hresult(win32))), Unknown, "win32 error {win32}");
+        }
+        // An HRESULT that is not a Win32 code at all, and 0.
+        assert_eq!(windows_presence(Err(0x8000_4005_u32 as i32)), Unknown);
+        assert_eq!(windows_presence(Err(0)), Unknown);
+        // Opened: running, exited (any code), or the exit code could not be read.
+        assert_eq!(windows_presence(Ok(Some(259))), Alive);
+        assert_eq!(windows_presence(Ok(Some(0))), Gone);
+        assert_eq!(windows_presence(Ok(Some(1))), Gone);
+        assert_eq!(windows_presence(Ok(None)), Unknown);
+        // And through the rule: an engine whose OpenProcess is refused is never "not ours".
+        let refused = || windows_presence(Err(hresult(5)));
+        assert_eq!(judge(refused(), || None, || false, 7, refused), Identity::Unknown);
+        let no_such = || windows_presence(Err(hresult(87)));
+        assert_eq!(judge(no_such(), || None, || false, 7, no_such), Identity::NotOurs);
+    }
+
+    #[test]
+    fn on_unix_only_no_such_process_is_gone() {
+        use Presence::{Alive, Gone, Unknown};
+        let (eperm, esrch) = (1, 3);
+        assert_eq!(unix_presence(None, eperm, esrch), Alive);
+        // Someone else's process: it exists.
+        assert_eq!(unix_presence(Some(eperm), eperm, esrch), Alive);
+        assert_eq!(unix_presence(Some(esrch), eperm, esrch), Gone);
+        assert_eq!(unix_presence(Some(22), eperm, esrch), Unknown);
+    }
+
     #[test]
     fn this_process_is_alive_and_pid_zero_is_not() {
         assert!(alive(std::process::id()));
+        assert_eq!(presence(std::process::id()), Presence::Alive);
         assert!(!alive(0));
+        assert_eq!(presence(0), Presence::Gone);
         assert!(!name_is(0, "x"));
+        assert_eq!(name_check(0, "x"), Some(false));
         assert_eq!(start_time(0), None);
         assert!(!kill_if_ours(0, "x", 0));
         assert!(!ask_to_stop_if_ours(0, "x", 0));

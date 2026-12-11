@@ -52,8 +52,8 @@
 
 use crate::os;
 use crate::procs::{
-    ADOPT_HEARTBEAT_WITHIN, Change, GapReport, Kind, Probe, Proc, ProcState, STOP_GRACE, UNKNOWN_REPEAT, UnknownCheck,
-    UnknownVerdict, child_record_path, read_child_record, read_spawning_marker, remove_child_record,
+    ADOPT_HEARTBEAT_WITHIN, Change, GapReport, Kind, Probe, Proc, ProcState, Recorded, STOP_GRACE, UNKNOWN_REPEAT,
+    UnknownCheck, UnknownVerdict, child_record_path, read_child_record, read_spawning_marker, remove_child_record,
     remove_spawning_marker, spawn, spawn_marker_wait, spawning_marker_path, write_child_record,
     write_spawning_marker,
 };
@@ -116,6 +116,16 @@ pub enum StationEvent {
     LogStart { date: String, fixed: bool },
     /// Part of the supervisor's main loop (named) panicked and carried on.
     SupervisorError(String),
+    /// Its heartbeat stopped (a hang), but it could not be killed: it is a process adopted
+    /// from an earlier supervisor that cannot be verified at this moment (the system would
+    /// not say what it is), or the kill was refused. It is not counted dead and nothing is
+    /// started in its place; the kill is tried again at every look. Repeated every minute
+    /// while it lasts.
+    HangKillWithheld(Kind),
+    /// Its status record has been unreadable to the supervisor for `secs` (a fault on the
+    /// supervisor's side of the read): whether it hangs cannot be judged meanwhile. Repeated
+    /// every minute while it lasts.
+    StatusUnreadable { kind: Kind, secs: u64 },
 }
 
 impl StationEvent {
@@ -129,6 +139,8 @@ impl StationEvent {
             | StationEvent::Adopted { kind: k, .. }
             | StationEvent::Unknown { kind: k, .. }
             | StationEvent::RecordFailed { kind: k, .. }
+            | StationEvent::HangKillWithheld(k)
+            | StationEvent::StatusUnreadable { kind: k, .. }
             | StationEvent::Died { kind: k, .. } => Some(k),
             StationEvent::WatchGap { .. }
             | StationEvent::LateCommandGaveUp
@@ -173,6 +185,9 @@ enum Found {
     Ours { pid: u32, os_start: u64, fresh: bool, start_wall: Option<SystemTime> },
     /// Alive, the right program, but not verifiable.
     Unknown(u32),
+    /// Named by a child record, but what it is cannot be told at this moment
+    /// ([`os::Identity::Unknown`]): its record is kept and it is waited for.
+    Unverified(u32),
     Nothing,
 }
 
@@ -239,7 +254,7 @@ impl Station {
                     st.procs[i].adopt(pid, os_start, now, fresh, start_wall);
                     events.push(StationEvent::Adopted { kind, pid });
                 }
-                Found::Unknown(pid) => {
+                Found::Unknown(pid) | Found::Unverified(pid) => {
                     remove_spawning_marker(&marker);
                     st.procs[i].wait_for_unknown(pid, now);
                     events.push(StationEvent::Unknown { kind, pid });
@@ -302,7 +317,11 @@ impl Station {
             // second copy must never be started beside a process that may still be there.
             let still_ours = |pid: u32| os_start.is_some_and(|s| os::identity(pid, program, s) != os::Identity::NotOurs);
             let kind = self.procs[i].kind().clone();
-            match self.procs[i].look(now, still_ours, || probe) {
+            let change = self.procs[i].look(now, still_ours, || probe);
+            if let Some(lasted) = self.procs[i].unreadable_to_report(now) {
+                events.push(StationEvent::StatusUnreadable { kind: kind.clone(), secs: lasted.as_secs() });
+            }
+            match change {
                 None => {}
                 Some(Change::Exited(code)) => {
                     remove_child_record(&self.record_path(&kind), pid);
@@ -316,6 +335,8 @@ impl Station {
                     if self.kill_hard(i) {
                         events.push(StationEvent::HangKilled(kind));
                         self.died(i, now, &mut events);
+                    } else if self.procs[i].withheld_kill_to_report(now) {
+                        events.push(StationEvent::HangKillWithheld(kind));
                     }
                 }
             }
@@ -402,8 +423,10 @@ impl Station {
                 let Some(pid) = self.procs[i].pid() else { return };
                 // A kill that cannot be marked deliberate would count as a crash of the item
                 // on air (two of them skip it): not made. Tried again at every look until the
-                // cycle gives up (the `late-command` alarm).
-                if !self.mark_deliberate(i, pid) || !self.kill_hard(i) {
+                // cycle gives up (the `late-command` alarm). And nothing is marked for a kill
+                // that cannot be made now: the mark would stand for this run of the engine,
+                // and a later crash of it would be taken for deliberate.
+                if !self.can_kill(i) || !self.mark_deliberate(i, pid) || !self.kill_hard(i) {
                     self.restart.kill_refused(engine);
                     return;
                 }
@@ -452,7 +475,16 @@ impl Station {
                 self.procs[i].unknown_gone();
                 return;
             };
-            let check = self.unknown_check(i, pid, now);
+            // One a child record names (it could not be verified when found): by its record.
+            let check = match self.by_record(i) {
+                Some(Found::Ours { pid, os_start, fresh, start_wall }) => {
+                    self.procs[i].adopt(pid, os_start, now, fresh, start_wall);
+                    events.push(StationEvent::Adopted { kind, pid });
+                    return;
+                }
+                Some(Found::Unverified(p)) if p == pid => UnknownCheck { cannot_tell: true, ..UnknownCheck::default() },
+                _ => self.unknown_check(i, pid, now),
+            };
             if let UnknownVerdict::Report(pid) = self.procs[i].judge_unknown(now, check, self.unknown_repeat) {
                 events.push(StationEvent::Unknown { kind, pid });
             }
@@ -658,11 +690,26 @@ impl Station {
     /// A running copy of process `i`'s kind that an earlier supervisor left (see the module
     /// docs).
     fn find_running(&mut self, i: usize) -> Found {
+        if let Some(found) = self.by_record(i) {
+            return found;
+        }
+        match self.evidenced_published(i, Instant::now()) {
+            Some(pid) => Found::Unknown(pid),
+            None => Found::Nothing,
+        }
+    }
+
+    /// What process `i`'s child record says, if there is one: the recorded process, verified
+    /// ([`Found::Ours`]), or one that cannot be told at this moment ([`Found::Unverified`]: the
+    /// record is kept). A record naming a process that is gone (or a pid given since to
+    /// another) is removed: None, as with no record.
+    fn by_record(&mut self, i: usize) -> Option<Found> {
         let kind = self.procs[i].kind().clone();
         let program = kind.program();
         let path = self.record_path(&kind);
-        if let Some(rec) = read_child_record(&path) {
-            if os::is_ours(rec.pid, program, rec.os_start) {
+        let rec = read_child_record(&path)?;
+        match crate::procs::recorded(os::identity(rec.pid, program, rec.os_start)) {
+            Recorded::Adopt => {
                 let fresh = match kind {
                     Kind::Library => true,
                     _ => self.probe(i, rec.pid, Instant::now()).heartbeat_ms.is_some_and(|hb| {
@@ -670,14 +717,13 @@ impl Station {
                     }),
                 };
                 let start_wall = os::start_wall(rec.pid);
-                return Found::Ours { pid: rec.pid, os_start: rec.os_start, fresh, start_wall };
+                Some(Found::Ours { pid: rec.pid, os_start: rec.os_start, fresh, start_wall })
             }
-            // Names a process that is gone (or a pid given since to another).
-            remove_child_record(&path, rec.pid);
-        }
-        match self.evidenced_published(i, Instant::now()) {
-            Some(pid) => Found::Unknown(pid),
-            None => Found::Nothing,
+            Recorded::Wait => Some(Found::Unverified(rec.pid)),
+            Recorded::Forget => {
+                remove_child_record(&path, rec.pid);
+                None
+            }
         }
     }
 
@@ -692,8 +738,12 @@ impl Station {
     /// What shows that `pid` is this station's process `i`.
     fn unknown_check(&mut self, i: usize, pid: u32, now: Instant) -> UnknownCheck {
         let program = self.procs[i].kind().program();
-        if !(os::alive(pid) && os::name_is(pid, program)) {
-            return UnknownCheck::default();
+        match (os::presence(pid), os::name_check(pid, program)) {
+            // Gone, or another program.
+            (os::Presence::Gone, _) | (_, Some(false)) => return UnknownCheck::default(),
+            (os::Presence::Alive, Some(true)) => {}
+            // It could not be looked at: neither evidence nor the lack of it.
+            _ => return UnknownCheck { cannot_tell: true, ..UnknownCheck::default() },
         }
         let rt = self.runtime_dir.display().to_string();
         let kind = self.procs[i].kind();
@@ -701,7 +751,7 @@ impl Station {
         let fresh = self.probe(i, pid, now).heartbeat_ms.is_some_and(|hb| {
             hb <= wall_ms() + 1_000 && wall_ms().saturating_sub(hb) <= ADOPT_HEARTBEAT_WITHIN.as_millis() as u64
         });
-        UnknownCheck { alive_named: true, names_this, fresh }
+        UnknownCheck { alive_named: true, names_this, fresh, cannot_tell: false }
     }
 
     /// The pid process `i`'s kind published about itself, if any.
@@ -801,6 +851,14 @@ impl Station {
                 _ => false,
             },
         }
+    }
+
+    /// Whether [`Station::kill_hard`] can act on process `i` now: an own child, or an adopted
+    /// pid that is not "cannot tell" at this moment.
+    fn can_kill(&mut self, i: usize) -> bool {
+        let program = self.procs[i].kind().program();
+        let (Some(pid), os_start) = (self.procs[i].pid(), self.procs[i].os_start()) else { return true };
+        self.procs[i].child_mut().is_some() || os_start.is_none_or(|s| os::identity(pid, program, s) != os::Identity::Unknown)
     }
 
     /// Kills process `i` at once: an own child through its handle; an adopted pid only if it
