@@ -91,8 +91,20 @@ fn files_in(store: &Path) -> io::Result<Vec<(PathBuf, String)>> {
 /// between the conversion's rename and the row being committed, or deleted from outside). The
 /// engines cannot play such a file; a scan told about it converts the source again as a new
 /// version ([`crate::WatchMemory::convert_again`]; a one-shot scan looks for itself).
+///
+/// A store folder that is not there, or that holds nothing at all while the index names
+/// [`crate::MASS_REMOVAL_MIN`] files or more, is taken for a disk that is away (an unmounted
+/// disk shows as a missing or an empty folder), not for that many lost files: nothing is
+/// reported, so the whole library is not converted again into the wrong place. (A store
+/// emptied on purpose is filled again once any one file is back in it, or after the index
+/// file is deleted too.)
 pub fn missing_store_files(station_dir: &Path, index: &Index) -> io::Result<Vec<String>> {
     let store = station_dir.join(STORE_DIR);
+    let empty = match fs::read_dir(&store) {
+        Ok(mut entries) => entries.next().is_none(),
+        // Not there, or cannot be read: cannot tell.
+        Err(_) => return Ok(Vec::new()),
+    };
     let rows = index.rows(u64::MAX).map_err(io::Error::other)?;
     let mut missing = Vec::new();
     for row in rows {
@@ -103,6 +115,9 @@ pub fn missing_store_files(station_dir: &Path, index: &Index) -> io::Result<Vec<
             // Cannot tell (a share that is away): not "missing".
             Err(_) => {}
         }
+    }
+    if empty && missing.len() >= crate::MASS_REMOVAL_MIN {
+        return Ok(Vec::new());
     }
     Ok(missing)
 }

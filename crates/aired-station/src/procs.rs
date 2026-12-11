@@ -187,20 +187,40 @@ struct UnknownWait {
     reported_at: Instant,
 }
 
-/// Rate-limits the `watch_gap` event to one per [`WATCH_GAP_REPORT_EVERY`].
+/// Rate-limits the `watch_gap` event to one per [`WATCH_GAP_REPORT_EVERY`], plus one when the
+/// [`SLOW_GAPS`]th gap within that time is seen.
 #[derive(Debug, Default)]
 pub struct GapReport {
     last: Option<Instant>,
+    /// The gaps of the last [`WATCH_GAP_REPORT_EVERY`] (at most [`SLOW_GAPS`] kept).
+    recent: std::collections::VecDeque<Instant>,
 }
 
+/// This many gaps within [`WATCH_GAP_REPORT_EVERY`]: the supervisor is slow all the time. Every
+/// gap times the heartbeats afresh, so while it lasts no hang is ever judged; the
+/// `supervisor-stalled` alarm says so.
+pub const SLOW_GAPS: u32 = 3;
+
 impl GapReport {
-    /// A gap was seen at `now`: whether to report it.
-    pub fn note(&mut self, now: Instant) -> bool {
+    /// A gap was seen at `now`: None when it is not to be reported, else how many gaps there
+    /// were in the last [`WATCH_GAP_REPORT_EVERY`] with this one (counted up to [`SLOW_GAPS`]).
+    pub fn note(&mut self, now: Instant) -> Option<u32> {
+        while self.recent.front().is_some_and(|t| now.saturating_duration_since(*t) >= WATCH_GAP_REPORT_EVERY) {
+            self.recent.pop_front();
+        }
+        let was_slow = self.recent.len() >= SLOW_GAPS as usize;
+        if was_slow {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(now);
+        let gaps = self.recent.len() as u32;
         let due = self.last.is_none_or(|l| now.saturating_duration_since(l) >= WATCH_GAP_REPORT_EVERY);
+        // The gap that makes it "slow all the time" is reported at once.
+        let became_slow = gaps >= SLOW_GAPS && !was_slow;
         if due {
             self.last = Some(now);
         }
-        due
+        (due || became_slow).then_some(gaps)
     }
 }
 
@@ -215,6 +235,10 @@ pub struct Probe {
     /// output's playhead, moved by its audio callback). While it keeps changing, a still
     /// heartbeat is a hang only after [`HANG_AFTER_PLAYING`].
     pub activity: Option<u64>,
+    /// The record is there but the supervisor could not read it at this moment (a failure on
+    /// the supervisor's side: out of file handles or memory). Once a heartbeat of this process
+    /// has been seen, such a look is no evidence that it stands still: the time is not counted.
+    pub unreadable: bool,
 }
 
 /// One supervised process.
@@ -486,6 +510,14 @@ impl Proc {
             return Some(Change::Exited(code));
         }
         let p = probe();
+        if p.unreadable {
+            // Not looked at: nothing is judged, and what is known of it is timed from now (as
+            // after a gap of the supervisor's own).
+            if let Some((v, _)) = self.heartbeat {
+                self.heartbeat = Some((v, now));
+            }
+            return None;
+        }
         if p.names_it && self.kind.grace().is_none() {
             self.state = ProcState::Running;
         }
@@ -679,6 +711,20 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     written
 }
 
+/// A child's log file larger than this when the child is started is first moved to
+/// `<name>.1` (replacing the one before): two files of at most about this size are kept.
+pub const CHILD_LOG_MAX: u64 = 8 * 1024 * 1024;
+
+/// Moves `log` aside to `<log>.1` when it is larger than `max`. Failures are ignored (the
+/// log is diagnostics only; on Windows a file another process still has open is not moved).
+pub fn rotate_if_large(log: &Path, max: u64) {
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > max) {
+        let mut aside = log.as_os_str().to_owned();
+        aside.push(".1");
+        let _ = std::fs::rename(log, aside);
+    }
+}
+
 /// Starts `program` with `args`, detached (see [`crate::os::detach`]): stdin closed, stdout
 /// and stderr appended to `log` (never a pipe the supervisor must drain), no parent-death
 /// signal, no job object. It outlives the supervisor.
@@ -686,6 +732,7 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 /// The log is diagnostics only: when it cannot be opened (its folder gone or not writable) the
 /// process is started all the same, with its output thrown away.
 pub fn spawn(program: &Path, args: &[String], log: &Path) -> std::io::Result<Child> {
+    rotate_if_large(log, CHILD_LOG_MAX);
     let files = crate::os::append(log).and_then(|out| out.try_clone().map(|err| (out, err)));
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
@@ -702,12 +749,12 @@ mod tests {
     use super::*;
 
     fn hb(ms: u64) -> Probe {
-        Probe { names_it: true, heartbeat_ms: Some(ms), activity: None }
+        Probe { names_it: true, heartbeat_ms: Some(ms), activity: None, unreadable: false }
     }
 
     /// A heartbeat and a playhead.
     fn hb_at(ms: u64, playhead: u64) -> Probe {
-        Probe { names_it: true, heartbeat_ms: Some(ms), activity: Some(playhead) }
+        Probe { names_it: true, heartbeat_ms: Some(ms), activity: Some(playhead), unreadable: false }
     }
 
     #[test]
@@ -891,15 +938,73 @@ mod tests {
     }
 
     #[test]
+    fn a_large_child_log_is_moved_aside_when_the_child_is_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("engine-a.log");
+        std::fs::write(&log, vec![b'x'; 100]).unwrap();
+        rotate_if_large(&log, 100);
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 100);
+        assert!(!dir.path().join("engine-a.log.1").exists());
+        std::fs::write(dir.path().join("engine-a.log.1"), b"older").unwrap();
+        rotate_if_large(&log, 99);
+        assert!(!log.exists());
+        assert_eq!(std::fs::metadata(dir.path().join("engine-a.log.1")).unwrap().len(), 100);
+        // Nothing there: nothing happens.
+        rotate_if_large(&log, 99);
+    }
+
+    #[test]
     fn watch_gaps_are_reported_at_most_once_a_minute() {
         let t0 = Instant::now();
         let s = Duration::from_secs;
         let mut r = GapReport::default();
-        assert!(r.note(t0));
-        assert!(!r.note(t0 + s(1)));
-        assert!(!r.note(t0 + s(59)));
-        assert!(r.note(t0 + s(60)));
-        assert!(!r.note(t0 + s(61)));
+        assert_eq!(r.note(t0), Some(1));
+        assert_eq!(r.note(t0 + s(1)), None);
+        // Past the minute: the two before are forgotten.
+        assert_eq!(r.note(t0 + s(61)), Some(1));
+        assert_eq!(r.note(t0 + s(62)), None);
+    }
+
+    /// A supervisor that is slow all the time: the third gap of a minute is reported at
+    /// once (the `supervisor-stalled` alarm), then once a minute while it lasts.
+    #[test]
+    fn the_third_watch_gap_of_a_minute_is_reported_at_once() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut r = GapReport::default();
+        assert_eq!(r.note(t0), Some(1));
+        assert_eq!(r.note(t0 + s(2)), None);
+        assert_eq!(r.note(t0 + s(4)), Some(SLOW_GAPS));
+        let later: Vec<_> = (3..40).filter_map(|k| r.note(t0 + s(2 * k)).map(|g| (2 * k, g))).collect();
+        assert_eq!(later, [(60, SLOW_GAPS)]);
+        // Two gaps a minute apart are not "slow all the time".
+        let mut r = GapReport::default();
+        assert_eq!(r.note(t0), Some(1));
+        assert_eq!(r.note(t0 + s(45)), None);
+        assert_eq!(r.note(t0 + s(100)), Some(2));
+    }
+
+    /// A status record the supervisor itself could not read is no sign of a hang, however
+    /// long it lasts; the count starts when it can be read again.
+    #[test]
+    fn a_record_the_supervisor_cannot_read_is_not_a_hang() {
+        let t0 = Instant::now();
+        let mut p = adopted(Kind::EngineA, t0);
+        let s = Duration::from_secs;
+        let unreadable = || Probe { unreadable: true, ..Probe::default() };
+        assert_eq!(p.look(t0, |_| true, || hb(1)), None);
+        for k in 1..60 {
+            assert_eq!(p.look(t0 + s(k), |_| true, unreadable), None, "at {k} s");
+        }
+        // Readable again with the same value: a hang only 5 s after the last look that could
+        // not read it (59 s).
+        assert_eq!(p.look(t0 + s(60), |_| true, || hb(1)), None);
+        assert_eq!(p.look(t0 + s(63), |_| true, || hb(1)), None);
+        assert_eq!(p.look(t0 + s(64), |_| true, || hb(1)), Some(Change::Hung));
+        // An exit is still seen while the record cannot be read.
+        let mut p = adopted(Kind::EngineA, t0);
+        assert_eq!(p.look(t0, |_| true, || hb(1)), None);
+        assert_eq!(p.look(t0 + s(1), |_| false, unreadable), Some(Change::Exited(None)));
     }
 
     #[test]

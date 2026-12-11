@@ -291,6 +291,37 @@ fn sweep_deletes_a_removed_paths_file_after_8_days_not_before() {
     assert!(!dir.join("store").join(&f).exists());
 }
 
+/// The folder of converted audio away (an unmounted disk: the folder is missing, or there
+/// and empty) is not "every file lost": nothing is reported, so the library is not converted
+/// all over again. A few files missing from a folder that is there still are.
+#[test]
+fn a_store_folder_that_is_away_is_not_every_file_missing() {
+    let (_tmp, dir) = common::station();
+    for i in 0..12 {
+        common::write_tone(&dir, &format!("songs/s{i:02}.wav"), 200);
+    }
+    let mut ix = Index::open_rw(&dir).unwrap();
+    scan_once(&dir, &mut ix, Some(NOW));
+    assert!(missing_store_files(&dir, &ix).unwrap().is_empty());
+    let store = dir.join("store");
+    let aside = dir.join("store-away");
+    // Missing altogether.
+    fs::rename(&store, &aside).unwrap();
+    assert!(missing_store_files(&dir, &ix).unwrap().is_empty());
+    // There, and empty (a mount point with nothing mounted).
+    fs::create_dir(&store).unwrap();
+    assert!(missing_store_files(&dir, &ix).unwrap().is_empty());
+    // Back: two files truly gone are reported.
+    fs::remove_dir(&store).unwrap();
+    fs::rename(&aside, &store).unwrap();
+    for path in ["songs/s03.wav", "songs/s07.wav"] {
+        fs::remove_file(store.join(store_file_of(&ix, path, u64::MAX))).unwrap();
+    }
+    let mut missing = missing_store_files(&dir, &ix).unwrap();
+    missing.sort();
+    assert_eq!(missing, ["songs/s03.wav", "songs/s07.wav"]);
+}
+
 /// A power cut (or a hand) can leave an ok row whose store file is not there. A one-shot scan
 /// finds it and converts the source again as a new version, under a new name.
 #[test]

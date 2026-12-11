@@ -145,16 +145,38 @@ impl StatusWriter {
 /// The record of `role` as last written; None when there is no usable record (see the module
 /// docs). Needs only read access; never creates or changes the file.
 pub fn read_status(state_dir: &Path, role: &str) -> Option<EngineStatus> {
-    let path = status_path(state_dir, role);
-    let file = OpenOptions::new().read(true).open(&path).ok()?;
-    if file.metadata().ok()?.len() != STATUS_SIZE as u64 {
-        return None;
+    try_read_status(state_dir, role).ok().flatten()
+}
+
+/// As [`read_status`], telling "there is no usable record" (`Ok(None)`: no file, another
+/// size or version, nothing written yet, or a writer busy for every try) from "the record
+/// could not be read by this process at this moment" (`Err`: the file is there but could not
+/// be opened, measured or mapped, e.g. out of file handles or memory). A watcher must not take
+/// the second for a sign that the engine stands still.
+pub fn try_read_status(state_dir: &Path, role: &str) -> std::io::Result<Option<EngineStatus>> {
+    read_at(&status_path(state_dir, role))
+}
+
+fn read_at(path: &Path) -> std::io::Result<Option<EngineStatus>> {
+    match read_checked(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        other => other,
+    }
+}
+
+fn read_checked(path: &Path) -> std::io::Result<Option<EngineStatus>> {
+    let file = OpenOptions::new().read(true).open(path)?;
+    if file.metadata()?.len() != STATUS_SIZE as u64 {
+        return Ok(None);
     }
     // SAFETY: the file was just seen to be STATUS_SIZE bytes; its writer never shrinks it. A
     // file shrunk by someone else under the mapping could fault, as any mapped file can. The
     // mapping is read-only; the words are only ever loaded through it.
-    let map = unsafe { MmapOptions::new().len(STATUS_SIZE).map(&file).ok()? };
-    let w = ReadWords { map };
+    let map = unsafe { MmapOptions::new().len(STATUS_SIZE).map(&file)? };
+    Ok(read_words(ReadWords { map }))
+}
+
+fn read_words(w: ReadWords) -> Option<EngineStatus> {
     if w.u32_at(OFF_MAGIC).load(Ordering::Acquire) != MAGIC || w.u32_at(OFF_VERSION).load(Ordering::Relaxed) != VERSION {
         return None;
     }

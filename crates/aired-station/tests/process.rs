@@ -886,7 +886,9 @@ fn killing_both_engines_raises_and_clears_on_fallback() {
     let began = Instant::now();
     let n = start_playing(&mut c, &rig, &["wtst"], &[]);
     std::thread::sleep(Duration::from_secs(16).saturating_sub(began.elapsed()));
-    assert!(alarm_lines(&rig, "wtst").is_empty(), "alarms while playing normally: {:?}", alarm_lines(&rig, "wtst"));
+    // (The test's log is a few minutes long with nothing after it: `log-runs-out` is true.)
+    let normal: Vec<_> = alarm_lines(&rig, "wtst").into_iter().filter(|l| l["key"] != "log-runs-out").collect();
+    assert!(normal.is_empty(), "alarms while playing normally: {normal:?}");
     let killed_at = wall_ms();
     for round in 1..=4 {
         for kind in ["engine-a", "engine-b"] {
@@ -914,13 +916,13 @@ fn killing_both_engines_raises_and_clears_on_fallback() {
     let after = cleared_ns.saturating_sub(last_fallback) / 1_000_000;
     assert!(cleared_ns >= last_fallback + 1_900_000_000, "cleared {after} ms after the engines were back");
     // Whatever else came and went (`engine-down` only if one was off for over 2 s), the crash
-    // loop the kills made is the only alarm left active.
+    // loop the kills made is the only alarm left active (with `log-runs-out`, see above).
     std::thread::sleep(Duration::from_secs(2));
     let lines = alarm_lines(&rig, "wtst");
     let mut keys: Vec<&str> = lines.iter().filter_map(|l| l["key"].as_str()).collect();
     keys.sort_unstable();
     keys.dedup();
-    for k in keys.iter().filter(|k| !k.starts_with("crash-loop:")) {
+    for k in keys.iter().filter(|k| !k.starts_with("crash-loop:") && **k != "log-runs-out") {
         assert_eq!(alarm_events(&rig, "wtst", k).len() % 2, 0, "{k} left active: {lines:?}");
     }
     assert!(keys.contains(&"crash-loop:engine-a"), "{keys:?}");

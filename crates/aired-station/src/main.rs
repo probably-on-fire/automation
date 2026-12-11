@@ -132,8 +132,9 @@ fn report(station: &Station, ev: &StationEvent) {
             line["error"] = json!(error);
             "record_failed"
         }
-        StationEvent::WatchGap { ms } => {
+        StationEvent::WatchGap { ms, gaps } => {
             line["ms"] = json!(ms);
+            line["gaps_in_last_minute"] = json!(gaps);
             "watch_gap"
         }
         StationEvent::HangKilled(_) => "hang_killed",
@@ -248,6 +249,20 @@ fn main() -> ExitCode {
         let _ = write!(std::io::stdout(), "{}", settings.summary());
         return ExitCode::SUCCESS;
     }
+    // A fault inside the supervisor (a panic on any of its threads) is caught where it
+    // happens and the work goes on; its message must not go to stderr, where a clicked
+    // Windows console window would hold the thread up. It goes out as an event line instead,
+    // through the writer that never waits.
+    std::panic::set_hook(Box::new(|info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(no message)".to_owned());
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line()));
+        emit(json!({"event": "panic", "thread": std::thread::current().name(), "message": message, "at": at}));
+    }));
     let lock_path = settings.runtime_dir.join(LOCK_FILE);
     let _lock = match os::lock(&lock_path) {
         Ok(l) => l,

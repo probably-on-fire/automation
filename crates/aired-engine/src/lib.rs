@@ -73,7 +73,7 @@ mod crash;
 mod status;
 
 pub use crash::*;
-pub use status::{EngineStatus, STATUS_SIZE, read_status, status_path};
+pub use status::{EngineStatus, STATUS_SIZE, read_status, status_path, try_read_status};
 
 use std::cell::RefCell;
 use std::collections::HashMap;

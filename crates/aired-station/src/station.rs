@@ -98,8 +98,10 @@ pub enum StationEvent {
     /// usual, but a later supervisor will not be able to adopt it.
     RecordFailed { kind: Kind, pid: u32, error: String },
     /// The supervisor itself was not running for `ms` between two looks (a frozen or sleeping
-    /// machine); every heartbeat was timed afresh. At most one a minute.
-    WatchGap { ms: u64 },
+    /// machine); every heartbeat was timed afresh. `gaps` is how many such gaps there were in
+    /// the last minute, this one included. At most one a minute, and one more when the third
+    /// gap of a minute is seen (a supervisor that is slow all the time judges no hang).
+    WatchGap { ms: u64, gaps: u32 },
     /// Killed on purpose to be started again at once (an engine, so that it renders a command
     /// that arrived late; see [`Station::restart_engines`]). Its start follows.
     Restarted(Kind),
@@ -151,7 +153,8 @@ impl Reap {
     fn done(&mut self) -> bool {
         match self.child.as_mut() {
             Some(c) => !matches!(c.try_wait(), Ok(None)),
-            None => self.os_start.is_none_or(|s| !os::is_ours(self.pid, self.program, s)),
+            // "Cannot tell" is not "ended": its record is kept until it is known gone.
+            None => self.os_start.is_none_or(|s| os::identity(self.pid, self.program, s) == os::Identity::NotOurs),
         }
     }
 }
@@ -265,8 +268,8 @@ impl Station {
             for p in &mut self.procs {
                 p.rebase(now, gap);
             }
-            if self.gap_report.note(now) {
-                events.push(StationEvent::WatchGap { ms: gap.as_millis() as u64 });
+            if let Some(gaps) = self.gap_report.note(now) {
+                events.push(StationEvent::WatchGap { ms: gap.as_millis() as u64, gaps });
             }
         }
         self.last_tick = Some(now);
@@ -295,7 +298,9 @@ impl Station {
             };
             let program = self.procs[i].kind().program();
             let os_start = self.procs[i].os_start();
-            let still_ours = |pid: u32| os_start.is_some_and(|s| os::is_ours(pid, program, s));
+            // "Cannot tell" (the process table could not be read just now) is not "gone": a
+            // second copy must never be started beside a process that may still be there.
+            let still_ours = |pid: u32| os_start.is_some_and(|s| os::identity(pid, program, s) != os::Identity::NotOurs);
             let kind = self.procs[i].kind().clone();
             match self.procs[i].look(now, still_ours, || probe) {
                 None => {}
@@ -306,9 +311,12 @@ impl Station {
                 }
                 Some(Change::Hung) => {
                     // Not marked deliberate: a hung engine's kill counts against its file.
-                    self.kill_hard(i);
-                    events.push(StationEvent::HangKilled(kind));
-                    self.died(i, now, &mut events);
+                    // Counted dead (and started again) only once the kill was sent or the
+                    // process is known gone; otherwise this is tried again at the next look.
+                    if self.kill_hard(i) {
+                        events.push(StationEvent::HangKilled(kind));
+                        self.died(i, now, &mut events);
+                    }
                 }
             }
         }
@@ -392,8 +400,13 @@ impl Station {
                 let kind = if engine == Engine::A { Kind::EngineA } else { Kind::EngineB };
                 let Some(i) = self.procs.iter().position(|p| *p.kind() == kind) else { return };
                 let Some(pid) = self.procs[i].pid() else { return };
-                self.mark_deliberate(i, pid);
-                self.kill_hard(i);
+                // A kill that cannot be marked deliberate would count as a crash of the item
+                // on air (two of them skip it): not made. Tried again at every look until the
+                // cycle gives up (the `late-command` alarm).
+                if !self.mark_deliberate(i, pid) || !self.kill_hard(i) {
+                    self.restart.kill_refused(engine);
+                    return;
+                }
                 self.procs[i].killed_for_restart(now);
                 self.probes[i] = None;
                 self.views[i] = Views::default();
@@ -489,7 +502,9 @@ impl Station {
                 self.procs[i].stopped();
                 continue;
             };
-            self.mark_deliberate(i, pid);
+            // (A stop goes ahead whether or not the mark could be written: the station is
+            // being stopped anyway.)
+            let _ = self.mark_deliberate(i, pid);
             if self.ask_to_stop(i) {
                 asked.push(i);
             } else {
@@ -506,7 +521,7 @@ impl Station {
             if self.procs[i].pid().is_some() {
                 if asked.contains(&i) {
                     if let Some(pid) = self.procs[i].pid() {
-                        self.mark_deliberate(i, pid);
+                        let _ = self.mark_deliberate(i, pid);
                     }
                 }
                 // Gone (its record goes now) or killed (its record goes once it is seen dead).
@@ -520,7 +535,7 @@ impl Station {
     fn gone(&mut self, i: usize) -> bool {
         let program = self.procs[i].kind().program();
         let os_start = self.procs[i].os_start();
-        let still_ours = |pid: u32| os_start.is_some_and(|s| os::is_ours(pid, program, s));
+        let still_ours = |pid: u32| os_start.is_some_and(|s| os::identity(pid, program, s) != os::Identity::NotOurs);
         matches!(self.procs[i].look(Instant::now(), still_ours, Probe::default), Some(Change::Exited(_)))
     }
 
@@ -711,9 +726,12 @@ impl Station {
         let mut activity = None;
         let (owner, heartbeat) = match &kind {
             Kind::Library => (aired_proc::read_pid_file(&self.pid_file("library")).map(|r| r.pid), None),
-            Kind::EngineA | Kind::EngineB => match kind.engine_role().and_then(|r| aired_engine::read_status(&self.state_dir, r)) {
-                Some(s) => (Some(s.pid), Some(s.heartbeat_ms)),
-                None => (None, None),
+            Kind::EngineA | Kind::EngineB => match kind.engine_role().map(|r| aired_engine::try_read_status(&self.state_dir, r)) {
+                Some(Ok(Some(s))) => (Some(s.pid), Some(s.heartbeat_ms)),
+                // The record is there but this process could not read it just now: says
+                // nothing about the engine.
+                Some(Err(_)) => return Probe { unreadable: true, ..Probe::default() },
+                Some(Ok(None)) | None => (None, None),
             },
             Kind::Output(name) => {
                 let Ok(path) = ctl_path(&self.runtime_dir, &self.settings.id, name) else { return Probe::default() };
@@ -754,7 +772,7 @@ impl Station {
         if owner != Some(pid) {
             return Probe::default();
         }
-        Probe { names_it: true, heartbeat_ms: heartbeat.filter(|&h| h != 0), activity }
+        Probe { names_it: true, heartbeat_ms: heartbeat.filter(|&h| h != 0), activity, unreadable: false }
     }
 
     fn pid_file(&self, kind: &str) -> PathBuf {
@@ -787,28 +805,43 @@ impl Station {
 
     /// Kills process `i` at once: an own child through its handle; an adopted pid only if it
     /// is still verified as ours. Its child record is removed once it is seen dead.
-    fn kill_hard(&mut self, i: usize) {
+    ///
+    /// Returns false, having done nothing, only for an adopted pid that exists but could not
+    /// be verified at this moment ([`os::Identity::Unknown`]) or whose kill was refused: it
+    /// may still be running, so the caller must not start another copy yet.
+    fn kill_hard(&mut self, i: usize) -> bool {
         let kind = self.procs[i].kind().clone();
         let program = kind.program();
-        let (Some(pid), os_start) = (self.procs[i].pid(), self.procs[i].os_start()) else { return };
+        let (Some(pid), os_start) = (self.procs[i].pid(), self.procs[i].os_start()) else { return true };
         let child = self.procs[i].take_child().map(|mut c| {
             let _ = c.kill();
             c
         });
         if child.is_none() {
             if let Some(s) = os_start {
-                os::kill_if_ours(pid, program, s);
+                let gone_or_killed = match os::identity(pid, program, s) {
+                    os::Identity::NotOurs => true,
+                    os::Identity::Ours => os::kill_if_ours(pid, program, s),
+                    os::Identity::Unknown => false,
+                };
+                if !gone_or_killed {
+                    return false;
+                }
             }
         }
         self.reaping.push(Reap { child, pid, program, os_start, record: self.record_path(&kind) });
+        true
     }
 
     /// For an engine, writes the coming kill to `kills.jsonl` with the run id its status
-    /// record shows now, if that record is this process's.
-    fn mark_deliberate(&self, i: usize, pid: u32) {
-        let Some(role) = self.procs[i].kind().engine_role() else { return };
-        if let Some(s) = aired_engine::read_status(&self.state_dir, role).filter(|s| s.pid == pid) {
-            let _ = aired_engine::mark_deliberate_kill(&self.state_dir, role, s.run_id);
+    /// record shows now, if that record is this process's. False only when there was a kill
+    /// to write and it could not be written (a full disk): the kill would then be counted as
+    /// a crash of the item on air.
+    fn mark_deliberate(&self, i: usize, pid: u32) -> bool {
+        let Some(role) = self.procs[i].kind().engine_role() else { return true };
+        match aired_engine::read_status(&self.state_dir, role).filter(|s| s.pid == pid) {
+            Some(s) => aired_engine::mark_deliberate_kill(&self.state_dir, role, s.run_id).is_ok(),
+            None => true,
         }
     }
 }

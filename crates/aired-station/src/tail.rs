@@ -17,6 +17,11 @@ pub trait LineSink {
     fn line(&mut self, line: &[u8]);
     /// After each chunk of at most 1 MiB (a sink that keeps state may tidy it here).
     fn chunk_done(&mut self) {}
+    /// Lines were (or may have been) written that this tail could not read: the file read
+    /// before was rotated away twice between two looks, or rotated while both files were
+    /// being read from the start. The lines that follow do not follow the ones before. A sink
+    /// whose lines build on one another must not join them across this.
+    fn lost(&mut self) {}
 }
 
 impl<F: FnMut(&[u8])> LineSink for F {
@@ -57,12 +62,22 @@ impl LineTail {
         PathBuf::from(p)
     }
 
-    /// Reads `<path>.1` and then `path`, each from its start.
+    /// Reads `<path>.1` and then `path`, each from its start. If a rotation happened between
+    /// the two (the `.1` there once `path` is open is not the one read), the file that was
+    /// `path` in between may not have been read: the sink is told ([`LineSink::lost`]).
     pub fn read_all(&mut self, sink: &mut dyn LineSink) -> io::Result<()> {
-        self.read_file(&self.rotated(), 0, sink)?;
+        let rotated = self.rotated();
+        let (_, read_id) = self.read_file(&rotated, 0, sink)?;
         self.partial.clear();
         self.skipping = false;
-        (self.offset, self.file_id) = self.read_file(&self.path.clone(), 0, sink)?;
+        let current = open(&self.path)?;
+        if FileId::of_path(&rotated).ok() != read_id {
+            sink.lost();
+        }
+        (self.offset, self.file_id) = match current {
+            Some((f, id)) => (self.read_open(f, 0, sink)?, id),
+            None => (0, None),
+        };
         Ok(())
     }
 
@@ -86,19 +101,21 @@ impl LineTail {
     /// Reads `path` from `from` to its end; returns where it stopped (`from` if missing) and
     /// which file it read.
     fn read_file(&mut self, path: &Path, from: u64, sink: &mut dyn LineSink) -> io::Result<(u64, Option<FileId>)> {
-        let mut f = match File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((from, None)),
-            Err(e) => return Err(e),
-        };
-        let id = FileId::of_file(&f).ok();
+        match open(path)? {
+            Some((f, id)) => Ok((self.read_open(f, from, sink)?, id)),
+            None => Ok((from, None)),
+        }
+    }
+
+    /// Reads the open file `f` from `from` to its end; returns where it stopped.
+    fn read_open(&mut self, mut f: File, from: u64, sink: &mut dyn LineSink) -> io::Result<u64> {
         f.seek(SeekFrom::Start(from))?;
         let mut buf = vec![0u8; CHUNK];
         let mut at = from;
         loop {
             let n = f.read(&mut buf)?;
             if n == 0 {
-                return Ok((at, id));
+                return Ok(at);
             }
             at += n as u64;
             let mut rest = &buf[..n];
@@ -139,6 +156,10 @@ impl LineTail {
             let rotated = self.rotated();
             if self.file_id.is_none() || FileId::of_path(&rotated).ok() == self.file_id {
                 self.read_file(&rotated, self.offset, sink)?;
+            } else {
+                // The file read before is no longer `.1` (rotated away twice since the last
+                // look): its rest, and maybe a whole file after it, were never read.
+                sink.lost();
             }
             self.partial.clear();
             self.skipping = false;
@@ -151,6 +172,18 @@ impl LineTail {
             self.file_id = id;
         }
         Ok(())
+    }
+}
+
+/// Opens `path` for reading with its identity; None when it is not there.
+fn open(path: &Path) -> io::Result<Option<(File, Option<FileId>)>> {
+    match File::open(path) {
+        Ok(f) => {
+            let id = FileId::of_file(&f).ok();
+            Ok(Some((f, id)))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -185,6 +218,50 @@ mod tests {
         append(&path, "five\n");
         assert_eq!(lines(&mut t, |t, s| t.read_new(s)), ["two", "three", "four", "five"]);
         assert!(lines(&mut t, |t, s| t.read_new(s)).is_empty());
+    }
+
+    /// Two rotations between two looks: the rest of the file read before is gone. The sink is
+    /// told before the new file's lines, so it cannot join them to the old ones.
+    #[test]
+    fn two_rotations_between_looks_are_reported_as_lost() {
+        struct Sink(Vec<String>);
+        impl LineSink for Sink {
+            fn line(&mut self, l: &[u8]) {
+                self.0.push(String::from_utf8_lossy(l).into_owned());
+            }
+            fn lost(&mut self) {
+                self.0.push("LOST".into());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.events.jsonl");
+        let old = dir.path().join("x.events.jsonl.1");
+        let mut t = LineTail::new(path.clone(), 1024);
+        append(&path, "one
+");
+        let mut sink = Sink(Vec::new());
+        t.read_all(&mut sink).unwrap();
+        // One rotation: nothing lost.
+        append(&path, "two
+");
+        fs::rename(&path, &old).unwrap();
+        append(&path, "three
+");
+        t.read_new(&mut sink).unwrap();
+        assert_eq!(sink.0, ["one", "two", "three"]);
+        // Two: "four" (the rest of the file read before) and "five" were never read.
+        append(&path, "four
+");
+        fs::rename(&path, &old).unwrap();
+        append(&path, "five
+");
+        fs::rename(&path, &old).unwrap();
+        append(&path, "six
+");
+        t.read_new(&mut sink).unwrap();
+        assert_eq!(sink.0, ["one", "two", "three", "LOST", "six"]);
+        t.read_new(&mut sink).unwrap();
+        assert_eq!(sink.0.len(), 5);
     }
 
     #[test]

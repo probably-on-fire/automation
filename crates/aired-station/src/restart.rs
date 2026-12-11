@@ -78,6 +78,8 @@ enum Phase {
 struct Cycle {
     phase: Phase,
     began: Instant,
+    /// A kill of this cycle was refused (see [`RestartMachine::kill_refused`]).
+    refused: bool,
 }
 
 /// The restart's state (see the module docs).
@@ -93,7 +95,7 @@ impl RestartMachine {
         if self.cycle.is_some() {
             self.again = true;
         } else {
-            self.cycle = Some(Cycle { phase: Phase::Kill(Engine::A), began: now });
+            self.cycle = Some(Cycle { phase: Phase::Kill(Engine::A), began: now, refused: false });
         }
     }
 
@@ -127,7 +129,8 @@ impl RestartMachine {
                 }
             }
         }
-        if action.is_none() && now.saturating_duration_since(cycle.began) >= GIVE_UP_AFTER {
+        // (A kill that has been refused before is not asked for again once the time is up.)
+        if (action.is_none() || cycle.refused) && now.saturating_duration_since(cycle.began) >= GIVE_UP_AFTER {
             self.cycle = None;
             self.again = false;
             return Some(Action::GaveUp);
@@ -136,10 +139,22 @@ impl RestartMachine {
         action
     }
 
+    /// The kill [`Action::Kill`] asked for was not made (it could not be marked deliberate,
+    /// or the process could not be verified): the machine waits to kill `x` again. The cycle's
+    /// give-up time still runs.
+    pub fn kill_refused(&mut self, x: Engine) {
+        if let Some(c) = self.cycle.as_mut() {
+            if c.phase == Phase::Back(x) {
+                c.phase = Phase::Kill(x);
+                c.refused = true;
+            }
+        }
+    }
+
     fn finish(&mut self, now: Instant) -> Action {
         self.cycle = None;
         if std::mem::take(&mut self.again) {
-            self.cycle = Some(Cycle { phase: Phase::Kill(Engine::A), began: now });
+            self.cycle = Some(Cycle { phase: Phase::Kill(Engine::A), began: now, refused: false });
         }
         Action::Finished
     }
@@ -152,6 +167,40 @@ mod tests {
 
     fn secs(t: Instant, s: u64) -> Instant {
         t + Duration::from_secs(s)
+    }
+
+    /// A kill that was refused is asked for again at the next look, and the cycle still gives
+    /// up after its time.
+    #[test]
+    fn a_refused_kill_is_asked_for_again_until_the_cycle_gives_up() {
+        let t = Instant::now();
+        let mut m = RestartMachine::default();
+        m.request(t);
+        assert_eq!(m.step(t, Rendering, Rendering), Some(Action::Kill(Engine::A)));
+        m.kill_refused(Engine::A);
+        assert_eq!(m.step(secs(t, 1), Rendering, Rendering), Some(Action::Kill(Engine::A)));
+        m.kill_refused(Engine::A);
+        // Refusing another engine's kill changes nothing.
+        m.kill_refused(Engine::B);
+        assert_eq!(m.step(secs(t, 2), Rendering, Rendering), Some(Action::Kill(Engine::A)));
+        // Made this time: A comes back, then B.
+        assert_eq!(m.step(secs(t, 3), Down, Rendering), None);
+        assert_eq!(m.step(secs(t, 4), Rendering, Rendering), None);
+        assert_eq!(m.step(secs(t, 5), Rendering, Rendering), Some(Action::Kill(Engine::B)));
+        m.kill_refused(Engine::B);
+        // B's kill refused for the rest of the cycle: asked for at every look until the 30 s
+        // are over, then given up.
+        let mut last = None;
+        for s in 6..40 {
+            last = m.step(secs(t, s), Rendering, Rendering);
+            if last == Some(Action::GaveUp) {
+                break;
+            }
+            assert_eq!(last, Some(Action::Kill(Engine::B)), "at {s} s");
+            m.kill_refused(Engine::B);
+        }
+        assert_eq!(last, Some(Action::GaveUp));
+        assert!(!m.busy());
     }
 
     #[test]

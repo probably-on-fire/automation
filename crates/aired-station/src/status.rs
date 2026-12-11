@@ -42,6 +42,10 @@ const FRESH_MS: u64 = 2_000;
 const PLAYING_WITHIN: Duration = Duration::from_secs(3);
 /// How many items `next` holds.
 const NEXT_ITEMS: usize = 3;
+/// `log-runs-out` is raised when nothing is scheduled from a moment this near (30 min).
+pub const RUNS_OUT_WITHIN_BLOCKS: u64 = 30 * 60 * 100;
+/// How often the status thread looks for the end of the log.
+const RUNS_OUT_EVERY: Duration = Duration::from_secs(10);
 /// Levels below this are written as this.
 const FLOOR_DBFS: f32 = -120.0;
 
@@ -234,6 +238,8 @@ pub struct StatusSource {
     fallback_path: Option<PathBuf>,
     fallback: Option<RingView>,
     planner: Option<Planner>,
+    /// When the end of the log was last looked for.
+    runs_out_checked: Option<Instant>,
     holds: Vec<HoldRecord>,
     holds_len: Option<u64>,
     shared: Arc<StatusShared>,
@@ -260,6 +266,7 @@ impl StatusSource {
             fallback_path: ring_path(runtime_dir, &station.id, Role::Fallback).ok(),
             fallback: None,
             planner: None,
+            runs_out_checked: None,
             holds: Vec::new(),
             holds_len: None,
             station: station.clone(),
@@ -363,6 +370,46 @@ fn add_coming(next: &mut Vec<NowItem>, stretch: &aired_render::Stretch, frame: u
     }
 }
 
+/// The block from which nothing is scheduled any more, when something is scheduled at `block`
+/// and that moment is less than `within_blocks` away: the log simply ends there (no later
+/// item, no next day's log). None when the schedule goes on past that, when nothing is
+/// scheduled at `block` itself (the `no-log` alarm's business), or when it cannot be planned.
+pub fn runs_out_at(planner: &mut Planner, block: u64, within_blocks: u64) -> Option<u64> {
+    let frame = block * FRAMES_PER_BLOCK;
+    let until = frame + within_blocks * FRAMES_PER_BLOCK;
+    let mut at = frame;
+    // Piece by piece (pieces end at UTC midnights and where a version comes into force).
+    for _ in 0..64 {
+        match planner.stretch_holding(at) {
+            Ok(Some(s)) => at = s.to_frame.max(at + 1),
+            Ok(None) => return (at > frame).then_some(at.div_ceil(FRAMES_PER_BLOCK)),
+            Err(_) => return None,
+        }
+        if at >= until {
+            return None;
+        }
+    }
+    None
+}
+
+/// Raises or clears `log-runs-out` (see [`runs_out_at`]).
+fn runs_out_alarm(planner: &mut Planner, block: u64, alarms: &Mutex<Alarms>) {
+    match runs_out_at(planner, block, RUNS_OUT_WITHIN_BLOCKS) {
+        Some(end) => {
+            let offset = planner.logs_at(block).iter().find_map(|l| l.items.first().map(|i| i.time.offset())).unwrap_or(UtcOffset::UTC);
+            let t = frame_time(end * FRAMES_PER_BLOCK, offset);
+            let text = format!(
+                "The log runs out at {:02}:{:02}:{:02}: nothing is scheduled after that. Unless a log for the time after it is handed in, the station will go silent then (and to its fallback audio after the silence time).",
+                t.hour(),
+                t.minute(),
+                t.second()
+            );
+            lock(alarms).hold("log-runs-out", crate::alarms::Severity::Warning, &text);
+        }
+        None => lock(alarms).clear("log-runs-out"),
+    }
+}
+
 /// What is on air at `block`: (now, next three, next hard item).
 fn on_air(planner: &mut Planner, block: u64) -> (Option<NowItem>, Vec<NowItem>, Option<(OffsetDateTime, i64)>) {
     let frame = block * FRAMES_PER_BLOCK;
@@ -457,6 +504,11 @@ pub fn snapshot(src: &mut StatusSource) -> Status {
             planner.refresh();
             let _ = planner.take_events();
             let _ = planner.take_new_records();
+            let at = Instant::now();
+            if src.runs_out_checked.is_none_or(|t| at.saturating_duration_since(t) >= RUNS_OUT_EVERY) {
+                src.runs_out_checked = Some(at);
+                runs_out_alarm(planner, block, &src.alarms);
+            }
             on_air(planner, block)
         }
         None => (None, Vec::new(), None),

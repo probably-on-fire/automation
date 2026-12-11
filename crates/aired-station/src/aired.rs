@@ -490,6 +490,19 @@ impl LineSink for Runs {
     fn chunk_done(&mut self) {
         self.prune();
     }
+
+    /// Part of the output's record could not be read: the open run ends at the last block
+    /// it named (as for a `source_unknown` line), so the next `source` line cannot claim the
+    /// blocks in between for it. What was not read is not on record: under-credited, never
+    /// over-credited.
+    fn lost(&mut self) {
+        if !self.open.is_empty() {
+            let runs = source_runs(self.open.iter().cloned());
+            self.close(runs);
+            self.open.clear();
+            self.open_source = None;
+        }
+    }
 }
 
 impl SourceTail {
@@ -689,7 +702,19 @@ impl Recorder {
         let aired_dir = state_dir.join(AIRED_DIR);
         fs::create_dir_all(&aired_dir)?;
         let mut gap = None;
-        let cursor = match read_cursor(&aired_dir)? {
+        let read = match read_cursor(&aired_dir)? {
+            // The cursor file is there but cannot be read as one (cut short, overwritten):
+            // not a first start. The record goes on from the end of the last row or gap line
+            // in the last days' files, so nothing is left out unmarked: rows since then are
+            // worked out again (none twice), and a stretch too old for that gets a gap line.
+            Cursor::Unreadable => {
+                let rows = tail_lines(&aired_dir, around(block_date(now_block), 3))?;
+                rows.iter().filter_map(|v| v["end_block"].as_u64().or_else(|| v["to_block"].as_u64())).max().map(|c| (c.min(now_block), None))
+            }
+            Cursor::None => None,
+            Cursor::At(c, pending) => Some((c, pending)),
+        };
+        let cursor = match read {
             None => {
                 save_cursor(&aired_dir, now_block, None)?;
                 now_block
@@ -971,9 +996,23 @@ fn append(path: &Path, text: &str) -> io::Result<()> {
 /// [`append`], also saying whether the text went into the file (true even when the sync after
 /// it failed: the lines are there for any reader).
 fn append_tracked(path: &Path, text: &str) -> (bool, io::Result<()>) {
-    let open = || -> io::Result<(File, Vec<u8>)> {
+    append_with(path, text, |f, buf| f.write_all(buf))
+}
+
+/// [`append_tracked`] with the write itself given (tests make it fail part-way).
+///
+/// A write that fails part-way (a disk that fills) can leave whole lines of `text` in the
+/// file; they would be appended again at the next try. So the file is cut back to the length
+/// it had, and only then is the text reported as not written. If even that fails, it is
+/// reported as written when anything of it may be there (the rows of it that did not get in
+/// are then missing from the record rather than there twice; the alarm for the failed write
+/// is raised either way).
+fn append_with(path: &Path, text: &str, write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>) -> (bool, io::Result<()>) {
+    let mut before = 0;
+    let mut open = || -> io::Result<(File, Vec<u8>)> {
         let mut f = File::options().create(true).append(true).read(true).open(path)?;
         let len = f.metadata()?.len();
+        before = len;
         let mut buf = Vec::with_capacity(text.len() + 1);
         if len > 0 {
             let mut last = [0u8; 1];
@@ -990,8 +1029,12 @@ fn append_tracked(path: &Path, text: &str) -> (bool, io::Result<()>) {
         Ok(x) => x,
         Err(e) => return (false, Err(e)),
     };
-    if let Err(e) = f.write_all(&buf) {
-        return (false, Err(e));
+    if let Err(e) = write(&mut f, &buf) {
+        drop(f);
+        // (A handle opened for appending cannot shorten a file on Windows: a second one.)
+        let cut = File::options().write(true).open(path).and_then(|f| f.set_len(before));
+        let still_there = cut.is_err() && fs::metadata(path).is_ok_and(|m| m.len() > before);
+        return (still_there, Err(e));
     }
     (true, f.sync_all())
 }
@@ -1018,13 +1061,23 @@ fn skip_old(aired_dir: &Path, cursor: u64, now_block: u64) -> io::Result<Option<
     Ok(Some((cursor, oldest)))
 }
 
-/// The cursor, and the end of a gap line being written (`gap_to`), if any.
-fn read_cursor(aired_dir: &Path) -> io::Result<Option<(u64, Option<u64>)>> {
+/// What the cursor file says.
+enum Cursor {
+    /// No file: the first start.
+    None,
+    /// The cursor, and the end of a gap line being written (`gap_to`), if any.
+    At(u64, Option<u64>),
+    /// A file that is not a cursor.
+    Unreadable,
+}
+
+fn read_cursor(aired_dir: &Path) -> io::Result<Cursor> {
     match fs::read(aired_dir.join(CURSOR_FILE)) {
         Ok(b) => Ok(serde_json::from_slice::<Value>(&b)
             .ok()
-            .and_then(|v| v["block"].as_u64().map(|c| (c, v["gap_to"].as_u64())))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            .and_then(|v| v["block"].as_u64().map(|c| Cursor::At(c, v["gap_to"].as_u64())))
+            .unwrap_or(Cursor::Unreadable)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Cursor::None),
         Err(e) => Err(e),
     }
 }
@@ -1199,5 +1252,43 @@ fn keep_record(runner: &Runner, stop: &AtomicBool, report: &(dyn Fn(RecorderEven
         if !nap(runner.every, stop) {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write that fails part-way (a disk that fills in the middle of several rows) leaves
+    /// nothing of them in the file, so the next try cannot put whole rows there twice.
+    #[test]
+    fn a_write_that_fails_part_way_leaves_no_rows_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("2026-12-11.jsonl");
+        assert!(append("one\n".as_ref() as &str, &path).is_ok());
+        let rows = "two\nthree\nfour\n";
+        // Two whole rows and half of the third get in, then the disk is full.
+        let (written, res) = append_with(&path, rows, |f, buf| {
+            f.write_all(&buf[..buf.len() - 3])?;
+            Err(io::Error::other("no space left on device"))
+        });
+        assert!(res.is_err() && !written);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\n");
+        // The next try writes them once.
+        let (written, res) = append_tracked(&path, rows);
+        assert!(res.is_ok() && written);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\nfour\n");
+        // A file that did not exist before the failed write is left empty.
+        let fresh = dir.path().join("2026-12-12.jsonl");
+        let (written, res) = append_with(&fresh, rows, |f, buf| {
+            f.write_all(&buf[..5])?;
+            Err(io::Error::other("no space left on device"))
+        });
+        assert!(res.is_err() && !written);
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "");
+    }
+
+    fn append(text: &str, path: &Path) -> io::Result<()> {
+        super::append(path, text)
     }
 }

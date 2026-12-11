@@ -665,7 +665,7 @@ impl<'c> Live<'c> {
         self.level_clear("on-fallback");
         if in_force && self.station.silence_seconds > 0 {
             self.gate.resume_forced();
-            let text = self.silence_text();
+            let text = self.silence_text(true);
             self.level_hold("silence", Severity::Critical, &text);
         } else {
             if in_force {
@@ -778,9 +778,11 @@ impl<'c> Live<'c> {
     }
 
     /// The `silence` alarm's text for the leases this watch holds.
-    fn silence_text(&self) -> String {
+    /// `playing`: whether the main output is seen to play the fallback (false while a force
+    /// has been in place for a look or more and it still plays something else).
+    fn silence_text(&self, playing: bool) -> String {
         let opened = self.outputs.iter().filter(|o| o.lease.is_some()).count();
-        silence_text(self.station.silence_seconds, opened, self.outputs.len())
+        silence_text(self.station.silence_seconds, opened, self.outputs.len(), playing)
     }
 
     /// One look at the levels: what the silence gate decides, written to the leases and the
@@ -850,13 +852,15 @@ impl<'c> Live<'c> {
         }
         match action {
             SilenceAction::ForceFallback => {
-                let text = self.silence_text();
+                let text = self.silence_text(true);
                 self.level_raise("silence", Severity::Critical, &text);
             }
             SilenceAction::Release => self.level_clear("silence"),
-            // Kept true: a lease that opened since, or one that no longer opens.
+            // Kept true: a lease that opened since, one that no longer opens, or a fallback
+            // that has nothing to play (the output then goes on with the silent programme).
             SilenceAction::None if lease == LeaseWrite::Renew => {
-                let text = self.silence_text();
+                let playing = !observable || source == Some(aired_ring::Source::Fallback as u8);
+                let text = self.silence_text(playing);
                 self.level_hold("silence", Severity::Critical, &text);
             }
             SilenceAction::None => {}
@@ -1103,12 +1107,16 @@ impl<'c> Live<'c> {
                 );
                 a.raise(&format!("record-failed:{}", kind.label()), Severity::Warning, &text);
             }
-            StationEvent::WatchGap { ms } if *ms > STALL_MS => {
+            StationEvent::WatchGap { ms, .. } if *ms > STALL_MS => {
                 let text = format!(
                     "The supervisor was held up for {} seconds (the computer may have been asleep or overloaded).",
                     ms / 1_000
                 );
                 a.raise_for("supervisor-stalled", Severity::Warning, &text, Duration::from_secs(600));
+            }
+            StationEvent::WatchGap { gaps, .. } if *gaps >= crate::procs::SLOW_GAPS => {
+                let text = "The supervisor is running slowly: it was held up for over a second several times in the last minute (a slow disk or an overloaded computer). While this lasts it cannot tell a program that has hung from one it was slow to look at, so a hung program is not restarted.";
+                a.raise_for("supervisor-stalled", Severity::Warning, text, Duration::from_secs(600));
             }
             StationEvent::LateCommandGaveUp => a.raise_for(
                 "late-command",
@@ -1243,7 +1251,7 @@ fn recorder_event(a: &mut impl AlarmSink, ev: RecorderEvent) {
 
 /// The `silence` alarm's text: `opened` of the station's `total` outputs could be asked to
 /// play the fallback.
-fn silence_text(seconds: u32, opened: usize, total: usize) -> String {
+fn silence_text(seconds: u32, opened: usize, total: usize, playing: bool) -> String {
     if opened == 0 {
         format!(
             "The station has been silent for {seconds} seconds, and its fallback audio could NOT be switched in: no sound output's control file could be opened (is the sound output running?)."
@@ -1251,6 +1259,10 @@ fn silence_text(seconds: u32, opened: usize, total: usize) -> String {
     } else if opened < total {
         format!(
             "The station was silent for {seconds} seconds, so it is playing its fallback audio until the programme is heard again; but only {opened} of its {total} sound outputs could be switched to it (the others' control files could not be opened)."
+        )
+    } else if !playing {
+        format!(
+            "The station has been silent for {seconds} seconds and its fallback audio was switched in, but the fallback has NOTHING TO PLAY (is the fallback player running, and is there audio in the fallback folder?). The station is silent."
         )
     } else {
         format!(
@@ -1487,6 +1499,29 @@ mod tests {
         lock(a).active().into_iter().map(|x| x.key).collect()
     }
 
+    /// A supervisor slow all the time (the third gap of over a second within a minute, none of
+    /// them long) raises `supervisor-stalled`: while it lasts no hang is judged.
+    #[test]
+    fn a_supervisor_slow_all_the_time_raises_supervisor_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = station(dir.path());
+        let alarms = Mutex::new(Alarms::open(&st.dir.join("state"), Some("wtst")));
+        let mut carry = Carry::default();
+        let mut reader = reader_for(&st, dir.path());
+        let mut live = Live::new(&st, &mut carry);
+        live.take(reader.pass(), Instant::now());
+        let now = Instant::now();
+        for gaps in 1..=2 {
+            live.message(WatchMsg::Station(vec![StationEvent::WatchGap { ms: 1_300, gaps }]), now);
+            live.apply_ops(&alarms);
+            assert_eq!(keys(&alarms), Vec::<String>::new());
+        }
+        live.message(WatchMsg::Station(vec![StationEvent::WatchGap { ms: 1_300, gaps: 3 }]), now);
+        live.apply_ops(&alarms);
+        assert_eq!(keys(&alarms), ["supervisor-stalled"]);
+        assert!(lock(&alarms).active().iter().any(|a| a.text.contains("running slowly")));
+    }
+
     #[test]
     fn station_events_raise_and_clear_their_alarms() {
         let dir = tempfile::tempdir().unwrap();
@@ -1500,10 +1535,10 @@ mod tests {
         let msg = |v: Vec<StationEvent>| WatchMsg::Station(v);
         live.message(msg(vec![StationEvent::Unknown { kind: Kind::EngineA, pid: 7 }]), now);
         live.apply_ops(&alarms);
-        live.message(msg(vec![StationEvent::WatchGap { ms: 4_000 }]), now);
+        live.message(msg(vec![StationEvent::WatchGap { ms: 4_000, gaps: 1 }]), now);
         live.apply_ops(&alarms);
         assert_eq!(keys(&alarms), ["unknown-process:engine-a"]);
-        live.message(msg(vec![StationEvent::WatchGap { ms: 6_000 }]), now);
+        live.message(msg(vec![StationEvent::WatchGap { ms: 6_000, gaps: 1 }]), now);
         live.apply_ops(&alarms);
         live.message(msg(vec![StationEvent::Adopted { kind: Kind::EngineA, pid: 7 }]), now);
         live.apply_ops(&alarms);
@@ -1724,16 +1759,25 @@ mod tests {
         looks(&mut live, &alarms, &c, t, n, 1, 0.0, true);
         assert_eq!(count(&alarms, "silence"), Some(1));
         assert!(c.force_fallback(wall_ms()));
+        // This output went on playing the (silent) engine for 5 s after the lease: the
+        // fallback had nothing to play, and the alarm says so.
+        assert!(lock(&alarms).active()[0].text.contains("NOTHING TO PLAY"), "{:?}", lock(&alarms).active());
+        // Once it plays the fallback, the alarm says that instead (still the same alarm).
+        looks(&mut live, &alarms, &c, t + LOOK_EVERY * n, 15, 3, 0.5, true);
+        assert_eq!(count(&alarms, "silence"), Some(1));
         assert!(lock(&alarms).active()[0].text.contains("playing its fallback"), "{:?}", lock(&alarms).active());
     }
 
     #[test]
     fn the_silence_text_says_when_the_fallback_could_not_be_switched_in() {
-        assert!(silence_text(20, 2, 2).contains("so it is playing its fallback audio"));
-        let none = silence_text(20, 0, 2);
+        assert!(silence_text(20, 2, 2, true).contains("so it is playing its fallback audio"));
+        // Switched in, but the output is seen to play something else: it says so.
+        let nothing = silence_text(20, 2, 2, false);
+        assert!(nothing.contains("NOTHING TO PLAY") && !nothing.contains("is playing its fallback"), "{nothing}");
+        let none = silence_text(20, 0, 2, true);
         assert!(none.contains("could NOT be switched in") && !none.contains("is playing its fallback"), "{none}");
         assert!(none.contains("control file"), "{none}");
-        assert!(silence_text(20, 1, 2).contains("1 of its 2 sound outputs"));
+        assert!(silence_text(20, 1, 2, true).contains("1 of its 2 sound outputs"));
     }
 
     #[test]

@@ -56,6 +56,58 @@ pub fn is_ours(pid: u32, program: &str, recorded_start: u64) -> bool {
     alive(pid) && name_is(pid, program) && start_time(pid) == Some(recorded_start)
 }
 
+/// What can be said of `pid` against the process recorded at its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// Alive, the right program, the recorded start time.
+    Ours,
+    /// Gone, or another process (another start time).
+    NotOurs,
+    /// The pid exists but its start time or its name could not be read at this moment (out
+    /// of file handles or memory, a process table that cannot be read). Not a reason to
+    /// signal it, and not a reason to take it for gone either.
+    Unknown,
+}
+
+/// [`is_ours`] in three values, for a caller that would start a second copy on "not ours":
+/// a failed read of the process table is [`Identity::Unknown`], never "gone".
+pub fn identity(pid: u32, program: &str, recorded_start: u64) -> Identity {
+    judge(alive(pid), || start_time(pid), || name_is(pid, program), recorded_start, || alive(pid))
+}
+
+/// The rule of [`identity`], on what was read.
+fn judge(
+    alive: bool,
+    start: impl FnOnce() -> Option<u64>,
+    name_matches: impl FnOnce() -> bool,
+    recorded_start: u64,
+    still_alive: impl FnOnce() -> bool,
+) -> Identity {
+    if !alive {
+        return Identity::NotOurs;
+    }
+    match start() {
+        Some(s) if s != recorded_start => Identity::NotOurs,
+        // The same start time: the same process. A name that does not match then is a name
+        // that could not be read.
+        Some(_) => {
+            if name_matches() {
+                Identity::Ours
+            } else {
+                Identity::Unknown
+            }
+        }
+        // No start time: it ended since the first look, or it could not be read.
+        None => {
+            if still_alive() {
+                Identity::Unknown
+            } else {
+                Identity::NotOurs
+            }
+        }
+    }
+}
+
 /// Kills `pid` at once (SIGKILL / TerminateProcess), only if [`is_ours`] says it is the
 /// recorded process. On Windows the check and the kill use one process handle, so the pid
 /// cannot be reused in between. Returns whether the kill was sent.
@@ -502,6 +554,31 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process table that cannot be read is "unknown", never "gone": only a different
+    /// start time, or a pid that no longer exists, says the process is not ours.
+    #[test]
+    fn identity_tells_cannot_tell_from_gone() {
+        use Identity::{NotOurs, Ours, Unknown};
+        assert_eq!(judge(true, || Some(7), || true, 7, || true), Ours);
+        assert_eq!(judge(false, || Some(7), || true, 7, || false), NotOurs);
+        // Another start time: a pid reused.
+        assert_eq!(judge(true, || Some(8), || true, 7, || true), NotOurs);
+        // The start time could not be read, the pid still exists: cannot tell.
+        assert_eq!(judge(true, || None, || true, 7, || true), Unknown);
+        // It ended between the two looks.
+        assert_eq!(judge(true, || None, || true, 7, || false), NotOurs);
+        // The same start time but the name could not be read: cannot tell.
+        assert_eq!(judge(true, || Some(7), || false, 7, || true), Unknown);
+        // The real thing: this process, and a pid that is not.
+        let me = std::process::id();
+        let start = start_time(me).unwrap();
+        let name = std::env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
+        // (Linux cuts the name it keeps to 15 bytes; the link to the program file is whole.)
+        assert_eq!(identity(me, &name, start), Ours);
+        assert_eq!(identity(me, &name, start + 1), NotOurs);
+        assert_eq!(identity(0, &name, start), NotOurs);
+    }
 
     #[test]
     fn this_process_is_alive_and_pid_zero_is_not() {

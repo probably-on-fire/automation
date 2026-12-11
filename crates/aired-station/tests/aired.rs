@@ -490,6 +490,37 @@ fn recorder_resumes_from_cursor() {
     assert_eq!(all_rows(&s.dir), whole, "rows written twice after a crash");
 }
 
+/// A cursor file that is there but is not a cursor (cut short by a crash of the disk, or
+/// overwritten) is not a first start: the record goes on from the last row it wrote, so
+/// nothing is left out and nothing is written twice.
+#[test]
+fn a_cursor_file_that_cannot_be_read_does_not_leave_a_hole() {
+    let s = station();
+    let end = s.l0 + 12_000;
+    let mut rec = open(&s.dir, &s.events, s.l0);
+    drive(&mut rec, s.l0, end);
+    drop(rec);
+    let whole = all_rows(&s.dir);
+    assert_eq!(whole.len(), 10);
+
+    for junk in ["", "{\"blo", "not json at all"] {
+        fs::remove_dir_all(s.dir.join("state/aired")).unwrap();
+        let mut rec = open(&s.dir, &s.events, s.l0);
+        drive(&mut rec, s.l0, s.l0 + 3_000);
+        drop(rec);
+        let before = all_rows(&s.dir);
+        assert!(!before.is_empty() && before.len() < whole.len());
+        fs::write(s.dir.join("state/aired/cursor.json"), junk).unwrap();
+        // Started again 60 s later: as a first start it would begin at "now" and leave the
+        // items in between out with no gap line.
+        let mut rec = open(&s.dir, &s.events, s.l0 + 9_000);
+        assert!(rec.cursor() <= s.l0 + 3_000, "started at {} for {junk:?}", rec.cursor());
+        drive(&mut rec, s.l0 + 9_000, end);
+        drop(rec);
+        assert_eq!(all_rows(&s.dir), whole, "rows missing or twice after an unreadable cursor ({junk:?})");
+    }
+}
+
 #[test]
 fn a_torn_line_does_not_spoil_the_next() {
     let s = station();
@@ -1011,6 +1042,35 @@ fn an_item_on_air_over_a_midnight_the_engines_play_through_has_one_whole_row() {
     assert_eq!(got, want);
 }
 
+/// `log-runs-out`'s rule: the block from which nothing is scheduled any more, when that is
+/// near; nothing when the schedule goes on (the next day's log is in), when the end is far
+/// off, or when nothing is scheduled now (that is `no-log`).
+#[test]
+fn the_end_of_the_log_is_found_only_when_it_is_near_and_nothing_follows() {
+    use aired_station::status::runs_out_at;
+    let (s, midnight) = midnight_station(&["x1", "x2", "y1"]);
+    let day = at_block(midnight - 1).date();
+    let (t1, t2) = (midnight - 4_000, midnight - 2_000);
+    publish_log(&s, day, vec![hard("x1", t1), item("x2", t2, Kind::Song)]);
+    let mut p = aired_render::Planner::open(&s.dir, aired_render::Settings::default()).unwrap();
+    // x2 (20 s) ends at midnight: the last thing scheduled.
+    let end = runs_out_at(&mut p, t1 + 100, 180_000).expect("the log's end is not found");
+    assert!((midnight - 5..=midnight + 5).contains(&end), "{end} vs {midnight}");
+    // Too far off to say yet.
+    assert_eq!(runs_out_at(&mut p, t1 + 100, 1_000), None);
+    // Nothing scheduled now: not this alarm's business.
+    assert_eq!(runs_out_at(&mut p, t1 - 5_000, 180_000), None);
+    assert_eq!(runs_out_at(&mut p, midnight + 5_000, 180_000), None);
+    // The next day's log is handed in: the schedule goes on past the horizon.
+    let next = Log { station: "wtst".into(), date: day.next_day().unwrap(), items: vec![hard("y1", midnight)] };
+    publish(&s.dir.join("state"), &next, t1 + 200).unwrap();
+    p.refresh();
+    assert_eq!(runs_out_at(&mut p, t1 + 300, 1_500), None);
+    // ...and that log ends in its turn (y1, 20 s).
+    let end = runs_out_at(&mut p, t1 + 300, 180_000).expect("the next log's end is not found");
+    assert!((midnight + 1_995..=midnight + 2_005).contains(&end), "{end}");
+}
+
 /// A version handed in while an item is on air, which changes only what comes later (x3 is
 /// replaced by h): the engines play the new version from its first block with nothing to hear
 /// (aired-render's tests pin this). The item on air over the hand-in has one row, whole,
@@ -1420,6 +1480,27 @@ fn the_source_tail_takes_a_recovered_checkpoint_only_for_the_run_it_names() {
         assert_eq!(tail.runs(), source_runs(all.iter().cloned()), "{line}");
         assert_eq!(tail.runs()[0].to_block, end, "{line}");
     }
+}
+
+/// Two rotations of the output's events file between two looks (100 MiB of events): what
+/// was in between was never read. The run open before must end at its last named block, not
+/// stretch to the first `source` line read afterwards.
+#[test]
+fn the_source_tail_does_not_bridge_a_rotation_it_did_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output-main.events.jsonl");
+    let old = dir.path().join("output-main.events.jsonl.1");
+    append_lines(&path, &[src(100, "a", r#","start":true"#), at(300, "a")]);
+    let mut tail = SourceTail::open(path.clone(), 0).unwrap();
+    // Never read: the fallback played from 400 to 5000.
+    append_lines(&path, &[src(400, "fallback", "")]);
+    fs::rename(&path, &old).unwrap();
+    append_lines(&path, &[at(4_000, "fallback")]);
+    fs::rename(&path, &old).unwrap();
+    append_lines(&path, &[src(5_000, "a", ""), at(5_100, "a")]);
+    tail.read_new().unwrap();
+    let a = |from, to| aired_ring::SourceRun { from_block: from, to_block: to, source: aired_ring::Source::EngineA };
+    assert_eq!(tail.runs(), [a(100, 301), a(5_000, 5_101)]);
 }
 
 /// Read as it grows, across a rotation, with a line arriving in two pieces: the same runs as
