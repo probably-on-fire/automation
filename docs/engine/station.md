@@ -246,19 +246,29 @@ process that is still running and healthy, and starts only what is missing.
   process by hand if it is stuck. A published pid *without* that evidence is ignored: a
   status record left in a station folder from before a reboot may name a pid that now belongs
   to another station's engine, and that never holds this station up.
-- **"Cannot tell" is never "gone".** The system can refuse to let the supervisor look at a
-  process (on Windows, opening it fails with access denied or a passing error; on Linux its
-  `/proc` entries cannot be read). That is not the same as the process having gone, and the
-  supervisor never treats it so, on any system: only the system's plain "no such process"
-  (or a start time that differs from the recorded one) means gone. While it cannot tell,
-  the process its child record names is kept (the record is not removed), reported as
-  `unknown`, and waited for however long it takes: no second copy is started beside it, and
-  it is adopted as soon as it can be looked at and is ours. The same holds for a process
-  found by its published pid: while it cannot be looked at, the 5 seconds do not run. A
-  process that hangs while it cannot be confirmed is not killed and is **not** counted
-  dead: the `hung-not-killed` alarm says a person must look. (One decision function for
-  every system, tested on Linux; the Windows part only turns error codes into
-  "gone / alive / cannot tell".)
+- **"Cannot tell" is not "gone", and it is not "ours" either.** The system can refuse to let
+  the supervisor look at a process (on Windows, opening it fails with access denied or a
+  passing error; on Linux its `/proc` entries cannot be read). Only the system's plain "no
+  such process" (or a start time that differs from the recorded one) means gone, on every
+  system. A process that cannot be looked at is judged by what it **publishes**: a process
+  of this station writes a heartbeat (its control file, status record or ring) every
+  moment, and the supervisor can read those files even when it may not open the process.
+  - While the record of its kind names that pid with a heartbeat under 2 s old (for the
+    library, which has none: its pid file names it and its last pass ended within 5
+    minutes), it is alive and this station's: it is kept, reported as `unknown`, waited for
+    however long that lasts, adopted as soon as it can be looked at and is ours, and no
+    second copy is started beside it.
+  - With no such sign of life for 5 seconds, the pid is taken for some other program's: a
+    child record left from before a power cut, whose number the system has since given to
+    a process this supervisor may not look at. The record is dropped and the process is
+    started. So a stale record delays a start by about 5 seconds and never keeps a station
+    off the air. (The price: a process of ours that both cannot be looked at and has
+    stopped writing its heartbeat, that is, is hung, gets a second copy started beside it.
+    It was not playing or rendering usefully in that state.)
+  A process that was adopted, hangs, and then cannot be confirmed is not killed and is
+  **not** counted dead: the `hung-not-killed` alarm says a person must look, and tells them
+  to check what the process is first. (One decision function for every system, tested on
+  Linux; the Windows part only turns error codes into "gone / alive / cannot tell".)
 - **A start in progress is waited for.** Just before starting a process the supervisor writes
   `<process>.spawning`, and removes it once the child record is in place. A supervisor that
   finds such a marker less than 30 seconds old and no child record (its predecessor died in
@@ -393,10 +403,10 @@ delay alarms, never the switch.
 | `output-down:<name>` | critical for the main output, else warning | an output is not running (its heartbeat is older than 2 s), or it is running but not playing: its position in the programme has not moved for 3 s (it cannot open its sound device, or lost it; the text says which, with the output's own reason when it gave one). Not in the first 15 s. Judged by the position itself, so it holds after a supervisor restart too | it runs and plays again |
 | `engine-down:<a\|b>` | warning | an engine's heartbeat is older than 2 s (not in the first 15 s) | it runs again |
 | `crash-loop:<process>` | critical | a process died for the third time within a minute | a minute without a death |
-| `unknown-process:<process>` | critical | a copy of a process runs that this supervisor cannot vouch for, or the process its own record names cannot be looked at (the system refused, or its details could not be read), so nothing is started in its place (see "Adopting") | that process is started or adopted |
+| `unknown-process:<process>` | critical | a copy of a process runs that this supervisor cannot vouch for, or the process its own record names cannot be looked at (the system refused, or its details could not be read) and still shows signs of life as this station's, so nothing is started in its place (see "Adopting"). The text never asks for a process to be ended by its number: it may not be Aired's | that process is started or adopted |
 | `hung-not-killed:<process>` | critical | a process has stopped answering (its heartbeat is stale) and the supervisor cannot kill it: it cannot confirm the process is the one it started, or the kill failed. It is not counted dead and nothing is started beside it | 150 s after the last time this was seen (it is said again every minute while it lasts) |
 | `status-unreadable:<process>` | warning | a process runs but what it writes about itself (its heartbeat) has not been readable for a minute, so a hang would not be noticed | 150 s after the last time this was seen |
-| `store-away` | critical | new or changed audio files are not being converted because the folder of converted audio (`store/`) holds none of the files the library knows (its disk or share is not there) | the next pass of the library that finds it back |
+| `store-away` | critical | the folder of converted audio (`store/`) holds none of the files the library knows (its disk or share is not there); nothing new is converted meanwhile. Raised whether or not a new file is waiting. The text gives the way out when the disk was replaced for good: stop the station, delete its `library.sqlite`, start it again (everything is converted afresh). A library of fewer than ten converted files is never judged "away" | the next pass of the library that finds it back |
 | `log-edit-waits` | warning | a log was handed in that is not on air from its first moment and changes something before the moment it takes over (it changes what has played or is playing, or see `log-format.md`, "An edit that waits"); the text gives the time the changed log takes over | that time comes, or a newer log is handed in that is on air at once |
 | `item-skipped:<id>` | warning | the engines decided to skip an item (its file made them crash twice) | an hour later |
 | `file-rejected:<path>` | warning | the library cannot use a file in `audio/` (the reason is in the text; at most the 200 newest; a file not converted for lack of room is `disk-low` instead) | the file is taken in, or removed (an index that cannot be read keeps it) |
@@ -428,7 +438,7 @@ output's and engine's events file (`<runtime dir>/<station>/output-<name>.events
 reads only their last minute); the outputs' control files (levels, heartbeat, clock); the
 library index (read-only; only the files whose newest row is rejected, at most 200 at a
 time) and `state/library-status.json`, which `aired-library watch`
-rewrites after every pass (`{"held_removals":N,"disk_full":N,"store_away":N,"last_pass_wall_ms":N}`); and the
+rewrites after every pass (`{"held_removals":N,"disk_full":N,"store_away":N,"store_is_away":bool,"last_pass_wall_ms":N}`); and the
 free space of the store's disk, every 10 s.
 
 **The silence watch.** About ten times a second the supervisor reads the main output's level
@@ -550,6 +560,28 @@ fixed-time item. An item on air over a UTC midnight has one row,
 as anywhere else.
 
 ### Known limits
+
+- **The switch back from the fallback asks for more than "a tenth of a second of sound".**
+  The run of sound must be unbroken from the block about to reach the air up to the last
+  block the engines have prepared. At the usual look-ahead (30) that is about 0.2 s of
+  unbroken sound, at the largest (50) about 0.4 s, and after repeated returns to the
+  fallback up to 2 s. "Unbroken" means no 10 ms block below `silence_dbfs` (−60 dBFS by
+  default). A programme whose level drops below that very often (heavily gated or
+  synthetic speech with digital silence between words) can therefore stay under the
+  fallback longer than it should after a silence: the fallback plays over it; there is no
+  dead air. Not measured on such material. With `lookahead_blocks` under about 20 the
+  engines have too little prepared to see a short sound end: sounds of 0.1 to 0.2 s then do
+  switch back, followed by about half a second of dead air; "a click never switches back"
+  holds from about 20 up.
+- **`log-edit-waits` is judged once, when the log is handed in**, by the running
+  supervisor. It is not raised for a log handed in while no supervisor ran, nor when the
+  supervisor could not open the library index at that moment, nor for versions that
+  arrived while its status part was being restarted after a fault. A hand-in exactly at
+  UTC midnight is compared across the change of dates read and could be reported as
+  waiting when it only left the window. In all of these the engines still play by the
+  rule; only the warning is missing (or, in the last case, spare).
+- **`hung-not-killed` and `status-unreadable` clear by time only**: up to 150 s after the
+  condition has ended.
 
 - A log handed in too late for its own fixed-time item (it comes into force after that
   item's time, or within the 50 ms fade of a cut already being made for another one) cannot

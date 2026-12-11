@@ -1124,8 +1124,8 @@ impl<'c> Live<'c> {
             StationEvent::Adopted { kind, .. } => a.clear(&format!("unknown-process:{}", kind.label())),
             StationEvent::Unknown { kind, pid } => {
                 let text = format!(
-                    "A copy of {} (process {pid}) is running that this supervisor cannot confirm it started; nothing is started in its place while it runs. If it is stuck, end it by hand.",
-                    what(kind)
+                    "{} may already be running as process {pid}, which this supervisor cannot confirm it started; nothing is started in its place while that process shows signs of life as this station's. Do not end process {pid} without checking what it is: it may not be Aired's.",
+                    capitalised(&what(kind))
                 );
                 // Reported again while it lasts: one occurrence.
                 a.hold(&format!("unknown-process:{}", kind.label()), Severity::Critical, &text);
@@ -1177,7 +1177,7 @@ impl<'c> Live<'c> {
             // reports and clears itself after the last.
             StationEvent::HangKillWithheld(kind) => {
                 let text = format!(
-                    "{} has stopped responding, but the supervisor cannot confirm that the process is its own, so it has not ended it and has started nothing in its place. If it stays stuck, end it by hand.",
+                    "{} has stopped responding and the supervisor could not end it (it cannot confirm the process is its own, or the system refused), so nothing has been started in its place. This needs a person: check what is running before ending anything, since the process may not be Aired's; restarting the computer clears it.",
                     capitalised(&what(kind))
                 );
                 a.hold_for(&format!("hung-not-killed:{}", kind.label()), Severity::Critical, &text, Duration::from_secs(150));
@@ -1324,6 +1324,17 @@ fn silence_text(seconds: u32, opened: usize, total: usize, playing: bool) -> Str
             "The station was silent for {seconds} seconds, so it is playing its fallback audio until the programme is heard again."
         )
     }
+}
+
+/// The `store-away` alarm's text: what is wrong, and the way out.
+fn store_away_text(waiting: u64) -> String {
+    let waiting = match waiting {
+        0 => String::new(),
+        n => format!(" {n} new or changed audio files are waiting for it."),
+    };
+    format!(
+        "The folder the library keeps its converted audio in (store) holds none of the files the library knows: its drive or share is probably not connected. Nothing new is made ready to play until it is back.{waiting} If the drive was replaced and the old files are gone for good, stop the station, delete its library.sqlite file and start it again: the library then converts every file afresh."
+    )
 }
 
 /// `disk-low` and `disk-unreadable` from the free space of the store's disk (or why it cannot
@@ -1484,12 +1495,8 @@ impl Slow {
             } else {
                 a.clear("library-held-removals");
             }
-            if s.store_away > 0 {
-                let text = format!(
-                    "{} new or changed audio files are not being made ready to play: the folder the library keeps its converted audio in is not there (is a drive or share missing?). Nothing is converted until it is back.",
-                    s.store_away
-                );
-                a.hold("store-away", Severity::Critical, &text);
+            if s.store_away > 0 || s.store_is_away {
+                a.hold("store-away", Severity::Critical, &store_away_text(s.store_away));
             } else {
                 a.clear("store-away");
             }
@@ -1885,6 +1892,15 @@ mod tests {
         // The library says the disk is full: low whatever the free space reads.
         disk_alarms(&mut a, Ok(5 * GB), true);
         assert!(a.is_active("disk-low"));
+    }
+
+    /// `store-away` says what is wrong and the way out, with or without a file waiting.
+    #[test]
+    fn the_store_away_alarm_says_the_way_out() {
+        let none = store_away_text(0);
+        assert!(none.contains("not connected") && none.contains("library.sqlite"), "{none}");
+        assert!(!none.contains("waiting"), "{none}");
+        assert!(store_away_text(3).contains("3 new or changed audio files are waiting"));
     }
 
     /// The station's main output and engine A, played by a thread as the real ones would:

@@ -482,11 +482,14 @@ impl Station {
                     events.push(StationEvent::Adopted { kind, pid });
                     return;
                 }
-                Some(Found::Unverified(p)) if p == pid => UnknownCheck { cannot_tell: true, ..UnknownCheck::default() },
+                Some(Found::Unverified(p)) if p == pid => UnknownCheck { cannot_tell: true, fresh: self.shows_life(i, pid, now), ..UnknownCheck::default() },
                 _ => self.unknown_check(i, pid, now),
             };
-            if let UnknownVerdict::Report(pid) = self.procs[i].judge_unknown(now, check, self.unknown_repeat) {
-                events.push(StationEvent::Unknown { kind, pid });
+            match self.procs[i].judge_unknown(now, check, self.unknown_repeat) {
+                UnknownVerdict::Report(pid) => events.push(StationEvent::Unknown { kind, pid }),
+                // Given up: a child record that still names it must not bring it back.
+                UnknownVerdict::Gone => remove_child_record(&self.record_path(&kind), pid),
+                UnknownVerdict::Wait => {}
             }
             return;
         }
@@ -742,8 +745,8 @@ impl Station {
             // Gone, or another program.
             (os::Presence::Gone, _) | (_, Some(false)) => return UnknownCheck::default(),
             (os::Presence::Alive, Some(true)) => {}
-            // It could not be looked at: neither evidence nor the lack of it.
-            _ => return UnknownCheck { cannot_tell: true, ..UnknownCheck::default() },
+            // It could not be looked at: only what it publishes counts.
+            _ => return UnknownCheck { cannot_tell: true, fresh: self.shows_life(i, pid, now), ..UnknownCheck::default() },
         }
         let rt = self.runtime_dir.display().to_string();
         let kind = self.procs[i].kind();
@@ -752,6 +755,17 @@ impl Station {
             hb <= wall_ms() + 1_000 && wall_ms().saturating_sub(hb) <= ADOPT_HEARTBEAT_WITHIN.as_millis() as u64
         });
         UnknownCheck { alive_named: true, names_this, fresh, cannot_tell: false }
+    }
+
+    /// Whether `pid`, which cannot be looked at, shows by what it publishes that it is this
+    /// station's process `i`, alive now ([`crate::procs::shows_life`]).
+    fn shows_life(&mut self, i: usize, pid: u32, now: Instant) -> bool {
+        let probe = self.probe(i, pid, now);
+        let wall = wall_ms();
+        let age = |ms: u64| (ms <= wall + 1_000).then(|| Duration::from_millis(wall.saturating_sub(ms)));
+        let library = matches!(self.procs[i].kind(), Kind::Library);
+        let last_pass = if library { aired_library::read_status(&self.settings.dir).ok().flatten().and_then(|s| age(s.last_pass_wall_ms)) } else { None };
+        crate::procs::shows_life(library, probe.names_it, probe.heartbeat_ms.and_then(age), last_pass)
     }
 
     /// The pid process `i`'s kind published about itself, if any.

@@ -165,9 +165,12 @@ pub struct UnknownCheck {
     /// heartbeat newer than [`ADOPT_HEARTBEAT_WITHIN`].
     pub fresh: bool,
     /// The process could not be looked at this time (see `os::Presence::Unknown`: it could
-    /// not be opened, or its name not read, and the system did not say it is gone). Nothing
-    /// is judged from such a look: it stays waited for, and the time without evidence is
-    /// counted from now. Never a reason to start this kind beside it.
+    /// not be opened, or its name not read, and the system did not say it is gone). Such a
+    /// look says nothing about the process itself, so only what the process **publishes**
+    /// counts ([`UnknownCheck::fresh`], see [`shows_life`]): with it the process stays waited
+    /// for; without it for [`HANG_AFTER`] the pid is taken for some other program's (a
+    /// record left from before a reboot, its number given to a process this supervisor may
+    /// not look at) and this kind is started.
     pub cannot_tell: bool,
 }
 
@@ -191,6 +194,21 @@ pub fn recorded(identity: crate::os::Identity) -> Recorded {
         crate::os::Identity::NotOurs => Recorded::Forget,
         crate::os::Identity::Unknown => Recorded::Wait,
     }
+}
+
+/// The library has no heartbeat: a pass finished within this long is its sign of life.
+pub const LIBRARY_ALIVE_WITHIN: Duration = Duration::from_secs(300);
+
+/// Whether a process that cannot be looked at shows, by what it publishes, that it is alive
+/// now and this station's: the record of its kind (control file, status record, ring) names
+/// its pid with a heartbeat under [`ADOPT_HEARTBEAT_WITHIN`] old (`heartbeat_age`; never one
+/// from the future by more than a second, which the caller turns into None), or, for the
+/// library, its pid file names it and its last pass ended within [`LIBRARY_ALIVE_WITHIN`].
+/// A file left by a process that died (a power cut) shows nothing within seconds of the
+/// next start, whatever process has its number now.
+pub fn shows_life(library: bool, names_it: bool, heartbeat_age: Option<Duration>, last_pass_age: Option<Duration>) -> bool {
+    names_it
+        && if library { last_pass_age.is_some_and(|a| a <= LIBRARY_ALIVE_WITHIN) } else { heartbeat_age.is_some_and(|a| a <= ADOPT_HEARTBEAT_WITHIN) }
 }
 
 /// How long a condition that is reported again and again while it lasts (a hang kill that
@@ -466,8 +484,13 @@ impl Proc {
         self.wait_checked_at = Some(now);
         let Some(u) = self.unknown.as_mut() else { return UnknownVerdict::Wait };
         if check.cannot_tell {
-            // Not looked at: nothing judged, as after a gap in watching.
-            u.evidence_at = now;
+            // Not looked at: only what it publishes counts.
+            if check.fresh {
+                u.evidence_at = now;
+            } else if now.saturating_duration_since(u.evidence_at) > HANG_AFTER {
+                self.unknown_gone();
+                return UnknownVerdict::Gone;
+            }
         } else if !check.alive_named {
             self.unknown_gone();
             return UnknownVerdict::Gone;
@@ -1120,7 +1143,7 @@ mod tests {
     /// pid, but the system will not say whether it is there) is waited for however long that
     /// lasts: this kind is never started beside it. It is reported again every minute.
     #[test]
-    fn a_process_that_cannot_be_looked_at_is_waited_for_and_never_given_up() {
+    fn a_process_that_cannot_be_looked_at_is_waited_for_only_while_it_shows_life() {
         use crate::os::Identity;
         assert_eq!(recorded(Identity::Ours), Recorded::Adopt);
         assert_eq!(recorded(Identity::NotOurs), Recorded::Forget);
@@ -1129,23 +1152,56 @@ mod tests {
         let t0 = Instant::now();
         let s = Duration::from_secs;
         let repeat = Duration::from_secs(60);
-        let cannot_tell = UnknownCheck { cannot_tell: true, ..UnknownCheck::default() };
-        let none = UnknownCheck { alive_named: true, names_this: false, fresh: false, cannot_tell: false };
+        // It cannot be looked at, but its record has a fresh heartbeat from it: a live
+        // process of this station. Waited for however long, never a second copy.
+        let alive = UnknownCheck { cannot_tell: true, fresh: true, ..UnknownCheck::default() };
         let mut p = Proc::new(Kind::EngineA);
         p.wait_for_unknown(77, t0);
         let mut reports = 0;
         for k in 1..=600 {
-            match p.judge_unknown(t0 + s(k), cannot_tell, repeat) {
-                UnknownVerdict::Gone => panic!("given up after {k} s of not being able to tell"),
+            match p.judge_unknown(t0 + s(k), alive, repeat) {
+                UnknownVerdict::Gone => panic!("given up after {k} s though it shows life"),
                 UnknownVerdict::Report(77) => reports += 1,
                 _ => {}
             }
             assert!(!p.due(t0 + s(k)), "due to start at {k} s");
         }
         assert_eq!(reports, 10);
-        // It can be looked at again and shows nothing: given up only after 5 s of that.
-        assert_eq!(p.judge_unknown(t0 + s(605), none, repeat), UnknownVerdict::Wait);
-        assert_eq!(p.judge_unknown(t0 + s(606), none, repeat), UnknownVerdict::Gone);
+        // It stops showing life: given up after 5 s of that.
+        let silent = UnknownCheck { cannot_tell: true, ..UnknownCheck::default() };
+        assert_eq!(p.judge_unknown(t0 + s(605), silent, repeat), UnknownVerdict::Wait);
+        assert_eq!(p.judge_unknown(t0 + s(606), silent, repeat), UnknownVerdict::Gone);
+        assert!(p.due(t0 + s(606)));
+
+        // A record left from before a reboot whose pid is now a process the supervisor may
+        // not look at, and which publishes nothing here: the kind is started within seconds,
+        // not kept off air for ever.
+        let mut p = Proc::new(Kind::Output("main".into()));
+        p.wait_for_unknown(4312, t0);
+        let mut started_after = None;
+        for k in 1..=30 {
+            if p.judge_unknown(t0 + s(k), silent, repeat) == UnknownVerdict::Gone {
+                started_after = Some(k);
+                break;
+            }
+        }
+        assert_eq!(started_after, Some(6), "a stale record must not hold its kind up");
+        assert!(p.due(t0 + s(6)));
+    }
+
+    /// What counts as a sign of life from a process that cannot be looked at.
+    #[test]
+    fn only_what_a_process_publishes_now_shows_life() {
+        let ms = Duration::from_millis;
+        assert!(shows_life(false, true, Some(ms(1_500)), None));
+        assert!(!shows_life(false, true, Some(ms(2_500)), None), "a stale heartbeat (a file from before a reboot)");
+        assert!(!shows_life(false, true, None, None));
+        assert!(!shows_life(false, false, Some(ms(100)), None), "another process's heartbeat");
+        // The library: its last pass.
+        assert!(shows_life(true, true, None, Some(Duration::from_secs(200))));
+        assert!(!shows_life(true, true, None, Some(Duration::from_secs(400))));
+        assert!(!shows_life(true, true, None, None));
+        assert!(!shows_life(true, false, None, Some(ms(100))));
     }
 
     /// An engine's record unreadable to the supervisor suspends its hang check; that is said
