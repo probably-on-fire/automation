@@ -236,7 +236,7 @@ fn unknown_station_404() {
     assert_eq!(a.status, 405, "{a:?}");
     assert_eq!(get(&api, "/api/v1/stations/wtst/commands", Some(TOKEN)).status, 405);
     // A bad date is the request's fault.
-    for q in ["date=2026-6-1", "date=2026-02-30", "date=", "", "date=2026-06-01&date=2026-06-02", "date=2026-06-01%00"] {
+    for q in ["date=2026-6-1", "date=2026-02-30", "date=", "day=2026-06-01", "date=2026-06-01&date=2026-06-02", "date=2026-06-01%00"] {
         let a = get(&api, &format!("/api/v1/stations/wtst/aired?{q}"), Some(TOKEN));
         assert_eq!(a.status, 400, "{q}: {a:?}");
     }
@@ -291,6 +291,45 @@ fn reload_without_a_date_is_the_current_log() {
     let seen = api.fake.commands.lock().unwrap();
     assert_eq!(seen[0].1.command, aired_station::commands::Command::ReloadLog { date: None });
     assert_eq!(seen[1].1.command, aired_station::commands::Command::ReloadLog { date: aired_station::commands::parse_date("2026-12-11") });
+}
+
+/// What aired with no date is the station's current log date, by the same rule as a reload
+/// without one (decided by the server, not by the browser's clock): 404 with no log published.
+#[test]
+fn aired_without_a_date_is_the_current_log() {
+    use aired_log::{Item, Kind, Log, Segue, Timing};
+    let api = serve(Duration::from_secs(5));
+    let state = api.fake.dir.join("wtst").join("state");
+    for path in ["/api/v1/stations/wtst/aired", "/api/v1/stations/wtst/aired?"] {
+        let a = get(&api, path, Some(TOKEN));
+        assert_eq!(a.status, 404, "{path}: {a:?}");
+    }
+    // A log whose items started an hour ago, in a -05:00 offset, dated by its local day.
+    let started = (OffsetDateTime::now_utc() - Duration::from_secs(3600)).to_offset(time::macros::offset!(-5));
+    let item = |n: usize| Item {
+        id: format!("i{n:03}"),
+        kind: Kind::Song,
+        audio: Some("music/one.wav".into()),
+        time: started,
+        timing: if n == 0 { Timing::Hard } else { Timing::None },
+        segue: Segue::Cue,
+        droppable: false,
+        hour: None,
+        break_id: None,
+        title: None,
+        artist: None,
+        command: None,
+    };
+    let log = Log { station: "wtst".into(), date: started.date(), items: vec![item(0), item(1)] };
+    aired_log::publish(&state, &log, 0).unwrap();
+    let date = started.date().to_string();
+    std::fs::create_dir_all(state.join("aired")).unwrap();
+    std::fs::write(state.join("aired").join(format!("{date}.jsonl")), "{\"item\":\"i000\"}\n").unwrap();
+    let a = get(&api, "/api/v1/stations/wtst/aired", Some(TOKEN));
+    assert_eq!(a.status, 200, "{a:?}");
+    let v: Value = serde_json::from_str(&a.body).unwrap();
+    assert_eq!(v["date"], date.as_str(), "{v}");
+    assert_eq!(v["rows"].as_array().map(Vec::len), Some(1), "{v}");
 }
 
 #[test]

@@ -496,7 +496,7 @@ the API through a name of its own (DNS rebinding) cannot use it. A request with 
 | `GET /api/v1/stations` | `{"stations": ["wxyz-fm", …]}` |
 | `GET /api/v1/stations/<id>/status` | What is on air now (`now`: item id, kind, title, artist, `started`, `ends` with the log's offset, `progress_ms`), what comes `next`, `next_hard` (the next hard item's time and how far off), `stopped`, the `outputs` (name, device, running, playing from `a`, `b`, `fallback` or `silence`, peaks in dBFS, clock offset and ppm), the `engines` (role, running, pid, restarts), `fallback_ready`, the active `alarms`, `disk_free_bytes`, and `age_ms` (how old this snapshot is). Made four times a second; 503 until the first is ready, and 503 "status not available" when the newest is over 3 s old (its maker is stuck) rather than an old one served as current. |
 | `GET /api/v1/stations/<id>/log?date=YYYY-MM-DD` | The log of that date in force now, every item with where the engines will play it (`planned_start`, `planned_end`, `outcome`, or `dropped` with why) and the `fill` added. 404 when no log of that date is in force. |
-| `GET /api/v1/stations/<id>/aired?date=YYYY-MM-DD` | `{"date": …, "rows": [...]}`: that day's record of what aired (see *What aired*). 404 when there is none; 413 when the day's file is over 50 MB. |
+| `GET /api/v1/stations/<id>/aired?date=YYYY-MM-DD` | `{"date": …, "rows": [...]}`: that day's record of what aired (see *What aired*). Without `date`: the station's current log date (the rule of a `reload_log` without a date, below). 404 when there is none (or no log was ever published); 413 when the day's file is over 50 MB. |
 | `GET /api/v1/stations/<id>/alarms` | `{"alarms": [...]}`: the active alarms. With `?history=1`, `{"history": [...]}`: the last 500 lines of `alarms.jsonl` (and `alarms.jsonl.1` before it). |
 | `GET /api/v1/stations/<id>/audit` | `{"audit": [...]}`: the last 500 commands received (`audit.jsonl` and `.1`). |
 | `POST /api/v1/stations/<id>/commands` | Carries out one command (below). |
@@ -588,7 +588,10 @@ record was written can differ, and the engines' own `late-state` alarm reports t
   one in use" with its version, `"unchanged": true`, and `from_block` is the block that
   version has been in use from. **Without a `date`** the station's current log date is
   reloaded, decided by Aired (not by the clock of whoever sends it): of the log versions in
-  force, the date of the item scheduled nearest to now; if no version is in force, today's
+  force, the date of the item on air (the item that started last at or before now), so that
+  just before local midnight it is still the day on air even when the next day's first item
+  is nearer; when none has started yet, the date of the item scheduled nearest to now; if no
+  version is in force, today's
   date at the time-zone offset of the newest published log. A station that has never had a
   log published has no current date, and a `reload_log` without a date is refused (400:
   give the date). The audit then shows the date as null in the arguments and the date used in
@@ -674,6 +677,8 @@ With more than one station, a button per station at the top shows that station. 
   1 s, then up to every 10 s). A station button says "(not live)" after the name meanwhile.
 - **Aired is starting** (amber band): connected, but the supervisor has not made its first
   status yet; the station button says "(starting)".
+- **Aired is not sending live status** (amber band): connected, but the status that comes is
+  over 3 seconds old (or has stopped coming): Aired's status maker is stuck.
 - **Stopped** (red): the station was stopped and is silent until **Back to log** is pressed.
 - **ON AIR**: the title and artist of what is on air, a bar of how much of it has played,
   and the time played and left.
@@ -698,19 +703,28 @@ With more than one station, a button per station at the top shows that station. 
   **While the display is not live** (not connected, or Aired is starting), **Skip** and
   **Reload today's log** are off, since they act on what the page cannot show, and the page
   says so under the buttons: "Not connected: Skip and Reload are off until the live display
-  is back." They come back by themselves when the live status does. **Stop** and **Back to
-  log** stay usable (an emergency stop must never wait for the display); their questions then
-  add "The display is not live. Aired will still be asked to stop the station." (or "to go
-  back to the log").
+  is back." (or "Aired is starting: …", "Aired is not sending live status: …"), also before
+  the first status has come. They come back by themselves when the live status does.
+  **Stop** and **Back to log** stay usable (an emergency stop must never wait for the
+  display); their questions then add "The display is not live. Aired will still be asked to
+  stop the station." (or "to go back to the log"). A question left open follows the display:
+  the line appears or goes as the display stops or starts being live, and a Skip or Reload
+  confirmed while not live is not sent ("Not sent: the display is not live."). Every way of
+  sending (the question, **Try again**) passes the same check.
 
   The result shows under the button and says whether Aired answered: "Aired answered:
   Skipped. You will hear the next item in under a second.", "Aired answered: Stopped. The
   station is silent until you press Back to log.", "Aired answered: Back on the log.",
   "Aired answered: Log reloaded: it takes over at the next timed item." (or "That log is
   already the one in use."), or "Aired answered: " and the reason it was refused. When no
-  answer came: "Aired did not answer, so it may not have been done.", with **Try again**.
+  answer came (every call to Aired is given up after 10 seconds, so a button never stays
+  off waiting): "Aired did not answer, so it may not have been done.", with **Try again**,
+  which sends the same `request_id` again, so a command that did get through is answered
+  "(This had been done already.)" and not carried out twice. After a 503 (not carried out),
+  **Try again** sends a new `request_id`.
   Commands from the page are audited with `source` `page`.
-- **What aired (last 20)**: today's record, newest first: time, title, how it ended (played in
+- **What aired (last 20)**: the record of the log date on air (before the first status, the
+  date Aired gives as the station's current one, never the browser's), newest first: time, title, how it ended (played in
   full, cut short, skipped, dropped, did not air); an item that did not air is in red and
   marked **NOT AIRED**. Read again every 15 seconds.
 

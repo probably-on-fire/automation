@@ -948,9 +948,17 @@ fn route(req: &HttpRequest, shared: &Shared) -> Reply {
                     Ok(date) => backend.log(id, date).map_or_else(|(code, why)| Reply::error(code, why), Reply::ok),
                     Err(r) => r,
                 },
-                "aired" => match date_param(req) {
-                    Ok(date) => aired_reply(&state, date),
-                    Err(r) => r,
+                // With no date: the station's current log date (commands::current_log_date,
+                // the rule a reload without a date follows), not the client's clock.
+                "aired" => match query(req, &["date"]).map(|q| q.contains_key("date")) {
+                    Some(false) => match commands::current_log_date(&state, OffsetDateTime::now_utc()) {
+                        Some(date) => aired_reply(&state, date),
+                        None => Reply::error(404, "no log has been published for this station yet, so there is no record of what aired"),
+                    },
+                    _ => match date_param(req) {
+                        Ok(date) => aired_reply(&state, date),
+                        Err(r) => r,
+                    },
                 },
                 "alarms" => alarms_reply(req, backend, id, &state),
                 "events" => events_reply(req, shared, id),

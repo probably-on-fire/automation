@@ -499,20 +499,26 @@ fn carry_out<S: OnAir + ?Sized>(station: &mut S, req: &Request) -> Result<Done, 
     Ok(Done { from_block, heard_at: block_time(from_block), detail, duplicate: false, unchanged })
 }
 
-/// The date of the station's log now, for a reload that names none: of the logs in force at
-/// `now`, the date of the one whose item is scheduled nearest to `now`; with none in force, the
-/// date at `now` in the UTC offset of the newest published log's first item (the station's
-/// last-known offset). None when no log has ever been published.
+/// The date of the station's log now, for a reload (or a record of what aired) that names
+/// none: of the logs in force at `now`, the date of the one whose item started last at or
+/// before `now` (the item on air, or the last one that started), so that just before local
+/// midnight it is still the day on air even when the next day's first item is nearer; when
+/// none has started yet, the date of the one whose item is scheduled nearest to `now`. With
+/// none in force, the date at `now` in the UTC offset of the newest published log's first
+/// item (the station's last-known offset). None when no log has ever been published.
 pub fn current_log_date(state_dir: &Path, now: OffsetDateTime) -> Option<Date> {
     let list = aired_log::read_published(state_dir).ok()?;
     let ns = now.unix_timestamp_nanos();
     let block = u64::try_from(ns.div_euclid(10_000_000)).unwrap_or(0);
-    let nearest = aired_log::in_force(&list, block)
+    let items: Vec<(i128, Date)> = aired_log::in_force(&list, block)
         .iter()
         .filter_map(|p| aired_log::load_version(state_dir, p).ok())
-        .flat_map(|log| log.items.into_iter().map(move |i| (i.time.unix_timestamp_nanos().abs_diff(ns), log.date)))
-        .min_by_key(|(distance, _)| *distance)
-        .map(|(_, date)| date);
+        .flat_map(|log| log.items.into_iter().map(move |i| (i.time.unix_timestamp_nanos(), log.date)))
+        .collect();
+    let started = items.iter().filter(|(t, _)| *t <= ns).max_by_key(|(t, _)| *t);
+    let nearest = started
+        .or_else(|| items.iter().min_by_key(|(t, _)| t.abs_diff(ns)))
+        .map(|(_, date)| *date);
     if nearest.is_some() {
         return nearest;
     }

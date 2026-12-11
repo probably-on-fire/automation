@@ -42,7 +42,8 @@ impl Backend for Fake {
         if station == "wfiv" {
             return None;
         }
-        let now = OffsetDateTime::now_utc();
+        // `wfor` is connected but its status is stuck 6 s old (its maker has stopped).
+        let now = OffsetDateTime::now_utc() - if station == "wfor" { Duration::from_secs(6) } else { Duration::ZERO };
         Some(Arc::new(Status {
             station: station.into(),
             time: now,
@@ -98,7 +99,14 @@ impl Backend for Fake {
     fn command(&self, station: &str, req: Request) -> Result<Done, CommandError> {
         let mut seen = self.commands.lock().unwrap();
         let duplicate = req.request_id.is_some() && seen.iter().any(|(_, r)| r.request_id == req.request_id);
+        // The reason "hang" (only the browser walk-through gives it): carried out, but the
+        // answer comes 14 s later, after the page has given up waiting.
+        let hang = req.reason == "hang" && !duplicate;
         seen.push((station.to_owned(), req));
+        drop(seen);
+        if hang {
+            std::thread::sleep(Duration::from_secs(14));
+        }
         Ok(Done { from_block: 42, heard_at: OffsetDateTime::UNIX_EPOCH, detail: "done".into(), duplicate, unchanged: false })
     }
 

@@ -150,6 +150,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
   var WHO_KEY = 'who';
   var STALE_MS = 3000;
   var AIRED_EVERY_MS = 15000;
+  var ANSWER_MS = 10000;
   var SOURCES = { a: 'Engine A', b: 'Engine B', fallback: 'Fallback audio', silence: 'Silence' };
   var ENDINGS = { complete: 'Played in full', cut: 'Cut short', skipped: 'Skipped', dropped: 'Dropped', not_aired: 'Did not air' };
 
@@ -197,10 +198,6 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     if (s < 3600) { return Math.floor(s / 60) + ' min ago'; }
     return Math.floor(s / 3600) + ' h ' + Math.floor((s % 3600) / 60) + ' min ago';
   }
-  function localDate() {
-    var d = new Date();
-    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
-  }
   function requestId() {
     var bytes = new Uint8Array(16);
     window.crypto.getRandomValues(bytes);
@@ -209,14 +206,24 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     return out;
   }
 
+  /* Every call to Aired: given up after ANSWER_MS with no answer (an error with no status, as
+     when Aired cannot be reached), so nothing waits on an answer that never comes. */
   function api(method, path, body) {
     var init = { method: method, headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' };
     if (body !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
+    var abort = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = null;
+    if (abort) {
+      init.signal = abort.signal;
+      timer = window.setTimeout(function () { abort.abort(); }, ANSWER_MS);
+    }
+    var done = function () { if (timer !== null) { window.clearTimeout(timer); timer = null; } };
     return fetch(path, init).then(function (r) {
       return r.text().then(function (text) {
+        done();
         var data = null;
         try { data = JSON.parse(text); } catch (e) { data = null; }
         if (!r.ok) {
@@ -226,6 +233,13 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
         }
         return data;
       });
+    }).then(function (data) { done(); return data; }, function (err) {
+      done();
+      if (!err || !err.status) {
+        var lost = new Error('Aired did not answer.');
+        throw lost;
+      }
+      throw err;
     });
   }
 
@@ -316,6 +330,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
      done: the page's own sentence for a command carried out. */
   var ACTIONS = [
     { label: 'Skip', command: 'skip', danger: false, needsLive: true, title: 'Skip what is on air?', text: 'The item on air is cut short and the log goes on with the next item.', ok: 'Yes, skip',
+      offline: 'The display is not live, so Skip will not be sent until it is back.',
       done: function () { return 'Skipped. You will hear the next item in under a second.'; } },
     { label: 'Stop', command: 'stop', danger: true, twice: true, title: 'Stop this station?', text: 'The station goes silent until someone presses "Back to log".', ok: 'Yes, stop',
       offline: 'The display is not live. Aired will still be asked to stop the station.',
@@ -324,6 +339,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       offline: 'The display is not live. Aired will still be asked to go back to the log.',
       done: function () { return 'Back on the log.'; } },
     { label: "Reload today's log", command: 'reload_log', danger: false, needsLive: true, title: "Reload today's log?", text: "Today's log file is read again and used from now on.", ok: 'Yes, reload',
+      offline: 'The display is not live, so Reload will not be sent until it is back.',
       done: function (data) { return data.unchanged ? 'That log is already the one in use.' : 'Log reloaded: it takes over at the next timed item.'; } }
   ];
 
@@ -333,13 +349,13 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       var off = c.sending || (c.action.needsLive && !live);
       if (c.button.disabled !== off) { c.button.disabled = off; }
     });
-    var note = live || !v.status ? '' : (starting(v) ? 'Aired is starting' : 'Not connected') + ': Skip and Reload are off until the live display is back.';
+    var note = live ? '' : notLive(v).short + ': Skip and Reload are off until the live display is back.';
     if (v.offNote.textContent !== note) { v.offNote.textContent = note; }
     v.offNote.hidden = note === '';
   }
 
   function buildStation(id) {
-    var v = { id: id, ws: null, backoff: 1000, status: null, receivedAt: 0, controls: [] };
+    var v = { id: id, ws: null, backoff: 1000, status: null, receivedAt: 0, controls: [], airedFor: undefined };
     var root = el('div', 'station');
     root.setAttribute('aria-label', 'Station ' + id);
 
@@ -439,6 +455,8 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       v.receivedAt = Date.now();
       v.status = data;
       render(v);
+      /* The log date on air became known or changed: what aired is read again for it. */
+      if (stationDate(v) !== v.airedFor) { loadAired(v); }
     };
     ws.onclose = function () {
       if (v.ws === ws) { v.ws = null; retry(v); }
@@ -451,6 +469,19 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     var wait = v.backoff;
     v.backoff = Math.min(v.backoff * 2, 10000);
     window.setTimeout(function () { if (token) { connect(v); } }, wait);
+  }
+
+  /* Why a station's display is not live: Aired starting (connected, no status made yet), Aired
+     not sending live status (connected, but what it sends is old or has stopped coming), or not
+     connected at all. */
+  function notLive(v) {
+    if (starting(v)) {
+      return { short: 'Aired is starting', band: 'Aired is starting. The status will appear in a moment.', tab: ' (starting)' };
+    }
+    if (v.ws && v.ws.readyState === 1 && v.status) {
+      return { short: 'Aired is not sending live status', band: 'Aired is not sending live status. What is shown below is not live.', tab: ' (not live)' };
+    }
+    return { short: 'Not connected', band: 'Not connected to Aired. What is shown below is not live; trying again.', tab: ' (not live)' };
   }
 
   /* Connected, but the supervisor has made no status yet (it has just started). */
@@ -569,11 +600,9 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     stations.forEach(function (id) {
       var v = views[id];
       var live = isLive(v);
-      if (!live && id === current) {
-        message = starting(v) ? 'Aired is starting. The status will appear in a moment.' : 'Not connected to Aired. What is shown below is not live; trying again.';
-      }
+      if (!live && id === current) { message = notLive(v).band; }
       if (v.tab) {
-        var label = live ? id : id + (starting(v) ? ' (starting)' : ' (not live)');
+        var label = live ? id : id + notLive(v).tab;
         if (v.tab.textContent !== label) { v.tab.textContent = label; }
       }
       v.root.classList.toggle('stale', !live);
@@ -604,6 +633,7 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       }
     });
     var band = $('conn-band');
+    refreshDialog();
     if (band.textContent !== message) { band.textContent = message; }
     band.hidden = message === '';
     renderAlarms();
@@ -648,14 +678,18 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
 
   /* --- what aired --------------------------------------------------------------------------- */
 
+  /* The log date on air; with none known, no date is given and Aired answers for the
+     station's own current log date (never the browser's clock). */
   function stationDate(v) {
     var s = v.status;
     if (s && s.now && typeof s.now.log_date === 'string') { return s.now.log_date; }
-    return localDate();
+    return null;
   }
 
   function loadAired(v) {
-    api('GET', '/api/v1/stations/' + encodeURIComponent(v.id) + '/aired?date=' + encodeURIComponent(stationDate(v))).then(function (data) {
+    var date = stationDate(v);
+    v.airedFor = date;
+    api('GET', '/api/v1/stations/' + encodeURIComponent(v.id) + '/aired' + (date ? '?date=' + encodeURIComponent(date) : '')).then(function (data) {
       renderAired(v, data && Array.isArray(data.rows) ? data.rows : []);
     }, function (err) {
       if (err.status === 404) { renderAired(v, []); } else { renderAired(v, null, err.status ? err.message : 'Aired could not be reached.'); }
@@ -727,7 +761,16 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
   }
 
   function offlineLine(st) {
-    return isLive(st.v) ? '' : (st.ctl.action.offline || '');
+    return isLive(st.v) ? '' : st.ctl.action.offline;
+  }
+
+  /* Called on every tick: the dialog's "display is not live" line follows the display. */
+  function refreshDialog() {
+    if (!asking || !$('confirm').open) { return; }
+    var line = offlineLine(asking);
+    var box = $('confirm-offline');
+    if (box.textContent !== line) { box.textContent = line; }
+    box.hidden = line === '';
   }
 
   function ask(v, ctl) {
@@ -775,20 +818,23 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
     }
     asking = null;
     closeDialog();
-    if (st.ctl.action.needsLive && !isLive(st.v)) {
-      st.ctl.result.className = 'result err';
-      st.ctl.result.textContent = 'Not sent: the display is not live.';
-      return;
-    }
     /* reload_log names no date: Aired reloads the log of the station's own current date. */
     var body = { command: st.ctl.action.command, reason: st.reason, source: 'page', request_id: requestId() };
     if (st.who) { body.who = st.who; }
     sendCommand(st.v, body, st.ctl);
   });
 
-  /* A command keeps its request id when it is sent again, so a retry is never carried out twice. */
+  /* Every send goes through here (the dialog and Try again alike), so the not-live rule is
+     checked in one place: a command that acts on what the display shows is not sent while the
+     display is not live. */
   function sendCommand(v, body, ctl) {
     var result = ctl.result;
+    if (ctl.action.needsLive && !isLive(v)) {
+      result.className = 'result err';
+      clear(result);
+      result.textContent = 'Not sent: the display is not live.';
+      return;
+    }
     ctl.sending = true;
     ctl.button.disabled = true;
     result.className = 'result';
@@ -805,9 +851,17 @@ dialog input { font: inherit; padding: 8px; margin-top: 4px; border: 1px solid v
       result.className = 'result err';
       result.textContent = err.status ? 'Aired answered: ' + err.message : 'Aired did not answer, so it may not have been done.';
       if (!err.status || err.status === 503) {
+        /* No answer: it may have been carried out, so the same request id is sent again (Aired
+           answers a repeat with the first answer and does not carry it out twice). A 503 means
+           it was not carried out, so a new id. */
+        var next = body;
+        if (err.status === 503) {
+          next = JSON.parse(JSON.stringify(body));
+          next.request_id = requestId();
+        }
         var again = el('button', 'linkish', 'Try again');
         again.type = 'button';
-        again.addEventListener('click', function () { sendCommand(v, body, ctl); });
+        again.addEventListener('click', function () { sendCommand(v, next, ctl); });
         result.appendChild(document.createTextNode(' '));
         result.appendChild(again);
       }

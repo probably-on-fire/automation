@@ -297,9 +297,14 @@ fn reload_without_a_date_takes_the_stations_current_date() {
         i.timing = if n == 0 { Timing::Hard } else { Timing::None };
     }
     publish(&state, &next, 0).unwrap();
-    // Nearer the first day's items, then nearer the second's.
+    // The first day's items have started and the second's not: the first day's log is on air,
+    // even when the second's first item is nearer.
     assert_eq!(commands::current_log_date(&state, T0 + time::Duration::hours(3)), Some(T0.date()));
-    assert_eq!(commands::current_log_date(&state, local - time::Duration::hours(2)), Some(local.date()));
+    assert_eq!(commands::current_log_date(&state, local - time::Duration::minutes(10)), Some(T0.date()));
+    // Once the second day's first item has started, its log.
+    assert_eq!(commands::current_log_date(&state, local + time::Duration::minutes(1)), Some(local.date()));
+    // Before any item has started, the nearest one's log.
+    assert_eq!(commands::current_log_date(&state, T0 - time::Duration::hours(1)), Some(T0.date()));
     // Nothing in force before block 1: the newest log's offset (-05:00) gives the date.
     let fresh = tempfile::tempdir().unwrap();
     publish(fresh.path(), &next, u64::MAX).unwrap();
@@ -315,6 +320,30 @@ fn reload_without_a_date_takes_the_stations_current_date() {
     assert!(done.detail.contains("2026-06-02") && !done.unchanged, "{}", done.detail);
     let lines = audit(&st);
     assert_eq!(lines.last().unwrap()["args"]["date"], Value::Null);
+}
+
+/// Just before local midnight, Reload still means the log on air: the last item of the day has
+/// started, and the next day's first item (nearer) has not.
+#[test]
+fn current_log_date_just_before_local_midnight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let day = |date_time: OffsetDateTime| {
+        let mut l = log("wtst");
+        l.date = date_time.date();
+        for (n, i) in l.items.iter_mut().enumerate() {
+            i.time = date_time;
+            i.timing = if n == 0 { Timing::Hard } else { Timing::None };
+        }
+        publish(tmp.path(), &l, 0).unwrap();
+    };
+    day(datetime!(2026-06-01 23:50:00 -5));
+    day(datetime!(2026-06-02 00:00:00 -5));
+    let first = time::macros::date!(2026-06-01);
+    let second = time::macros::date!(2026-06-02);
+    assert_eq!(commands::current_log_date(tmp.path(), datetime!(2026-06-01 23:59:00 -5)), Some(first));
+    assert_eq!(commands::current_log_date(tmp.path(), datetime!(2026-06-01 23:59:59 -5)), Some(first));
+    assert_eq!(commands::current_log_date(tmp.path(), datetime!(2026-06-02 00:00:00 -5)), Some(second));
+    assert_eq!(commands::current_log_date(tmp.path(), datetime!(2026-06-01 23:00:00 -5)), Some(first));
 }
 
 /// Every command received is one audit line, done or refused; `who` and `reason` are stored
