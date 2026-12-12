@@ -51,6 +51,7 @@ dependencies = [
 name = "aired-client"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "serde_json",
  "tempfile",
 ]

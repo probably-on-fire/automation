@@ -64,11 +64,47 @@ mod routes;
 mod routes_access;
 mod routes_library;
 mod routes_setup;
+#[cfg(test)]
+mod test_backend {
+    //! A backend with no station, for the route sets' own tests.
+    use super::Backend;
+    use crate::alarms::Alarm;
+    use crate::commands::{CommandError, Done, Request};
+    use crate::status::Status;
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use time::Date;
+
+    pub struct NoStations;
+
+    impl Backend for NoStations {
+        fn station_ids(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn state_dir(&self, _station: &str) -> Option<PathBuf> {
+            None
+        }
+        fn status(&self, _station: &str) -> Option<Arc<Status>> {
+            None
+        }
+        fn alarms(&self, _station: &str) -> Option<Vec<Alarm>> {
+            None
+        }
+        fn command(&self, _station: &str, _req: Request) -> Result<Done, CommandError> {
+            Err(CommandError::BadRequest("no station".into()))
+        }
+        fn log(&self, _station: &str, _date: Date) -> Result<Value, (u16, String)> {
+            Err((404, "no station".into()))
+        }
+    }
+}
 
 pub use crate::access::{Keys, Principal};
+pub(crate) use auth::{Whose, load_or_make};
 pub use auth::{
-    TOKEN_FILE, is_superuser, load_or_create_key, load_or_create_key_at, load_or_create_token, person_key_problem, readable_by_others,
-    untrusted_because,
+    TOKEN_FILE, folder_untrusted_because, is_superuser, load_or_create_key, load_or_create_key_at, load_or_create_token,
+    person_key_problem, readable_by_others, untrusted_because,
 };
 pub use history::planned_log;
 pub use http::Reply;
@@ -312,9 +348,9 @@ impl ApiRequest<'_> {
 
 // --- starting ---------------------------------------------------------------------------------------
 
-/// Starts the API as the settings say: refuses an address other computers can reach unless
-/// `api.allow_lan` is set, takes (or makes) the token, binds, writes the port to
-/// `<runtime-dir>/api-port` and serves until `stop`, with the station routes and then each of
+/// Starts the API as the settings say: removes an old `<runtime-dir>/api-port`, refuses an
+/// address other computers can reach unless `api.allow_lan` is set, takes (or makes) the keys,
+/// binds, starts serving, then writes the port to `<runtime-dir>/api-port` and serves until `stop`, with the station routes and then each of
 /// `extra` (see [`RouteSet`]). The error says why it did not start (the supervisor runs on
 /// without it).
 pub fn start(
@@ -329,16 +365,26 @@ pub fn start(
             "{ip} can be reached from other computers; the control API listens only on this PC (such as 127.0.0.1) unless the settings say \"api\": {{\"allow_lan\": true}}"
         ));
     }
+    // A port file left by an earlier run names a port that may now be anyone's: it goes first,
+    // and a new one is written only once the listener is ours.
+    remove_port_file(&settings.runtime_dir);
     let keys = load_or_create_keys(settings).map_err(|e| format!("its keys cannot be used: {e}"))?;
     let listener = TcpListener::bind((ip, settings.api.port)).map_err(|e| format!("cannot listen on {ip} port {}: {e}", settings.api.port))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    serve_with_routes(listener, keys, backend, extra, ServeOptions::default(), stop).map_err(|e| e.to_string())?;
     let port_file = settings.runtime_dir.join(PORT_FILE);
     let tmp = settings.runtime_dir.join(format!("{PORT_FILE}.tmp"));
     if fs::write(&tmp, format!("{}\n", addr.port())).and_then(|()| fs::rename(&tmp, &port_file)).is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    serve_with_routes(listener, keys, backend, extra, ServeOptions::default(), stop).map_err(|e| e.to_string())?;
     Ok(addr)
+}
+
+/// Removes `<runtime_dir>/api-port`: done before the API starts and when the supervisor stops,
+/// so that the file names a port only while Aired's API is the one listening on it (a crash
+/// leaves it until the next start). Clients read the port from it and nowhere else.
+pub fn remove_port_file(runtime_dir: &std::path::Path) {
+    let _ = fs::remove_file(runtime_dir.join(PORT_FILE));
 }
 
 struct Shared {

@@ -148,7 +148,10 @@ pub struct Request {
     /// `+`). The same id again within 10 minutes is answered with the first result and not
     /// carried out again ([`RecentIds`]).
     pub request_id: Option<String>,
-    /// Who the key says it is.
+    /// Who the key says it is. **Rule:** only the API sets it, from the key the request carried
+    /// (`api/auth.rs`), and a route set copies the `who` it was handed. No other code may write
+    /// `Principal::Operator` into a request: that would let anything it builds act as the
+    /// person. A test scans the sources for it (`access::tests::nothing_but_the_key_makes_an_operator`).
     pub principal: Principal,
     /// The person who pressed Allow for it (an assistant's request a person confirmed; track
     /// A). None otherwise.
@@ -336,11 +339,13 @@ pub const REQUEST_IDS_MAX: usize = 4096;
 pub const REQUEST_ID_MAX: usize = 64;
 
 /// The request ids a station has carried out (done or refused) in the last 10 minutes, with
-/// their results. Kept in memory by the supervisor's main loop; a supervisor that starts
+/// their results, kept apart per [`Principal`]: the same id from the assistant and from the
+/// person are two different requests, so neither can learn or replay the other's result. Kept in memory by the supervisor's main loop; a supervisor that starts
 /// reads those done back from the audit ([`RecentIds::from_audit`]).
 #[derive(Debug, Default)]
 pub struct RecentIds {
-    ids: VecDeque<(String, Instant, Result<Done, CommandError>)>,
+    /// (the principal's name as the audit spells it, the id, when, the result)
+    ids: VecDeque<(String, String, Instant, Result<Done, CommandError>)>,
 }
 
 /// Audit lines read back when a supervisor starts.
@@ -364,6 +369,8 @@ impl RecentIds {
             let (Some(id), Some("done"), Some(from_block)) = (v["request_id"].as_str(), v["result"].as_str(), v["from_block"].as_u64()) else {
                 continue;
             };
+            // Lines written before the principal was recorded were the person's.
+            let whose = v["principal"].as_str().unwrap_or("operator").to_owned();
             let Some(at) = v["time"].as_str().and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok()) else { continue };
             let age = now_wall - at;
             if age.is_negative() || age >= REQUEST_ID_KEPT {
@@ -378,22 +385,27 @@ impl RecentIds {
                 unchanged: false,
                 date: v["args"]["date"].as_str().and_then(parse_date),
             };
-            ids.insert(id, seen, Ok(done));
+            ids.push(whose, id, seen, Ok(done));
         }
         ids
     }
 
-    /// The first result for `id`, if it was seen in the last 10 minutes.
-    pub fn get(&mut self, id: &str, now: Instant) -> Option<Result<Done, CommandError>> {
-        self.ids.retain(|(_, at, _)| now.saturating_duration_since(*at) < REQUEST_ID_KEPT);
-        self.ids.iter().find(|(i, _, _)| i == id).map(|(_, _, r)| r.clone())
+    /// The first result for `id` from `principal`, if it was seen in the last 10 minutes.
+    pub fn get(&mut self, principal: Principal, id: &str, now: Instant) -> Option<Result<Done, CommandError>> {
+        self.ids.retain(|(_, _, at, _)| now.saturating_duration_since(*at) < REQUEST_ID_KEPT);
+        self.ids.iter().find(|(p, i, _, _)| p == principal.name() && i == id).map(|(_, _, _, r)| r.clone())
     }
 
-    pub fn insert(&mut self, id: &str, now: Instant, result: Result<Done, CommandError>) {
+    /// Records the result for `id` from `principal`.
+    pub fn insert(&mut self, principal: Principal, id: &str, now: Instant, result: Result<Done, CommandError>) {
+        self.push(principal.name().to_owned(), id, now, result);
+    }
+
+    fn push(&mut self, whose: String, id: &str, now: Instant, result: Result<Done, CommandError>) {
         if self.ids.len() >= REQUEST_IDS_MAX {
             self.ids.pop_front();
         }
-        self.ids.push_back((id.to_owned(), now, result));
+        self.ids.push_back((whose, id.to_owned(), now, result));
     }
 }
 
@@ -457,7 +469,13 @@ pub fn handle<S: OnAir + ?Sized>(station: &mut S, recent: &mut RecentIds, msg: C
         return;
     }
     let now = Instant::now();
-    if let Some(first) = req.request_id.as_deref().and_then(|id| recent.get(id, now)) {
+    // An earlier result is given only for a request that is acceptable as it is, from the same
+    // principal: a refused one goes on to be refused (and audited) below.
+    let first = match (&req.request_id, check_request(req)) {
+        (Some(id), Ok(())) => recent.get(req.principal, id, now),
+        _ => None,
+    };
+    if let Some(first) = first {
         let again = first.map(|d| Done { duplicate: true, ..d });
         let outcome = match &again {
             Ok(done) => AuditResult::Duplicate(done),
@@ -469,7 +487,7 @@ pub fn handle<S: OnAir + ?Sized>(station: &mut S, recent: &mut RecentIds, msg: C
     }
     let result = run(station, req);
     if let Some(id) = &req.request_id {
-        recent.insert(id, now, result.clone());
+        recent.insert(req.principal, id, now, result.clone());
     }
     let _ = msg.reply.send(result);
 }

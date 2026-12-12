@@ -313,6 +313,46 @@ fn an_assistants_stop_is_refused_below_the_api() {
     assert_eq!(commands::run(&mut fake, &req(Command::Stop)).unwrap().from_block, from);
 }
 
+/// Request ids are kept apart per principal, and an earlier result is given only to a
+/// request that passes `check_request`: the assistant cannot learn or replay the person's
+/// outcome by reusing an id it saw in the audit, nor make the person's later request with the
+/// same id look done when it was not.
+#[test]
+fn request_ids_are_kept_apart_per_principal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = station(tmp.path());
+    let p = frame(T0) / FRAMES_PER_BLOCK + 500;
+    let mut fake = Fake::at(&st, p);
+    let mut recent = RecentIds::default();
+    let send = |fake: &mut Fake, recent: &mut RecentIds, principal: Principal, id: &str, command: Command| {
+        let (reply, answer) = channel();
+        let r = Request { request_id: Some(id.to_owned()), principal, ..req(command) };
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(commands::PENDING));
+        commands::handle(fake, recent, commands::CommandMsg { station: 0, request: r, state, reply });
+        answer.recv().unwrap()
+    };
+    // The person stops the station with id "x".
+    let first = send(&mut fake, &mut recent, Principal::Operator, "x", Command::Stop).unwrap();
+    assert!(!first.duplicate);
+    // The assistant reuses "x": its own request, carried out, not answered with the person's
+    // result.
+    let r = send(&mut fake, &mut recent, Principal::Assistant, "x", Command::Resume).unwrap();
+    assert!(!r.duplicate, "the assistant was given the person's result");
+    // A stop under an id it has used: refused as never for it (checked before any memory),
+    // not answered with an earlier result.
+    assert_eq!(send(&mut fake, &mut recent, Principal::Assistant, "x", Command::Stop), Err(CommandError::NeverForAssistant));
+    // The assistant goes first with "y"; the person's own "y" is still carried out.
+    fake.playheads.push_back(Some(p + 300));
+    assert!(!send(&mut fake, &mut recent, Principal::Assistant, "y", Command::Skip).map(|d| d.duplicate).unwrap_or(false));
+    fake.playheads.push_back(Some(p + 600));
+    let mine = send(&mut fake, &mut recent, Principal::Operator, "y", Command::Stop).unwrap();
+    assert!(!mine.duplicate, "the person's request was answered with the assistant's result");
+    // The person's own repeat is still answered from memory.
+    assert!(send(&mut fake, &mut recent, Principal::Operator, "y", Command::Stop).unwrap().duplicate);
+    let holds: Vec<Hold> = read_holds(&st.dir.join("state")).unwrap().into_iter().map(|h| h.kind).collect();
+    assert_eq!(holds, vec![Hold::Stop, Hold::Resume, Hold::Stop]);
+}
+
 #[test]
 fn reload_refuses_invalid_log() {
     let tmp = tempfile::tempdir().unwrap();
@@ -888,7 +928,11 @@ fn a_request_id_survives_a_supervisor_restart() {
     // Ten minutes on, the first id is forgotten, as it would have been without the restart.
     let later = OffsetDateTime::now_utc() + time::Duration::minutes(11);
     let mut old = RecentIds::from_audit(&st.dir.join("state"), later, Instant::now());
-    assert!(old.get("page-1", Instant::now()).is_none());
+    assert!(old.get(Principal::Operator, "page-1", Instant::now()).is_none());
+    // Read back as the person's: the assistant's same id is another request.
+    let mut ids = RecentIds::from_audit(&st.dir.join("state"), OffsetDateTime::now_utc(), Instant::now());
+    assert!(ids.get(Principal::Operator, "page-1", Instant::now()).is_some());
+    assert!(ids.get(Principal::Assistant, "page-1", Instant::now()).is_none());
 }
 
 /// The station's current log date is found from the logs of the days around now only: a

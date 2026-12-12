@@ -1054,3 +1054,112 @@ fn duplicate_and_token_query_parameters() {
     assert_eq!(v["query"], serde_json::json!([["q", "1"]]), "{v}");
     assert!(!v.to_string().contains(TOKEN));
 }
+
+/// `api-port` names a port only while Aired's API listens on it: an old one goes before the
+/// API starts, so a start that fails leaves none, and a new one is written once the listener
+/// is ours. (The supervisor removes it when it stops: `a_stopped_supervisor_leaves_no_port_file`.)
+#[test]
+fn the_port_file_is_there_only_while_the_api_listens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let fake = || Arc::new(Fake { dir: tmp.path().to_path_buf(), commands: Mutex::new(Vec::new()), status_age: Mutex::new(Duration::ZERO) });
+    let port_file = tmp.path().join("run").join(api::PORT_FILE);
+    let stale = || {
+        std::fs::create_dir_all(tmp.path().join("run")).unwrap();
+        std::fs::write(&port_file, "1234\n").unwrap();
+    };
+    // The port is taken by someone else: refused, and no port file is left naming anything.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let text = format!(r#"{{"runtime_dir": "run", "api": {{"port": {}}}}}"#, taken.local_addr().unwrap().port());
+    let settings = aired_station::settings::parse(&text, tmp.path()).unwrap();
+    stale();
+    assert!(api::start(&settings, fake(), Vec::new(), stop).is_err());
+    assert!(!port_file.exists(), "a failed start left the old port file");
+    // The keys cannot be used: the same.
+    let text = r#"{"runtime_dir": "run", "keys_dir": "keys", "api": {"port": 0}}"#;
+    let settings = aired_station::settings::parse(text, tmp.path()).unwrap();
+    std::fs::create_dir_all(tmp.path().join("keys")).unwrap();
+    std::fs::write(tmp.path().join("keys").join("operator.key"), "not a key").unwrap();
+    stale();
+    assert!(api::start(&settings, fake(), Vec::new(), stop).is_err());
+    assert!(!port_file.exists(), "a failed start left the old port file");
+    // A start that works writes the port it listens on.
+    std::fs::remove_file(tmp.path().join("keys").join("operator.key")).unwrap();
+    stale();
+    let addr = api::start(&settings, fake(), Vec::new(), stop).unwrap();
+    assert_eq!(std::fs::read_to_string(&port_file).unwrap().trim(), addr.port().to_string());
+    api::remove_port_file(&tmp.path().join("run"));
+    assert!(!port_file.exists());
+}
+
+/// A supervisor that stops normally removes its port file.
+#[cfg(unix)]
+#[test]
+fn a_stopped_supervisor_leaves_no_port_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("aired.json");
+    std::fs::write(&file, r#"{"runtime_dir": "run", "keys_dir": "keys", "api": {"port": 0}}"#).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_aired-station"))
+        .arg("--settings")
+        .arg(&file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let port_file = tmp.path().join("run").join(api::PORT_FILE);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !port_file.exists() {
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the API did not start");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: a plain signal to our own child.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    let end = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the supervisor did not stop");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status:?}");
+    assert!(!port_file.exists(), "the port file outlived the supervisor");
+}
+
+/// Until tracks A and D build them, the person-only routes fail closed: the assistant's key is
+/// refused 403 `person_only` on every setup route, the switch and Allow / Don't allow; a
+/// person on this computer falls through (404). (A person on another computer gets 403
+/// `this_pc_only` on setup: a unit test in routes_setup.rs, as tests bind 127.0.0.1 only.)
+#[test]
+fn person_only_routes_fail_closed() {
+    let extra: Vec<Box<dyn api::RouteSet>> = vec![Box::new(api::AccessRoutes), Box::new(api::SetupRoutes), Box::new(api::LibraryRoutes)];
+    let api = serve_keys(ServeOptions::default(), Keys { operator: TOKEN.into(), assistant: Some(ASSISTANT.into()) }, extra);
+    let ask = |method: &str, path: &str, key: &str| {
+        send(&api, format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes())
+    };
+    for (method, path) in [
+        ("POST", "/api/v1/setup/folders"),
+        ("POST", "/api/v1/setup/apply"),
+        ("GET", "/api/v1/setup/current"),
+        ("PUT", "/api/v1/stations/wtst/access"),
+        ("POST", "/api/v1/stations/wtst/waiting/w1"),
+    ] {
+        let a = ask(method, path, ASSISTANT);
+        assert_eq!(a.status, 403, "{method} {path}: {a:?}");
+        assert_eq!(a.json()["code"], "person_only", "{method} {path}");
+        assert!(a.json()["error"].as_str().unwrap().starts_with("Only a person can do this"), "{a:?}");
+        assert_eq!(ask(method, path, TOKEN).status, 404, "{method} {path}: the person falls through");
+    }
+    // What either key may read is not refused by the stub.
+    assert_eq!(ask("GET", "/api/v1/stations/wtst/access", ASSISTANT).status, 404);
+    assert_eq!(ask("GET", "/api/v1/stations/wtst/library", ASSISTANT).status, 404);
+}

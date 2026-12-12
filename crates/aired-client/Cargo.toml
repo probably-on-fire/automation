@@ -2,18 +2,22 @@
 name = "aired-client"
 version = "0.1.0"
 edition.workspace = true
-rust-version.workspace = true
+# 1.89: `File::try_lock_shared`, to tell that the supervisor holds its lock.
+rust-version = "1.89"
 publish = false
 
 [features]
 # `FakeApi`, a stand-in for the control API, for other crates' tests.
-fake = []
+fake = ["dep:getrandom"]
 
 [dependencies]
 serde_json.workspace = true
+# Only with `fake`: the stand-in's keys.
+getrandom = { workspace = true, optional = true }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+getrandom.workspace = true

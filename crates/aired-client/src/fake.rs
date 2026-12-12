@@ -16,7 +16,7 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// One request the fake answered with a key it knows.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,10 +58,14 @@ impl FakeApi {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the fake API could not listen on 127.0.0.1");
         listener.set_nonblocking(true).expect("the fake API could not set its listener non-blocking");
         let addr = listener.local_addr().expect("the fake API has no address");
-        // Two different keys, different per fake (its port and the time are mixed in).
-        let seed = u64::from(addr.port()) ^ (Instant::now().elapsed().as_nanos() as u64) ^ std::process::id() as u64;
-        let operator = format!("{:016x}", seed).repeat(4);
-        let assistant = format!("{:016x}", !seed).repeat(4);
+        // Two keys from the system's random source, as Aired makes its own.
+        let key = || {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).expect("the fake API could not get random bytes");
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let (operator, assistant) = (key(), key());
+        assert_ne!(operator, assistant);
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -97,7 +101,7 @@ impl FakeApi {
             Key::Operator => self.operator.clone(),
             Key::Assistant => self.assistant.clone(),
         };
-        Found { addr: self.addr, key, which }
+        Found::unchecked(self.addr, key, which)
     }
 
     /// What it has been asked, in order.
@@ -150,7 +154,8 @@ fn serve(mut stream: TcpStream, keys: &(String, String), state: &Mutex<State>) -
             length = value.trim().parse().unwrap_or(0).min(READ_MAX);
         }
         if name.trim().eq_ignore_ascii_case("authorization") {
-            bearer = value.trim().strip_prefix("Bearer ").map(str::to_owned);
+            // `Bearer` in any case, as the API takes it.
+            bearer = value.trim().split_once(' ').filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")).map(|(_, k)| k.trim().to_owned());
         }
     }
     let mut body = buf.split_off(head_len);

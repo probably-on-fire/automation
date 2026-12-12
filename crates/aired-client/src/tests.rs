@@ -43,7 +43,7 @@ fn one_shot(answer: impl FnOnce(&mut std::net::TcpStream) + Send + 'static) -> (
         let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
         answer(&mut s);
     });
-    (Found { addr, key: KEY_A.to_owned(), which: Key::Operator }, rx)
+    (Found::unchecked(addr, KEY_A.to_owned(), Key::Operator), rx)
 }
 
 #[test]
@@ -87,16 +87,17 @@ fn finds_port_and_key_from_settings() {
     assert!(matches!(err, ClientError::NoAssistantKey), "{err:?}");
     assert!(err.to_string().contains("not set up"), "{err}");
 
-    // No api-port file: the port in the settings; with port 0 and no file, not running.
-    std::fs::remove_file(old.path().join("run/api-port")).unwrap();
-    let path = settings_in(old.path(), json!({"runtime_dir": "run", "api": {"port": 9123}}));
-    assert_eq!(find(&path, Key::Operator).unwrap().addr.port(), 9123);
-    let path = settings_in(old.path(), json!({"runtime_dir": "run", "api": {"port": 0}}));
-    assert!(matches!(find(&path, Key::Operator), Err(ClientError::NotRunning(_))));
-
     // IPv6 loopback.
     let path = settings_in(old.path(), json!({"runtime_dir": "run", "api": {"listen": "::1", "port": 9124}}));
-    assert_eq!(find(&path, Key::Operator).unwrap().addr, "[::1]:9124".parse::<SocketAddr>().unwrap());
+    assert_eq!(find(&path, Key::Operator).unwrap().addr, "[::1]:4568".parse::<SocketAddr>().unwrap());
+
+    // No api-port file: not running, whatever fixed port the settings give (something else
+    // may listen there).
+    std::fs::remove_file(old.path().join("run/api-port")).unwrap();
+    for port in [9123, 0] {
+        let path = settings_in(old.path(), json!({"runtime_dir": "run", "api": {"port": port}}));
+        assert!(matches!(find(&path, Key::Operator), Err(ClientError::NotRunning(_))), "{port}");
+    }
 }
 
 #[test]
@@ -177,7 +178,7 @@ fn key_file_unreadable_is_key_unreadable() {
 #[test]
 fn nothing_listening_is_not_running() {
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-    let found = Found { addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)), key: KEY_A.to_owned(), which: Key::Operator };
+    let found = Found::unchecked(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), KEY_A.to_owned(), Key::Operator);
     let err = Client::new(found, "cli").get("/api/v1/system").unwrap_err();
     assert!(matches!(err, ClientError::NotRunning(_)), "{err:?}");
     assert_eq!(
@@ -304,7 +305,7 @@ fn the_request_is_what_the_api_expects() {
     assert!(head.contains("\r\nUser-Agent: aired-client (mcp)\r\n"), "{head}");
 
     // A path that cannot go on a request line is refused before anything is sent.
-    let client = Client::new(Found { addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), key: KEY_A.into(), which: Key::Operator }, "cli");
+    let client = Client::new(Found::unchecked(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), KEY_A.into(), Key::Operator), "cli");
     for bad in ["api/v1/system", "/a b", "/a\r\nX: y", "/ü", "/a#b", ""] {
         assert!(matches!(client.get(bad), Err(ClientError::Protocol(_))), "{bad:?}");
     }
@@ -409,7 +410,7 @@ fn every_error_reads_plainly() {
     }
     texts.push(path_with_query("/x", &[("a", "1"), ("a", "2")]).unwrap_err().to_string());
     texts.push(path_with_query("/x", &[("token", "1")]).unwrap_err().to_string());
-    let client = Client::new(Found { addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), key: KEY_A.into(), which: Key::Operator }, "cli");
+    let client = Client::new(Found::unchecked(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), KEY_A.into(), Key::Operator), "cli");
     texts.push(client.get("no slash").unwrap_err().to_string());
     let api = FakeApi::start();
     let mut wrong = api.found(Key::Operator);
@@ -429,4 +430,110 @@ fn every_error_reads_plainly() {
         }
         assert!(!text.contains("Error") && !text.contains("::"), "{text:?}");
     }
+}
+
+/// Something else on the port (Aired stopped, the port taken since) never gets the key: the
+/// client sends it only while the supervisor holds its lock.
+#[test]
+fn the_key_goes_only_to_a_running_aired() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = settings_in(dir.path(), json!({"runtime_dir": "run"}));
+    write(&dir.path().join("run/api-token"), KEY_A);
+    let ask = |answer: &'static [u8]| {
+        let (found_at, head) = one_shot(move |s| {
+            let _ = s.write_all(answer);
+        });
+        write(&dir.path().join("run/api-port"), &found_at.addr.port().to_string());
+        let found = find(&path, Key::Operator).unwrap();
+        (Client::new(found, "cli").get("/api/v1/system"), head)
+    };
+    // No lock file at all, then a lock file nobody holds: not running, and nothing was sent.
+    for lock in [false, true] {
+        if lock {
+            write(&dir.path().join("run/aired-station.lock"), "123\n");
+        }
+        let (r, head) = ask(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(matches!(r, Err(ClientError::NotRunning(_))), "{r:?}");
+        assert!(head.recv_timeout(Duration::from_millis(300)).is_err(), "something was sent to a stranger");
+    }
+    // The supervisor holds it (as an exclusive lock, as it does): the request goes.
+    #[cfg(unix)]
+    {
+        let held = std::fs::File::options().read(true).write(true).open(dir.path().join("run/aired-station.lock")).unwrap();
+        held.lock().unwrap();
+        let (r, head) = ask(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        assert_eq!(r.unwrap(), json!({}));
+        assert!(head.recv().unwrap().contains(KEY_A));
+        drop(held);
+    }
+}
+
+/// A `Found` pointed elsewhere by hand is refused before anything is sent; one the settings
+/// allow (`allow_lan`) is not refused for that.
+#[test]
+fn the_key_goes_only_to_this_computer_unless_the_settings_allow_it() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("run/api-token"), KEY_A);
+    write(&dir.path().join("run/api-port"), "5000");
+    let path = settings_in(dir.path(), json!({"runtime_dir": "run"}));
+    let mut found = find(&path, Key::Operator).unwrap();
+    found.addr = "10.0.0.1:5000".parse().unwrap();
+    let err = Client::new(found, "cli").get("/api/v1/system").unwrap_err();
+    assert!(matches!(&err, ClientError::Protocol(m) if m.contains("not this computer")), "{err:?}");
+    // Allowed by the settings: it goes on to the next check (here, no Aired holds the lock).
+    let path = settings_in(dir.path(), json!({"runtime_dir": "run", "api": {"listen": "10.0.0.1", "allow_lan": true}}));
+    let found = find(&path, Key::Operator).unwrap();
+    assert!(matches!(Client::new(found, "cli").get("/api/v1/system"), Err(ClientError::NotRunning(_))));
+}
+
+/// The API's words are shown as text: cut to 300 characters, control characters (line breaks,
+/// terminal escapes) made spaces; the same for the code.
+#[test]
+fn refusal_words_are_capped_and_cleaned() {
+    let long = format!("Not done.\u{1b}[31m red\nline {}", "x".repeat(2000));
+    let body = json!({"error": long, "code": "odd\u{7}code"}).to_string();
+    let answer: &'static [u8] =
+        Box::leak(format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes().into_boxed_slice());
+    let (found, _head) = one_shot(move |s| {
+        let _ = s.write_all(answer);
+    });
+    match Client::new(found, "cli").get("/x").unwrap_err() {
+        ClientError::Refused { status: 403, code, message } => {
+            assert_eq!(message.chars().count(), 300);
+            assert!(message.starts_with("Not done. [31m red line x"), "{message}");
+            assert!(!message.chars().any(char::is_control));
+            assert_eq!(code.as_deref(), Some("odd code"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Key, port and settings files are small plain files: a folder, a huge file or (Unix) a pipe
+/// is refused at once, never read whole or waited on.
+#[test]
+fn files_are_read_small_and_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = settings_in(dir.path(), json!({"runtime_dir": "run", "keys_dir": "keys"}));
+    write(&dir.path().join("run/api-port"), "4567");
+    std::fs::create_dir_all(dir.path().join("keys/operator.key")).unwrap();
+    assert!(matches!(find(&path, Key::Operator), Err(ClientError::KeyUnreadable(_))));
+    write(&dir.path().join("keys/assistant.key"), &"a".repeat(1 << 20));
+    assert!(matches!(find(&path, Key::Assistant), Err(ClientError::KeyUnreadable(_))));
+    #[cfg(unix)]
+    {
+        let fifo = dir.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let path = settings_in(dir.path(), json!({"runtime_dir": "run", "keys_dir": "keys", "assistant_key": "pipe"}));
+        let started = Instant::now();
+        assert!(matches!(find(&path, Key::Assistant), Err(ClientError::KeyUnreadable(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // A settings file that is a pipe.
+        let started = Instant::now();
+        assert!(matches!(find(&fifo, Key::Operator), Err(ClientError::NotInstalled(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+    // A huge settings file.
+    let big = dir.path().join("big.json");
+    write(&big, &" ".repeat(2 << 20));
+    assert!(matches!(find(&big, Key::Operator), Err(ClientError::NotInstalled(_))));
 }

@@ -36,7 +36,16 @@ applies to `operator.key`, or to `api-token` without a keys folder, when the fil
 - is a link (a symlink) to another file;
 - is not a plain file;
 - belongs to a user other than the one Aired runs as (a file of root's is accepted);
-- can be changed by group or other users (write bits).
+- can be changed by group or other users (write bits);
+- is in a folder that belongs to another user (root's is accepted), or that every user may
+  change without the sticky bit (whoever can rename files there could swap the key). A folder
+  its group may change is accepted: many systems give each user a group of their own.
+
+The file is opened once (without following a link, and without waiting if it is a pipe), and
+what is checked is the open file itself, so nothing can be swapped in between the check and the
+read. Any key file (the person's or the assistant's) is read only if it is a plain file, and
+only its first 256 bytes: a device, a pipe or a huge file named by mistake is refused at once
+and left as it is.
 
 The file is left as it is. Make it a plain file of the account Aired runs as that only it can
 change (`chmod 600`), or delete it so that Aired makes a new one. Who may **read** it is only

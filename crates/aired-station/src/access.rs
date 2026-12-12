@@ -91,23 +91,18 @@ impl Keys {
 /// - A key file is never removed or remade because of who can read it: see [`key_warnings`].
 ///
 /// Refuses (the API does not start) when the person's key cannot be trusted (Unix: a link, not
-/// a plain file, another user's, or one other users may change: [`crate::api::person_key_problem`]),
+/// a plain file, another user's, or one other users may change: [`crate::api::untrusted_because`];
+/// or its folder another user's, or one every user may change: [`crate::api::folder_untrusted_because`]),
 /// and when both files hold the same key: the API could not tell the person from the assistant.
 pub fn load_or_create_keys(settings: &Settings) -> io::Result<Keys> {
+    use crate::api::{Whose, load_or_make};
     let operator_path = settings.operator_key_path();
-    if let Some(why) = crate::api::person_key_problem(&operator_path) {
-        return Err(io::Error::other(format!(
-            "the person's key ({}) {why}, so Aired cannot trust it and has not started its control API. Make it a \
-             plain file that belongs to the account Aired runs as and that only it can change (for example \
-             chmod 600), or delete it so that Aired makes a new one; then start Aired again.",
-            operator_path.display()
-        )));
-    }
     let Some(assistant) = settings.assistant_key_path() else {
-        return crate::api::load_or_create_token(&settings.runtime_dir).map(Keys::operator_only);
+        // The older single key: replaced when it does not hold one, as before.
+        return load_or_make(&operator_path, Whose::Person, true).map(Keys::operator_only);
     };
-    let operator = crate::api::load_or_create_key_at(&operator_path)?;
-    let assistant_key = crate::api::load_or_create_key_at(&assistant)?;
+    let operator = load_or_make(&operator_path, Whose::Person, false)?;
+    let assistant_key = load_or_make(&assistant, Whose::Other, false)?;
     if operator == assistant_key {
         return Err(io::Error::other(format!(
             "the person's key ({}) and the assistant's key ({}) are the same, so Aired could not tell \
@@ -189,6 +184,18 @@ pub enum Gate {
 pub const NEVER_FOR_ASSISTANT: &str = "never_for_assistant";
 /// The words of [`NEVER_FOR_ASSISTANT`].
 pub const NEVER_FOR_ASSISTANT_WORDS: &str = "An assistant can never stop a station. A person can press Stop on the Aired page.";
+/// The code of a route only a person may use (the switch, Allow / Don't allow, every setup
+/// route), answered 403 to the assistant's key.
+pub const PERSON_ONLY: &str = "person_only";
+/// The words of [`PERSON_ONLY`].
+pub const PERSON_ONLY_WORDS: &str =
+    "Only a person can do this, from the Aired page. The assistant's key cannot.";
+/// The code of a route that answers only a request made on the computer Aired runs on (setup),
+/// answered 403 to a request from another computer.
+pub const THIS_PC_ONLY: &str = "this_pc_only";
+/// The words of [`THIS_PC_ONLY`].
+pub const THIS_PC_ONLY_WORDS: &str =
+    "This can only be done on the computer Aired runs on. Open the Aired page on that computer.";
 /// The code of a command the assistant's key may not send (yet: until track A decides).
 pub const NOT_FOR_ASSISTANT: &str = "not_for_assistant";
 
@@ -426,6 +433,106 @@ mod tests {
         std::fs::remove_file(&assistant).unwrap();
         let k = load_or_create_keys(&s).unwrap();
         assert_eq!(std::fs::read_to_string(&assistant).unwrap().trim(), k.assistant.unwrap());
+    }
+
+    /// A key file is only ever a small plain file: a pipe, a device, a folder or a huge file
+    /// named by the settings is refused at once (never waited on, never read whole), and left.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_is_a_small_plain_file() {
+        use std::time::{Duration, Instant};
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string and a plain mode.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let big = tmp.path().join("big");
+        std::fs::write(&big, "a".repeat(1 << 20)).unwrap();
+        let folder = tmp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for (what, path) in [("pipe", fifo.as_path()), ("device", Path::new("/dev/zero")), ("folder", folder.as_path()), ("big", big.as_path())] {
+            let file = tmp.path().join(format!("{what}.json"));
+            std::fs::write(&file, format!(r#"{{"runtime_dir": "run", "keys_dir": "keys", "assistant_key": {:?}}}"#, path.to_str().unwrap())).unwrap();
+            let s = crate::settings::load(&file).unwrap();
+            let started = Instant::now();
+            let e = load_or_create_keys(&s).unwrap_err().to_string();
+            assert!(started.elapsed() < Duration::from_secs(2), "{what}: {:?}", started.elapsed());
+            let want = if what == "big" { "does not hold a key" } else { "is not a plain file" };
+            assert!(e.contains(want), "{what}: {e}");
+        }
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), 1 << 20, "left as it was");
+        // The person's key as a pipe: refused, as not to be trusted.
+        let s = settings(&tmp.path().join("run2"), Some(&tmp.path().join("keys2")));
+        std::fs::create_dir_all(tmp.path().join("keys2")).unwrap();
+        let op = std::ffi::CString::new(tmp.path().join("keys2").join(OPERATOR_KEY_FILE).to_str().unwrap()).unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::mkfifo(op.as_ptr(), 0o600) }, 0);
+        let e = load_or_create_keys(&s).unwrap_err().to_string();
+        assert!(e.contains("not a plain file") && e.contains("cannot trust"), "{e}");
+    }
+
+    /// The folder of the person's key: one every user may change (without the sticky bit) is
+    /// refused; one its group may change is accepted (a group of one's own is common).
+    #[test]
+    fn whose_key_folder_can_be_trusted() {
+        use crate::api::folder_untrusted_because;
+        let me = 1000;
+        assert_eq!(folder_untrusted_because(me, me, 0o040700), None);
+        assert_eq!(folder_untrusted_because(me, me, 0o040775), None);
+        assert_eq!(folder_untrusted_because(0, me, 0o040755), None);
+        assert_eq!(folder_untrusted_because(me, me, 0o041777), None, "sticky, like /tmp");
+        assert!(folder_untrusted_because(me, me, 0o040777).unwrap().contains("every user"));
+        assert!(folder_untrusted_because(1001, me, 0o040700).unwrap().contains("another user"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let s = settings(&tmp.path().join("run"), Some(&tmp.path().join("keys")));
+            let k = load_or_create_keys(&s).unwrap();
+            let keys = tmp.path().join("keys");
+            std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let e = load_or_create_keys(&s).unwrap_err().to_string();
+            assert!(e.contains("every user") && e.contains("cannot trust"), "{e}");
+            std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o770)).unwrap();
+            assert_eq!(load_or_create_keys(&s).unwrap(), k);
+        }
+    }
+
+    /// Only the key makes a request the person's: no source file but `api/auth.rs` writes
+    /// `Principal::Operator` as a value (a `match` arm naming it is fine, and so are comments
+    /// and tests). See the rule on [`Request::principal`].
+    #[test]
+    fn nothing_but_the_key_makes_an_operator() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.clone()];
+        let mut found = Vec::new();
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if p.extension().is_none_or(|e| e != "rs") || p.ends_with("api/auth.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            // The code before the file's test module.
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+            for (n, line) in code.lines().enumerate() {
+                let line = line.split("//").next().unwrap();
+                let as_value = line.match_indices("Operator").any(|(i, _)| {
+                    let before = &line[..i];
+                    let after = line[i + "Operator".len()..].trim_start();
+                    (before.ends_with("Principal::") || before.ends_with("Self::"))
+                        && !after.starts_with("=>")
+                        && !after.starts_with('|')
+                });
+                let imported = line.contains("Principal::{") || line.contains("Principal::*");
+                if as_value || imported {
+                    found.push(format!("{}:{}: {}", p.display(), n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(found.is_empty(), "Principal::Operator made outside api/auth.rs:\n{}", found.join("\n"));
     }
 
     #[test]

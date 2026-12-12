@@ -300,7 +300,19 @@ fn main() -> ExitCode {
         emit(json!({"event": "panic", "thread": std::thread::current().name(), "message": message, "at": at}));
     }));
     let lock_path = settings.runtime_dir.join(LOCK_FILE);
-    let _lock = match os::lock(&lock_path) {
+    // A client checking that Aired is running holds the lock shared for a moment
+    // (`aired-client`): a start that meets it tries again for up to 2 seconds.
+    let lock_tries = Instant::now() + Duration::from_secs(2);
+    let _lock = match std::iter::repeat_with(|| os::lock(&lock_path))
+        .find(|r| {
+            let again = matches!(r, Err(LockError::Held(_))) && Instant::now() < lock_tries;
+            if again {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            !again
+        })
+        .expect("repeat_with never ends")
+    {
         Ok(l) => l,
         Err(LockError::Held(pid)) => {
             let who = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
@@ -431,13 +443,13 @@ fn main() -> ExitCode {
         while let Some(msg) = next.take().or_else(|| rx.try_recv().ok()) {
             let i = msg.station;
             let (Some(st), Some(ids)) = (stations.get_mut(i), recent.get_mut(i)) else { continue };
-            let id = msg.request.request_id.clone();
+            let (id, principal) = (msg.request.request_id.clone(), msg.request.principal);
             // A panic while carrying a command out must not end the supervisor. Its answer
             // is dropped with it (the API then says it may or may not have been done), and
             // the same request id sent again gets that answer, not a second go.
             if catch_unwind(AssertUnwindSafe(|| commands::handle(st, ids, msg))).is_err() {
                 if let Some(id) = id {
-                    ids.insert(&id, Instant::now(), Err(commands::failed_part_way()));
+                    ids.insert(principal, &id, Instant::now(), Err(commands::failed_part_way()));
                 }
                 *st.command_planner() = None;
                 if let Some(w) = watches.get(i) {
@@ -472,6 +484,9 @@ fn main() -> ExitCode {
         emit(json!({"event": "supervisor_stopped", "left_running": false}));
         drain_events();
     }
+    // The API is gone with this process: the port file must not name a port that is now
+    // anyone's.
+    api::remove_port_file(&settings.runtime_dir);
     aired_proc::stop_finished();
     if restart { ExitCode::from(EXIT_RESTART_ME) } else { ExitCode::SUCCESS }
 }

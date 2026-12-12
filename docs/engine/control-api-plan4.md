@@ -10,8 +10,11 @@ the station routes as they were before Plan 4 is `docs/engine/station.md` ("The 
 ## 1. How a request is handled
 
 Plain HTTP/1.1 on this PC. The address is `api.listen` (default `127.0.0.1`), and the port is
-`api.port` (default 8787; 0 means any free port). The port taken is written to
-`<runtime dir>/api-port` at each start. Limits:
+`api.port` (default 8787; 0 means any free port). An `api-port` file left from an earlier run
+is removed first; the port taken is written to `<runtime dir>/api-port` once the API is
+listening, and the file is removed again when the supervisor stops normally (a start that
+fails leaves none). A crash leaves it until the next start. Clients read the port from this
+file only (§6). Limits:
 
 - one request per connection (`Connection: close`);
 - request line and headers at most 16 KB;
@@ -22,7 +25,7 @@ Plain HTTP/1.1 on this PC. The address is `api.listen` (default `127.0.0.1`), an
 The order, for every request (`api/mod.rs`, `route`):
 
 1. **`Host` check.** It must be `127.0.0.1`, `localhost`, `[::1]` or the listen address, with
-   the port. Otherwise the answer is 421.
+   the API's port or with no port. Otherwise the answer is 421.
 2. **The two pages, without a key.** `GET /` is the status page (`web/index.html`) and
    `GET /setup` is the setup page (`web/setup.html`). Any other method on them gets 405.
 3. **The key** (§2). Without a valid key the answer is 401.
@@ -32,7 +35,12 @@ The order, for every request (`api/mod.rs`, `route`):
    is asked.
 6. **The route sets, in order**: `AccessRoutes` (`api/routes_access.rs`), then `SetupRoutes`
    (`api/routes_setup.rs`), then `LibraryRoutes` (`api/routes_library.rs`). The first one that
-   returns `Some(reply)` answers.
+   returns `Some(reply)` answers. Until tracks A and D build them, the stubs already **fail
+   closed** where only a person may act: `AccessRoutes` answers the assistant's key 403
+   `person_only` on `PUT …/access` and `POST …/waiting/{wid}`; `SetupRoutes` answers every
+   `/api/v1/setup/…` route 403 `person_only` to the assistant's key and 403 `this_pc_only` to
+   a request from another computer. Everything else falls through. The tracks keep these
+   answers when they fill the stubs in.
 7. **Nothing answered.** The answer is 404 `{"error": "no such route"}`.
 
 A panic while answering is answered 500, and the API keeps running.
@@ -119,7 +127,8 @@ The order, in `routes.rs` `command_reply`:
 
 1. **`parse_command`**: 400 with `{"error"}`, audited `refused`.
 2. **`commands::check_request`**. This checks `who`, `reason` and `confirmed_by` (1 to 200
-   characters, no control characters), `source`, the item id and the request id. Its refusals
+   characters, no control characters), `source`, the item id and the request id (see *Request
+   ids* below). Its refusals
    are 400, audited `refused`. **The assistant's `stop`** (any command of `Level::Person`) is
    refused here as `CommandError::NeverForAssistant`: **403** `{"error", "code":
    "never_for_assistant"}`, audited `refused` with that `code`. `check_request` runs again in
@@ -153,9 +162,21 @@ The order, in `routes.rs` `command_reply`:
 |---|---|---|---|
 | `never_for_assistant` | 403 | `check_request` (API and main loop) and the gate | "An assistant can never stop a station. A person can press Stop on the Aired page." |
 | `not_for_assistant` | 403 | the gate, until track A replaces it | "Not done. The assistant's key cannot send commands to a station yet. A person can do this from the Aired page." |
+| `person_only` | 403 | `AccessRoutes` (`PUT …/access`, `POST …/waiting/{wid}`) and `SetupRoutes` (every route), to the assistant's key | "Only a person can do this, from the Aired page. The assistant's key cannot." |
+| `this_pc_only` | 403 | `SetupRoutes` (every route), to a request from another computer | "This can only be done on the computer Aired runs on. Open the Aired page on that computer." |
 
 Track A will add its own codes (the plan names `on_air_off` and `name_the_item`). Each must be
 added to this table by the track that adds it.
+
+### Request ids
+
+A `request_id` names one request so that sending it again (after a lost answer) is not carried
+out twice. Ids are **kept per principal**: the person's `x` and the assistant's `x` are two
+different requests, so neither can learn or replay the other's result by reusing an id seen in
+the audit. A repeat is answered from memory (`duplicate`, with the first result) only **after**
+`check_request` passes for it: a request that would be refused now is refused (and audited),
+whatever was done before under that id. Ids are kept 10 minutes, and read back from the audit
+after a restart (lines without a `principal` count as the person's).
 
 ### The audit line
 
@@ -167,12 +188,15 @@ One line per command received, in `<station dir>/state/audit.jsonl`:
 - `done` and `duplicate`, with `from_block` and `detail`;
 - `refused`, with `error`, and `code` when it has one;
 - `expired`, with `error`;
-- `asked`;
+- `asked`: written **by the API** when `Gate::Answer` gives 202 (track A's `ask()` must not
+  write it again);
 - `declined`, with `by`;
 - `unanswered`;
 - `withdrawn`, with `error`.
 
-`confirmed_by` is set only by track A, after a person presses Allow.
+`confirmed_by` is set only by track A, after a person presses Allow. The later steps of a
+request that waited for a person (`declined`, `unanswered`, `withdrawn`, and the `done` or
+`refused` of the command carried out after Allow) are written by track A.
 
 ## 4. Routes that exist (Task 0)
 
@@ -218,14 +242,17 @@ Who may do what (A1 implements it; nothing else decides):
 | `GET /api/v1/stations/{id}/library?q=&category=&limit=` | either | `{"items": [{"path", "category", "title", "artist", "seconds", "usable": bool, "why_not": text or null}], "more": bool}` | `api/routes_library.rs` |
 
 `Waiting` = `{"id", "command", "item_id", "log_date", "sentence", "reason", "asked_by",
-"asked_at", "expires_at"}`. `sentence` is ready to show, for example: `Skip "Blue Monday" by
+"asked_at", "expires_at"}`. Its `id` is the same value as the `waiting_id` of the 202 answer and
+the `{wid}` of the routes. `sentence` is ready to show, for example: `Skip "Blue Monday" by
 New Order, which is on air now`.
 
 Notes for track A, from the code:
 
-- A refusal to the assistant uses `Reply::refused(403, code, words)` or `Gate::Refuse`. A route
-  the assistant may never use should answer 403 with a code; the plan names none yet, so A adds
-  one here.
+- A refusal to the assistant uses `Reply::refused(403, code, words)` or `Gate::Refuse`. The
+  stub already answers the assistant's key 403 `person_only` on the switch and on Allow / Don't
+  allow (§1, step 6); A keeps that.
+- `Request.principal` is set only from the key: a route set copies the `who` it is handed and
+  never writes `Principal::Operator` itself (a test scans the sources for it).
 - A command carried out after Allow goes through `backend.command`. It must carry
   `principal: Assistant` and `confirmed_by: Some(who)`. `check_request` still refuses a `stop`
   then.
@@ -266,8 +293,8 @@ Notes for track D, from the code:
   still to be named), a draft that points elsewhere has no effect on what plays.
 - The settings also have `keys_dir` and `assistant_key`. The draft does not carry them, so
   `apply` must keep them as they are.
-- The answer to the assistant's key should be 403 with a code. The plan names none, so D adds
-  one here.
+- The stub already answers the assistant's key 403 `person_only` and a request from another
+  computer 403 `this_pc_only` (§1, step 6); D keeps both.
 
 ## 6. `aired-client` (Task 0.3): how `aired` and `aired-mcp` reach the API
 
@@ -277,15 +304,22 @@ Notes for track D, from the code:
   `/Library/Application Support/Aired/aired.json` or `/etc/aired/aired.json`.
 - `find(settings, Key::Operator | Key::Assistant) -> Result<Found, ClientError>`.
   - It reads `runtime_dir`, `keys_dir`, `assistant_key` and `api.*`, the port from
-    `<runtime dir>/api-port` (or the settings' fixed port), and the key file. Call it again for
-    each session.
+    `<runtime dir>/api-port` **only** (no file: `NotRunning`; the settings' fixed port is never
+    used, as something else may listen there), and the key file. Settings, key and port files
+    are read only when they are small plain files. Call it again for each session.
   - The address is the loopback `listen`. An address other computers can reach is used only
-    with `allow_lan`, and `0.0.0.0` / `::` become loopback.
+    with `allow_lan`, and `0.0.0.0` / `::` become loopback. `Found` carries whether the
+    settings allow it; `Client` refuses a `Found` pointed elsewhere without it, before sending.
+  - Before the key is sent, `Client` checks that the supervisor holds its single-instance lock
+    (`<runtime dir>/aired-station.lock`; Unix: taking it shared fails; Windows: opening it
+    fails). Not held: `NotRunning`, and nothing is sent. So a port file a crash left behind
+    never hands the key to whatever took the port since, as long as Aired is not running.
 - `Client::new(found, "cli"|"mcp"|"api")`, with `get(path)`, `get_query(path, &[(name,
   value)])` (percent-encoded; a name given twice or a `token` name is refused before sending)
   and `send(method, path, &body) -> (status, Value)`.
   - A 2xx answer gives its JSON. Anything else is `ClientError::Refused { status, code,
-    message }`, carrying the API's own `code` and words. A 401 is reworded plainly.
+    message }`, carrying the API's own `code` and words, cut to 300 characters with control
+    characters made spaces. A 401 is reworded plainly.
   - Limits: connect within 2 s, the whole answer within 10 s, at most 64 MB.
   - The key goes only in the header. `Debug` of `Found` and `Client` hides it.
 - `ClientError` is one of:

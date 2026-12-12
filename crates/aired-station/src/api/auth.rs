@@ -22,41 +22,167 @@ pub fn load_or_create_token(runtime_dir: &Path) -> io::Result<String> {
 /// from the settings use the stricter [`load_or_create_key_at`]. A file that holds a key is
 /// used as it is, whoever can read it: an installer may have widened it on purpose. Who can
 /// read the person's key is warned about instead (`--check`, and an alarm): see
-/// [`crate::access::key_warnings`].
+/// [`crate::access::key_warnings`]. Only a plain file is read, and only its first bytes.
 pub fn load_or_create_key(dir: &Path, file: &str) -> io::Result<String> {
-    let path = dir.join(file);
-    match fs::read_to_string(&path) {
-        Ok(text) if valid_token(text.trim()) => return Ok(text.trim().to_owned()),
-        Ok(_) => {
-            // Removed, not written over: the new one is a new file with its own owner and mode.
-            let _ = fs::remove_file(&path);
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    make_key(dir, file)
+    load_or_make(&dir.join(file), Whose::Other, true)
 }
 
 /// Reads the key in the file at `path`, or makes one there when **no file is there**. A file
 /// that is there but does not hold a key is never removed or written over (a settings mistake
 /// could name any file, such as the settings themselves or a log): it is refused, with words
-/// that name it.
+/// that name it. Only a plain file is read (never a device or a pipe), and only its first bytes.
 pub fn load_or_create_key_at(path: &Path) -> io::Result<String> {
+    load_or_make(path, Whose::Other, false)
+}
+
+/// Whose key a file is meant to hold: the person's is held to the trust rules
+/// ([`untrusted_because`], [`folder_untrusted_because`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    Person,
+    Other,
+}
+
+/// The most read of a key file: a key, a line end and some spaces.
+const KEY_FILE_MAX: u64 = 256;
+
+/// Reads the key at `path` or makes one where no file is. The file is opened once (on Unix
+/// without following a link, and without waiting on a pipe), its kind and owner are taken from
+/// the open handle, and the key is read from that same handle, so nothing can be swapped in
+/// between the check and the read. `replace_bad`: a file that does not hold a key is removed and
+/// a new key made (the older `api-token` only); else it is refused and left as it is.
+pub(crate) fn load_or_make(path: &Path, whose: Whose, replace_bad: bool) -> io::Result<String> {
     let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|f| f.to_str())) else {
         return Err(io::Error::other(format!("{} is not a file name", path.display())));
     };
-    match fs::read(path) {
-        Ok(bytes) => match std::str::from_utf8(&bytes).map(str::trim) {
-            Ok(text) if valid_token(text) => Ok(text.to_owned()),
-            _ => Err(io::Error::other(format!(
-                "{} is there but does not hold a key, so Aired has left it as it is. Check keys_dir and \
-                 assistant_key in the settings: each key needs a file of its own (Aired makes it when there is no \
-                 file of that name yet).",
+    let untrusted = |why: &str| {
+        io::Error::other(format!(
+            "the person's key ({}) {why}, so Aired cannot trust it and has not started its control API. Make it a \
+             plain file that belongs to the account Aired runs as and that only it can change (for example \
+             chmod 600), in a folder that only that account (or an administrator) can change, or delete it so \
+             that Aired makes a new one; then start Aired again.",
+            path.display()
+        ))
+    };
+    if whose == Whose::Person {
+        if let Some(why) = folder_problem(dir) {
+            return Err(untrusted(why));
+        }
+    }
+    let mut f = match open_key_file(path, whose) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return make_key(dir, file),
+        Err(e) if is_link_refusal(&e) => return Err(untrusted("is a link to another file")),
+        Err(e) => return Err(e),
+    };
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(match whose {
+            Whose::Person => untrusted("is not a plain file"),
+            Whose::Other => io::Error::other(format!(
+                "{} is not a plain file, so Aired has not read it. Check keys_dir and assistant_key in the settings.",
                 path.display()
-            ))),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => make_key(dir, file),
-        Err(e) => Err(e),
+            )),
+        });
+    }
+    if whose == Whose::Person {
+        if let Some(why) = handle_problem(&meta) {
+            return Err(untrusted(why));
+        }
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, KEY_FILE_MAX + 1), &mut bytes)?;
+    drop(f);
+    let text = std::str::from_utf8(&bytes).ok().map(str::trim).filter(|t| bytes.len() as u64 <= KEY_FILE_MAX && valid_token(t));
+    match text {
+        Some(t) => Ok(t.to_owned()),
+        None if replace_bad => {
+            // Removed, not written over: the new one is a new file with its own owner and mode.
+            let _ = fs::remove_file(path);
+            make_key(dir, file)
+        }
+        None => Err(io::Error::other(format!(
+            "{} is there but does not hold a key, so Aired has left it as it is. Check keys_dir and \
+             assistant_key in the settings: each key needs a file of its own (Aired makes it when there is no \
+             file of that name yet).",
+            path.display()
+        ))),
+    }
+}
+
+/// Opens a key file to read. Unix: never waits on a pipe (`O_NONBLOCK`), and the person's key is
+/// not followed if it is a link (`O_NOFOLLOW`).
+fn open_key_file(path: &Path, whose: Whose) -> io::Result<fs::File> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let nofollow = if whose == Whose::Person { libc::O_NOFOLLOW } else { 0 };
+        o.custom_flags(libc::O_NONBLOCK | nofollow);
+    }
+    #[cfg(not(unix))]
+    let _ = whose;
+    o.open(path)
+}
+
+/// Whether an open failed because the file is a link that was not followed.
+fn is_link_refusal(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// [`untrusted_because`] on the open file's own metadata (Unix; elsewhere None).
+fn handle_problem(meta: &fs::Metadata) -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        untrusted_because(false, meta.is_file(), meta.uid(), me, meta.mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// [`folder_untrusted_because`] on the folder of the person's key (Unix; elsewhere None).
+fn folder_problem(dir: &Path) -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(dir).ok()?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        folder_untrusted_because(m.uid(), me, m.mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Why the folder of the person's key cannot be trusted, from its owner and mode: it belongs to
+/// a user other than this one (root's is accepted), or every user may change it without the
+/// sticky bit (whoever can rename files in it could swap the key). A folder its group may
+/// change is accepted: many systems give each user a group of their own.
+pub fn folder_untrusted_because(owner: u32, me: u32, mode: u32) -> Option<&'static str> {
+    if owner != me && owner != 0 {
+        Some("is in a folder that belongs to another user of this computer")
+    } else if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+        Some("is in a folder every user of this computer can change")
+    } else {
+        None
     }
 }
 

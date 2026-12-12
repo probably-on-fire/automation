@@ -2,8 +2,9 @@
 //! `aired-mcp` (the assistant's tools) and their tests.
 //!
 //! [`find`] reads where the API listens and the key to use from Aired's own files: the settings
-//! (only `runtime_dir`, `keys_dir`, `assistant_key` and `api.*`), the port Aired wrote at its
-//! last start (`<runtime dir>/api-port`) and the key file. Callers call it afresh for each
+//! (only `runtime_dir`, `keys_dir`, `assistant_key` and `api.*`), the port Aired's API is
+//! listening on (`<runtime dir>/api-port`, which exists only while it listens; never the fixed
+//! port of the settings) and the key file. Callers call it afresh for each
 //! request or session, so a restarted Aired (a new port, a new key) is found again.
 //! [`Client`] sends one request per connection and reads one JSON answer, with fixed limits
 //! ([`Limits`]). Every error is a [`ClientError`] whose text is plain words for anyone.
@@ -14,6 +15,10 @@
 //! **Only where Aired listens.** [`find`] gives the loopback address the settings name; an
 //! address other computers can reach only when the settings allow it (`api.allow_lan`), as
 //! Aired itself does. Listening on every address (`0.0.0.0`, `::`) is reached on loopback.
+//! [`Client`] refuses to send a key elsewhere, and sends it only while Aired's supervisor holds
+//! its single-instance lock (`<runtime dir>/aired-station.lock`): a port file a crash left
+//! behind may name a port someone else has taken since. Key, port and settings files are read
+//! only when they are small plain files.
 //!
 //! **No rules here.** Who may do what is the API's answer, passed on as
 //! [`ClientError::Refused`] with the API's own code and words.
@@ -45,20 +50,62 @@ pub enum Key {
     Assistant,
 }
 
-/// Where the API is and the key to show it.
+/// Where the API is and the key to show it. Made only by [`find`] (and, in tests,
+/// [`fake::FakeApi::found`]): it also carries what the settings allow (an address other
+/// computers can reach) and how to tell that Aired is the one listening, which [`Client`]
+/// checks before it sends the key.
 #[derive(Clone)]
 pub struct Found {
     pub addr: SocketAddr,
     /// 64 hex characters. Never printed.
     pub key: String,
     pub which: Key,
+    /// The settings let the API listen where other computers can reach it (`api.allow_lan`).
+    lan_allowed: bool,
+    /// How to tell that Aired is running before the key is sent.
+    alive: Alive,
+}
+
+/// How a [`Client`] tells that Aired is running before it sends a key.
+#[derive(Clone, Debug)]
+enum Alive {
+    /// The supervisor holds its single-instance lock, `<runtime dir>/aired-station.lock`.
+    Lock(PathBuf),
+    /// Not checked: the stand-in for tests ([`fake::FakeApi`]).
+    #[cfg_attr(not(any(test, feature = "fake")), allow(dead_code))]
+    Unchecked,
 }
 
 impl fmt::Debug for Found {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Found").field("addr", &self.addr).field("key", &"(hidden)").field("which", &self.which).finish()
+        f.debug_struct("Found")
+            .field("addr", &self.addr)
+            .field("key", &"(hidden)")
+            .field("which", &self.which)
+            .field("lan_allowed", &self.lan_allowed)
+            .field("alive", &self.alive)
+            .finish()
     }
 }
+
+impl Found {
+    /// A `Found` that is not checked for a running Aired: the stand-in's, for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub(crate) fn unchecked(addr: SocketAddr, key: String, which: Key) -> Found {
+        Found { addr, key, which, lan_allowed: false, alive: Alive::Unchecked }
+    }
+}
+
+/// The supervisor's single-instance lock file, in the runtime folder (`aired_station::LOCK_FILE`;
+/// written out here, as this crate does not depend on aired-station).
+const LOCK_FILE: &str = "aired-station.lock";
+/// The most read of the settings file.
+const SETTINGS_MAX: u64 = 1024 * 1024;
+/// The most read of a key file or the port file.
+const SMALL_FILE_MAX: u64 = 256;
+/// The longest refusal (words or code) passed on from the API: Aired's own are at most 300
+/// characters, so a longer one is not Aired's.
+const REFUSAL_MAX_CHARS: usize = 300;
 
 /// How long and how much the client waits for and takes. Tests shorten them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +161,6 @@ struct Wanted {
     keys_dir: Option<PathBuf>,
     assistant_key: Option<PathBuf>,
     listen: String,
-    port: u16,
     allow_lan: bool,
 }
 
@@ -136,13 +182,19 @@ pub fn find(settings: &Path, which: Key) -> Result<Found, ClientError> {
     };
     let key = read_key(&key_path, which)?;
     let port = read_port(&w)?;
-    Ok(Found { addr: SocketAddr::new(addr_ip, port), key, which })
+    let alive = Alive::Lock(w.runtime_dir.join(LOCK_FILE));
+    Ok(Found { addr: SocketAddr::new(addr_ip, port), key, which, lan_allowed: w.allow_lan, alive })
 }
 
 fn read_settings(path: &Path) -> Result<Wanted, ClientError> {
     let shown = path.display();
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
+    let text = match read_small(path, SETTINGS_MAX) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return Err(ClientError::NotInstalled(format!(
+                "Aired's settings file ({shown}) is not a plain file of settings (it is too large, or a folder, device or pipe). Point AIRED_SETTINGS at Aired's settings file."
+            )));
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(ClientError::NotInstalled(format!(
                 "Aired is not set up on this computer: there is no settings file at {shown}. Install Aired, or point AIRED_SETTINGS at its settings file."
@@ -185,16 +237,16 @@ fn read_settings(path: &Path) -> Result<Wanted, ClientError> {
         Some(Value::String(s)) => s.clone(),
         Some(_) => return Err(broken("api.listen is not an address")),
     };
-    let port = match api.get("port") {
-        None => 8787,
-        Some(p) => p.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| broken("api.port is not a port number"))?,
-    };
+    // Checked as Aired checks it, but never used: the port comes from the port file only.
+    if let Some(p) = api.get("port") {
+        p.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| broken("api.port is not a port number"))?;
+    }
     let allow_lan = match api.get("allow_lan") {
         None => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(broken("api.allow_lan is not true or false")),
     };
-    Ok(Wanted { runtime_dir, keys_dir, assistant_key, listen, port, allow_lan })
+    Ok(Wanted { runtime_dir, keys_dir, assistant_key, listen, allow_lan })
 }
 
 /// The address to connect to: loopback, or (only with `allow_lan`, as Aired itself) the
@@ -222,19 +274,34 @@ fn listen_ip(w: &Wanted, settings: &Path) -> Result<IpAddr, ClientError> {
     })
 }
 
-/// The port Aired wrote at its last start; else the fixed port of the settings; else Aired
-/// has not started.
+/// The port Aired's API listens on, from `<runtime dir>/api-port` only: Aired writes it once
+/// its listener is bound and removes it when it stops, so no file means no API. The fixed port
+/// of the settings is never used instead: something else may be listening there.
 fn read_port(w: &Wanted) -> Result<u16, ClientError> {
     let file = w.runtime_dir.join("api-port");
-    match fs::read_to_string(&file) {
-        Ok(text) => match text.trim().parse::<u16>() {
+    match read_small(&file, SMALL_FILE_MAX) {
+        Ok(Some(text)) => match text.trim().parse::<u16>() {
             Ok(p) if p != 0 => Ok(p),
             _ => Err(ClientError::NotRunning(format!("{} does not hold a port", file.display()))),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound && w.port != 0 => Ok(w.port),
+        Ok(None) => Err(ClientError::NotRunning(format!("{} is not a plain file", file.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(ClientError::NotRunning(format!("no port file at {}", file.display()))),
         Err(e) => Err(ClientError::NotRunning(format!("{} could not be read: {}", file.display(), words(&e)))),
     }
+}
+
+/// The text of a small plain file: at most `max` bytes, else None (as for a folder, a device
+/// or a pipe, which are never opened for reading: nothing waits on them). Not UTF-8: empty.
+fn read_small(path: &Path, max: u64) -> io::Result<Option<String>> {
+    if !fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8(bytes).unwrap_or_default()))
 }
 
 fn read_key(path: &Path, which: Key) -> Result<String, ClientError> {
@@ -243,8 +310,10 @@ fn read_key(path: &Path, which: Key) -> Result<String, ClientError> {
         Key::Operator => "the person's key",
         Key::Assistant => "the assistant's key",
     };
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
+    let text = match read_small(path, SMALL_FILE_MAX) {
+        Ok(Some(t)) => t,
+        // Too large, or not a plain file: not a key (and never read whole or waited on).
+        Ok(None) => String::new(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(ClientError::KeyUnreadable(format!(
                 "There is no key file at {shown} yet ({whose}). Aired makes it when it starts: start Aired, then try again."
@@ -255,8 +324,6 @@ fn read_key(path: &Path, which: Key) -> Result<String, ClientError> {
                 "This account is not allowed to read {whose} ({shown}). Run this as an account that may, or ask whoever looks after this computer."
             )));
         }
-        // Not valid text is not a key either; the content is never repeated.
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => String::new(),
         Err(e) => return Err(ClientError::KeyUnreadable(format!("{whose} ({shown}) could not be read: {}.", words(&e)))),
     };
     let key = text.trim();
@@ -377,9 +444,21 @@ impl Client {
                 "This program asked for an address that cannot be sent to Aired; that is a mistake in the program.".into(),
             ));
         }
+        let addr = self.found.addr;
+        // The key goes only to this computer, unless the settings say Aired listens elsewhere.
+        if !addr.ip().to_canonical().is_loopback() && !self.found.lan_allowed {
+            return Err(ClientError::Protocol(format!(
+                "This program was pointed at {}, which is not this computer, and Aired's settings do not say that Aired listens there, so nothing was sent. That is a mistake in the program.",
+                addr.ip()
+            )));
+        }
+        // ... and only while Aired is the one listening: a port file left by a crash could
+        // name a port someone else has taken since.
+        if let Alive::Lock(lock) = &self.found.alive {
+            supervisor_running(lock)?;
+        }
         let started = Instant::now();
         let deadline = started + self.limits.answer;
-        let addr = self.found.addr;
         let mut stream = match TcpStream::connect_timeout(&addr, self.limits.connect) {
             Ok(s) => s,
             Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => return Err(ClientError::Timeout),
@@ -404,6 +483,48 @@ impl Client {
         let (status, answer) = read_answer(&mut stream, deadline, self.limits.answer_max)?;
         let _ = stream.shutdown(Shutdown::Both);
         interpret(status, &answer, self.found.which)
+    }
+}
+
+/// Whether the supervisor is running: it holds its single-instance lock for as long as it
+/// runs, and the system drops the lock when it ends, however it ends.
+/// - Unix: the lock is an exclusive `flock`; taking it shared, for a moment, fails while it is
+///   held. (The supervisor tries again for 2 s if a start meets this moment.)
+/// - Windows: the supervisor opens the file sharing nothing, so opening it fails while it runs.
+/// - Elsewhere: not told; taken as running.
+fn supervisor_running(lock: &Path) -> Result<(), ClientError> {
+    let shown = lock.display();
+    let not_running = || ClientError::NotRunning(format!("{shown} is not held"));
+    let file = match fs::File::open(lock) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(not_running()),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(32) => return Ok(()), // ERROR_SHARING_VIOLATION: held
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(ClientError::NotInstalled(format!(
+                "This account is not allowed to check whether Aired is running (it cannot open {shown}). Run this as an account that may, or ask whoever looks after this computer."
+            )));
+        }
+        Err(e) => return Err(ClientError::NotRunning(format!("{shown} could not be opened: {}", words(&e)))),
+    };
+    #[cfg(unix)]
+    {
+        match file.try_lock_shared() {
+            // Nobody held it: no supervisor. The shared lock goes with the file.
+            Ok(()) => Err(not_running()),
+            Err(fs::TryLockError::WouldBlock) => Ok(()),
+            Err(fs::TryLockError::Error(e)) => Err(ClientError::NotRunning(format!("{shown} could not be checked: {}", words(&e)))),
+        }
+    }
+    #[cfg(windows)]
+    {
+        drop(file);
+        Err(not_running())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        drop(file);
+        Ok(())
     }
 }
 
@@ -534,8 +655,8 @@ fn interpret(status: u16, body: &[u8], which: Key) -> Result<(u16, Value), Clien
     if (200..300).contains(&status) {
         return json.map(|v| (status, v)).ok_or_else(not_aired);
     }
-    let code = json.as_ref().and_then(|v| v.get("code")).and_then(Value::as_str).map(str::to_owned);
-    let said = json.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    let code = json.as_ref().and_then(|v| v.get("code")).and_then(Value::as_str).map(clean).filter(|c| !c.is_empty());
+    let said = json.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str).map(clean).filter(|s| !s.trim().is_empty());
     let message = if status == 401 {
         // The API's own text names a header; these words say what to do.
         let whose = match which {
@@ -545,11 +666,17 @@ fn interpret(status: u16, body: &[u8], which: Key) -> Result<(u16, Value), Clien
         format!("Aired did not accept {whose}. If Aired was set up again since it started, restart it, then try again.")
     } else {
         match said {
-            Some(s) => s.to_owned(),
+            Some(s) => s,
             None => "Aired refused this and gave no reason. Try again; if it keeps happening, restart Aired.".to_owned(),
         }
     };
     Err(ClientError::Refused { status, code, message })
+}
+
+/// The API's words as they may be shown: at most [`REFUSAL_MAX_CHARS`] characters, with
+/// control characters (line breaks, terminal escapes) made spaces.
+fn clean(text: &str) -> String {
+    text.chars().take(REFUSAL_MAX_CHARS).map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 /// Why a request did not get an answer to use. `Display` is plain words for anyone: what
