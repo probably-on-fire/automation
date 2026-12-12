@@ -4,7 +4,8 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.87"
+# 1.89: `File::try_lock_shared` (aired-client tells that the supervisor holds its lock).
+rust-version = "1.89"
 
 [workspace.dependencies]
 cpal = "0.18.2"

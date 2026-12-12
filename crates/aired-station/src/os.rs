@@ -210,6 +210,11 @@ pub struct InstanceLock {
     _file: File,
 }
 
+/// The mode of the single-instance lock file on Unix: read and write for Aired's account, read
+/// for its group (a client running as another account in that group, such as the assistant's,
+/// must open it to tell that Aired runs), nothing for other users.
+pub const LOCK_FILE_MODE: u32 = 0o640;
+
 /// Why the lock could not be taken.
 #[derive(Debug)]
 pub enum LockError {
@@ -456,8 +461,19 @@ mod imp {
     }
 
     pub fn lock_file(path: &Path) -> Result<File, LockError> {
-        // Not truncated here: the holder's pid stays readable until the lock is ours.
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(LockError::Io)?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Not truncated here: the holder's pid stays readable until the lock is ours. Made
+        // readable by Aired's account and its group only ([`LOCK_FILE_MODE`]): an account that
+        // can open it could take the lock, keep Aired from starting and look like Aired to a
+        // client checking that it runs.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(super::LOCK_FILE_MODE)
+            .open(path)
+            .map_err(LockError::Io)?;
         // SAFETY: flock takes the descriptor of a file we own and plain flags.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let e = io::Error::last_os_error();
@@ -467,6 +483,8 @@ mod imp {
                 LockError::Io(e)
             });
         }
+        // One made by an older Aired with a wider mode is narrowed (only its owner can).
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(super::LOCK_FILE_MODE));
         Ok(file)
     }
 }
@@ -773,6 +791,26 @@ mod tests {
         let wall = start_wall(me).unwrap();
         let age = SystemTime::now().duration_since(wall).unwrap();
         assert!(age < std::time::Duration::from_secs(600), "{age:?}");
+    }
+
+    /// The lock file can be opened by Aired's account and its group only: another account
+    /// could take the lock, keep Aired from starting and look like Aired to a client.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_file_is_for_aireds_account_and_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let lock_and_mode = |path: &Path| {
+            let l = lock(path).unwrap();
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            drop(l);
+            mode
+        };
+        assert_eq!(lock_and_mode(&path), 0o640);
+        // One left by an older Aired, readable by everyone, is narrowed.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(lock_and_mode(&path), 0o640);
     }
 
     #[test]

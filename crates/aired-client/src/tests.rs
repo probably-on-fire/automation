@@ -537,3 +537,13 @@ fn files_are_read_small_and_plain() {
     write(&big, &" ".repeat(2 << 20));
     assert!(matches!(find(&big, Key::Operator), Err(ClientError::NotInstalled(_))));
 }
+
+/// The lock is Aired's only when root or the owner of Aired's settings or keys folder owns it:
+/// another account's lock file, held, is not taken as Aired running.
+#[test]
+fn a_lock_file_of_another_user_is_not_aireds() {
+    assert!(lock_owner_trusted(0, &[]));
+    assert!(lock_owner_trusted(1000, &[0, 1000]));
+    assert!(!lock_owner_trusted(1001, &[0, 1000]));
+    assert!(!lock_owner_trusted(1001, &[]));
+}

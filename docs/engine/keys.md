@@ -52,6 +52,10 @@ change (`chmod 600`), or delete it so that Aired makes a new one. Who may **read
 warned about (below). On Windows none of this is checked: the access list of the keys folder is
 the installer's job (track G).
 
+Aired's single-instance lock (`<runtime dir>/aired-station.lock`) is made mode 0640: a client
+running as another account checks it before sending a key (`docs/engine/control-api-plan4.md`
+§6), so that account must be in Aired's group.
+
 The settings fields:
 
 | Field | Default | Meaning |

@@ -1075,6 +1075,12 @@ fn the_port_file_is_there_only_while_the_api_listens() {
     stale();
     assert!(api::start(&settings, fake(), Vec::new(), stop).is_err());
     assert!(!port_file.exists(), "a failed start left the old port file");
+    // An address other computers can reach, not allowed by the settings: refused before
+    // anything else, and the old port file still goes.
+    let settings = aired_station::settings::parse(r#"{"runtime_dir": "run", "api": {"listen": "192.0.2.7", "port": 0}}"#, tmp.path()).unwrap();
+    stale();
+    assert!(api::start(&settings, fake(), Vec::new(), stop).unwrap_err().contains("other computers"));
+    assert!(!port_file.exists(), "a start refused for its address left the old port file");
     // The keys cannot be used: the same.
     let text = r#"{"runtime_dir": "run", "keys_dir": "keys", "api": {"port": 0}}"#;
     let settings = aired_station::settings::parse(text, tmp.path()).unwrap();
@@ -1162,4 +1168,31 @@ fn person_only_routes_fail_closed() {
     // What either key may read is not refused by the stub.
     assert_eq!(ask("GET", "/api/v1/stations/wtst/access", ASSISTANT).status, 404);
     assert_eq!(ask("GET", "/api/v1/stations/wtst/library", ASSISTANT).status, 404);
+}
+
+/// A port file that cannot be written is a start that failed, said plainly: without it no
+/// program on this computer could find the API.
+#[cfg(unix)]
+#[test]
+fn a_port_file_that_cannot_be_written_is_a_failed_start() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root writes anywhere
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let text = r#"{"runtime_dir": "run", "keys_dir": "keys", "api": {"port": 0}}"#;
+    let settings = aired_station::settings::parse(text, tmp.path()).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let warning = api::port_file_warning(&run);
+    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let fake = Arc::new(Fake { dir: tmp.path().to_path_buf(), commands: Mutex::new(Vec::new()), status_age: Mutex::new(Duration::ZERO) });
+    let e = api::start(&settings, fake, Vec::new(), stop).unwrap_err();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(e.contains("could not write") && e.contains("api-port") && e.contains("has not started"), "{e}");
+    assert!(warning.is_some_and(|w| w.contains("cannot write")), "--check says nothing");
+    assert!(api::port_file_warning(&run).is_none());
+    assert!(!run.join(api::PORT_FILE).exists());
 }

@@ -2,8 +2,7 @@
 name = "aired-client"
 version = "0.1.0"
 edition.workspace = true
-# 1.89: `File::try_lock_shared`, to tell that the supervisor holds its lock.
-rust-version = "1.89"
+rust-version.workspace = true
 publish = false
 
 [features]

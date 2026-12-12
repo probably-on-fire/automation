@@ -208,28 +208,11 @@ fn make_key(dir: &Path, file: &str) -> io::Result<String> {
     Ok(token)
 }
 
-/// Why the person's key file at `path` cannot be trusted (None: it can, or it is not there).
-/// Unix: it is a link, not a plain file, belongs to a user other than this one (root's is
+/// Why the person's key file cannot be trusted, from what the open file says of itself (None:
+/// it can). It is a link, not a plain file, belongs to a user other than this one (root's is
 /// accepted), or other users may change it (group or other write bits); whoever could put a key
-/// there could act as the person. Who may *read* it is only warned about. Windows: not told
-/// from here (the folder's access list is the installer's, track G); always None.
-pub fn person_key_problem(path: &Path) -> Option<&'static str> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = fs::symlink_metadata(path).ok()?;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let me = unsafe { libc::geteuid() };
-        untrusted_because(m.file_type().is_symlink(), m.file_type().is_file(), m.uid(), me, m.mode())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
-
-/// The decision of [`person_key_problem`], on what the file system says of the file.
+/// there could act as the person. Who may *read* it is only warned about. Windows: not checked
+/// (the folder's access list is the installer's, track G).
 pub fn untrusted_because(is_link: bool, is_file: bool, owner: u32, me: u32, mode: u32) -> Option<&'static str> {
     if is_link {
         Some("is a link to another file")

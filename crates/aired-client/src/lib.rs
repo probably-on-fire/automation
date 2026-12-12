@@ -69,8 +69,10 @@ pub struct Found {
 /// How a [`Client`] tells that Aired is running before it sends a key.
 #[derive(Clone, Debug)]
 enum Alive {
-    /// The supervisor holds its single-instance lock, `<runtime dir>/aired-station.lock`.
-    Lock(PathBuf),
+    /// The supervisor holds its single-instance lock, `<runtime dir>/aired-station.lock`, a
+    /// file owned by root or by one of `owners` (Unix: the owners of the settings folder and
+    /// of the keys folder, which are Aired's).
+    Lock { path: PathBuf, owners: Vec<u32> },
     /// Not checked: the stand-in for tests ([`fake::FakeApi`]).
     #[cfg_attr(not(any(test, feature = "fake")), allow(dead_code))]
     Unchecked,
@@ -182,7 +184,9 @@ pub fn find(settings: &Path, which: Key) -> Result<Found, ClientError> {
     };
     let key = read_key(&key_path, which)?;
     let port = read_port(&w)?;
-    let alive = Alive::Lock(w.runtime_dir.join(LOCK_FILE));
+    let keys_folder = w.keys_dir.clone().unwrap_or_else(|| w.runtime_dir.clone());
+    let owners = [settings.parent(), Some(keys_folder.as_path())].into_iter().flatten().filter_map(owner_of).collect();
+    let alive = Alive::Lock { path: w.runtime_dir.join(LOCK_FILE), owners };
     Ok(Found { addr: SocketAddr::new(addr_ip, port), key, which, lan_allowed: w.allow_lan, alive })
 }
 
@@ -454,8 +458,8 @@ impl Client {
         }
         // ... and only while Aired is the one listening: a port file left by a crash could
         // name a port someone else has taken since.
-        if let Alive::Lock(lock) = &self.found.alive {
-            supervisor_running(lock)?;
+        if let Alive::Lock { path, owners } = &self.found.alive {
+            supervisor_running(path, owners)?;
         }
         let started = Instant::now();
         let deadline = started + self.limits.answer;
@@ -492,7 +496,12 @@ impl Client {
 ///   held. (The supervisor tries again for 2 s if a start meets this moment.)
 /// - Windows: the supervisor opens the file sharing nothing, so opening it fails while it runs.
 /// - Elsewhere: not told; taken as running.
-fn supervisor_running(lock: &Path) -> Result<(), ClientError> {
+///
+/// Unix: a lock file owned by anyone but root or the owner of Aired's settings or keys folder
+/// is not Aired's, whoever holds it: another account could have made it to look like Aired.
+/// Windows: who owns it is not checked (the folders' access lists are the installer's); the
+/// share-mode check alone tells.
+fn supervisor_running(lock: &Path, owners: &[u32]) -> Result<(), ClientError> {
     let shown = lock.display();
     let not_running = || ClientError::NotRunning(format!("{shown} is not held"));
     let file = match fs::File::open(lock) {
@@ -509,6 +518,13 @@ fn supervisor_running(lock: &Path) -> Result<(), ClientError> {
     };
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+        let owner = file.metadata().map_err(|e| ClientError::NotRunning(format!("{shown} could not be checked: {}", words(&e))))?.uid();
+        if !lock_owner_trusted(owner, owners) {
+            return Err(ClientError::NotRunning(format!(
+                "{shown} belongs to another user of this computer, not to the account Aired runs as"
+            )));
+        }
         match file.try_lock_shared() {
             // Nobody held it: no supervisor. The shared lock goes with the file.
             Ok(()) => Err(not_running()),
@@ -518,13 +534,37 @@ fn supervisor_running(lock: &Path) -> Result<(), ClientError> {
     }
     #[cfg(windows)]
     {
+        // The owner is not checked here (see above).
+        let _ = owners;
         drop(file);
         Err(not_running())
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = owners;
         drop(file);
         Ok(())
+    }
+}
+
+/// Whether a lock file owned by `owner` can be Aired's: root's, or one of `owners`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn lock_owner_trusted(owner: u32, owners: &[u32]) -> bool {
+    owner == 0 || owners.contains(&owner)
+}
+
+/// The owner of a folder (Unix; elsewhere None, and not checked).
+fn owner_of(folder: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+        fs::metadata(folder).ok().map(|m| m.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        None
     }
 }
 

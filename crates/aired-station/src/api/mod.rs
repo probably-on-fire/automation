@@ -104,7 +104,7 @@ pub use crate::access::{Keys, Principal};
 pub(crate) use auth::{Whose, load_or_make};
 pub use auth::{
     TOKEN_FILE, folder_untrusted_because, is_superuser, load_or_create_key, load_or_create_key_at, load_or_create_token,
-    person_key_problem, readable_by_others, untrusted_because,
+    readable_by_others, untrusted_because,
 };
 pub use history::planned_log;
 pub use http::Reply;
@@ -348,9 +348,10 @@ impl ApiRequest<'_> {
 
 // --- starting ---------------------------------------------------------------------------------------
 
-/// Starts the API as the settings say: removes an old `<runtime-dir>/api-port`, refuses an
+/// Starts the API as the settings say: removes an old `<runtime-dir>/api-port` first, refuses an
 /// address other computers can reach unless `api.allow_lan` is set, takes (or makes) the keys,
-/// binds, starts serving, then writes the port to `<runtime-dir>/api-port` and serves until `stop`, with the station routes and then each of
+/// binds, writes the port to `<runtime-dir>/api-port` (a failure to write it is a failed start)
+/// and serves until `stop`, with the station routes and then each of
 /// `extra` (see [`RouteSet`]). The error says why it did not start (the supervisor runs on
 /// without it).
 pub fn start(
@@ -359,25 +360,72 @@ pub fn start(
     extra: Vec<Box<dyn RouteSet>>,
     stop: &'static AtomicBool,
 ) -> Result<SocketAddr, String> {
+    // A port file left by an earlier run names a port that may now be anyone's: it goes before
+    // anything else (even a start refused for its settings must not leave it), and a new one
+    // is written only once the listener is ours.
+    remove_port_file(&settings.runtime_dir);
     let ip: IpAddr = settings.api.listen.parse().map_err(|_| format!("{:?} is not an IP address", settings.api.listen))?;
     if !ip.is_loopback() && !settings.api.allow_lan {
         return Err(format!(
             "{ip} can be reached from other computers; the control API listens only on this PC (such as 127.0.0.1) unless the settings say \"api\": {{\"allow_lan\": true}}"
         ));
     }
-    // A port file left by an earlier run names a port that may now be anyone's: it goes first,
-    // and a new one is written only once the listener is ours.
-    remove_port_file(&settings.runtime_dir);
     let keys = load_or_create_keys(settings).map_err(|e| format!("its keys cannot be used: {e}"))?;
     let listener = TcpListener::bind((ip, settings.api.port)).map_err(|e| format!("cannot listen on {ip} port {}: {e}", settings.api.port))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    serve_with_routes(listener, keys, backend, extra, ServeOptions::default(), stop).map_err(|e| e.to_string())?;
-    let port_file = settings.runtime_dir.join(PORT_FILE);
-    let tmp = settings.runtime_dir.join(format!("{PORT_FILE}.tmp"));
-    if fs::write(&tmp, format!("{}\n", addr.port())).and_then(|()| fs::rename(&tmp, &port_file)).is_err() {
-        let _ = fs::remove_file(&tmp);
+    // Clients find the API by this file only: without it the API would run where nothing can
+    // reach it, so a file that cannot be written is a start that failed, said plainly.
+    write_port_file(&settings.runtime_dir, addr.port())?;
+    if let Err(e) = serve_with_routes(listener, keys, backend, extra, ServeOptions::default(), stop) {
+        remove_port_file(&settings.runtime_dir);
+        return Err(e.to_string());
     }
     Ok(addr)
+}
+
+/// For `--check`: a warning when the account running this cannot write the runtime folder (or,
+/// when it is not there yet, the nearest folder above it), so the API could not write its port
+/// file and would not start. Unix; elsewhere None.
+pub fn port_file_warning(runtime_dir: &std::path::Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let folder = runtime_dir.ancestors().find(|p| p.exists())?;
+        let c = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+        // SAFETY: a valid C string; access only reads.
+        let writable = unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0;
+        (!writable).then(|| {
+            format!(
+                "warning: this account cannot write {}, so Aired could not write its port file ({}) and its control API \
+                 would not start. Run Aired as an account that can write there, or change runtime_dir.",
+                folder.display(),
+                runtime_dir.join(PORT_FILE).display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = runtime_dir;
+        None
+    }
+}
+
+/// Writes `<runtime_dir>/api-port` (beside it first, then renamed into place).
+fn write_port_file(runtime_dir: &std::path::Path, port: u16) -> Result<(), String> {
+    let port_file = runtime_dir.join(PORT_FILE);
+    let tmp = runtime_dir.join(format!("{PORT_FILE}.tmp"));
+    fs::create_dir_all(runtime_dir)
+        .and_then(|()| fs::write(&tmp, format!("{port}\n")))
+        .and_then(|()| fs::rename(&tmp, &port_file))
+        .map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "it could not write {} ({e}), and programs on this computer find the control API only through that file, \
+             so it has not started. Let the account Aired runs as write to {}, then start Aired again",
+            port_file.display(),
+            runtime_dir.display()
+        )
+    })
 }
 
 /// Removes `<runtime_dir>/api-port`: done before the API starts and when the supervisor stops,

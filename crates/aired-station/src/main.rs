@@ -278,7 +278,8 @@ fn main() -> ExitCode {
     };
     if args.check {
         let mut text = settings.summary();
-        for warning in access::key_warnings(&settings) {
+        let port_warning = api::port_file_warning(&settings.runtime_dir);
+        for warning in access::key_warnings(&settings).into_iter().chain(port_warning) {
             text.push_str(&warning);
             text.push('\n');
         }
@@ -315,11 +316,20 @@ fn main() -> ExitCode {
     {
         Ok(l) => l,
         Err(LockError::Held(pid)) => {
-            let who = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
-            say(&format!(
-                "another aired-station{who} is already running for {}; only one may run at a time",
-                settings.runtime_dir.display()
-            ));
+            // The pid in the file is named only when that process is alive now: it may be an
+            // earlier supervisor's, and the lock held by something else.
+            match pid.filter(|p| os::alive(*p)) {
+                Some(p) => say(&format!(
+                    "another aired-station (pid {p}) is already running for {}; only one may run at a time",
+                    settings.runtime_dir.display()
+                )),
+                None => say(&format!(
+                    "another program holds Aired's lock file ({}), so Aired has not started: only one aired-station may run \
+                     for {}. If none is running, find what holds that file, or restart the computer.",
+                    lock_path.display(),
+                    settings.runtime_dir.display()
+                )),
+            }
             return ExitCode::from(1);
         }
         Err(LockError::Io(e)) => {

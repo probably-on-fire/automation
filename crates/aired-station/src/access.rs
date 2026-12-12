@@ -514,7 +514,8 @@ mod tests {
             if p.extension().is_none_or(|e| e != "rs") || p.ends_with("api/auth.rs") {
                 continue;
             }
-            let text = std::fs::read_to_string(&p).unwrap();
+            // Line ends as Unix writes them, whatever the checkout did.
+            let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
             // The code before the file's test module.
             let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
             for (n, line) in code.lines().enumerate() {

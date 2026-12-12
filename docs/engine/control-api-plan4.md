@@ -11,10 +11,12 @@ the station routes as they were before Plan 4 is `docs/engine/station.md` ("The 
 
 Plain HTTP/1.1 on this PC. The address is `api.listen` (default `127.0.0.1`), and the port is
 `api.port` (default 8787; 0 means any free port). An `api-port` file left from an earlier run
-is removed first; the port taken is written to `<runtime dir>/api-port` once the API is
-listening, and the file is removed again when the supervisor stops normally (a start that
-fails leaves none). A crash leaves it until the next start. Clients read the port from this
-file only (§6). Limits:
+is removed before anything else (even a start refused for its settings); the port taken is
+written to `<runtime dir>/api-port` once the listener is bound, and the file is removed again
+when the supervisor stops normally (a start that fails leaves none). A port file that cannot be
+written is a failed start (`api_refused`, in plain words; `--check` warns when the runtime
+folder cannot be written). A crash leaves it until the next start. Clients read the port from
+this file only (§6). Limits:
 
 - one request per connection (`Connection: close`);
 - request line and headers at most 16 KB;
@@ -178,6 +180,12 @@ the audit. A repeat is answered from memory (`duplicate`, with the first result)
 whatever was done before under that id. Ids are kept 10 minutes, and read back from the audit
 after a restart (lines without a `principal` count as the person's).
 
+**Note for track A (N6).** The memory holds at most 4096 ids per station, one list shared by
+both principals, the oldest dropped first. Today no assistant command reaches it (the gate
+refuses them in the API). Once A lets them through, give each principal its own cap, so that an
+assistant sending many ids cannot push the person's out (that would cost the person the
+protection against a repeat, not safety).
+
 ### The audit line
 
 One line per command received, in `<station dir>/state/audit.jsonl`:
@@ -314,6 +322,12 @@ Notes for track D, from the code:
     (`<runtime dir>/aired-station.lock`; Unix: taking it shared fails; Windows: opening it
     fails). Not held: `NotRunning`, and nothing is sent. So a port file a crash left behind
     never hands the key to whatever took the port since, as long as Aired is not running.
+    The lock file is made mode 0640 (Aired's account and its group; an older, wider one is
+    narrowed), and on Unix the client takes it as Aired's only when root or the owner of the
+    settings folder or of the keys folder owns it. On Windows the owner is not checked (the
+    folders' access lists are the installer's, track G); the share-mode check alone tells. An
+    account outside Aired's group cannot open the lock file and gets plain words saying it is
+    not allowed to check.
 - `Client::new(found, "cli"|"mcp"|"api")`, with `get(path)`, `get_query(path, &[(name,
   value)])` (percent-encoded; a name given twice or a `token` name is refused before sending)
   and `send(method, path, &body) -> (status, Value)`.
@@ -338,6 +352,10 @@ Notes for track D, from the code:
   drop.
 - **No rules in the clients.** `aired` and `aired-mcp` pass on the API's answer. Neither
   decides who may do what.
+- **Note for tracks B and C (N5).** `Found.addr`, `.key` and `.which` are public and can be
+  changed. Never change them: a `Found` pointed at another port (or, with `allow_lan`, another
+  address) sends the key there, and `Client` cannot tell. Take every `Found` from `find`, fresh
+  for each session, and pass it on as it is.
 
 ## 7. Differences from `docs/api/control-api-v2.md`
 
