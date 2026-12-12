@@ -54,3 +54,49 @@ These limits are in the code and tested (`cmd/soak/faults.rs`):
 `--test-time-scale K` (hidden) is for rehearsing the harness only. It makes the timetable K
 times faster but not the faults themselves, so faults can overlap. At full speed they never
 do.
+
+## The hourly checks and the results file
+
+Each hour of the run is judged about 75 s after it ends, on a thread of its own, so a
+reference render never holds up a fault's follow-up. The judgement is written at once to
+**`<results>/soak-<host>-<start>.jsonl`**, one JSON line each:
+
+- `start`: the arguments, the start time and the run folder;
+- `playing`: when every station first played;
+- `step`: each fault, follow-up and log handed in, as it happens;
+- `verdict`: a disk-full fault's result once it has ended;
+- `hour`: each hour's twelve checks per station, with the output faults' time off air;
+- `resumed` and `stopped`;
+- `end`: the summary.
+
+The twelve checks are in `cmd/soak/checks.rs`, in the plan's order. Each has a passing and a
+failing hand-made hour in its tests. A check is `pass`, `fail` or `not_judged` (with the
+reason, for example "no output fault this hour"). The run fails if any check fails in any
+hour. The last minute before the run stops is never judged, because the stop cuts the rows
+still playing.
+
+**`--resume`** carries on the newest unfinished results file in the results folder. It takes
+the arguments, the run folder and the timetable from that file; no other argument is needed.
+
+- Supervisor still running: if the harness was killed hard, its supervisor (named by the run
+  folder) is stopped, and a new one adopts the stations, which play on.
+- Clock: the clock offset is read back, so it is put back at the end.
+- Steps: the earlier steps are reloaded. That includes held-back logs and edited songs, so
+  later edits do not undo them.
+- Missed time: the hours the harness was away for are written as not judged. So are the
+  faults that fell in that time.
+
+**What the run folder keeps.** `<results>/soak-<host>-<start>/` is kept after the run. It
+holds the stations, the record of what aired, the alarms, the supervisor events and the taps.
+
+- Each output's tap grows about 11.5 MB an hour. After each hour it is moved aside into
+  `taps/<station>/h<hour>.tap`.
+- Only the last 3 pieces per station are kept, plus copies of the pieces around failed hours
+  (in `kept/`) up to 512 MiB in all.
+- So the taps of a 72-hour, 4-station run take at most about 140 MB + 512 MB. With the record
+  and the state (a few MB a day), the run folder stays under **1 GiB**. The generated audio
+  and the library's converted copy are on top of that; the results say how big
+  (`generated_audio_bytes`, `run_folder_bytes`).
+
+Memory and open files are sampled every minute on Linux. On other systems that part of
+check 11 is not judged, but the folder sizes still are.

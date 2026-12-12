@@ -34,7 +34,7 @@
 //! two runs; `timetable.rs` the timetable and the steps that carry it out; `checks.rs` the
 //! checks' rules; `plan.rs` the content and logs; `rig.rs` the processes and the API.
 
-mod checks;
+pub(crate) mod checks;
 pub(crate) mod plan;
 pub(crate) mod rig;
 mod run;

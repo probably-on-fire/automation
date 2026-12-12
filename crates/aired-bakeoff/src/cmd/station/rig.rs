@@ -90,6 +90,26 @@ pub struct Sup {
     pub child: Child,
     pub out: PathBuf,
     pub killed_ns: Option<u64>,
+    /// How far [`Rig::learn`] has read `out` (bytes of whole lines).
+    pub learned_to: u64,
+}
+
+/// The whole JSON lines of `path` past byte `from`, which is moved past them (a line still
+/// being written is left for the next call). Each line is read once, so a caller that calls
+/// this every second costs no more in the 72nd hour than in the first.
+pub fn new_lines(path: &Path, from: &mut u64) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = File::open(path) else { return Vec::new() };
+    if f.seek(SeekFrom::Start(*from)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else { return Vec::new() };
+    *from += end as u64 + 1;
+    String::from_utf8_lossy(&bytes[..end]).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
 impl Sup {
@@ -129,6 +149,9 @@ pub struct Rig {
     /// own units, which a clock step does not move). Checked first.
     known: Vec<(u32, &'static str, u64)>,
     events_dir: PathBuf,
+    /// The first supervisor's number in the file names (a resumed run carries on after the
+    /// ones its earlier harness started).
+    pub numbering_from: usize,
 }
 
 /// Whether a process that started at `start_wall` (as the system reports it now) started
@@ -153,14 +176,16 @@ impl Rig {
             frozen: Vec::new(),
             known: Vec::new(),
             events_dir,
+            numbering_from: 0,
         })
     }
 
     /// Starts `aired-station --settings <settings>`, in a session of its own.
     pub fn start_supervisor(&mut self) -> Result<usize, String> {
         let n = self.sups.len();
-        let out = self.events_dir.join(format!("supervisor-{n}.out"));
-        let err = self.events_dir.join(format!("supervisor-{n}.err"));
+        let file = n + self.numbering_from;
+        let out = self.events_dir.join(format!("supervisor-{file}.out"));
+        let err = self.events_dir.join(format!("supervisor-{file}.err"));
         let exe = self.programs.join(format!("aired-station{}", std::env::consts::EXE_SUFFIX));
         let mut cmd = Command::new(&exe);
         cmd.arg("--settings")
@@ -170,7 +195,7 @@ impl Rig {
             .stderr(File::create(&err).map_err(|e| e.to_string())?);
         os::detach(&mut cmd);
         let child = cmd.spawn().map_err(|e| format!("starting {}: {e}", exe.display()))?;
-        self.sups.push(Sup { child, out, killed_ns: None });
+        self.sups.push(Sup { child, out, killed_ns: None, learned_to: 0 });
         Ok(n)
     }
 
@@ -242,7 +267,11 @@ impl Rig {
     /// Proves and remembers every process our supervisors reported that is not known yet, so
     /// that a later clock step cannot make it look like a stranger. Call it often.
     pub fn learn(&mut self) {
-        for e in self.all_events() {
+        let mut fresh = Vec::new();
+        for s in &mut self.sups {
+            fresh.extend(new_lines(&s.out, &mut s.learned_to));
+        }
+        for e in fresh {
             let (Some(pid), Some(kind)) = (e["pid"].as_u64(), e["kind"].as_str()) else { continue };
             let (pid, program) = (pid as u32, program_of(kind));
             if self.known.iter().any(|k| k.0 == pid && k.1 == program) {
@@ -405,6 +434,27 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// Stops the supervisor an earlier harness of this very run left running (it was killed
+    /// hard; its stations play on, and a new supervisor adopts them). Only an `aired-station`
+    /// whose command line names this run's folder and that started after the run began.
+    /// How many were stopped.
+    pub fn stop_leftover_supervisors(&mut self) -> usize {
+        let mut n = 0;
+        for (pid, program, _, _) in self.processes().unwrap_or_default() {
+            if program != "aired-station" {
+                continue;
+            }
+            if let Some(start) = self.ours(pid, "aired-station") {
+                if os::kill_if_ours(pid, "aired-station", start) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
         self.kill_everything();
@@ -476,6 +526,22 @@ pub fn programs_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_are_read_once_each() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("supervisor-0.out");
+        let mut at = 0;
+        assert!(new_lines(&p, &mut at).is_empty(), "no file yet");
+        std::fs::write(&p, "{\"pid\":1}\n{\"pid\":2}\n{\"pi").unwrap();
+        assert_eq!(new_lines(&p, &mut at).len(), 2);
+        assert!(new_lines(&p, &mut at).is_empty(), "nothing new: nothing read again");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        std::io::Write::write_all(&mut f, b"d\":3}\n").unwrap();
+        let v = new_lines(&p, &mut at);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0]["pid"], 3, "the line written in two parts is read whole, once");
+    }
 
     #[test]
     fn a_clock_stepped_back_needs_its_slack() {

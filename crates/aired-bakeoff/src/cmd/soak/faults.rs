@@ -133,10 +133,14 @@ pub struct Soak {
     disk_full: Vec<DiskFullWatch>,
     /// Busy threads and disk-load MB of the load faults.
     loads: (usize, u64),
-    clock: MachineClock,
+    pub clock: MachineClock,
     seed: u64,
-    requests: u64,
-    edits: u64,
+    pub requests: u64,
+    pub edits: u64,
+    /// The hourly results file every step is written to as it happens.
+    pub journal: Option<super::results::Journal>,
+    /// The processes' samples (memory, open files), each minute.
+    pub samples: Vec<super::checks::Sample>,
 }
 
 impl Soak {
@@ -172,9 +176,11 @@ impl Soak {
             disk_full: Vec::new(),
             loads,
             clock,
-            seed: args.seed,
+            seed: args.seed(),
             requests: 0,
             edits: 0,
+            journal: None,
+            samples: Vec::new(),
         }
     }
 
@@ -386,6 +392,12 @@ impl Soak {
             step["result"] = json!(result);
             step["started"] = step["detail"].take();
             step["detail"] = detail.clone();
+            let n = step["n"].clone();
+            if let Some(j) = &self.journal {
+                if let Err(e) = j.append("verdict", json!({ "n": n, "result": result, "detail": detail })) {
+                    eprintln!("aired-bakeoff soak: {e}");
+                }
+            }
         }
         if let Some(Err(e)) = removed {
             return Err(e);
@@ -409,7 +421,8 @@ impl Soak {
         let item = &mut d.log.items[n];
         let was = item.audio.replace(rel.to_owned());
         item.title = Some(rel.to_owned());
-        let detail = json!({ "date": d.log.date.to_string(), "item_id": item.id, "time": item.time.to_string(), "was": was, "now": rel });
+        let item_ns = u64::try_from(item.time.unix_timestamp_nanos()).unwrap_or(0);
+        let detail = json!({ "date": d.log.date.to_string(), "item_id": item.id, "time": item.time.to_string(), "item_ns": item_ns, "was": was, "now": rel });
         plan::drop_log(&self.stations[i].dir, &d.log)?;
         Ok(Outcome::Done(detail))
     }
@@ -425,8 +438,13 @@ impl Soak {
         d.due_ns = first_ns.saturating_sub(HELD_UNTIL_BEFORE_DUE.as_nanos() as u64);
         d.held = Some(hour);
         let before = d.log.items.len();
+        let ns = |t: OffsetDateTime| u64::try_from(t.unix_timestamp_nanos()).unwrap_or(0);
+        let missing: Vec<u64> = d.log.items.iter().filter(|it| it.hour == Some(hour)).map(|it| ns(it.time)).collect();
         d.log.items.retain(|it| it.hour != Some(hour));
-        Outcome::Done(json!({ "date": d.log.date.to_string(), "handed_in_wall_ns": d.due_ns, "missing_hour": hour, "items_left_out": before - d.log.items.len() }))
+        Outcome::Done(json!({
+            "date": d.log.date.to_string(), "handed_in_wall_ns": d.due_ns, "missing_hour": hour, "items_left_out": before - d.log.items.len(),
+            "missing_from_ns": missing.iter().min(), "missing_to_ns": missing.iter().max().map(|m| m + 3_600_000_000_000),
+        }))
     }
 
     /// Hands in every log that is due (dropped in the station's log folder).
@@ -483,7 +501,18 @@ impl Soak {
             Err(e) => ("failed", json!(e)),
         };
         println!("aired-bakeoff soak: +{:.0} s {what} {station}: {result} {detail}", at_ns.saturating_sub(play_ns) as f64 / 1e9);
-        self.steps.push(json!({ "at_s": at_ns.saturating_sub(play_ns) as f64 / 1e9, "wall_ns": at_ns, "station": station, "step": what, "result": result, "detail": detail }));
+        self.push_step(json!({ "at_s": at_ns.saturating_sub(play_ns) as f64 / 1e9, "wall_ns": at_ns, "station": station, "step": what, "result": result, "detail": detail }));
+    }
+
+    /// Adds a step (numbered `n`) and writes it to the results file at once.
+    pub fn push_step(&mut self, mut v: Value) {
+        v["n"] = json!(self.steps.len());
+        if let Some(j) = &self.journal {
+            if let Err(e) = j.append("step", v.clone()) {
+                eprintln!("aired-bakeoff soak: {e}");
+            }
+        }
+        self.steps.push(v);
     }
 }
 
@@ -685,7 +714,8 @@ pub fn remove_leftover_ballast(results: &Path) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     for e in std::fs::read_dir(results).into_iter().flatten().flatten() {
         let run = e.path();
-        if !e.file_name().to_string_lossy().starts_with("run-") || !run.is_dir() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("run-") || name.starts_with("soak-")) || !run.is_dir() {
             continue;
         }
         let ballast = run.join(BALLAST);

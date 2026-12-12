@@ -29,15 +29,17 @@
 //! assistant faults are in the timetable but skipped (and listed as skipped) until the control
 //! API's assistant routes are merged in (H3).
 
+mod checks;
 mod faults;
+mod hourly;
+mod results;
 pub mod schedule;
 
 use super::station::plan;
 use super::station::rig::{Rig, wall_ns};
 use super::stopping;
 use aired_bakeoff::procs::{BINARIES, stale_binaries};
-use aired_bakeoff::results::{self, timestamp};
-use aired_bakeoff::station::RunDir;
+use aired_bakeoff::results::{self as bakeoff_results, timestamp};
 use aired_log::{Item, Kind, Log, Segue, Timing};
 use aired_media::tone;
 use faults::{Delivery, Outcome, Soak, SoakStation};
@@ -46,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use time::{Date, OffsetDateTime, UtcOffset};
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SoakArgs {
     /// Length of the run, from the moment every station plays.
     #[arg(long, default_value_t = 72, value_parser = clap::value_parser!(u32).range(1..))]
@@ -55,11 +57,11 @@ pub struct SoakArgs {
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=8))]
     pub stations: u8,
     /// The timetable's seed: the same seed gives the same faults at the same times.
-    #[arg(long)]
-    pub seed: u64,
+    #[arg(long, required_unless_present = "resume")]
+    pub seed: Option<u64>,
     /// The stations' sound: null on rvc-125; cpal or portaudio on a PC with a card.
-    #[arg(long, value_parser = ["cpal", "portaudio", "null"])]
-    pub backend: String,
+    #[arg(long, value_parser = ["cpal", "portaudio", "null"], required_unless_present = "resume")]
+    pub backend: Option<String>,
     #[arg(long)]
     pub host_api: Option<String>,
     #[arg(long, default_value = "Null Output")]
@@ -80,7 +82,9 @@ pub struct SoakArgs {
     /// The most a disk-full fault writes, in GiB; it always leaves 20 GiB free.
     #[arg(long, default_value_t = faults::DISK_FILL_DEFAULT_GIB, value_parser = clap::value_parser!(u64).range(1..))]
     pub disk_fill_max_gib: u64,
-    /// Carry on an interrupted run (from its hourly results file; comes with H2).
+    /// Carry on the newest unfinished run in the results folder, from its hourly results file
+    /// (soak-<host>-<start>.jsonl): its arguments, run folder and timetable; the other
+    /// arguments are not needed.
     #[arg(long)]
     pub resume: bool,
     /// Default: bakeoff-results/<hostname>.
@@ -91,6 +95,16 @@ pub struct SoakArgs {
     /// full speed).
     #[arg(long, hide = true, default_value_t = 1.0)]
     pub test_time_scale: f64,
+}
+
+impl SoakArgs {
+    pub fn seed(&self) -> u64 {
+        self.seed.unwrap_or(0)
+    }
+
+    pub fn backend(&self) -> &str {
+        self.backend.as_deref().unwrap_or("null")
+    }
 }
 
 /// Every station plays an engine block within this of the supervisor's start.
@@ -273,7 +287,7 @@ fn settings(args: &SoakArgs, stations: &[SoakStation], root: &Path, pretend: boo
                 test_args.extend([json!("--test-clock-file"), json!(f.display().to_string())]);
             }
             let mut out = if i < on_card {
-                json!({ "name": "main", "backend": args.backend, "device": args.device, "first_channel": 2 * i + 1, "period_frames": args.period_frames })
+                json!({ "name": "main", "backend": args.backend(), "device": args.device, "first_channel": 2 * i + 1, "period_frames": args.period_frames })
             } else {
                 json!({ "name": "main", "backend": "null", "device": "Null Output", "period_frames": args.period_frames })
             };
@@ -314,9 +328,9 @@ fn settings_check(programs: &Path, settings: &Path) -> bool {
 
 /// Checks the arguments against each other and this computer; the load faults' size.
 fn check_args(args: &SoakArgs, results_dir: &Path) -> Result<(usize, u64), String> {
-    let build_server = faults::is_build_server(&results::host());
-    if args.resume {
-        return Err("--resume is not available yet: it carries on from the hourly results file, which comes with the soak's checks (task H2)".into());
+    let build_server = faults::is_build_server(&bakeoff_results::host());
+    if args.seed.is_none() || args.backend.is_none() {
+        return Err("--seed and --backend are needed (or --resume)".into());
     }
     if !(args.test_time_scale.is_finite() && args.test_time_scale >= 1.0) {
         return Err("--test-time-scale must be 1 or more".into());
@@ -334,18 +348,150 @@ fn check_args(args: &SoakArgs, results_dir: &Path) -> Result<(usize, u64), Strin
     faults::load_caps(env(aired_bakeoff::load::CPU_THREADS_ENV).as_deref(), env(aired_bakeoff::load::DISK_MB_ENV).as_deref(), build_server)
 }
 
-pub fn soak(args: &SoakArgs) -> Result<bool, String> {
-    let results_dir = results::results_dir(args.results_dir.as_deref());
+/// An hour is judged this long after it ends: its last rows (a minute at most) have ended,
+/// and the record and the tap have caught up.
+const JUDGE_DELAY: Duration = Duration::from_secs(75);
+/// The last minute before the run stops is never judged (rows still playing are cut).
+const LAST_MINUTE_NS: u64 = 60_000_000_000;
+
+/// Each station's facts for the judge.
+fn station_facts(soak: &Soak, rt: &Path, aired: Option<&aired_station::settings::Settings>) -> Vec<hourly::StationFacts> {
+    soak.stations
+        .iter()
+        .enumerate()
+        .map(|(i, st)| {
+            let set = aired.and_then(|s| s.stations.iter().find(|x| x.id == st.id));
+            let hard = soak
+                .deliveries
+                .iter()
+                .filter(|d| d.station == i)
+                .flat_map(|d| d.log.items.iter())
+                .filter(|it| it.timing == Timing::Hard)
+                .filter_map(|it| Some((it.id.clone(), u64::try_from(it.time.unix_timestamp_nanos()).ok()? / 10_000_000)))
+                .collect();
+            hourly::StationFacts {
+                id: st.id.clone(),
+                dir: st.dir.clone(),
+                pieces: soak.rig.root.join("taps").join(&st.id),
+                live_tap: aired_ring::tap_path(rt, &st.id, "main").unwrap_or_default(),
+                hard,
+                lookahead_blocks: set.map(|s| s.lookahead_blocks),
+                silence_seconds: set.map_or(0, |s| s.silence_seconds),
+            }
+        })
+        .collect()
+}
+
+/// The hour lines for an hour the harness did not see whole (it was not running): every check
+/// not judged.
+fn unjudged_hour(h: u32, from_ns: u64, to_ns: u64, ids: &[String], why: &str) -> Value {
+    let checks: Vec<Value> = checks::NAMES.iter().map(|n| json!({ "name": n, "result": "not_judged", "detail": why })).collect();
+    let stations: serde_json::Map<String, Value> = ids.iter().map(|id| (id.clone(), json!(checks))).collect();
+    json!({ "hour": h, "from_ns": from_ns, "to_ns": to_ns, "stations": stations, "figures": {}, "failed": false, "not_judged": why })
+}
+
+/// What the run has judged so far, and the second hour's samples the later ones are held to.
+struct Hours {
+    lines: Vec<Value>,
+    baseline: Option<checks::Medians>,
+    baseline_folder: Option<u64>,
+    kept_failed_bytes: u64,
+}
+
+impl Hours {
+    /// Takes in a judged hour: written to the results file, the taps trimmed.
+    fn take(&mut self, v: Value, soak: &Soak, facts: &[hourly::StationFacts]) {
+        let h = v["hour"].as_u64().unwrap_or(0) as u32;
+        let failed = v["failed"] == true;
+        let bad: Vec<String> = v["stations"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .flat_map(|(st, cs)| cs.as_array().into_iter().flatten().filter(|c| c["result"] == "fail").map(move |c| format!("{st}: {}", c["name"])))
+            .collect();
+        println!("aired-bakeoff soak: hour {} judged: {}", h + 1, if bad.is_empty() { "nothing failed".to_owned() } else { format!("FAILED {bad:?}") });
+        if h == checks::BASELINE_HOUR {
+            self.baseline = serde_json::from_value(v["medians"].clone()).ok();
+            self.baseline_folder = v["folder_bytes"].as_u64();
+        }
+        if let Some(j) = &soak.journal {
+            if let Err(e) = j.append("hour", v.clone()) {
+                eprintln!("aired-bakeoff soak: {e}");
+            }
+        }
+        for f in facts {
+            self.kept_failed_bytes = hourly::trim(&f.pieces, failed, self.kept_failed_bytes);
+        }
+        self.lines.push(v);
+    }
+}
+
+/// The arguments a resumed run started with (from its results file); `--results-dir` from now.
+fn resumed_args(start: &Value, now: &SoakArgs) -> Result<SoakArgs, String> {
+    let mut a: SoakArgs = serde_json::from_value(start["args"].clone()).map_err(|e| format!("the results file's arguments: {e}"))?;
+    a.resume = true;
+    a.results_dir = now.results_dir.clone();
+    Ok(a)
+}
+
+pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
+    let results_dir = bakeoff_results::results_dir(cli.results_dir.as_deref());
     std::fs::create_dir_all(&results_dir).map_err(|e| format!("cannot create {}: {e}", results_dir.display()))?;
+    let host = bakeoff_results::host();
+    // --- a new run, or the one to carry on ----------------------------------------------------
+    let resumed = if cli.resume {
+        let path = results::latest_unfinished(&results_dir, &host)
+            .ok_or_else(|| format!("--resume: there is no unfinished soak results file (soak-{host}-*.jsonl) in {}", results_dir.display()))?;
+        println!("aired-bakeoff soak: carrying on with {}", path.display());
+        Some(results::Journal::open(&path)?)
+    } else {
+        None
+    };
+    let args = match &resumed {
+        Some((_, r)) => resumed_args(&r.start, cli)?,
+        None => cli.clone(),
+    };
+    let args = &args;
     let loads = check_args(args, &results_dir)?;
     if let Some(note) = faults::leftover_clock_note(&results_dir) {
         eprintln!("aired-bakeoff soak: WARNING: {note}");
-        if args.allow_clock_steps {
+        if args.allow_clock_steps && resumed.is_none() {
             return Err(format!("refusing to step the clock again: {note}"));
         }
     }
-    // Only once no Aired program runs: another soak's ballast is never removed under it.
-    for b in faults::clear_leftovers(&results_dir, &super::station::rig::aired_running()?)? {
+    let (started_ns, stamp, root) = match &resumed {
+        Some((_, r)) => (
+            r.start["started_wall_ns"].as_u64().ok_or("the results file has no start time")?,
+            r.start["stamp"].as_str().ok_or("the results file has no stamp")?.to_owned(),
+            PathBuf::from(r.start["run_folder"].as_str().ok_or("the results file names no run folder")?),
+        ),
+        None => {
+            let ns = wall_ns();
+            let stamp = timestamp(ns);
+            let root = results_dir.join(format!("soak-{}-{stamp}", bakeoff_results::file_part(&host)));
+            (ns, stamp, root)
+        }
+    };
+    let programs = super::station::rig::programs_dir();
+    let settings_path = root.join("aired.json");
+    // A harness killed hard leaves its supervisor running; it is stopped (its stations play on
+    // and the new supervisor adopts them). Only programs of this run's folder.
+    let mut leftover = Vec::new();
+    if resumed.is_some() {
+        let mut old = Rig::new(&root, settings_path.clone(), root.join("run"), programs.clone())?;
+        old.began = std::time::UNIX_EPOCH + Duration::from_nanos(started_ns) - Duration::from_secs(1);
+        let n = old.stop_leftover_supervisors();
+        if n > 0 {
+            println!("aired-bakeoff soak: stopped {n} supervisor(s) the earlier harness left running");
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        leftover = old.processes().unwrap_or_default().into_iter().map(|p| p.0).collect();
+        std::mem::forget(old); // never kill what the new supervisor adopts
+    }
+    // Only once no Aired program runs (but this run's own): another soak's ballast is never
+    // removed under it.
+    let running: Vec<(u32, String)> = super::station::rig::aired_running()?.into_iter().filter(|(p, _)| !leftover.contains(p)).collect();
+    for b in faults::clear_leftovers(&results_dir, &running)? {
         println!("aired-bakeoff soak: removed a ballast file an earlier run left: {}", b.display());
     }
     let mut bins: Vec<&str> = BINARIES.to_vec();
@@ -354,10 +500,9 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
     if !stale.is_empty() {
         return Err(format!("the programs are not up to date; run `cargo build --workspace` first:\n  {}", stale.join("\n  ")));
     }
-    let started_ns = wall_ns();
-    let stamp = timestamp(started_ns);
-    let run_dir = RunDir::create(&results_dir, &stamp)?;
-    let root = run_dir.path().to_path_buf();
+    if resumed.is_none() {
+        std::fs::create_dir(&root).map_err(|e| format!("cannot create the run folder {}: {e}", root.display()))?;
+    }
     let n = usize::from(args.stations);
 
     // --- the stations and their logs ---------------------------------------------------------
@@ -365,33 +510,55 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
     let mut stations = Vec::new();
     let mut deliveries = Vec::new();
     let mut audio_bytes = 0;
+    let old_steps: Vec<Value> = resumed.as_ref().map(|(_, r)| r.steps.clone()).unwrap_or_default();
+    let step_of = |name: &str, id: &str| -> Vec<Value> {
+        old_steps.iter().filter(|s| s["step"] == name && s["station"] == id && s["result"] == "done").map(|s| s["detail"].clone()).collect()
+    };
     for i in 0..n {
         let id = format!("soak-{}", i + 1);
         let dir = root.join(&id);
-        audio_bytes += write_station_audio(&dir, 220.0 + 70.0 * i as f32)?;
-        let sp = SoakPlan::new(&id, zone(i, args.seed), now, args.hours);
-        // The files are in the library from before the first log's first item (the station
-        // joins today's log part-way, and plans the hour on air from its start).
-        let first_ns = u64::try_from(sp.day_start(0).unix_timestamp_nanos()).unwrap_or(0);
-        plan::scan_from(&dir, first_ns.saturating_sub(3_600_000_000_000), &stopping)?;
+        let sp = SoakPlan::new(&id, zone(i, args.seed()), now, args.hours);
+        if resumed.is_none() {
+            audio_bytes += write_station_audio(&dir, 220.0 + 70.0 * i as f32)?;
+            // The files are in the library from before the first log's first item (the station
+            // joins today's log part-way, and plans the hour on air from its start).
+            let first_ns = u64::try_from(sp.day_start(0).unix_timestamp_nanos()).unwrap_or(0);
+            plan::scan_from(&dir, first_ns.saturating_sub(3_600_000_000_000), &stopping)?;
+        }
+        let delivered: Vec<String> = step_of("deliver-log", &id).iter().filter_map(|d| d["date"].as_str().map(str::to_owned)).collect();
         for day in 0..sp.days {
             let log = sp.log(day);
             let due_ns = u64::try_from((sp.day_start(day) - time::Duration::hours(12)).unix_timestamp_nanos()).unwrap_or(0);
             let mut d = Delivery { station: i, log, due_ns, held: None, delivered_ns: None };
+            let date = d.log.date.to_string();
+            if let Some(h) = step_of("missing-log", &id).iter().find(|x| x["date"] == date.as_str()) {
+                let hour = h["missing_hour"].as_u64().unwrap_or(0) as u8;
+                d.held = Some(hour);
+                d.due_ns = h["handed_in_wall_ns"].as_u64().unwrap_or(d.due_ns);
+                d.log.items.retain(|it| it.hour != Some(hour));
+            }
+            for e in step_of("corrupt-file-in-log", &id).iter().chain(step_of("missing-file-in-log", &id).iter()).filter(|e| e["date"] == date.as_str()) {
+                if let Some(it) = d.log.items.iter_mut().find(|it| e["item_id"] == it.id.as_str()) {
+                    it.audio = e["now"].as_str().map(str::to_owned);
+                    it.title = it.audio.clone();
+                }
+            }
             if due_ns <= started_ns {
-                plan::write_and_publish(&dir, std::slice::from_ref(&d.log))?;
+                if resumed.is_none() {
+                    plan::write_and_publish(&dir, std::slice::from_ref(&d.log))?;
+                }
+                d.delivered_ns = Some(started_ns);
+            } else if delivered.contains(&date) {
                 d.delivered_ns = Some(started_ns);
             }
             deliveries.push(d);
         }
         let clock_file = (!args.allow_clock_steps).then(|| root.join(format!("{id}.clock")));
-        if let Some(f) = &clock_file {
+        if let (Some(f), None) = (&clock_file, &resumed) {
             std::fs::write(f, "0").map_err(|e| e.to_string())?;
         }
         stations.push(SoakStation { id, dir, plan: sp, clock_file });
     }
-    let programs = super::station::rig::programs_dir();
-    let settings_path = root.join("aired.json");
     let write_settings = |pretend: bool| -> Result<Value, String> {
         let v = settings(args, &stations, &root, pretend);
         std::fs::write(&settings_path, serde_json::to_string_pretty(&v).unwrap_or_default()).map_err(|e| e.to_string())?;
@@ -400,29 +567,83 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
     // A disk-full fault: the library's test flag if it has one and the supervisor passes it on
     // (`--check` accepts the settings); else a ballast with --allow-disk-fill; else skipped.
     let mut disk_full_by = faults::DiskFullBy::Nothing;
-    let mut settings = write_settings(false)?;
-    if faults::library_has_pretend_flag(&programs.join(exe("aired-library"))) {
-        let with = write_settings(true)?;
-        if settings_check(&programs, &settings_path) {
-            settings = with;
-            disk_full_by = faults::DiskFullBy::Pretend;
-        } else {
-            println!("aired-bakeoff soak: the library has {} but the supervisor's settings have no {}: not used", faults::PRETEND_DISK_FULL_FLAG, faults::LIBRARY_TEST_ARGS_FIELD);
-            settings = write_settings(false)?;
+    let settings = match &resumed {
+        Some((_, r)) => {
+            disk_full_by = match r.start["disk_full_by"].as_str() {
+                Some("Pretend") => faults::DiskFullBy::Pretend,
+                Some("Ballast") => faults::DiskFullBy::Ballast,
+                _ => faults::DiskFullBy::Nothing,
+            };
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).map_err(|e| format!("{}: {e}", settings_path.display()))?).map_err(|e| e.to_string())?
         }
-    }
-    if disk_full_by == faults::DiskFullBy::Nothing && args.allow_disk_fill.is_some() {
-        disk_full_by = faults::DiskFullBy::Ballast;
-    }
+        None => {
+            let mut settings = write_settings(false)?;
+            if faults::library_has_pretend_flag(&programs.join(exe("aired-library"))) {
+                let with = write_settings(true)?;
+                if settings_check(&programs, &settings_path) {
+                    settings = with;
+                    disk_full_by = faults::DiskFullBy::Pretend;
+                } else {
+                    println!("aired-bakeoff soak: the library has {} but the supervisor's settings have no {}: not used", faults::PRETEND_DISK_FULL_FLAG, faults::LIBRARY_TEST_ARGS_FIELD);
+                    settings = write_settings(false)?;
+                }
+            }
+            if disk_full_by == faults::DiskFullBy::Nothing && args.allow_disk_fill.is_some() {
+                disk_full_by = faults::DiskFullBy::Ballast;
+            }
+            settings
+        }
+    };
     println!("aired-bakeoff soak: disk-full faults by: {disk_full_by:?}");
-    let rig = Rig::new(&root, settings_path.clone(), root.join("run"), programs)?;
-    let mut rig = rig;
+    let aired_settings = aired_station::settings::load(&settings_path).ok();
+    let rt = root.join("run");
+    let mut rig = Rig::new(&root, settings_path.clone(), rt.clone(), programs)?;
     if args.allow_clock_steps {
         // The real clock may be stepped back: a process started near the run's start can then
         // look older than the run.
         rig.clock_slack = Duration::from_millis(schedule::JUMP_STEP_MS.unsigned_abs() + 2_000);
     }
+    if resumed.is_some() {
+        rig.began = std::time::UNIX_EPOCH + Duration::from_nanos(started_ns) - Duration::from_secs(1);
+        rig.numbering_from = std::fs::read_dir(root.join("supervisor-events")).map_or(0, |d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "out")).count());
+    }
     let mut soak = Soak::new(rig, stations, deliveries, args, &root, &results_dir, loads, disk_full_by);
+    let timetable = schedule::schedule(args.seed(), args.hours, n);
+    let scale = args.test_time_scale;
+    let mut hours = Hours { lines: Vec::new(), baseline: None, baseline_folder: None, kept_failed_bytes: 0 };
+    let mut gap: Option<(u64, u64)> = None;
+    let resumed_play = match resumed {
+        Some((journal, r)) => {
+            // Where the clock was left, so it is put back at the end.
+            if args.allow_clock_steps {
+                soak.clock.offset_ms = std::fs::read_to_string(results_dir.join(faults::CLOCK_RECORD)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+            } else if let Some(f) = soak.stations.first().and_then(|s| s.clock_file.clone()) {
+                soak.clock.offset_ms = std::fs::read_to_string(f).ok().and_then(|t| t.trim().parse::<i64>().ok()).unwrap_or(0) / 1_000_000;
+            }
+            soak.steps = r.steps.clone();
+            soak.edits = soak.steps.len() as u64 + 1;
+            soak.requests = 10 * (soak.steps.len() as u64 + 1);
+            for h in &r.hours {
+                if h["hour"].as_u64() == Some(u64::from(checks::BASELINE_HOUR)) {
+                    hours.baseline = serde_json::from_value(h["medians"].clone()).ok();
+                    hours.baseline_folder = h["folder_bytes"].as_u64();
+                }
+            }
+            hours.lines = r.hours.clone();
+            gap = Some((r.last_ns, 0));
+            soak.journal = Some(journal);
+            Some((r.playing_ns.ok_or("the run in that results file never played: start a new one")?, r.next_hour()))
+        }
+        None => {
+            let start = json!({
+                "args": args, "started_wall_ns": started_ns, "stamp": stamp, "run_folder": root, "host": host,
+                "disk_full_by": format!("{disk_full_by:?}"), "aired_settings": settings, "source": bakeoff_results::source(),
+            });
+            soak.journal = Some(results::Journal::create(&results_dir, &host, &stamp, start)?);
+            None
+        }
+    };
+    let journal_path = soak.journal.as_ref().map(|j| j.path.clone());
 
     // --- start ---------------------------------------------------------------------------------
     soak.rig.start_supervisor()?;
@@ -430,21 +651,70 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
     while !soak.all_playing() {
         if stopping() || t_start.elapsed() > START_WAIT {
             let events: Vec<String> = soak.rig.all_events().iter().map(Value::to_string).collect();
-            let err = std::fs::read_to_string(root.join("supervisor-events").join("supervisor-0.err")).unwrap_or_default();
+            let err = std::fs::read_to_string(root.join("supervisor-events").join(format!("supervisor-{}.err", soak.rig.numbering_from))).unwrap_or_default();
             return Err(format!("the stations did not all play an engine block within 60 s; supervisor events:\n{}\nsupervisor errors:\n{err}", events.join("\n")));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let play = Instant::now();
-    let play_ns = wall_ns();
-    let scale = args.test_time_scale;
-    let length = Duration::from_secs_f64(f64::from(args.hours) * 3600.0 / scale);
-    let timetable = schedule::schedule(args.seed, args.hours, n);
-    println!("aired-bakeoff soak: playing; {} h, {n} stations, seed {}, {} faults planned; runtime folder {}", args.hours, args.seed, timetable.len(), root.display());
+    let (play_ns, mut next_hour) = match resumed_play {
+        Some(p) => p,
+        None => {
+            let p = wall_ns();
+            if let Some(j) = &soak.journal {
+                j.append("playing", json!({ "wall_ns": p }))?;
+            }
+            (p, 0)
+        }
+    };
+    let since = |ns: u64| Duration::from_nanos(wall_ns().saturating_sub(ns));
+    let play = Instant::now().checked_sub(since(play_ns)).unwrap_or_else(Instant::now);
+    let hour_ns = (3_600e9 / scale) as u64;
+    let length = Duration::from_nanos(hour_ns * u64::from(args.hours));
+    let mut next = timetable.iter().position(|p| play + p.at.div_f64(scale) > Instant::now()).unwrap_or(timetable.len());
+    if let Some(g) = gap.as_mut() {
+        g.1 = wall_ns();
+        let missed = next.saturating_sub(soak.steps.iter().filter(|s| s["planned"] == true).count());
+        if let Some(j) = &soak.journal {
+            j.append("resumed", json!({ "wall_ns": g.1, "harness_away_from_ns": g.0, "faults_missed": missed }))?;
+        }
+        println!("aired-bakeoff soak: resumed at +{:.0} s; {missed} faults fell in the time the harness was away; judging from hour {}", since(play_ns).as_secs_f64(), next_hour + 1);
+    }
+    println!("aired-bakeoff soak: playing; {} h, {n} stations, seed {}, {} faults planned; run folder {}", args.hours, args.seed(), timetable.len(), root.display());
+    let facts = station_facts(&soak, &rt, aired_settings.as_ref());
+    let ids: Vec<String> = soak.stations.iter().map(|s| s.id.clone()).collect();
+    let state_dirs: Vec<PathBuf> = soak.stations.iter().map(|s| s.dir.join("state")).collect();
+    let hour_span = |h: u32| (play_ns + u64::from(h) * hour_ns, play_ns + u64::from(h + 1) * hour_ns);
+
+    // The job for hour `h`: its taps moved aside, the samples' medians, the folders' size.
+    let make_job = |soak: &mut Soak, h: u32, to_ns: u64, hours: &Hours| -> hourly::Job {
+        let (from_ns, _) = hour_span(h);
+        for f in &facts {
+            if let Err(e) = hourly::rotate(f, h) {
+                eprintln!("aired-bakeoff soak: {e}");
+            }
+        }
+        let of_hour: Vec<checks::Sample> = soak.samples.iter().filter(|s| (from_ns..to_ns).contains(&s.wall_ns)).cloned().collect();
+        soak.samples.retain(|s| s.wall_ns >= to_ns);
+        hourly::Job {
+            hour: h,
+            from_ns,
+            to_ns,
+            stations: station_facts(soak, &rt, aired_settings.as_ref()),
+            steps: soak.steps.clone(),
+            events_dir: root.join("supervisor-events"),
+            medians: (!of_hour.is_empty()).then(|| checks::medians(&of_hour)),
+            baseline: hours.baseline.clone(),
+            folder_bytes: Some(hourly::folder_bytes(&rt, &state_dirs)),
+            baseline_folder_bytes: hours.baseline_folder,
+            hours_since_baseline: f64::from(h.saturating_sub(checks::BASELINE_HOUR)),
+        }
+    };
+    let away = |from: u64, to: u64| gap.is_some_and(|(a, b)| from < b && a < to);
 
     // --- the run -------------------------------------------------------------------------------
-    let mut next = 0;
+    let mut judging: Option<std::thread::JoinHandle<Value>> = None;
     let mut next_learn = Instant::now();
+    let mut next_sample = Instant::now();
     soak.rig.learn();
     while !stopping() && play.elapsed() < length {
         while next < timetable.len() && play + timetable[next].at.div_f64(scale) <= Instant::now() {
@@ -459,9 +729,11 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
                 Err(e) => ("failed", json!(e)),
             };
             println!("aired-bakeoff soak: +{:.0} s {} on {}: {result} {detail}", play.elapsed().as_secs_f64(), p.fault.name(), soak.stations[p.station].id);
-            soak.steps.push(json!({
+            let station = soak.stations[p.station].id.clone();
+            soak.push_step(json!({
                 "planned_s": p.at.as_secs_f64() / scale, "at_s": at_ns.saturating_sub(play_ns) as f64 / 1e9, "wall_ns": at_ns,
-                "station": soak.stations[p.station].id, "step": p.fault.name(), "planned": true, "settings": p.fault.detail(),
+                "station": station, "step": p.fault.name(), "planned": true, "settings": p.fault.detail(),
+                "lasts_ms": u64::try_from(p.fault.lasts().as_millis()).unwrap_or(u64::MAX),
                 "whole_machine": p.fault.whole_machine(), "result": result, "detail": detail,
             }));
         }
@@ -470,6 +742,28 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
         if Instant::now() >= next_learn {
             next_learn += Duration::from_secs(1);
             soak.rig.learn();
+        }
+        if Instant::now() >= next_sample {
+            next_sample += Duration::from_secs(60);
+            let procs = soak.rig.processes().unwrap_or_default();
+            let s = hourly::sample(&procs, wall_ns());
+            soak.samples.extend(s);
+        }
+        // An hour judged (on its own thread) is taken in; the next is started when it is due.
+        if judging.as_ref().is_some_and(|j| j.is_finished()) {
+            if let Some(Ok(v)) = judging.take().map(std::thread::JoinHandle::join) {
+                hours.take(v, &soak, &facts);
+            }
+        }
+        let (from_ns, to_ns) = hour_span(next_hour);
+        if judging.is_none() && next_hour + 1 < args.hours && wall_ns() >= to_ns + JUDGE_DELAY.as_nanos() as u64 {
+            if away(from_ns, to_ns) {
+                hours.take(unjudged_hour(next_hour, from_ns, to_ns, &ids, "the harness was not running for part of this hour"), &soak, &facts);
+            } else {
+                let job = make_job(&mut soak, next_hour, to_ns, &hours);
+                judging = Some(std::thread::spawn(move || hourly::judge(&job, &stopping)));
+            }
+            next_hour += 1;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -480,11 +774,35 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
     // Whatever is still pending (a thaw, a start, a load) is done now.
     soak.follow_ups(true, play_ns);
     let end_ns = wall_ns();
+    if let Some(v) = judging.take().and_then(|j| j.join().ok()) {
+        hours.take(v, &soak, &facts);
+    }
     let current = soak.rig.current();
     let stopped_politely = soak.rig.stop_supervisor(current, Duration::from_secs(30));
     soak.rig.kill_everything();
     let left = soak.rig.processes().map(|p| p.len());
     println!("aired-bakeoff soak: stopped (politely: {stopped_politely})");
+    if interrupted {
+        if let Some(j) = &soak.journal {
+            j.append("stopped", json!({ "wall_ns": end_ns }))?;
+        }
+    } else {
+        // The hours not judged yet, up to a minute before the stop (the record of the last
+        // minute is cut by the stop).
+        while next_hour < args.hours {
+            let (from_ns, to_ns) = hour_span(next_hour);
+            let to_ns = to_ns.min(end_ns.saturating_sub(LAST_MINUTE_NS));
+            if to_ns > from_ns && !away(from_ns, to_ns) {
+                let job = make_job(&mut soak, next_hour, to_ns, &hours);
+                let v = hourly::judge(&job, &|| false);
+                hours.take(v, &soak, &facts);
+            } else {
+                hours.take(unjudged_hour(next_hour, from_ns, to_ns.max(from_ns), &ids, "too short to judge, or the harness was not running"), &soak, &facts);
+            }
+            next_hour += 1;
+        }
+    }
+    let summary = results::summarise(&hours.lines);
 
     // --- the result ----------------------------------------------------------------------------
     let failed: Vec<&Value> = soak.steps.iter().filter(|s| s["result"] == "failed").collect();
@@ -497,17 +815,25 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
         failures.push(format!("{left:?} Aired processes of the run were left after the clean-up"));
     }
     if interrupted {
-        failures.push("interrupted".into());
+        failures.push("interrupted (carry on with --resume)".into());
+    } else if summary["passed"] != true {
+        let list: Vec<String> = summary["failures"].as_array().into_iter().flatten().take(10).map(|f| format!("hour {} {}: {}", f["hour"].as_u64().unwrap_or(0) + 1, f["station"], f["check"])).collect();
+        failures.push(format!("{} hourly checks failed: {}", summary["failures"].as_array().map_or(0, Vec::len), list.join("; ")));
     }
+    let run_folder_bytes = hourly::folder_bytes(&root, &[]);
     let result = json!({
         "test": "soak",
-        "host": results::host(),
+        "host": host,
         "started_wall_ns": started_ns,
         "playing_wall_ns": play_ns,
         "ended_wall_ns": end_ns,
         "interrupted": interrupted,
+        "results_file": journal_path,
+        "run_folder": root,
+        "run_folder_bytes": run_folder_bytes,
+        "hourly": summary,
         "settings": {
-            "hours": args.hours, "stations": n, "seed": args.seed, "backend": args.backend, "host_api": args.host_api,
+            "hours": args.hours, "stations": n, "seed": args.seed(), "backend": args.backend(), "host_api": args.host_api,
             "device": args.device, "period_frames": args.period_frames, "real_card_stations": args.real_card_stations,
             "allow_clock_steps": args.allow_clock_steps, "allow_disk_fill": args.allow_disk_fill,
             "disk_fill_max_gib": args.disk_fill_max_gib, "disk_full_by": format!("{:?}", soak.disk_full_by), "load_cpu_threads": loads.0, "load_disk_mb": loads.1, "test_time_scale": scale,
@@ -525,11 +851,25 @@ pub fn soak(args: &SoakArgs) -> Result<bool, String> {
         "error": if failures.is_empty() { Value::Null } else { json!(failures.join("; ")) },
         "generated_audio_bytes": audio_bytes,
     });
-    let name = results::file_name("soak", &args.backend, args.host_api.as_deref(), &stamp);
-    let out = results::write(&results_dir, &name, &result)?;
+    if !interrupted {
+        if let Some(j) = &soak.journal {
+            j.append("end", json!({ "wall_ns": wall_ns(), "summary": result["hourly"], "failures": result["failures"] }))?;
+        }
+    }
+    let name = bakeoff_results::file_name("soak", args.backend(), args.host_api.as_deref(), &stamp);
+    let out = bakeoff_results::write(&results_dir, &name, &result)?;
     drop(soak);
-    drop(run_dir);
-    println!("aired-bakeoff soak: {} steps, {} skipped, {} failed; results in {}", result["steps"].as_array().map_or(0, Vec::len), n_skipped, n_failed, out.display());
+    println!(
+        "aired-bakeoff soak: {} steps, {} skipped, {} failed; {} hours judged; run folder {} ({:.0} MB); results in {} and {}",
+        result["steps"].as_array().map_or(0, Vec::len),
+        n_skipped,
+        n_failed,
+        hours.lines.len(),
+        root.display(),
+        run_folder_bytes as f64 / 1e6,
+        out.display(),
+        journal_path.as_ref().map_or_else(String::new, |p| p.display().to_string())
+    );
     for f in &failures {
         eprintln!("aired-bakeoff soak: FAILED: {f}");
     }
