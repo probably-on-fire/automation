@@ -16,6 +16,7 @@
 //! "not built" (`GET /api/v1/me` 404, as an Aired without them does), Plan 4's and Project 6's
 //! routes 404. It listens on 127.0.0.1 only.
 
+pub mod app;
 pub mod clock;
 pub mod command;
 pub mod examples;

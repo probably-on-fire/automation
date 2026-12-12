@@ -15,6 +15,7 @@
 
 use crate::clock::{Clock, floor_ms};
 use crate::command::{parse_date, valid_station_id};
+use crate::app;
 use crate::pages;
 use crate::station::date_text;
 use crate::world::{BACK_TO_NORMAL, Bell, World};
@@ -677,17 +678,20 @@ pub const ROUTES: &[RouteDef] = &[
     r!("audit", ["api", "v1", "stations", "*", "audit"], ["GET"], Built, true),
     r!("commands", ["api", "v1", "stations", "*", "commands"], ["POST"], Built, true),
     r!("events", ["api", "v1", "stations", "*", "events"], ["GET"], Built, true),
-    // New for the app (contract section 5), not carried out by the mock.
+    // New for the app (contract section 5): "me" and Plan 4's "system" are answered by the
+    // mock (MockOnly), the rest are "not built" unless marked MockOnly.
+    r!("me", ["api", "v1", "me"], ["GET"], MockOnly, true),
+    r!("system", ["api", "v1", "system"], ["GET"], MockOnly, true),
     r!("pairing-claim", ["api", "v1", "pairing", "claim"], ["POST"], NotBuilt, false),
     r!("pairing", ["api", "v1", "pairing"], ["POST"], NotBuilt, true),
     r!("screens", ["api", "v1", "screens"], ["GET"], NotBuilt, true),
     r!("screen", ["api", "v1", "screens", "*"], ["PUT", "DELETE"], NotBuilt, true),
-    r!("overview", ["api", "v1", "overview"], ["GET"], NotBuilt, true),
-    r!("alarms-seen", ["api", "v1", "stations", "*", "alarms", "seen"], ["POST"], NotBuilt, true),
+    r!("overview", ["api", "v1", "overview"], ["GET"], MockOnly, true),
+    r!("alarms-seen", ["api", "v1", "stations", "*", "alarms", "seen"], ["POST"], MockOnly, true),
     r!("contact", ["api", "v1", "stations", "*", "contact"], ["GET", "PUT"], NotBuilt, true),
     r!("log-check", ["api", "v1", "stations", "*", "log", "check"], ["POST"], NotBuilt, true),
     r!("log-publish", ["api", "v1", "stations", "*", "log"], ["PUT"], NotBuilt, true),
-    r!("log-versions", ["api", "v1", "stations", "*", "log", "versions"], ["GET"], NotBuilt, true),
+    r!("log-versions", ["api", "v1", "stations", "*", "log", "versions"], ["GET"], MockOnly, true),
     r!("library-audio", ["api", "v1", "stations", "*", "library", "*", "audio"], ["GET"], NotBuilt, true),
     r!("settings", ["api", "v1", "stations", "*", "settings"], ["GET", "PUT"], NotBuilt, true),
     r!("assistant", ["api", "v1", "stations", "*", "assistant"], ["GET"], NotBuilt, true),
@@ -731,6 +735,10 @@ fn route(req: &HttpRequest, shared: &Arc<Shared>) -> Reply {
         (RouteKind::Page, _, _) => mock_route(req, shared),
         (_, "stations", _) => Reply::ok(json!({"stations": shared.world_now().station_ids()})),
         (RouteKind::Built, what, Some(id)) => station_route(req, shared, id, what),
+        (RouteKind::MockOnly, "me", _) => Reply::ok(app::me(shared)),
+        (RouteKind::MockOnly, "system", _) => Reply::ok(app::system(&shared.world_now())),
+        (RouteKind::MockOnly, "overview", _) => Reply::ok(app::overview(&shared.world_now(), shared.clock.now())),
+        (RouteKind::MockOnly, what, Some(id)) => station_route(req, shared, id, what),
         (RouteKind::NotBuilt, _, Some(id)) => with_station(shared, id, not_built),
         (RouteKind::NotBuilt, _, None) => not_built(),
         _ => no_such_route(),
@@ -763,12 +771,46 @@ fn station_route(req: &HttpRequest, shared: &Arc<Shared>, id: &str, what: &str) 
             Reply::ok(world.stations[index].status_json(t, age))
         }
         "log" => {
-            // `version=` (NEW, R1) is refused as an Aired built today refuses it: an unknown
-            // query parameter (tests/drift.rs holds this to aired-station).
+            // `version=` is NEW (R1, capability `log_versions`): mock only until the station has it.
+            let Some(q) = query(req, &["date", "version"]) else { return Reply::error(400, "the only query parameter here is date=YYYY-MM-DD") };
+            let date = match date_param(&q) {
+                Ok(date) => date,
+                Err(r) => return r,
+            };
+            let st = &mut world.stations[index];
+            let answer = match q.get("version") {
+                None => st.log_json(date, now),
+                Some(v) => match v.parse::<u32>().ok().filter(|n| *n >= 1 && n.to_string() == *v) {
+                    Some(n) => st.log_version_json(date, n, now),
+                    None => return Reply::error(400, "version must be a whole number from 1 (version=N)"),
+                },
+            };
+            answer.map_or_else(|(code, why)| Reply::error(code, why), Reply::ok)
+        }
+        "log-versions" => {
             let Some(q) = query(req, &["date"]) else { return Reply::error(400, "the only query parameter here is date=YYYY-MM-DD") };
             match date_param(&q) {
-                Ok(date) => world.stations[index].log_json(date, now).map_or_else(|(code, why)| Reply::error(code, why), Reply::ok),
+                Ok(date) => world.stations[index].versions_json(date, now).map_or_else(|(code, why)| Reply::error(code, why), Reply::ok),
                 Err(r) => r,
+            }
+        }
+        "alarms-seen" => {
+            if query(req, &[]).is_none() {
+                return Reply::error(400, "this route takes no query parameters");
+            }
+            let (key, who) = match app::seen_body(&req.body) {
+                Ok(kw) => kw,
+                Err(why) => return Reply::error(400, why),
+            };
+            let at = crate::clock::floor_ms(now, 1000);
+            match world.stations[index].mark_seen(&key, &who, at) {
+                Some(seen) => {
+                    drop(world);
+                    // Every live status carries it at once.
+                    shared.bell.ring();
+                    Reply::ok(json!({"key": key, "seen": seen}))
+                }
+                None => Reply::json(404, json!({"error": "That alarm has already cleared.", "code": "no_such_alarm"})),
             }
         }
         "aired" => {

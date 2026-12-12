@@ -16,7 +16,15 @@ fn status_is_the_example() {
     let t = T::at_example();
     let a = t.send_example("status.on-air");
     assert_eq!(a.status, 200, "{a:?}");
-    same_json(&a.json(), &example_body("status.on-air"), &MOVING);
+    // The fields the contract adds for the app (6.4) are as in `status.v2.everything`; the
+    // rest is the status as built.
+    let mut got = a.json();
+    let v2 = example_body("status.v2.everything");
+    for k in ["name", "local_time"] {
+        assert_eq!(got[k], v2[k], "{k}");
+        got.as_object_mut().map(|o| o.remove(k));
+    }
+    same_json(&got, &example_body("status.on-air"), &MOVING);
     for h in ["Cache-Control: no-store", "X-Content-Type-Options: nosniff", "Connection: close", "Content-Type: application/json"] {
         assert!(a.head.contains(h), "{}", a.head);
     }
@@ -181,7 +189,11 @@ fn alarms_history_and_audit_have_the_examples_shape() {
 fn the_live_status_is_the_example() {
     let t = T::at_example();
     let mut ws = t.connect("wxyz-fm");
-    let first = common::next_status(&mut ws);
+    let mut first = common::next_status(&mut ws);
+    assert_eq!(first["name"], "WXYZ-FM");
+    for k in ["name", "local_time"] {
+        first.as_object_mut().map(|o| o.remove(k));
+    }
     same_json(&first, &example(&"ws.status.on-air".to_string())["message"], &MOVING);
     // Then four times a second, moving on.
     t.advance_ms(500);
@@ -204,7 +216,6 @@ fn refusals_are_the_examples() {
     for name in [
         "error.400.bad-query",
         "error.401.no-token",
-        "error.404.no-such-route",
         "error.404.no-such-station",
         "error.405.wrong-method",
         "error.421.wrong-host",
@@ -287,23 +298,19 @@ fn the_key_and_the_host() {
     assert_eq!(t.request("POST", "/mock/scenario/back-to-normal", &[("Origin", &own)], Some(b"")).status, 200);
 }
 
-/// The routes the contract adds for the app answer "not built" (501); `GET /api/v1/me` and
-/// `/api/v1/system` 404, so an app takes this for an Aired as built today; Plan 4's and Project
-/// 6's routes 404.
+/// The routes the contract adds for the app that the mock does not carry out answer "not built"
+/// (501); the rest of Plan 4's and Project 6's routes 404.
 #[test]
 fn routes_not_built_in_this_version() {
     let t = T::at_example();
     let not_built = example_body("error.501.not-built");
     for (method, path) in [
-        ("GET", "/api/v1/overview"),
         ("POST", "/api/v1/pairing"),
         ("GET", "/api/v1/screens"),
         ("DELETE", "/api/v1/screens/s1"),
-        ("POST", "/api/v1/stations/wxyz-fm/alarms/seen"),
         ("GET", "/api/v1/stations/wxyz-fm/contact"),
         ("POST", "/api/v1/stations/wxyz-fm/log/check?date=2026-12-11"),
         ("PUT", "/api/v1/stations/wxyz-fm/log?date=2026-12-11"),
-        ("GET", "/api/v1/stations/wxyz-fm/log/versions?date=2026-12-11"),
         ("GET", "/api/v1/stations/wxyz-fm/library/x1/audio"),
         ("GET", "/api/v1/stations/wxyz-fm/settings"),
         ("GET", "/api/v1/stations/wxyz-fm/assistant"),
@@ -314,15 +321,11 @@ fn routes_not_built_in_this_version() {
         assert_eq!(a.status, 501, "{method} {path}: {a:?}");
         same_json(&a.json(), &not_built, &[]);
     }
-    // A version of the log: refused as an Aired built today refuses an unknown parameter.
-    let v = t.api("GET", "/api/v1/stations/wxyz-fm/log?date=2026-12-11&version=2", None);
-    assert_eq!(v.status, 400);
-    assert_eq!(v.json(), json!({"error": "the only query parameter here is date=YYYY-MM-DD"}));
     // The one that takes no key.
     assert_eq!(t.request("POST", "/api/v1/pairing/claim", &[], Some(b"{}")).status, 501);
     // A station that does not exist is still 404.
     assert_eq!(t.api("GET", "/api/v1/stations/kxyz-am/settings", None).status, 404);
-    for path in ["/api/v1/me", "/api/v1/system", "/api/v1/stations/wxyz-fm/access", "/api/v1/stations/wxyz-fm/library?q=x", "/api/v1/stations/wxyz-fm/live", "/api/v1/stations/wxyz-fm/streams"] {
+    for path in ["/api/v1/stations/wxyz-fm/access", "/api/v1/stations/wxyz-fm/library?q=x", "/api/v1/stations/wxyz-fm/live", "/api/v1/stations/wxyz-fm/streams"] {
         let a = t.api("GET", path, None);
         assert_eq!(a.status, 404, "{path}");
         assert_eq!(a.json(), json!({"error": "no such route"}));
@@ -530,4 +533,15 @@ fn the_app_and_the_rest_have_their_own_content_policy() {
     // Without a folder, the "not included" page is under /app/ too.
     let t = T::at_example();
     assert_eq!(t.request("GET", "/app/", &[], None).header("Content-Security-Policy").as_deref(), Some(APP_CSP));
+}
+
+/// `error.404.no-such-route` asks an Aired as built today for `GET /api/v1/me`, which the mock
+/// answers (mock only until the station has it); a route no Aired has gets the example's answer.
+#[test]
+fn a_route_no_aired_has_is_the_example() {
+    let t = T::at_example();
+    let want = example("error.404.no-such-route");
+    let a = t.api("GET", "/api/v1/no-such-thing", None);
+    assert_eq!(a.status, 404);
+    same_json(&a.json(), &want["response"]["body"], &[]);
 }

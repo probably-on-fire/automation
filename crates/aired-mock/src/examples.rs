@@ -14,6 +14,7 @@ macro_rules! example {
 const FILES: &[(&str, &str)] = &[
     example!("status.on-air"),
     example!("log.get"),
+    example!("log.get.v2"),
     example!("stations.list"),
     example!("scenario.silent"),
     example!("scenario.silent.as-built"),

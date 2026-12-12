@@ -133,6 +133,22 @@ pub struct StationSim {
     recent: HashMap<String, (OffsetDateTime, Result<Done, Refusal>)>,
     /// What aired is accounted up to here.
     accounted: OffsetDateTime,
+    /// The published versions of each day's log, oldest first (`GET …/log/versions`).
+    versions: BTreeMap<Date, Vec<Version>>,
+    /// The headline (contract 6.2) as last seen, and since when.
+    headline: Option<(&'static str, Option<OffsetDateTime>)>,
+}
+
+/// One published version of a day's log.
+#[derive(Debug, Clone)]
+pub struct Version {
+    pub version: u32,
+    pub takes_over: OffsetDateTime,
+    pub published: OffsetDateTime,
+    pub by: Option<String>,
+    pub principal: Option<&'static str>,
+    pub source: &'static str,
+    pub reason: Option<String>,
 }
 
 impl StationSim {
@@ -152,6 +168,8 @@ impl StationSim {
             aired: BTreeMap::new(),
             recent: HashMap::new(),
             accounted: now,
+            versions: BTreeMap::new(),
+            headline: None,
         };
         s.ensure_days(now);
         // A record of what aired starts half an hour back; before that, a gap line says so.
@@ -175,6 +193,11 @@ impl StationSim {
         s
     }
 
+    /// The station's name as people write it ("WXYZ-FM").
+    pub fn name(&self) -> String {
+        self.id.to_uppercase()
+    }
+
     pub fn local_date(&self, t: OffsetDateTime) -> Date {
         t.to_offset(self.offset).date()
     }
@@ -188,6 +211,7 @@ impl StationSim {
         if let Some(old) = today.previous_day().and_then(Date::previous_day) {
             self.days.retain(|d, _| *d >= old);
             self.aired.retain(|d, _| *d >= old);
+            self.versions.retain(|d, _| *d >= old);
         }
     }
 
@@ -198,6 +222,32 @@ impl StationSim {
                 (3, block_of(d.midnight().assume_offset(self.offset) - TDuration::hours(6)))
             });
             self.days.insert(d, day_plan(d, self.offset, version, from_block));
+            let takes_over = block_time(from_block).to_offset(self.offset);
+            // Two versions dropped in the log folder, then the one in force, put right by
+            // someone through the API (as `log.versions` has it).
+            let folder = |version: u32, hours: i64| Version {
+                version,
+                takes_over: takes_over - TDuration::hours(hours),
+                published: takes_over - TDuration::hours(hours) - TDuration::minutes(30) + TDuration::seconds(11),
+                by: None,
+                principal: None,
+                source: "folder",
+                reason: None,
+            };
+            let mut list = vec![folder(1, 8), folder(2, 4)];
+            if version >= 3 {
+                list.push(Version {
+                    version: 3,
+                    takes_over,
+                    published: takes_over - TDuration::seconds(2),
+                    by: Some("unnamed".into()),
+                    principal: Some("operator"),
+                    source: "api",
+                    reason: Some("fixed the log".into()),
+                });
+            }
+            list.retain(|v| v.version <= version);
+            self.versions.entry(d).or_insert(list);
         }
     }
 
@@ -290,6 +340,8 @@ impl StationSim {
         };
         json!({
             "station": self.id,
+            "name": self.name(),
+            "local_time": time_text(t.to_offset(self.offset)),
             "time": time_text(t),
             "age_ms": age_ms,
             "playhead_block": block_of(t),
@@ -316,6 +368,7 @@ impl StationSim {
     /// for every item that has ended.
     pub fn advance(&mut self, now: OffsetDateTime) {
         self.ensure_days(now);
+        self.note_headline(now);
         let (a, b) = (self.accounted, now);
         if b > a {
             let source = self.main_output_source();
@@ -386,6 +439,9 @@ impl StationSim {
                 Some(o) => {
                     n["raised"] = o["raised"].clone();
                     n["count"] = o["count"].clone();
+                    if o.get("seen").is_some() {
+                        n["seen"] = o["seen"].clone();
+                    }
                 }
                 None => {
                     changed = true;
@@ -406,6 +462,80 @@ impl StationSim {
 
     pub fn history(&self) -> Vec<Value> {
         self.history.iter().cloned().collect()
+    }
+
+    /// `POST …/alarms/seen`: marks the active alarm `key` as seen by `by` at `at`; its `seen`,
+    /// or None when no such alarm is active (it has cleared).
+    pub fn mark_seen(&mut self, key: &str, by: &str, at: OffsetDateTime) -> Option<Value> {
+        let a = self.alarms.iter_mut().find(|a| a["key"].as_str() == Some(key))?;
+        a["seen"] = json!({"by": by, "at": time_text(at)});
+        Some(a["seen"].clone())
+    }
+
+    // --- the headline and the overview ------------------------------------------------------
+
+    /// The headline of contract 6.2 at `t`, as `overview`'s word (never `live`, `starting` or
+    /// `stale` here: the mock has no live sources and its status is always fresh).
+    pub fn headline_at(&self, t: OffsetDateTime) -> &'static str {
+        let outputs = self.over.outputs.as_ref().unwrap_or(&self.template["outputs"]);
+        let main = &outputs[0];
+        if !main.is_object() || main["running"].as_bool() == Some(false) || main["playing"].as_bool() == Some(false) {
+            return "not_playing";
+        }
+        if self.stopped_at(t) {
+            return "stopped";
+        }
+        match main["source"].as_str() {
+            Some("fallback") => "fallback",
+            Some("silence") => "silence",
+            _ => "on_air",
+        }
+    }
+
+    /// Notes the headline at `now`: when it changes, since when. The first time, a station on
+    /// air has been since its item started (as `overview.get` has it); else since `now`.
+    fn note_headline(&mut self, now: OffsetDateTime) {
+        let word = self.headline_at(now);
+        if self.headline.is_some_and(|(w, _)| w == word) {
+            return;
+        }
+        // Back from a stop: since the stop ended (the resume was heard).
+        let resumed = self.headline.is_some_and(|(w, _)| w == "stopped").then(|| self.stops.iter().filter_map(|(_, to)| *to).filter(|to| *to <= now).max()).flatten();
+        let since = match word {
+            _ if resumed.is_some() => resumed,
+            "stopped" => self.stops.iter().find(|(_, to)| to.is_none()).map(|(from, _)| *from).or(Some(now)),
+            "on_air" if self.headline.is_none() => self.on_air(now).and_then(|k| self.entry(&k).and_then(Entry::start)).or(Some(now)),
+            _ => Some(now),
+        };
+        self.headline = Some((word, since));
+    }
+
+    /// This station's row of `GET /api/v1/overview` at `t` (its status `age_ms` old).
+    pub fn overview_row(&self, t: OffsetDateTime, age_ms: i64) -> Value {
+        let word = self.headline_at(t);
+        let since = self.headline.filter(|(w, _)| *w == word).and_then(|(_, s)| s).map(|s| s.to_offset(self.offset));
+        let on_air = (word == "on_air").then(|| self.on_air(t)).flatten().and_then(|k| self.entry(&k).cloned());
+        let rank = |s: &str| match s {
+            "critical" => 3,
+            "info" => 1,
+            _ => 2,
+        };
+        let worst = self.alarms.iter().filter_map(|a| a["severity"].as_str()).max_by_key(|s| rank(s)).map(|s| match rank(s) {
+            3 => "critical",
+            1 => "info",
+            _ => "warning",
+        });
+        json!({
+            "id": self.id,
+            "name": self.name(),
+            "state": word,
+            "live_on_air": false,
+            "title": on_air.as_ref().and_then(|e| e.title.clone()),
+            "artist": on_air.as_ref().and_then(|e| e.artist.clone()),
+            "since": since.map(time_text),
+            "alarms": {"count": self.alarms.len(), "worst": worst},
+            "age_ms": age_ms,
+        })
     }
 
     // --- the log and what aired --------------------------------------------------------------
@@ -448,6 +578,93 @@ impl StationSim {
             .filter_map(|e| e.planned.map(|(s, end)| json!({"item_id": e.item_id, "planned_start": time_text(s), "planned_end": time_text(end)})))
             .collect();
         Ok(json!({"date": date_text(date), "version": d.version, "from_block": d.from_block, "items": items, "fill": fill}))
+    }
+
+    /// `GET …/log/versions?date=`: the published versions of `date`, newest first.
+    pub fn versions_json(&mut self, date: Date, now: OffsetDateTime) -> Result<Value, Refusal> {
+        if !self.in_force(date, now) {
+            return Err((404, format!("there is no log for {}", date_text(date))));
+        }
+        self.make_day(date);
+        let in_force = self.days.get(&date).map(|d| d.version);
+        let list: Vec<Value> = self
+            .versions
+            .get(&date)
+            .into_iter()
+            .flatten()
+            .rev()
+            .map(|v| {
+                json!({
+                    "version": v.version,
+                    "in_force": Some(v.version) == in_force,
+                    "takes_over_at": time_text(v.takes_over.to_offset(self.offset)),
+                    "published_at": time_text(v.published.to_offset(self.offset)),
+                    "by": v.by,
+                    "principal": v.principal,
+                    "source": v.source,
+                    "reason": v.reason,
+                })
+            })
+            .collect();
+        Ok(json!({"date": date_text(date), "versions": list}))
+    }
+
+    /// `GET …/log?date=&version=N`: that version in the shape of `log.get.v2`. The mock's
+    /// versions all hold the same items; the planned fields (and `on_air`) are null unless it
+    /// is the version in force.
+    pub fn log_version_json(&mut self, date: Date, version: u32, now: OffsetDateTime) -> Result<Value, Refusal> {
+        let mut log = self.log_json(date, now)?;
+        let Some(v) = self.versions.get(&date).and_then(|l| l.iter().find(|v| v.version == version)).cloned() else {
+            return Err((404, format!("there is no version {version} of the {} log", date_text(date))));
+        };
+        let newest = self.versions.get(&date).and_then(|l| l.iter().map(|v| v.version).max()).unwrap_or(version);
+        let in_force = self.days.get(&date).map(|d| d.version) == Some(version);
+        let extra = crate::examples::get("log.get.v2");
+        let extra_items = extra["response"]["body"]["items"].as_array().cloned().unwrap_or_default();
+        let Some(d) = self.days.get(&date) else { return Err((404, format!("no log for {} is in force now", date_text(date)))) };
+        if let Some(items) = log["items"].as_array_mut() {
+            for (item, e) in items.iter_mut().zip(&d.items) {
+                // The example's item of the same id (its id in the example's hour).
+                let base = e.item_id.split('-').next().unwrap_or(&e.item_id);
+                let ex = extra_items.iter().find(|x| x["item_id"].as_str() == Some(base));
+                let hard = e.timing == "hard";
+                item["audio"] = json!(e.path);
+                item["segue"] = ex.map_or_else(|| json!(if hard { "cut" } else { "cue" }), |x| x["segue"].clone());
+                item["droppable"] = ex.map_or(json!(false), |x| x["droppable"].clone());
+                item["hour"] = json!(e.time.to_offset(self.offset).hour());
+                item["break_id"] = ex.map_or(Value::Null, |x| x["break_id"].clone());
+                item["command"] = ex.map_or(Value::Null, |x| x["command"].clone());
+                item["seconds"] = ex.map_or_else(
+                    || e.planned.map_or(Value::Null, |(s, end)| json!((end - s).as_seconds_f64())),
+                    |x| x["seconds"].clone(),
+                );
+                if !in_force {
+                    for k in ["planned_start", "planned_end", "outcome", "dropped"] {
+                        item[k] = Value::Null;
+                    }
+                }
+            }
+        }
+        let on_air = if in_force { self.on_air_part(date, now) } else { Value::Null };
+        log["version"] = json!(version);
+        log["from_block"] = json!(block_of(v.takes_over));
+        log["on_air"] = on_air;
+        log["newest_version"] = json!(newest);
+        if !in_force {
+            log["fill"] = json!([]);
+        }
+        Ok(log)
+    }
+
+    /// The part of `date`'s log on air at `now`: from its timed item to the next.
+    fn on_air_part(&self, date: Date, now: OffsetDateTime) -> Value {
+        let Some(d) = self.days.get(&date) else { return Value::Null };
+        let hard: Vec<OffsetDateTime> = d.items.iter().filter(|e| e.timing == "hard").map(|e| e.time).collect();
+        let (Some(from), Some(to)) = (hard.iter().filter(|t| **t <= now).max(), hard.iter().filter(|t| **t > now).min()) else {
+            return Value::Null;
+        };
+        let ids: Vec<&str> = d.items.iter().filter(|e| e.time >= *from && e.time < *to).map(|e| e.item_id.as_str()).collect();
+        json!({"from": time_text(from.to_offset(self.offset)), "to": time_text(to.to_offset(self.offset)), "item_ids": ids})
     }
 
     /// The rows of what aired for `date` (None: no record).
@@ -552,6 +769,16 @@ impl StationSim {
                 }
                 let version = self.days.get(&date).map(|d| d.version).or_else(|| self.published.get(&date).map(|p| p.0)).unwrap_or(0) + 1;
                 self.published.insert(date, (version, from_block));
+                // Loading the log again reads the file in the log folder: a folder version.
+                self.versions.entry(date).or_default().push(Version {
+                    version,
+                    takes_over: block_time(from_block),
+                    published: now,
+                    by: None,
+                    principal: None,
+                    source: "folder",
+                    reason: None,
+                });
                 if let Some(d) = self.days.get_mut(&date) {
                     d.version = version;
                     d.from_block = from_block;

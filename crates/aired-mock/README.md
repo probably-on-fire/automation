@@ -12,6 +12,18 @@ It prints where it is and the key. `/mock` (opened with `#key=<key>` after it, a
 line shows) switches the pretend troubles; `/app/` serves the app's browser build from
 `--app-dir`.
 
+## Routes
+
+Every route the mock answers is listed in `src/http.rs` (`ROUTES`), with its kind:
+
+- **Built today**: as `aired-station` answers it (held to it by `tests/drift.rs`).
+- **Mock only until the station has it** (contract v2, answered from the pretend stations,
+  `src/app.rs` and `src/station.rs`): `GET /api/v1/me` (capabilities `overview`,
+  `alarm_seen`, `log_versions`, and `app_served` with `--app-dir`), `GET /api/v1/overview`,
+  `GET /api/v1/system` (Plan 4), `POST …/alarms/seen`, `GET …/log/versions?date=`,
+  `GET …/log?date=&version=N`, and `name` and `local_time` in the status.
+- **Not built**: the contract's other new routes answer 501 `not_built`.
+
 ## Mirrored in aired-mock
 
 The mock does not run `aired-station`'s server: it has its own (the pretend troubles drop

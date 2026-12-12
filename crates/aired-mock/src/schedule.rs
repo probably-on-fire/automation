@@ -192,6 +192,23 @@ fn slug(s: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
+/// The audio file `log.get.v2` gives the example's item `id`, if it has one.
+fn example_audio(id: &str) -> Option<String> {
+    static A: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    A.get_or_init(|| {
+        let v2 = examples::get("log.get.v2");
+        v2["response"]["body"]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| Some((text(&i["item_id"])?, text(&i["audio"])?)))
+            .collect()
+    })
+    .iter()
+    .find(|(i, _)| i == id)
+    .map(|(_, a)| a.clone())
+}
+
 fn path_for(kind: &str, title: Option<&str>, artist: Option<&str>) -> String {
     let t = slug(title.unwrap_or(kind));
     match kind {
@@ -238,7 +255,7 @@ pub fn day_plan(date: Date, offset: UtcOffset, version: u32, from_block: u64) ->
                 outcome: t.outcome.clone(),
                 dropped: t.dropped.clone(),
                 fill: t.fill,
-                path: path_for(&t.kind, t.title.as_deref(), t.artist.as_deref()),
+                path: example_audio(&t.id).unwrap_or_else(|| path_for(&t.kind, t.title.as_deref(), t.artist.as_deref())),
                 cut: false,
                 recorded: false,
                 fallback_ms: 0,

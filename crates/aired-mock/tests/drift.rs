@@ -19,6 +19,9 @@
 //!   (`carry_out` plans with aired-render's planner over the station's folder), which a
 //!   pretend station cannot stand in for; those rows compare the answer's shape only. The
 //!   sentences are copied in station.rs from aired-station's src/commands.rs (see README).
+//! - **Mock only until the station has it:** `me`, `overview`, `system`, `alarms/seen`,
+//!   `log/versions`, `log?version=` and the status's `name` and `local_time`: aired-station
+//!   must still refuse each (and send no such field); the day it answers one, this fails.
 //! - **Routes:** every route the mock answers (`aired_mock::http::ROUTES`) is checked: a
 //!   route built today must have a row in the table; a route the mock answers "not built"
 //!   (501) or carries out before any station (mock only) must be unknown to aired-station
@@ -484,7 +487,7 @@ impl Pair {
                     problems.push(format!("{at}: header {h}: mock {:?}, aired-station {:?}", m.header(h), a.header(h)));
                 }
             }
-            match (m.json(), a.json()) {
+            match (m.json().map(without_mock_only_fields), a.json()) {
                 (Some(mj), Some(aj)) => same_shape(&mj, &aj, r.moving, at, problems),
                 (None, None) => {
                     if m.body != a.body {
@@ -533,7 +536,6 @@ fn table(st: &str, d: &str, far: &str) -> Vec<Row> {
         get("log, no date", &format!("{st}/log")),
         get("log, bad date", &format!("{st}/log?date=2026-13-01")),
         get("log, far date", &format!("{st}/log?date={far}")),
-        get("log, version", &format!("{st}/log?date={d}&version=2")),
         get("log, two dates", &format!("{st}/log?date={d}&date={d}")),
         get("aired, bad date", &format!("{st}/aired?date=x")),
         get("aired, far date", &format!("{st}/aired?date={far}")),
@@ -633,7 +635,7 @@ fn the_mock_answers_as_aired_station_does() {
             first
         })
         .collect();
-    same_shape(&first[0], &first[1], &["title", "artist", "item_id", "kind"], "live status", &mut problems);
+    same_shape(&without_mock_only_fields(first[0].clone()), &first[1], &["title", "artist", "item_id", "kind"], "live status", &mut problems);
     // The one deliberate difference: a route the contract adds for the app answers "not built"
     // (501) in the mock, as the contract asks, where aired-station knows no such route.
     let (m, a) = pair.both(&format!("PUT {st}/log?date={d} HTTP/1.1\r\nHost: {{host}}\r\nAuthorization: Bearer {{key}}\r\nContent-Length: 2\r\n\r\n{{}}"));
@@ -700,6 +702,36 @@ fn commands_are_answered_as_aired_station_answers_them() {
     assert!(problems.is_empty(), "the mock differs from aired-station's own command handling:\n{}", problems.join("\n"));
 }
 
+/// Fields of the status the contract adds for the app (6.4, capability `overview`) that the mock
+/// sends and an Aired built today does not: taken out of the mock's status before comparing.
+/// Mock only until the station has them; the day aired-station sends one, its side has a key
+/// the mock's (stripped) side does not, and the comparison fails.
+const MOCK_ONLY_STATUS_FIELDS: [&str; 2] = ["name", "local_time"];
+
+fn without_mock_only_fields(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut().filter(|o| o.contains_key("playhead_block") || o.contains_key("age_ms")) {
+        for k in MOCK_ONLY_STATUS_FIELDS {
+            o.remove(k);
+        }
+    }
+    v
+}
+
+/// Requests the mock answers (mock only until the station has them) that an Aired as built
+/// today refuses: the station's status, and the mock's.
+fn mock_only_requests(st: &str, d: &str) -> Vec<(&'static str, String, u16)> {
+    let get = |p: String| format!("GET {p} HTTP/1.1\r\nHost: {{host}}\r\nAuthorization: Bearer {{key}}\r\n\r\n");
+    let post = |p: String, body: &str| format!("POST {p} HTTP/1.1\r\nHost: {{host}}\r\nAuthorization: Bearer {{key}}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    vec![
+        ("me", get("/api/v1/me".into()), 200),
+        ("system", get("/api/v1/system".into()), 200),
+        ("overview", get("/api/v1/overview".into()), 200),
+        ("log, a version", get(format!("{st}/log?date={d}&version=2")), 200),
+        ("log versions", get(format!("{st}/log/versions?date={d}")), 200),
+        ("alarm seen, none active", post(format!("{st}/alarms/seen"), r#"{"key": "silence"}"#), 404),
+    ]
+}
+
 /// The method and a path of `def`, and a body when it takes one.
 fn request_for(def: &aired_mock::http::RouteDef) -> String {
     let method = def.methods.first().copied().unwrap_or("GET");
@@ -762,15 +794,22 @@ fn every_route_of_the_mock_is_compared() {
             problems.push(format!("{} ({label}): the mock answers {} ({})", def.name, m.status, String::from_utf8_lossy(&m.body)));
         }
     }
+    // The requests the mock answers and an Aired built today does not.
+    let today = OffsetDateTime::now_utc().to_offset(time::macros::offset!(-5)).date();
+    for (what, raw, want) in mock_only_requests(st, &aired_mock::station::date_text(today)) {
+        let (m, a) = pair.both(&raw);
+        if !matches!(a.status, 400 | 404 | 405) || a.json().is_some_and(|j| j.get("code").is_some()) {
+            problems.push(format!("{what} (mock only until the station has it): aired-station now answers {} ({}); bring the mock into line", a.status, String::from_utf8_lossy(&a.body)));
+        }
+        if m.status != want {
+            problems.push(format!("{what} (mock only): the mock answers {} ({}), not {want}", m.status, String::from_utf8_lossy(&m.body)));
+        }
+    }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// Routes of the contract that the mock deliberately answers as an Aired built today does
-/// (404): `GET /api/v1/me` and the like, while the mock does not carry them out.
-const AS_BUILT_TODAY: &[&str] = &["GET /api/v1/me"];
-
 /// Every route of the contract's section 5 tables "Built today" and "New for the app" is one of
-/// the mock's routes (with its method), or listed in [`AS_BUILT_TODAY`].
+/// the mock's routes (with its method).
 #[test]
 fn the_contracts_routes_are_the_mocks() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/api/control-api-v2.md");
@@ -792,9 +831,6 @@ fn the_contracts_routes_are_the_mocks() {
                     _ => continue,
                 };
                 method_of_prev = method;
-                if AS_BUILT_TODAY.contains(&route) {
-                    continue;
-                }
                 let p = if p.starts_with("/app/") { "/app/index.html".to_owned() } else { p.replace('…', "/api/v1/stations/wxyz-fm").replace("<id>", "x1") };
                 let p = p.split(['?', '[']).next().unwrap_or("").to_owned();
                 seen += 1;
