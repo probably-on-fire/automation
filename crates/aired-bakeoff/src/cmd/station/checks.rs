@@ -455,7 +455,8 @@ pub fn episodes(lines: &[Value]) -> Vec<Episode> {
     out
 }
 
-/// An alarm the run must see: raised in `[from, to]` and (if `must_clear`) cleared afterwards.
+/// An alarm the run must see: raised in `[from, to]` and (if `must_clear`) cleared afterwards;
+/// `key` may end in `*` (any key that starts with the rest).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExpectAlarm {
     pub key: String,
@@ -475,13 +476,17 @@ pub struct Explain {
     pub why: String,
 }
 
+/// Whether alarm `key` is `pattern` (or, `pattern` ending in `*`, starts with the rest).
+fn key_matches(pattern: &str, key: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => key.starts_with(prefix),
+        None => key == pattern,
+    }
+}
+
 impl Explain {
     fn covers(&self, e: &Episode) -> bool {
-        let key = match self.key.strip_suffix('*') {
-            Some(prefix) => e.key.starts_with(prefix),
-            None => e.key == self.key,
-        };
-        key && (self.from_ns..=self.to_ns).contains(&e.raised_ns)
+        key_matches(&self.key, &e.key) && (self.from_ns..=self.to_ns).contains(&e.raised_ns)
     }
 }
 
@@ -500,14 +505,14 @@ pub fn check_alarms(eps: &[Episode], expect: &[ExpectAlarm], explain: &[Explain]
         .iter()
         .map(|x| {
             let met = eps.iter().any(|e| {
-                e.key == x.key && (x.from_ns..=x.to_ns).contains(&e.raised_ns) && (!x.must_clear || e.cleared_ns.is_some())
+                key_matches(&x.key, &e.key) && (x.from_ns..=x.to_ns).contains(&e.raised_ns) && (!x.must_clear || e.cleared_ns.is_some())
             });
             (x.clone(), met)
         })
         .collect();
     let explained = |e: &Episode| {
         explain.iter().any(|x| x.covers(e))
-            || expect.iter().any(|x| x.key == e.key && (x.from_ns..=x.to_ns).contains(&e.raised_ns))
+            || expect.iter().any(|x| key_matches(&x.key, &e.key) && (x.from_ns..=x.to_ns).contains(&e.raised_ns))
     };
     let (mut critical, mut warnings) = (Vec::new(), Vec::new());
     for e in eps.iter().filter(|e| !explained(e)) {

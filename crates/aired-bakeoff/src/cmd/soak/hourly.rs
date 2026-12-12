@@ -35,6 +35,8 @@ pub struct StationFacts {
     pub pieces: PathBuf,
     /// The output's tap file now.
     pub live_tap: PathBuf,
+    /// The output's events file (its `clock_jump` events).
+    pub out_events: PathBuf,
     pub hard: Vec<(String, u64)>,
     pub lookahead_blocks: Option<u64>,
     pub silence_seconds: u32,
@@ -49,10 +51,14 @@ pub struct Job {
     pub steps: Vec<Value>,
     pub events_dir: PathBuf,
     pub medians: Option<Medians>,
-    pub baseline: Option<Medians>,
+    /// The medians of the hours judged before, from the second on.
+    pub history: Vec<Medians>,
     pub folder_bytes: Option<u64>,
     pub baseline_folder_bytes: Option<u64>,
     pub hours_since_baseline: f64,
+    pub last_hour: bool,
+    /// Per station: what went wrong moving its tap aside for this hour.
+    pub rotate_errors: std::collections::BTreeMap<String, String>,
 }
 
 /// The tap pieces of a station, oldest first (the live file last).
@@ -75,35 +81,54 @@ pub fn pieces(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Moves the live tap aside as piece `hour` (the output starts a fresh file within a second).
+/// Moves the live tap aside as piece `hour` (the output starts a fresh file within a second);
+/// never over a piece already there (a resumed run moves hour `hour`'s tap aside again):
+/// `h<hour>b.tap`, `h<hour>c.tap`... which sort after it.
 pub fn rotate(st: &StationFacts, hour: u32) -> Result<(), String> {
     std::fs::create_dir_all(&st.pieces).map_err(|e| format!("{}: {e}", st.pieces.display()))?;
-    let to = st.pieces.join(format!("h{hour:05}.tap"));
+    let to = std::iter::once(String::new())
+        .chain(('b'..='z').map(String::from))
+        .map(|x| st.pieces.join(format!("h{hour:05}{x}.tap")))
+        .find(|p| !p.exists())
+        .ok_or_else(|| format!("{}: every name for hour {hour}'s tap is taken", st.pieces.display()))?;
     match std::fs::rename(&st.live_tap, &to) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{} -> {}: {e}", st.live_tap.display(), to.display())),
         _ => Ok(()),
     }
 }
 
-/// Keeps the last [`KEEP_PIECES`] pieces and the `failed` ones within the budget (moved to
-/// `kept/`); removes the rest. Returns the bytes the kept failed pieces take.
-pub fn trim(dir: &Path, failed: bool, mut kept_bytes: u64) -> u64 {
+/// Keeps the last [`KEEP_PIECES`] pieces and, for a `failed` hour, copies them and the live
+/// tap's start (`live`) to `kept/` while every station's kept pieces (under `taps_root`) stay
+/// within `budget`; removes the rest.
+pub fn trim(dir: &Path, failed: bool, live: Option<&Path>, taps_root: &Path, budget: u64) {
     let all = pieces(dir);
     let old = all.len().saturating_sub(KEEP_PIECES);
     for p in &all[..old] {
         let _ = std::fs::remove_file(p);
     }
     if failed {
+        // What is kept already, by every station and every run of this folder.
+        let mut kept_bytes: u64 = std::fs::read_dir(taps_root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|st| pieces(&st.path().join("kept")))
+            .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+            .sum();
         let keep = dir.join("kept");
-        for p in &all[old..] {
-            let size = std::fs::metadata(p).map_or(0, |m| m.len());
-            let to = keep.join(p.file_name().unwrap_or_default());
-            if kept_bytes + size <= FAILED_TAPS_BUDGET && !to.exists() && std::fs::create_dir_all(&keep).is_ok() && std::fs::copy(p, &to).is_ok() {
+        // The live tap's start holds the hour's last minutes (the judge read them from it).
+        let after = live.zip(all.last()).map(|(l, last)| {
+            let stem = last.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            (l.to_path_buf(), keep.join(format!("{stem}-after.tap")))
+        });
+        let copies = all[old..].iter().map(|p| (p.clone(), keep.join(p.file_name().unwrap_or_default()))).chain(after);
+        for (from, to) in copies {
+            let size = std::fs::metadata(&from).map_or(0, |m| m.len());
+            if kept_bytes + size <= budget && !to.exists() && std::fs::create_dir_all(&keep).is_ok() && std::fs::copy(&from, &to).is_ok() {
                 kept_bytes += size;
             }
         }
     }
-    kept_bytes
 }
 
 /// Blocks held by a stop, as [from, to) ranges.
@@ -146,19 +171,16 @@ fn events(dir: &Path, station: &str) -> Vec<Value> {
 
 /// Judges `job`: `{"hour", "from_ns", "to_ns", "stations": {id: [checks]}, "figures": {id:
 /// {...}}, "medians", "folder_bytes", "failed"}`.
-pub fn judge(job: &Job, stop: &dyn Fn() -> bool) -> Value {
+pub fn judge(job: &Job, stop: &dyn Fn() -> bool) -> Option<Value> {
     let zero = aired_ring::checksum(&[0.0f32; 960]);
-    let faults = Fault::from_steps(&job.steps);
     let mut stations = serde_json::Map::new();
     let mut figures = serde_json::Map::new();
     let mut failed = false;
     for st in &job.stations {
-        let (lo, hi) = (job.from_ns.saturating_sub(BEFORE_NS), job.to_ns + 120 * 1_000_000_000);
-        let taps: Vec<_> = tap_files(st)
-            .iter()
-            .flat_map(|f| read_taps(&std::fs::read(f).unwrap_or_default()))
-            .filter(|r| (lo..hi).contains(&r.wall_ns))
-            .collect();
+        if stop() {
+            return None;
+        }
+        let (lo, _) = tap_window(job);
         // From where the taps start: the outputs' block numbers run a little behind the wall.
         let blocks = lo / BLOCK_NS..job.to_ns / BLOCK_NS + 6_100;
         let (reference, reference_error): (Option<Box<dyn Expected>>, Option<String>) = match render_reference(&st.dir, blocks, stop) {
@@ -168,8 +190,58 @@ pub fn judge(job: &Job, stop: &dyn Fn() -> bool) -> Value {
         for (f, _) in reference_files(&st.dir) {
             let _ = std::fs::remove_file(f);
         }
+        let h = hour_of(job, st, reference, reference_error, zero);
+        let (cs, fig) = checks::judge(&h);
+        failed |= cs.iter().any(|c| c.result == "fail");
+        stations.insert(st.id.clone(), json!(cs));
+        figures.insert(st.id.clone(), fig);
+    }
+    // Stopped while judging (a render cut short fails check 1 falsely): nothing is written,
+    // and `--resume` judges the hour again.
+    if stop() {
+        return None;
+    }
+    Some(json!({
+        "hour": job.hour, "from_ns": job.from_ns, "to_ns": job.to_ns, "stations": stations, "figures": figures,
+        "medians": job.medians, "folder_bytes": job.folder_bytes, "failed": failed,
+    }))
+}
+
+/// The span of the outputs' clock the taps are read from: a minute before the hour to two
+/// minutes after it, and as far again as the outputs' clock was ever off (and a second).
+fn tap_window(job: &Job) -> (u64, u64) {
+    let off = checks::OutputClock::from_steps(&job.steps).changes.iter().map(|c| c.1.unsigned_abs()).max().unwrap_or(0) + 1_000_000_000;
+    (job.from_ns.saturating_sub(BEFORE_NS + off), job.to_ns + 120 * 1_000_000_000 + off)
+}
+
+/// The output's `clock_jump` events: (from block, to block, why).
+fn jump_events(path: &Path) -> Vec<(u64, u64, String)> {
+    read_events(path)
+        .iter()
+        .filter(|e| e["kind"] == "clock_jump")
+        .filter_map(|e| {
+            let d: Value = serde_json::from_str(e["detail"].as_str()?).ok()?;
+            Some((d["from_block"].as_u64()?, d["to_block"].as_u64()?, "clock jump (the output's clock_jump event)".to_owned()))
+        })
+        .collect()
+}
+
+/// Station `st`'s hour of `job`, put together from the run folder.
+pub fn hour_of(job: &Job, st: &StationFacts, reference: Option<Box<dyn Expected>>, reference_error: Option<String>, zero: u64) -> Hour {
+    let (lo, hi) = tap_window(job);
+    let mut tap_problems: Vec<String> = job.rotate_errors.get(&st.id).into_iter().cloned().collect();
+    let mut taps = Vec::new();
+    for f in tap_files(st) {
+        match std::fs::read(&f) {
+            Ok(b) => taps.extend(read_taps(&b).into_iter().filter(|r| (lo..hi).contains(&r.wall_ns))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tap_problems.push(format!("{}: {e}", f.display())),
+        }
+    }
+    let faults = Fault::from_steps(&job.steps);
+    {
         let state = st.dir.join("state");
-        let h = Hour {
+        Hour {
             station: st.id.clone(),
             hour: job.hour,
             from_ns: job.from_ns,
@@ -178,7 +250,7 @@ pub fn judge(job: &Job, stop: &dyn Fn() -> bool) -> Value {
             reference,
             reference_error,
             zero,
-            faults: faults.clone(),
+            faults,
             hard: st.hard.clone(),
             aired: aired_lines(&state),
             stopped: stops(&state),
@@ -189,20 +261,16 @@ pub fn judge(job: &Job, stop: &dyn Fn() -> bool) -> Value {
             events: events(&job.events_dir, &st.id),
             assistant: checks::AssistantTry::from_steps(&job.steps, &st.id),
             medians: job.medians.as_ref().map(|m| only(m, &st.id)),
-            baseline: job.baseline.as_ref().map(|m| only(m, &st.id)),
+            history: job.history.iter().map(|m| only(m, &st.id)).collect(),
             folder_bytes: job.folder_bytes,
             baseline_folder_bytes: job.baseline_folder_bytes,
             hours_since_baseline: job.hours_since_baseline,
-        };
-        let (cs, fig) = checks::judge(&h);
-        failed |= cs.iter().any(|c| c.result == "fail");
-        stations.insert(st.id.clone(), json!(cs));
-        figures.insert(st.id.clone(), fig);
+            last_hour: job.last_hour,
+            clock: checks::OutputClock::from_steps(&job.steps),
+            tap_problems,
+            jump_events: jump_events(&st.out_events),
+        }
     }
-    json!({
-        "hour": job.hour, "from_ns": job.from_ns, "to_ns": job.to_ns, "stations": stations, "figures": figures,
-        "medians": job.medians, "folder_bytes": job.folder_bytes, "failed": failed,
-    })
 }
 
 /// The medians of `station`'s processes (and the supervisor, judged with every station).
@@ -244,7 +312,7 @@ pub fn sample(procs: &[(u32, String, String, String)], wall_ns: u64) -> Vec<Samp
                 let kb: u64 = status.lines().find(|l| l.starts_with("VmRSS:"))?.split_whitespace().nth(1)?.parse().ok()?;
                 let files = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.count() as u64;
                 let process = if kind == "supervisor" { "supervisor".to_owned() } else { format!("{station} {kind}") };
-                Some(Sample { wall_ns, process, rss_bytes: kb * 1024, open_files: files })
+                Some(Sample { wall_ns, process, pid: *pid, rss_bytes: kb * 1024, open_files: files })
             })
             .collect()
     }
@@ -259,33 +327,133 @@ pub fn sample(procs: &[(u32, String, String, String)], wall_ns: u64) -> Vec<Samp
 mod tests {
     use super::*;
 
-    #[test]
-    fn taps_are_moved_aside_and_kept_within_the_budget() {
-        let d = tempfile::tempdir().unwrap();
-        let st = StationFacts {
+    fn facts(d: &Path) -> StationFacts {
+        StationFacts {
             id: "soak-1".into(),
-            dir: d.path().join("soak-1"),
-            pieces: d.path().join("taps").join("soak-1"),
-            live_tap: d.path().join("output-main.tap"),
+            dir: d.join("soak-1"),
+            pieces: d.join("taps").join("soak-1"),
+            live_tap: d.join("output-main.tap"),
+            out_events: d.join("output-main.events.jsonl"),
             hard: Vec::new(),
             lookahead_blocks: None,
             silence_seconds: 5,
-        };
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        pieces(dir).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn taps_are_moved_aside_and_kept_within_the_budget() {
+        let d = tempfile::tempdir().unwrap();
+        let st = facts(d.path());
+        let root = d.path().join("taps");
         for h in 0..6u32 {
             std::fs::write(&st.live_tap, vec![0u8; 64]).unwrap();
             rotate(&st, h).unwrap();
             assert!(!st.live_tap.exists());
         }
         rotate(&st, 6).unwrap(); // no live file: nothing to move
-        let kept = trim(&st.pieces, false, 0);
-        assert_eq!(kept, 0);
-        let left: Vec<String> = pieces(&st.pieces).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(left, ["h00003.tap", "h00004.tap", "h00005.tap"]);
-        // A failed hour keeps its pieces, within the budget.
-        let kept = trim(&st.pieces, true, 0);
-        assert_eq!(kept, 3 * 64);
-        assert_eq!(pieces(&st.pieces.join("kept")).len(), 3);
-        assert_eq!(trim(&st.pieces, true, FAILED_TAPS_BUDGET), FAILED_TAPS_BUDGET, "over the budget: nothing more kept");
+        trim(&st.pieces, false, None, &root, FAILED_TAPS_BUDGET);
+        assert_eq!(names(&st.pieces), ["h00003.tap", "h00004.tap", "h00005.tap"]);
+        // A failed hour keeps its pieces and the live tap's start, within the budget.
+        std::fs::write(&st.live_tap, vec![0u8; 32]).unwrap();
+        trim(&st.pieces, true, Some(&st.live_tap), &root, FAILED_TAPS_BUDGET);
+        assert_eq!(names(&st.pieces.join("kept")), ["h00003.tap", "h00004.tap", "h00005-after.tap", "h00005.tap"]);
+        assert!(st.live_tap.exists(), "the live tap is copied, never moved");
+    }
+
+    #[test]
+    fn the_budget_counts_what_earlier_runs_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let st = facts(d.path());
+        let root = d.path().join("taps");
+        // A run before the resume kept 150 bytes (another station's).
+        let other = root.join("soak-2").join("kept");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("h00001.tap"), vec![0u8; 150]).unwrap();
+        std::fs::write(&st.live_tap, vec![0u8; 64]).unwrap();
+        rotate(&st, 2).unwrap();
+        trim(&st.pieces, true, None, &root, 200);
+        assert!(names(&st.pieces.join("kept")).is_empty(), "150 + 64 is over 200");
+        trim(&st.pieces, true, None, &root, 214);
+        assert_eq!(names(&st.pieces.join("kept")), ["h00002.tap"]);
+    }
+
+    #[test]
+    fn a_piece_is_never_moved_over_another() {
+        let d = tempfile::tempdir().unwrap();
+        let st = facts(d.path());
+        std::fs::write(&st.live_tap, vec![1u8; 32]).unwrap();
+        rotate(&st, 3).unwrap();
+        // Resumed: hour 3 is judged again, its tap moved aside a second time.
+        std::fs::write(&st.live_tap, vec![2u8; 32]).unwrap();
+        rotate(&st, 3).unwrap();
+        assert_eq!(names(&st.pieces), ["h00003.tap", "h00003b.tap"]);
+        assert_eq!(std::fs::read(st.pieces.join("h00003.tap")).unwrap(), vec![1u8; 32]);
+    }
+
+    fn tap_bytes(blocks: std::ops::Range<u64>, wall: impl Fn(u64) -> u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        for b in blocks {
+            let r = aired_output::TapRecord { block_index: b, source: aired_output::Source::EngineA, checksum: b * 7, wall_ns: wall(b) };
+            v.extend_from_slice(&r.to_bytes());
+        }
+        v
+    }
+
+    fn job(d: &Path, from_ns: u64, to_ns: u64, steps: Vec<Value>) -> Job {
+        Job {
+            hour: 3,
+            from_ns,
+            to_ns,
+            stations: vec![facts(d)],
+            steps,
+            events_dir: d.join("supervisor-events"),
+            medians: None,
+            history: Vec::new(),
+            folder_bytes: None,
+            baseline_folder_bytes: None,
+            hours_since_baseline: 0.0,
+            last_hour: false,
+            rotate_errors: std::collections::BTreeMap::from([("soak-1".to_owned(), "cannot move the tap aside".to_owned())]),
+        }
+    }
+
+    #[test]
+    fn an_hour_is_put_together_from_the_pieces_and_the_live_tap() {
+        let d = tempfile::tempdir().unwrap();
+        let st = facts(d.path());
+        let s = 1_000_000_000;
+        let (from, to) = (10_000 * s, 10_600 * s);
+        // Piece 2 ends 100 s before the hour; piece 3 holds the hour; the live tap after it.
+        std::fs::create_dir_all(&st.pieces).unwrap();
+        let ns = |b: u64| b * BLOCK_NS;
+        std::fs::write(st.pieces.join("h00002.tap"), tap_bytes(980_000..990_000, ns)).unwrap();
+        std::fs::write(st.pieces.join("h00003.tap"), tap_bytes(990_000..1_060_000, ns)).unwrap();
+        std::fs::write(&st.live_tap, tap_bytes(1_060_000..1_090_000, ns)).unwrap();
+        std::fs::write(&st.out_events, "{\"kind\":\"clock_jump\",\"detail\":\"{\\\"from_block\\\":5,\\\"to_block\\\":1}\"}\n").unwrap();
+        let steps = vec![json!({ "step": "clock-step", "result": "done", "wall_ns": from + 5 * s, "detail": { "machine_offset_ms": 500, "real_clock": false } })];
+        let h = hour_of(&job(d.path(), from, to, steps), &st, None, Some("no render".into()), 0);
+        // A minute before the hour (and the clock's widest step more) to two minutes after.
+        let first = h.taps.first().unwrap().block_index;
+        let last = h.taps.last().unwrap().block_index;
+        assert!(first <= (from - 60 * s) / BLOCK_NS && first >= 980_000, "{first}");
+        assert!(last >= (to + 120 * s) / BLOCK_NS - 1 && last < 1_090_000, "{last}");
+        assert!(h.taps.windows(2).all(|w| w[1].block_index == w[0].block_index + 1), "in play order, none twice");
+        assert_eq!(h.clock.changes, [(from + 5 * s, 500_000_000)]);
+        assert_eq!(h.jump_events.len(), 1);
+        assert!(h.tap_problems.iter().any(|p| p.contains("cannot move")), "{:?}", h.tap_problems);
+    }
+
+    #[test]
+    fn an_interrupted_judge_gives_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let st = facts(d.path());
+        std::fs::write(&st.live_tap, tap_bytes(0..100, |b| b * BLOCK_NS)).unwrap();
+        let j = job(d.path(), 0, 1_000_000_000, Vec::new());
+        assert!(judge(&j, &|| true).is_none(), "an hour judged while stopping is not written: --resume judges it again");
     }
 
     #[test]

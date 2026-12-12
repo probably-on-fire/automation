@@ -36,9 +36,10 @@ pub struct Resumed {
 }
 
 impl Resumed {
-    /// The hour after the last one judged.
+    /// The first hour not written yet (an hour lost to a failed write is judged again).
     pub fn next_hour(&self) -> u32 {
-        self.hours.iter().filter_map(|h| h["hour"].as_u64()).max().map_or(0, |h| h as u32 + 1)
+        let done: std::collections::BTreeSet<u64> = self.hours.iter().filter_map(|h| h["hour"].as_u64()).collect();
+        (0..).find(|h| !done.contains(h)).unwrap_or(0) as u32
     }
 }
 
@@ -67,8 +68,10 @@ impl Journal {
             f.set_len(whole as u64).and_then(|()| f.sync_all()).map_err(|e| format!("cannot cut {} back: {e}", path.display()))?;
         }
         let mut r = Resumed::default();
-        for line in String::from_utf8_lossy(&bytes[..whole]).lines() {
-            let Ok(mut v) = serde_json::from_str::<Value>(line) else { continue };
+        for (n, line) in String::from_utf8_lossy(&bytes[..whole]).lines().enumerate() {
+            let Ok(mut v) = serde_json::from_str::<Value>(line) else {
+                return Err(format!("{} line {} is damaged; the results file cannot be carried on: start a new run", path.display(), n + 1));
+            };
             r.last_ns = r.last_ns.max(v["written_ns"].as_u64().unwrap_or(0));
             let kind = v["kind"].as_str().unwrap_or("").to_owned();
             if let Some(o) = v.as_object_mut() {
@@ -143,23 +146,48 @@ impl Journal {
 }
 
 /// The hours summed: for each check, the hours it passed, failed and was not judged in; the
-/// failures (hour, station, check, detail); the output faults' time off air (worst, median,
-/// per station); and whether the run passed (no check failed in any hour, at least one hour
-/// judged).
-pub fn summarise(hours: &[Value]) -> Value {
+/// failures (hour, station, check, detail); what was not judged and should have been; the
+/// output faults' time off air (worst, median, per station); and the verdict:
+///
+/// - `FAIL`: a check failed in some hour;
+/// - `INCOMPLETE`: none failed, but some hour of some station was not judged whole (the
+///   harness was away, the hour was never written, a station is missing from it, or a check
+///   could not be judged when there was something to judge);
+/// - `PASS`: every hour of every station judged, and nothing failed.
+pub fn summarise(hours: &[Value], expected_hours: u32, stations: &[String]) -> Value {
     use std::collections::BTreeMap;
+    let nothing = super::checks::NOTHING_TO_JUDGE;
     let mut counts: BTreeMap<String, [u64; 3]> = BTreeMap::new();
     let mut failures = Vec::new();
+    let mut not_judged = Vec::new();
     let mut off: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let written: std::collections::BTreeSet<u64> = hours.iter().filter_map(|h| h["hour"].as_u64()).collect();
+    for h in 0..u64::from(expected_hours) {
+        if !written.contains(&h) {
+            not_judged.push(json!({ "hour": h, "why": "never judged" }));
+        }
+    }
     for h in hours {
         let hour = h["hour"].as_u64().unwrap_or(0);
+        if let Some(why) = h["not_judged"].as_str() {
+            not_judged.push(json!({ "hour": hour, "why": why }));
+        }
+        for st in stations.iter().filter(|st| h["not_judged"].is_null() && h["stations"][st.as_str()].is_null()) {
+            not_judged.push(json!({ "hour": hour, "station": st, "why": "the station is missing from the hour" }));
+        }
         for (station, checks) in h["stations"].as_object().into_iter().flatten() {
             for c in checks.as_array().into_iter().flatten() {
                 let name = c["name"].as_str().unwrap_or("?").to_owned();
                 let e = counts.entry(name.clone()).or_default();
                 match c["result"].as_str() {
                     Some("pass") => e[0] += 1,
-                    Some("not_judged") => e[2] += 1,
+                    Some("not_judged") => {
+                        e[2] += 1;
+                        let detail = c["detail"].as_str().unwrap_or("");
+                        if h["not_judged"].is_null() && !detail.starts_with(nothing) {
+                            not_judged.push(json!({ "hour": hour, "station": station, "check": name, "why": detail }));
+                        }
+                    }
                     _ => {
                         e[1] += 1;
                         failures.push(json!({ "hour": hour, "station": station, "check": name, "detail": c["detail"] }));
@@ -179,12 +207,21 @@ pub fn summarise(hours: &[Value]) -> Value {
             (st, json!({ "faults": v.len(), "worst_ms": worst, "median_ms": v.get(v.len() / 2).copied().filter(|m| m.is_finite()) }))
         })
         .collect();
+    let verdict = if !failures.is_empty() {
+        "FAIL"
+    } else if !not_judged.is_empty() || hours.is_empty() {
+        "INCOMPLETE"
+    } else {
+        "PASS"
+    };
     json!({
-        "hours_judged": hours.len(),
+        "hours_judged": hours.iter().filter(|h| h["not_judged"].is_null()).count(),
         "checks": counts.into_iter().map(|(k, [p, f, n])| (k, json!({ "pass": p, "fail": f, "not_judged": n }))).collect::<serde_json::Map<_, _>>(),
         "failures": failures,
+        "not_judged": not_judged,
         "output_off_air": off_air,
-        "passed": failures.is_empty() && !hours.is_empty(),
+        "verdict": verdict,
+        "passed": verdict == "PASS",
     })
 }
 
@@ -229,20 +266,60 @@ mod tests {
         let (_, r) = Journal::open(&path).unwrap();
         assert_eq!(r.hours.len(), 2);
         assert_eq!(r.next_hour(), 2);
-        j.append("end", json!({ "summary": summarise(&r.hours) })).unwrap();
+        j.append("end", json!({ "summary": summarise(&r.hours, 2, &["soak-1".to_owned()]) })).unwrap();
         assert!(latest_unfinished(d.path(), "test-pc").is_none(), "an ended run is never resumed");
         assert!(latest_unfinished(d.path(), "other-pc").is_none());
     }
 
+    fn ids() -> Vec<String> {
+        vec!["soak-1".to_owned()]
+    }
+
     #[test]
     fn a_failed_check_in_any_hour_fails_the_run() {
-        let s = summarise(&[hour(0, "pass"), hour(1, "not_judged")]);
-        assert_eq!(s["passed"], true, "{s}");
-        assert_eq!(s["output_off_air"]["soak-1"]["worst_ms"], 120.0);
-        let s = summarise(&[hour(0, "pass"), hour(1, "fail"), hour(2, "pass")]);
+        let s = summarise(&[hour(0, "pass"), hour(1, "fail"), hour(2, "pass")], 3, &ids());
         assert_eq!(s["passed"], false);
+        assert_eq!(s["verdict"], "FAIL");
         assert_eq!(s["failures"][0]["hour"], 1);
         assert_eq!(s["checks"]["1 engine blocks match the reference"]["fail"], 1);
-        assert_eq!(summarise(&[])["passed"], false, "nothing judged proves nothing");
+        assert_eq!(s["output_off_air"]["soak-1"]["worst_ms"], 120.0);
+        let s = summarise(&[hour(0, "pass"), hour(1, "pass")], 2, &ids());
+        assert_eq!((s["verdict"].as_str(), s["passed"].as_bool()), (Some("PASS"), Some(true)), "{s}");
+    }
+
+    #[test]
+    fn what_was_not_judged_never_passes() {
+        let incomplete = |s: &Value| s["verdict"] == "INCOMPLETE" && s["passed"] == false;
+        // A check that could not be judged.
+        let s = summarise(&[hour(0, "pass"), hour(1, "not_judged")], 2, &ids());
+        assert!(incomplete(&s), "{s}");
+        assert_eq!(s["not_judged"][0]["hour"], 1);
+        // ... unless there was nothing to judge.
+        let mut h1 = hour(1, "not_judged");
+        h1["stations"]["soak-1"][0]["detail"] = json!(format!("{}no command this hour", super::super::checks::NOTHING_TO_JUDGE));
+        assert_eq!(summarise(&[hour(0, "pass"), h1], 2, &ids())["verdict"], "PASS");
+        // An hour the harness was away for.
+        let away = json!({ "hour": 1, "stations": {}, "not_judged": "the harness was not running for part of this hour" });
+        assert!(incomplete(&summarise(&[hour(0, "pass"), away], 2, &ids())));
+        // An hour never written, and a station missing from an hour.
+        assert!(incomplete(&summarise(&[hour(0, "pass"), hour(2, "pass")], 3, &ids())));
+        assert!(incomplete(&summarise(&[hour(0, "pass")], 1, &["soak-1".to_owned(), "soak-2".to_owned()])));
+        assert!(incomplete(&summarise(&[], 1, &ids())), "nothing judged proves nothing");
+        // A failure is a failure, whatever else is missing.
+        assert_eq!(summarise(&[hour(0, "fail")], 3, &ids())["verdict"], "FAIL");
+    }
+
+    #[test]
+    fn resume_fills_a_hole_and_refuses_a_damaged_file() {
+        let r = Resumed { hours: vec![hour(0, "pass"), hour(1, "pass"), hour(3, "pass")], ..Resumed::default() };
+        assert_eq!(r.next_hour(), 2, "an hour never written is judged on resume");
+        let d = tempfile::tempdir().unwrap();
+        let j = Journal::create(d.path(), "test-pc", "x", json!({ "seed": 1 })).unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&j.path).unwrap();
+        f.write_all(b"{\"kind\":\"hour\",\"hou\x00\n").unwrap();
+        drop(f);
+        j.append("hour", hour(0, "pass")).unwrap();
+        let e = Journal::open(&j.path).err().expect("a damaged line in the middle is not skipped quietly");
+        assert!(e.contains("line 2"), "{e}");
     }
 }

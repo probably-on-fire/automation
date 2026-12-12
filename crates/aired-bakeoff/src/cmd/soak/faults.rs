@@ -141,6 +141,9 @@ pub struct Soak {
     pub journal: Option<super::results::Journal>,
     /// The processes' samples (memory, open files), each minute.
     pub samples: Vec<super::checks::Sample>,
+    /// The results file could not be written: the run stops (what it proves from then on
+    /// would be lost).
+    pub journal_error: Option<String>,
 }
 
 impl Soak {
@@ -181,6 +184,7 @@ impl Soak {
             edits: 0,
             journal: None,
             samples: Vec::new(),
+            journal_error: None,
         }
     }
 
@@ -396,6 +400,7 @@ impl Soak {
             if let Some(j) = &self.journal {
                 if let Err(e) = j.append("verdict", json!({ "n": n, "result": result, "detail": detail })) {
                     eprintln!("aired-bakeoff soak: {e}");
+                    self.journal_error.get_or_insert(e);
                 }
             }
         }
@@ -510,6 +515,7 @@ impl Soak {
         if let Some(j) = &self.journal {
             if let Err(e) = j.append("step", v.clone()) {
                 eprintln!("aired-bakeoff soak: {e}");
+                self.journal_error.get_or_insert(e);
             }
         }
         self.steps.push(v);
@@ -517,11 +523,80 @@ impl Soak {
 }
 
 impl Soak {
+    /// Puts right what a killed harness left (see [`repairs`]); each written as a step marked
+    /// `"repair": true`. Thaws are done earlier, by the rig that stops the old supervisor:
+    /// `thawed` says how they went. Call it once the stations play again.
+    pub fn repair(&mut self, repairs: &[Repair], thawed: &[(u32, bool)], play_ns: u64) {
+        for r in repairs {
+            let at = wall_ns();
+            let (name, station, res) = match r {
+                Repair::Thaw(pid, program) => {
+                    let ok = thawed.iter().any(|t| t.0 == *pid && t.1);
+                    ("thaw", String::new(), Ok(json!({ "pid": pid, "program": program, "was_still_ours": ok })))
+                }
+                Repair::Resume(id) => {
+                    let i = self.stations.iter().position(|s| s.id == *id);
+                    ("resume", id.clone(), i.map_or_else(|| Err(format!("no station {id}")), |i| self.command(i, "resume", json!({}))))
+                }
+                Repair::DeleteInvalidLog(f) => (
+                    "delete-invalid-log",
+                    String::new(),
+                    match std::fs::remove_file(f) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", f.display())),
+                        _ => Ok(json!({ "file": f })),
+                    },
+                ),
+                Repair::EndDiskFull { n, station, file, since_ns } => ("end-disk-full", station.clone(), self.end_disk_full_after_resume(*n, station, file.as_deref(), *since_ns)),
+            };
+            let (result, detail) = match res {
+                Ok(v) => ("done", v),
+                Err(e) => ("failed", json!(e)),
+            };
+            println!("aired-bakeoff soak: put right after the earlier harness: {name} {station}: {result} {detail}");
+            self.push_step(json!({
+                "at_s": at.saturating_sub(play_ns) as f64 / 1e9, "wall_ns": at, "station": station, "step": name,
+                "result": result, "detail": detail, "repair": true,
+            }));
+        }
+    }
+
+    /// Ends a disk-full fault the earlier harness never ended: its file removed, its verdict
+    /// written (done if the library said its disk was full since; skipped otherwise: the
+    /// harness was away when it should have been judged).
+    fn end_disk_full_after_resume(&mut self, n: u64, station: &str, file: Option<&Path>, since_ns: u64) -> Result<Value, String> {
+        if let Some(f) = file {
+            if let Err(e) = std::fs::remove_file(f) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("{}: {e}", f.display()));
+                }
+            }
+        }
+        let dir = self.stations.iter().find(|s| s.id == station).map(|s| s.dir.clone()).ok_or_else(|| format!("no station {station}"))?;
+        let alarms: Vec<Value> = aired_bakeoff::procs::read_events(dir.join("state").join("alarms.jsonl")).into_iter().filter(|l| alarm_line_ns(l) >= since_ns).collect();
+        let (result, detail) = if disk_full_reported(None, &alarms) {
+            ("done", json!({ "library_reported_disk_full": true }))
+        } else {
+            ("skipped", json!("the harness was stopped before the fault ended, and the library had not reported a full disk"))
+        };
+        if let Some(step) = self.steps.iter_mut().find(|s| s["n"].as_u64() == Some(n)) {
+            step["result"] = json!(result);
+            step["started"] = step["detail"].take();
+            step["detail"] = detail.clone();
+        }
+        if let Some(j) = &self.journal {
+            if let Err(e) = j.append("verdict", json!({ "n": n, "result": result, "detail": detail })) {
+                self.journal_error.get_or_insert(e);
+            }
+        }
+        Ok(json!({ "file": file, "verdict": result, "detail": detail }))
+    }
+
     /// Puts the machine's clock back as it was at the start; recorded as a step.
     pub fn put_clock_back(&mut self, play_ns: u64) {
         if self.clock.offset_ms != 0 {
             let was = self.clock.offset_ms;
-            let res = self.clock.restore().map(|()| json!({ "was_ms": was }));
+            let real = self.clock.real.is_some();
+            let res = self.clock.restore().map(|()| json!({ "was_ms": was, "real_clock": real }));
             self.record("put-clock-back", "", wall_ns(), play_ns, res);
         }
     }
@@ -542,6 +617,76 @@ impl Drop for Soak {
         self.cpu = None;
         self.disk = None;
     }
+}
+
+/// What a harness killed in the middle of its faults left undone, found in its steps: put
+/// right by `--resume` before it carries on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Repair {
+    /// A process it froze and never thawed: continued, if it is still this run's (pid,
+    /// program).
+    Thaw(u32, &'static str),
+    /// A station it stopped and never resumed.
+    Resume(String),
+    /// An invalid log it dropped in and never deleted.
+    DeleteInvalidLog(PathBuf),
+    /// A disk-full fault it never ended: its file removed, and judged (the step's number, the
+    /// station, the file, when it began).
+    EndDiskFull { n: u64, station: String, file: Option<PathBuf>, since_ns: u64 },
+}
+
+/// The repairs `steps` call for, in this order: processes to thaw, stations to resume,
+/// invalid logs to delete, disk-full faults to end.
+pub fn repairs(steps: &[Value]) -> Vec<Repair> {
+    let done = |s: &&Value| s["result"] == "done";
+    let pid = |s: &Value| s["detail"]["pid"].as_u64().map(|p| p as u32);
+    let mut out = Vec::new();
+    // A freeze with no thaw of that pid after it.
+    for (i, s) in steps.iter().enumerate().filter(|(_, s)| done(s)) {
+        let program = match s["step"].as_str() {
+            Some("freeze-engine") => "aired-engine",
+            Some("freeze-output") => "aired-output",
+            Some("freeze-supervisor") => "aired-station",
+            _ => continue,
+        };
+        let Some(p) = pid(s) else { continue };
+        if !steps[i + 1..].iter().any(|t| t["step"] == "thaw" && pid(t) == Some(p)) {
+            out.push(Repair::Thaw(p, program));
+        }
+    }
+    // A station whose last stop or resume was a stop, or a resume that failed.
+    let mut stations: Vec<&str> = Vec::new();
+    for s in steps.iter().filter(|s| s["step"] == "stop-and-resume" && s["result"] == "done") {
+        let id = s["station"].as_str().unwrap_or("");
+        if !stations.contains(&id) {
+            stations.push(id);
+        }
+    }
+    for id in stations {
+        let last = steps.iter().rev().find(|s| s["station"] == id && ((s["step"] == "stop-and-resume" && s["result"] == "done") || (s["step"] == "resume" && s["result"] == "done")));
+        if last.is_some_and(|s| s["step"] == "stop-and-resume") {
+            out.push(Repair::Resume(id.to_owned()));
+        }
+    }
+    // An invalid log never deleted.
+    for s in steps.iter().filter(|s| s["step"] == "invalid-log-dropped").filter(done) {
+        let Some(f) = s["detail"]["file"].as_str() else { continue };
+        if !steps.iter().any(|t| t["step"] == "delete-invalid-log" && t["result"] == "done" && t["detail"]["file"] == f) {
+            out.push(Repair::DeleteInvalidLog(PathBuf::from(f)));
+        }
+    }
+    // A disk-full fault still pending.
+    for s in steps.iter().filter(|s| s["step"] == "disk-full" && s["result"] == "pending") {
+        let d = &s["detail"];
+        let file = d["file"].as_str().or_else(|| d["ballast"].as_str()).map(PathBuf::from);
+        out.push(Repair::EndDiskFull {
+            n: s["n"].as_u64().unwrap_or(0),
+            station: s["station"].as_str().unwrap_or("").to_owned(),
+            file,
+            since_ns: s["wall_ns"].as_u64().unwrap_or(0),
+        });
+    }
+    out
 }
 
 /// Writes the clock file: a temporary file beside it, synced, renamed over it.
@@ -849,6 +994,44 @@ impl MachineClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_puts_right_what_a_killed_harness_left() {
+        let step = |n: u64, step: &str, station: &str, result: &str, detail: Value| {
+            json!({ "n": n, "step": step, "station": station, "result": result, "wall_ns": 1_000 + n, "detail": detail, "planned": true })
+        };
+        let file = PathBuf::from("/run/soak-1/logs/2027-01-01.json");
+        let pretend = PathBuf::from("/run/pretend-disk-full-soak-2");
+        let steps = vec![
+            step(0, "freeze-engine", "soak-1", "done", json!({ "pid": 11 })),
+            step(1, "freeze-output", "soak-1", "done", json!({ "pid": 12 })),
+            step(2, "thaw", "", "done", json!({ "pid": 12 })),
+            step(3, "freeze-supervisor", "soak-2", "done", json!({ "pid": 13 })),
+            step(4, "stop-and-resume", "soak-1", "done", json!({})),
+            step(5, "stop-and-resume", "soak-2", "done", json!({})),
+            step(6, "resume", "soak-2", "done", json!({})),
+            step(7, "stop-and-resume", "soak-3", "done", json!({})),
+            step(8, "resume", "soak-3", "failed", json!("answered 500")),
+            step(9, "invalid-log-dropped", "soak-1", "done", json!({ "file": file })),
+            step(10, "invalid-log-dropped", "soak-2", "done", json!({ "file": "/run/soak-2/logs/x.json" })),
+            step(11, "delete-invalid-log", "", "done", json!({ "file": "/run/soak-2/logs/x.json" })),
+            step(12, "disk-full", "soak-2", "pending", json!({ "by": "library test flag", "file": pretend })),
+            step(13, "disk-full", "soak-1", "done", json!({ "library_reported_disk_full": true })),
+            step(14, "freeze-engine", "soak-1", "failed", json!("no pid")),
+        ];
+        assert_eq!(
+            repairs(&steps),
+            [
+                Repair::Thaw(11, "aired-engine"),
+                Repair::Thaw(13, "aired-station"),
+                Repair::Resume("soak-1".into()),
+                Repair::Resume("soak-3".into()),
+                Repair::DeleteInvalidLog(file),
+                Repair::EndDiskFull { n: 12, station: "soak-2".into(), file: Some(pretend), since_ns: 1_012 },
+            ]
+        );
+        assert!(repairs(&steps[..3]).iter().all(|r| *r == Repair::Thaw(11, "aired-engine")));
+    }
 
     #[test]
     fn the_build_server_is_recognised() {

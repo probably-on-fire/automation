@@ -152,7 +152,13 @@ pub struct Rig {
     /// The first supervisor's number in the file names (a resumed run carries on after the
     /// ones its earlier harness started).
     pub numbering_from: usize,
+    /// Events whose process could not be proven ours yet, with the tries left: tried again
+    /// by the next calls of [`Rig::learn`] (a read of its details can fail for a moment).
+    pending: Vec<(Value, u32)>,
 }
+
+/// How many calls of [`Rig::learn`] a process not proven ours is tried again in.
+pub const LEARN_TRIES: u32 = 10;
 
 /// Whether a process that started at `start_wall` (as the system reports it now) started
 /// during a run that began at `began`, give or take a second and a clock stepped back by up to
@@ -177,6 +183,7 @@ impl Rig {
             known: Vec::new(),
             events_dir,
             numbering_from: 0,
+            pending: Vec::new(),
         })
     }
 
@@ -271,16 +278,31 @@ impl Rig {
         for s in &mut self.sups {
             fresh.extend(new_lines(&s.out, &mut s.learned_to));
         }
-        for e in fresh {
+        self.take_in(fresh);
+    }
+
+    /// Proves and remembers the processes `fresh` events name.
+    fn take_in(&mut self, fresh: Vec<Value>) {
+        let again: Vec<(Value, u32)> = std::mem::take(&mut self.pending).into_iter().map(|(e, n)| (e, n - 1)).collect();
+        let lines = again.into_iter().chain(fresh.into_iter().map(|e| (e, LEARN_TRIES)));
+        for (e, tries) in lines {
             let (Some(pid), Some(kind)) = (e["pid"].as_u64(), e["kind"].as_str()) else { continue };
             let (pid, program) = (pid as u32, program_of(kind));
             if self.known.iter().any(|k| k.0 == pid && k.1 == program) {
                 continue;
             }
-            if let Some(start) = self.ours(pid, program) {
-                self.known.push((pid, program, start));
+            match self.ours(pid, program) {
+                Some(start) => self.known.push((pid, program, start)),
+                None if tries > 0 => self.pending.push((e, tries)),
+                None => {}
             }
         }
+    }
+
+    /// Continues `pid` if it runs `program` and is this run's (a process a killed harness
+    /// froze); whether it did.
+    pub fn thaw_if_ours(&mut self, pid: u32, program: &'static str) -> bool {
+        self.ours(pid, program).is_some() && faults::thaw(pid).is_ok()
     }
 
     /// Kills `station`'s `kind` hard; its pid.
@@ -526,6 +548,20 @@ pub fn programs_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_not_proven_yet_is_tried_again() {
+        let d = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(d.path(), d.path().join("aired.json"), d.path().join("run"), d.path().to_path_buf()).unwrap();
+        // A pid no process has: it cannot be proven ours now; it is kept to try again.
+        rig.take_in(vec![serde_json::json!({ "event": "started", "pid": 4_194_303, "kind": "engine-a" })]);
+        assert_eq!(rig.pending.len(), 1);
+        for _ in 0..LEARN_TRIES {
+            rig.take_in(Vec::new());
+        }
+        assert!(rig.pending.is_empty(), "given up after {LEARN_TRIES} tries");
+        assert!(rig.known.is_empty());
+    }
 
     #[test]
     fn events_are_read_once_each() {

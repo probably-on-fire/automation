@@ -70,10 +70,64 @@ reference render never holds up a fault's follow-up. The judgement is written at
 - `end`: the summary.
 
 The twelve checks are in `cmd/soak/checks.rs`, in the plan's order. Each has a passing and a
-failing hand-made hour in its tests. A check is `pass`, `fail` or `not_judged` (with the
-reason, for example "no output fault this hour"). The run fails if any check fails in any
-hour. The last minute before the run stops is never judged, because the stop cuts the rows
-still playing.
+failing hand-made hour in its tests. A check is `pass`, `fail` or `not_judged`, always with
+the reason. A `not_judged` whose reason starts "nothing to judge:" had nothing of its kind
+that hour (no output fault, no command, no hard item, no assistant request; check 11 before
+the last hour). Any other `not_judged` means it could not be judged.
+
+The run's verdict, in the summary and the `end` line:
+
+- **FAIL**: a check failed in some hour.
+- **INCOMPLETE**: nothing failed, but some hour of some station was not judged whole: the
+  harness was away, the hour was never written, a station is missing from it, or a check
+  could not be judged. The summary lists them. An incomplete run is never a pass, and the
+  harness exits with a failure.
+- **PASS**: every hour of every station was judged, and nothing failed.
+
+The last minute before the run stops is never judged, because the stop cuts the rows still
+playing.
+
+**Two clocks.** The outputs stamp their taps with their own clock: real time plus the test
+clock offset the clock-step faults set. The harness times its faults, its commands and the
+hours in real time. Before a check compares the two, the harness's times are turned into
+the outputs' clock with the offset in force then. The offset's whole history is in the
+`clock-step` and `put-clock-back` steps. A run with `--allow-clock-steps` steps the
+computer's own clock, which moves the harness too, so nothing is turned.
+
+**The tap must be whole.** For every station and every hour, the tap must have records from
+the hour's first 2 s to its last 2 s, with no stretch of more than 1 s without a record and
+no jump in the block numbers. The only exceptions are the output's own restart or freeze and
+a clock jump the output reported. A tap that is not whole, or a piece that could not be moved
+aside or read, fails checks 1, 2, 5 and 6 for that hour: what is missing proves nothing.
+
+**Check 8, alarms.** Each kind of fault says what the product must raise, from the alarm
+table in `docs/engine/station.md`:
+
+- An engine or output down for over 3 s, or frozen for 3 s or more: `engine-down:<a|b>` or
+  `output-down:main`, raised and cleared.
+- The supervisor held up for over 5 s: `supervisor-stalled`.
+- A missing file: `file-missing:<item>`. A damaged one also raises `file-rejected:<path>`.
+- A missing log: `no-log` while its hour plays, cleared after it.
+- An invalid log: `log-invalid:<file>`, cleared when the log is deleted.
+- A disk-full fault the library confirmed: `disk-low`, raised and cleared.
+- A clock step over 5 s: `clock-jump`.
+- Fallback or silence on the main output for over a second: `on-fallback`, raised and
+  cleared. The silence watch's own switch raises `silence` instead.
+
+An alarm of any severity that no fault explains fails the check. An expectation is judged in
+the hour by the end of which it can be told (a missing log's `no-log` must clear after its
+hour).
+
+**Check 11, growth.** It is judged on the run's last hour against the second hour. Each
+process's memory and open files may grow by up to 20 % plus 16 MB and 8 files. The slack is
+there because small processes move by more than 20 % with no leak: an engine at 12 open files
+has a few audio files open at times. A leak over 72 hours goes far beyond it.
+
+- A process started since the second hour, for example by a fault, is compared from its own
+  first hour with 10 samples.
+- The folders may grow by up to 50 MB a day.
+- Before the last hour, the figures are written in the check's reason for a person to read,
+  and nothing is judged.
 
 **`--resume`** carries on the newest unfinished results file in the results folder. It takes
 the arguments, the run folder and the timetable from that file; no other argument is needed.
@@ -84,7 +138,17 @@ the arguments, the run folder and the timetable from that file; no other argumen
 - Steps: the earlier steps are reloaded. That includes held-back logs and edited songs, so
   later edits do not undo them.
 - Missed time: the hours the harness was away for are written as not judged. So are the
-  faults that fell in that time.
+  faults that fell in that time. The run's verdict is then at best INCOMPLETE.
+- Put right first, each written as a step marked `"repair": true`:
+  - a process the killed harness froze is continued, if it is still this run's;
+  - a station it stopped is resumed;
+  - an invalid log it dropped in is deleted;
+  - a disk-full fault it never ended has its file removed and is judged.
+- An hour whose judging was interrupted (Ctrl-C) is not written; `--resume` judges it again.
+  Its taps are kept until it is. A piece is never moved over another: a second piece for the
+  same hour is `h<hour>b.tap`.
+- An hour that could not be written leaves a hole that `--resume` fills. A results file
+  damaged in the middle is refused, and a new run must be started.
 
 **What the run folder keeps.** `<results>/soak-<host>-<start>/` is kept after the run. It
 holds the stations, the record of what aired, the alarms, the supervisor events and the taps.
@@ -92,11 +156,13 @@ holds the stations, the record of what aired, the alarms, the supervisor events 
 - Each output's tap grows about 11.5 MB an hour. After each hour it is moved aside into
   `taps/<station>/h<hour>.tap`.
 - Only the last 3 pieces per station are kept, plus copies of the pieces around failed hours
-  (in `kept/`) up to 512 MiB in all.
+  and the start of the live tap after them (in `kept/`). These copies are capped at 512 MiB
+  in all, counted on disk, so the cap holds across resumes.
 - So the taps of a 72-hour, 4-station run take at most about 140 MB + 512 MB. With the record
   and the state (a few MB a day), the run folder stays under **1 GiB**. The generated audio
   and the library's converted copy are on top of that; the results say how big
   (`generated_audio_bytes`, `run_folder_bytes`).
 
 Memory and open files are sampled every minute on Linux. On other systems that part of
-check 11 is not judged, but the folder sizes still are.
+check 11 is not judged (it says "processes not sampled on this system"), but the folder sizes
+still are.

@@ -374,6 +374,7 @@ fn station_facts(soak: &Soak, rt: &Path, aired: Option<&aired_station::settings:
                 dir: st.dir.clone(),
                 pieces: soak.rig.root.join("taps").join(&st.id),
                 live_tap: aired_ring::tap_path(rt, &st.id, "main").unwrap_or_default(),
+                out_events: aired_ring::events_path(rt, &st.id, "main").unwrap_or_default(),
                 hard,
                 lookahead_blocks: set.map(|s| s.lookahead_blocks),
                 silence_seconds: set.map_or(0, |s| s.silence_seconds),
@@ -393,14 +394,34 @@ fn unjudged_hour(h: u32, from_ns: u64, to_ns: u64, ids: &[String], why: &str) ->
 /// What the run has judged so far, and the second hour's samples the later ones are held to.
 struct Hours {
     lines: Vec<Value>,
-    baseline: Option<checks::Medians>,
     baseline_folder: Option<u64>,
-    kept_failed_bytes: u64,
+    taps_root: PathBuf,
 }
 
 impl Hours {
-    /// Takes in a judged hour: written to the results file, the taps trimmed.
-    fn take(&mut self, v: Value, soak: &Soak, facts: &[hourly::StationFacts]) {
+    /// The medians of the hours judged before `h`, from the second on.
+    fn history(&self, h: u32) -> Vec<checks::Medians> {
+        let mut v: Vec<(u64, checks::Medians)> = self
+            .lines
+            .iter()
+            .filter_map(|l| {
+                let n = l["hour"].as_u64()?;
+                (n >= u64::from(checks::BASELINE_HOUR) && n < u64::from(h)).then(|| Some((n, serde_json::from_value(l["medians"].clone()).ok()?)))?
+            })
+            .collect();
+        v.sort_by_key(|x| x.0);
+        v.into_iter().map(|x| x.1).collect()
+    }
+
+    /// Whether hour `h` is written already (a resumed run).
+    fn has(&self, h: u32) -> bool {
+        self.lines.iter().any(|l| l["hour"].as_u64() == Some(u64::from(h)))
+    }
+
+    /// Takes in a judged hour: written to the results file, the taps trimmed. A line that
+    /// cannot be written stops the run (`journal_error`), and the hour's taps are kept for
+    /// `--resume` to judge it again.
+    fn take(&mut self, v: Value, soak: &mut Soak, facts: &[hourly::StationFacts]) {
         let h = v["hour"].as_u64().unwrap_or(0) as u32;
         let failed = v["failed"] == true;
         let bad: Vec<String> = v["stations"]
@@ -411,16 +432,17 @@ impl Hours {
             .collect();
         println!("aired-bakeoff soak: hour {} judged: {}", h + 1, if bad.is_empty() { "nothing failed".to_owned() } else { format!("FAILED {bad:?}") });
         if h == checks::BASELINE_HOUR {
-            self.baseline = serde_json::from_value(v["medians"].clone()).ok();
             self.baseline_folder = v["folder_bytes"].as_u64();
         }
         if let Some(j) = &soak.journal {
             if let Err(e) = j.append("hour", v.clone()) {
                 eprintln!("aired-bakeoff soak: {e}");
+                soak.journal_error.get_or_insert(e);
+                return;
             }
         }
         for f in facts {
-            self.kept_failed_bytes = hourly::trim(&f.pieces, failed, self.kept_failed_bytes);
+            hourly::trim(&f.pieces, failed, Some(&f.live_tap), &self.taps_root, hourly::FAILED_TAPS_BUDGET);
         }
         self.lines.push(v);
     }
@@ -477,9 +499,17 @@ pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
     // A harness killed hard leaves its supervisor running; it is stopped (its stations play on
     // and the new supervisor adopts them). Only programs of this run's folder.
     let mut leftover = Vec::new();
+    let repairs = resumed.as_ref().map(|(_, r)| faults::repairs(&r.steps)).unwrap_or_default();
+    let mut thawed = Vec::new();
     if resumed.is_some() {
         let mut old = Rig::new(&root, settings_path.clone(), root.join("run"), programs.clone())?;
         old.began = std::time::UNIX_EPOCH + Duration::from_nanos(started_ns) - Duration::from_secs(1);
+        // What the killed harness froze is continued first (only if it is still this run's).
+        for r in &repairs {
+            if let faults::Repair::Thaw(pid, program) = r {
+                thawed.push((*pid, old.thaw_if_ours(*pid, program)));
+            }
+        }
         let n = old.stop_leftover_supervisors();
         if n > 0 {
             println!("aired-bakeoff soak: stopped {n} supervisor(s) the earlier harness left running");
@@ -610,7 +640,7 @@ pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
     let mut soak = Soak::new(rig, stations, deliveries, args, &root, &results_dir, loads, disk_full_by);
     let timetable = schedule::schedule(args.seed(), args.hours, n);
     let scale = args.test_time_scale;
-    let mut hours = Hours { lines: Vec::new(), baseline: None, baseline_folder: None, kept_failed_bytes: 0 };
+    let mut hours = Hours { lines: Vec::new(), baseline_folder: None, taps_root: root.join("taps") };
     let mut gap: Option<(u64, u64)> = None;
     let resumed_play = match resumed {
         Some((journal, r)) => {
@@ -625,7 +655,6 @@ pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
             soak.requests = 10 * (soak.steps.len() as u64 + 1);
             for h in &r.hours {
                 if h["hour"].as_u64() == Some(u64::from(checks::BASELINE_HOUR)) {
-                    hours.baseline = serde_json::from_value(h["medians"].clone()).ok();
                     hours.baseline_folder = h["folder_bytes"].as_u64();
                 }
             }
@@ -680,6 +709,7 @@ pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
         println!("aired-bakeoff soak: resumed at +{:.0} s; {missed} faults fell in the time the harness was away; judging from hour {}", since(play_ns).as_secs_f64(), next_hour + 1);
     }
     println!("aired-bakeoff soak: playing; {} h, {n} stations, seed {}, {} faults planned; run folder {}", args.hours, args.seed(), timetable.len(), root.display());
+    soak.repair(&repairs, &thawed, play_ns);
     let facts = station_facts(&soak, &rt, aired_settings.as_ref());
     let ids: Vec<String> = soak.stations.iter().map(|s| s.id.clone()).collect();
     let state_dirs: Vec<PathBuf> = soak.stations.iter().map(|s| s.dir.join("state")).collect();
@@ -688,9 +718,11 @@ pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
     // The job for hour `h`: its taps moved aside, the samples' medians, the folders' size.
     let make_job = |soak: &mut Soak, h: u32, to_ns: u64, hours: &Hours| -> hourly::Job {
         let (from_ns, _) = hour_span(h);
+        let mut rotate_errors = std::collections::BTreeMap::new();
         for f in &facts {
             if let Err(e) = hourly::rotate(f, h) {
                 eprintln!("aired-bakeoff soak: {e}");
+                rotate_errors.insert(f.id.clone(), e);
             }
         }
         let of_hour: Vec<checks::Sample> = soak.samples.iter().filter(|s| (from_ns..to_ns).contains(&s.wall_ns)).cloned().collect();
@@ -703,16 +735,18 @@ pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
             steps: soak.steps.clone(),
             events_dir: root.join("supervisor-events"),
             medians: (!of_hour.is_empty()).then(|| checks::medians(&of_hour)),
-            baseline: hours.baseline.clone(),
+            history: hours.history(h),
             folder_bytes: Some(hourly::folder_bytes(&rt, &state_dirs)),
             baseline_folder_bytes: hours.baseline_folder,
             hours_since_baseline: f64::from(h.saturating_sub(checks::BASELINE_HOUR)),
+            last_hour: h + 1 == args.hours,
+            rotate_errors,
         }
     };
     let away = |from: u64, to: u64| gap.is_some_and(|(a, b)| from < b && a < to);
 
     // --- the run -------------------------------------------------------------------------------
-    let mut judging: Option<std::thread::JoinHandle<Value>> = None;
+    let mut judging: Option<std::thread::JoinHandle<Option<Value>>> = None;
     let mut next_learn = Instant::now();
     let mut next_sample = Instant::now();
     soak.rig.learn();
@@ -751,31 +785,37 @@ pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
         }
         // An hour judged (on its own thread) is taken in; the next is started when it is due.
         if judging.as_ref().is_some_and(|j| j.is_finished()) {
-            if let Some(Ok(v)) = judging.take().map(std::thread::JoinHandle::join) {
-                hours.take(v, &soak, &facts);
+            if let Some(Ok(Some(v))) = judging.take().map(std::thread::JoinHandle::join) {
+                hours.take(v, &mut soak, &facts);
             }
         }
         let (from_ns, to_ns) = hour_span(next_hour);
         if judging.is_none() && next_hour + 1 < args.hours && wall_ns() >= to_ns + JUDGE_DELAY.as_nanos() as u64 {
             if away(from_ns, to_ns) {
-                hours.take(unjudged_hour(next_hour, from_ns, to_ns, &ids, "the harness was not running for part of this hour"), &soak, &facts);
+                hours.take(unjudged_hour(next_hour, from_ns, to_ns, &ids, "the harness was not running for part of this hour"), &mut soak, &facts);
             } else {
                 let job = make_job(&mut soak, next_hour, to_ns, &hours);
                 judging = Some(std::thread::spawn(move || hourly::judge(&job, &stopping)));
             }
             next_hour += 1;
+            while hours.has(next_hour) {
+                next_hour += 1;
+            }
+        }
+        if soak.journal_error.is_some() {
+            break;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let interrupted = stopping();
+    let interrupted = stopping() || soak.journal_error.is_some();
     // The clock first: nothing after this may wait while it is off (closing the window on
     // Windows ends the process about 5 s later).
     soak.put_clock_back(play_ns);
     // Whatever is still pending (a thaw, a start, a load) is done now.
     soak.follow_ups(true, play_ns);
     let end_ns = wall_ns();
-    if let Some(v) = judging.take().and_then(|j| j.join().ok()) {
-        hours.take(v, &soak, &facts);
+    if let Some(v) = judging.take().and_then(|j| j.join().ok()).flatten() {
+        hours.take(v, &mut soak, &facts);
     }
     let current = soak.rig.current();
     let stopped_politely = soak.rig.stop_supervisor(current, Duration::from_secs(30));
@@ -790,19 +830,24 @@ pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
         // The hours not judged yet, up to a minute before the stop (the record of the last
         // minute is cut by the stop).
         while next_hour < args.hours {
+            if hours.has(next_hour) {
+                next_hour += 1;
+                continue;
+            }
             let (from_ns, to_ns) = hour_span(next_hour);
             let to_ns = to_ns.min(end_ns.saturating_sub(LAST_MINUTE_NS));
             if to_ns > from_ns && !away(from_ns, to_ns) {
                 let job = make_job(&mut soak, next_hour, to_ns, &hours);
-                let v = hourly::judge(&job, &|| false);
-                hours.take(v, &soak, &facts);
+                if let Some(v) = hourly::judge(&job, &|| false) {
+                    hours.take(v, &mut soak, &facts);
+                }
             } else {
-                hours.take(unjudged_hour(next_hour, from_ns, to_ns.max(from_ns), &ids, "too short to judge, or the harness was not running"), &soak, &facts);
+                hours.take(unjudged_hour(next_hour, from_ns, to_ns.max(from_ns), &ids, "too short to judge, or the harness was not running"), &mut soak, &facts);
             }
             next_hour += 1;
         }
     }
-    let summary = results::summarise(&hours.lines);
+    let summary = results::summarise(&hours.lines, args.hours, &ids);
 
     // --- the result ----------------------------------------------------------------------------
     let failed: Vec<&Value> = soak.steps.iter().filter(|s| s["result"] == "failed").collect();
@@ -814,11 +859,22 @@ pub fn soak(cli: &SoakArgs) -> Result<bool, String> {
     if left.is_some_and(|l| l > 0) {
         failures.push(format!("{left:?} Aired processes of the run were left after the clean-up"));
     }
-    if interrupted {
+    if let Some(e) = &soak.journal_error {
+        failures.push(format!("the results file could not be written ({e}): carry on with --resume once it can"));
+    } else if interrupted {
         failures.push("interrupted (carry on with --resume)".into());
-    } else if summary["passed"] != true {
+    } else if summary["verdict"] == "FAIL" {
         let list: Vec<String> = summary["failures"].as_array().into_iter().flatten().take(10).map(|f| format!("hour {} {}: {}", f["hour"].as_u64().unwrap_or(0) + 1, f["station"], f["check"])).collect();
         failures.push(format!("{} hourly checks failed: {}", summary["failures"].as_array().map_or(0, Vec::len), list.join("; ")));
+    } else if summary["verdict"] != "PASS" {
+        let list: Vec<String> = summary["not_judged"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(10)
+            .map(|f| format!("hour {} {} {}: {}", f["hour"].as_u64().unwrap_or(0) + 1, f["station"].as_str().unwrap_or(""), f["check"].as_str().unwrap_or(""), f["why"].as_str().unwrap_or("")))
+            .collect();
+        failures.push(format!("INCOMPLETE: {} hours or checks were not judged, so the run proves nothing about them: {}", summary["not_judged"].as_array().map_or(0, Vec::len), list.join("; ")));
     }
     let run_folder_bytes = hourly::folder_bytes(&root, &[]);
     let result = json!({
