@@ -5,8 +5,8 @@
 
 use aired_remote::wire::{Header, PacketType};
 use aired_remote::{
-    DelayMode, Identity, KnownDevice, MAX_DATAGRAM, Micros, PairedStation, PeerAddr, Phone, PhoneEvent, PhoneId,
-    Station, StationConfig, StationEvent,
+    DelayMode, Identity, KnownDevice, MAX_DATAGRAM, Micros, PairedStation, PeerAddr, Phone, PhoneAudio, PhoneEvent,
+    PhoneId, Station, StationAudio, StationConfig, StationEvent,
 };
 
 pub const MS: Micros = 1000;
@@ -41,6 +41,21 @@ impl Rng {
         let mut rng = Rng(seed);
         Box::new(move |out| rng.fill(out))
     }
+}
+
+/// A random source that also counts how many 32-byte keys were asked of it: one for every
+/// handshake the station did the costly work for.
+pub fn counting_source(seed: u64) -> (Box<dyn FnMut(&mut [u8]) + Send>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&count);
+    let mut rng = Rng(seed);
+    let source = Box::new(move |out: &mut [u8]| {
+        if out.len() == 32 {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        rng.fill(out);
+    });
+    (source, count)
 }
 
 pub fn key(first: u8) -> [u8; 32] {
@@ -175,6 +190,7 @@ impl Net {
 
 pub struct SimPhone {
     pub phone: Phone,
+    pub audio: PhoneAudio,
     pub addr: PeerAddr,
     pub id: PhoneId,
     pub key: [u8; 32],
@@ -190,6 +206,7 @@ pub struct World {
     pub now: Micros,
     pub net: Net,
     pub station: Station,
+    pub station_audio: StationAudio,
     pub station_addr: PeerAddr,
     pub station_key: [u8; 32],
     pub phones: Vec<SimPhone>,
@@ -216,15 +233,17 @@ impl World {
     pub fn new(seed: u64, cfg: StationConfig, phones: usize) -> World {
         let identity = Identity::from_private(key(0x00));
         let station_key = identity.public();
-        let mut station = Station::new(identity, cfg, Rng::source(seed ^ 0x5747));
+        let (mut station, station_audio) = Station::new(identity, cfg, Rng::source(seed ^ 0x5747));
         let mut list = Vec::new();
         let mut devices = Vec::new();
         for i in 0..phones {
             let identity = Identity::from_private(key(0x20 + 0x11 * i as u8));
             let public = identity.public();
             devices.push(KnownDevice { key: public, name: format!("Phone {i}"), revoked: false });
+            let (phone, audio) = Phone::new(identity, format!("Phone {i}"), Rng::source(seed ^ (0x1000 + i as u64)));
             list.push(SimPhone {
-                phone: Phone::new(identity, format!("Phone {i}"), Rng::source(seed ^ (0x1000 + i as u64))),
+                phone,
+                audio,
                 addr: addr(10 + i as u8, 5000),
                 id: PhoneId::of(&public),
                 key: public,
@@ -238,6 +257,7 @@ impl World {
             now: SECOND,
             net: Net::perfect(seed),
             station,
+            station_audio,
             station_addr: addr(1, 47001),
             station_key,
             phones: list,
@@ -254,8 +274,10 @@ impl World {
         let identity = Identity::from_private(key(key_first));
         let public = identity.public();
         let i = self.phones.len();
+        let (phone, audio) = Phone::new(identity, name.to_string(), Rng::source(0x7000 + key_first as u64));
         self.phones.push(SimPhone {
-            phone: Phone::new(identity, name.to_string(), Rng::source(0x7000 + key_first as u64)),
+            phone,
+            audio,
             addr: addr(100 + i as u8, 5000),
             id: PhoneId::of(&public),
             key: public,
@@ -278,9 +300,25 @@ impl World {
     /// `aired-live` restarts: a new station core with the same identity, port and devices and
     /// no memory of any session.
     pub fn restart_station(&mut self, seed: u64, cfg: StationConfig, known: usize) {
-        self.station = Station::new(Identity::from_private(key(0x00)), cfg, Rng::source(seed));
+        (self.station, self.station_audio) = Station::new(Identity::from_private(key(0x00)), cfg, Rng::source(seed));
         let devices = self.devices(known);
         self.station.set_devices(devices);
+    }
+
+    /// A new station core like [`World::restart_station`], with a random source that counts.
+    pub fn count_station_work(&mut self, cfg: StationConfig, known: usize) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let (source, count) = counting_source(0xC0FFEE);
+        (self.station, self.station_audio) = Station::new(Identity::from_private(key(0x00)), cfg, source);
+        let devices = self.devices(known);
+        self.station.set_devices(devices);
+        count
+    }
+
+    /// The app on phone `i` is started again: a new core with the same key and no memory.
+    pub fn restart_phone(&mut self, i: usize, seed: u64) {
+        let identity = Identity::from_private(key(0x20 + 0x11 * i as u8));
+        (self.phones[i].phone, self.phones[i].audio) = Phone::new(identity, format!("Phone {i}"), Rng::source(seed));
+        self.phones[i].events.clear();
     }
 
     pub fn paired_station(&self) -> PairedStation {
@@ -334,10 +372,10 @@ impl World {
             let pcm = tone();
             for phone in &mut self.phones {
                 if phone.mic {
-                    phone.phone.push_mic(now, &pcm);
+                    phone.audio.push_mic(now, &pcm);
                 }
                 if phone.ret {
-                    self.station.push_return(phone.id, now, &pcm);
+                    self.station_audio.push_return(phone.id, now, &pcm);
                 }
             }
         }

@@ -3,8 +3,6 @@
 //!
 //! The receiving half (jitter buffer, concealment, drift) is not in this file.
 
-use std::collections::VecDeque;
-
 use opus::{Application, Bandwidth, Bitrate, Channels, Encoder};
 
 use crate::wire::{
@@ -104,39 +102,77 @@ pub(crate) fn peak_db(byte: u8) -> Option<f32> {
     if byte == 255 { None } else { Some(-f32::from(byte.min(126))) }
 }
 
-/// Encodes one audio stream.
+/// The most samples one frame takes in: 40 ms, stereo.
+const MAX_FRAME_INPUT: usize = 2 * FRAME_SAMPLES * 2;
+/// How many earlier packets are kept for the copy.
+const HISTORY: usize = 4;
+
+struct Sent {
+    frame: u32,
+    len: usize,
+    packet: [u8; MAX_COPY],
+}
+
+/// Encodes one audio stream. Everything it needs is made in [`AudioSender::new`]: after
+/// that, pushing samples allocates nothing and takes no lock, so it may be called from the
+/// thread that captures or mixes audio.
 pub(crate) struct AudioSender {
     stream: u8,
     rate: Rate,
-    encoder: Option<(Encoder, Rate)>,
-    /// Samples not yet sent, interleaved in `channels` channels.
+    mono: Option<(Encoder, Rate)>,
+    stereo: Option<(Encoder, Rate)>,
+    /// Samples not yet sent, interleaved in `channels` channels. Never more than one frame.
     pending: Vec<f32>,
     channels: usize,
     frame: u32,
     capture: u32,
-    /// The last packets sent, newest last, for the copy.
-    history: VecDeque<(u32, Vec<u8>)>,
+    /// The last packets sent, for the copy. `history_next` is the entry written next.
+    history: Box<[Sent; HISTORY]>,
+    history_next: usize,
     scratch: Vec<f32>,
+    plain: Box<[u8; MAX_PLAINTEXT]>,
 }
 
+/// A rate no real one equals, so a fresh encoder gets its settings applied.
+const UNSET: Rate =
+    Rate { stereo: false, fullband: false, bitrate: 0, frame_40ms: false, fec: false, expected_loss: 0, copy_back: 0 };
+
 impl AudioSender {
-    pub(crate) fn new(stream: u8, rate: Rate) -> AudioSender {
+    /// `stereo_too`: also make the stereo encoder (the microphone's step 5).
+    pub(crate) fn new(stream: u8, rate: Rate, stereo_too: bool) -> AudioSender {
+        let encoder = |channels| Encoder::new(48_000, channels, Application::Audio).ok().map(|e| (e, UNSET));
         AudioSender {
             stream,
             rate,
-            encoder: None,
-            pending: Vec::new(),
+            mono: encoder(Channels::Mono),
+            stereo: if stereo_too { encoder(Channels::Stereo) } else { None },
+            pending: Vec::with_capacity(MAX_FRAME_INPUT),
             channels: 1,
             frame: 0,
             capture: 0,
-            history: VecDeque::new(),
-            scratch: Vec::new(),
+            history: Box::new(std::array::from_fn(|_| Sent { frame: 0, len: 0, packet: [0u8; MAX_COPY] })),
+            history_next: 0,
+            scratch: Vec::with_capacity(MAX_FRAME_INPUT),
+            plain: Box::new([0u8; MAX_PLAINTEXT]),
         }
     }
 
     /// Changes the rate; used from the next frame.
     pub(crate) fn set_rate(&mut self, rate: Rate) {
         self.rate = rate;
+    }
+
+    /// Starts the stream again from frame 0 (a new session at the other end of it).
+    pub(crate) fn restart(&mut self) {
+        self.pending.clear();
+        self.frame = 0;
+        self.capture = 0;
+        for sent in self.history.iter_mut() {
+            sent.len = 0;
+        }
+        for (encoder, _) in self.mono.iter_mut().chain(self.stereo.iter_mut()) {
+            let _ = encoder.reset_state();
+        }
     }
 
     /// Takes samples (interleaved in `channels` channels, 1 or 2) and calls `emit` with the
@@ -147,30 +183,30 @@ impl AudioSender {
             self.pending.clear();
             self.channels = channels;
         }
-        // At most a second waits here: a caller that pushes faster than real time loses the
-        // oldest audio instead of growing this without bound.
-        let cap = FRAME_SAMPLES * 50 * channels;
-        let pcm = if pcm.len() > cap { &pcm[pcm.len() - cap..] } else { pcm };
-        self.pending.extend_from_slice(pcm);
-        if self.pending.len() > cap {
-            let extra = (self.pending.len() - cap).next_multiple_of(channels);
-            self.pending.drain(..extra);
-        }
+        let mut rest = pcm;
         loop {
             let rate = self.rate;
             let per_channel = if rate.frame_40ms { 2 * FRAME_SAMPLES } else { FRAME_SAMPLES };
             let need = per_channel * self.channels;
             if self.pending.len() < need {
+                let take = (need - self.pending.len()).min(rest.len());
+                self.pending.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+            }
+            if self.pending.len() < need {
                 break;
             }
-            let input: Vec<f32> = self.pending.drain(..need).collect();
-            self.send_frame(&input, rate, sending, emit);
+            // The buffer is lent to `send_frame` and put back: nothing is allocated.
+            let pending = std::mem::take(&mut self.pending);
+            self.send_frame(&pending[..need], rate, sending, emit);
+            self.pending = pending;
+            self.pending.drain(..need);
         }
     }
 
     fn send_frame(&mut self, input: &[f32], rate: Rate, sending: Sending, emit: &mut dyn FnMut(&[u8])) {
         let in_channels = self.channels;
-        let stereo = rate.stereo && in_channels == 2;
+        let stereo = rate.stereo && in_channels == 2 && self.stereo.is_some();
         let out_channels = if stereo { 2 } else { 1 };
         let per_channel = input.len() / in_channels;
         let steps: u32 = if rate.frame_40ms { 2 } else { 1 };
@@ -230,8 +266,8 @@ impl AudioSender {
         } else {
             self.history
                 .iter()
-                .find(|(n, p)| *n == wanted && AUDIO_HEADER_LEN + p.len() + packet_len <= MAX_PLAINTEXT)
-                .map_or(&[], |(_, p)| p.as_slice())
+                .find(|s| s.len > 0 && s.frame == wanted && AUDIO_HEADER_LEN + s.len + packet_len <= MAX_PLAINTEXT)
+                .map_or(&[], |s| &s.packet[..s.len])
         };
         let frame = AudioFrame {
             stream: self.stream,
@@ -243,33 +279,23 @@ impl AudioSender {
             copy,
             opus: packet,
         };
-        let mut plain = [0u8; MAX_PLAINTEXT];
-        if let Ok(n) = frame.write(&mut plain) {
-            emit(&plain[..n]);
+        if let Ok(n) = frame.write(&mut self.plain[..]) {
+            emit(&self.plain[..n]);
         }
 
         if !packet.is_empty() {
-            self.history.push_back((self.frame, packet.to_vec()));
-            while self.history.len() > 4 {
-                self.history.pop_front();
-            }
+            let sent = &mut self.history[self.history_next];
+            sent.frame = self.frame;
+            sent.len = packet.len();
+            sent.packet[..packet.len()].copy_from_slice(packet);
+            self.history_next = (self.history_next + 1) % HISTORY;
         }
         self.frame = self.frame.wrapping_add(steps);
         self.capture = self.capture.wrapping_add(per_channel as u32);
     }
 
     fn encode(&mut self, rate: Rate, stereo: bool, out: &mut [u8]) -> Option<usize> {
-        let fresh = match &self.encoder {
-            Some((_, configured)) => configured.stereo != stereo,
-            None => true,
-        };
-        if fresh {
-            let channels = if stereo { Channels::Stereo } else { Channels::Mono };
-            let encoder = Encoder::new(48_000, channels, Application::Audio).ok()?;
-            // A rate that differs from every real one, so the settings below are applied.
-            self.encoder = Some((encoder, Rate { stereo, bitrate: 0, ..rate }));
-        }
-        let (encoder, configured) = self.encoder.as_mut()?;
+        let (encoder, configured) = if stereo { self.stereo.as_mut()? } else { self.mono.as_mut()? };
         if *configured != (Rate { stereo, ..rate }) {
             encoder.set_bitrate(Bitrate::Bits(rate.bitrate)).ok()?;
             encoder.set_vbr(true).ok()?;
@@ -316,7 +342,7 @@ mod tests {
     fn every_step_encodes_what_the_ladder_says() {
         for step in 0..=5u8 {
             let rate = ladder(step);
-            let mut sender = AudioSender::new(STREAM_MIC, rate);
+            let mut sender = AudioSender::new(STREAM_MIC, rate, true);
             let mut frames: Vec<Vec<u8>> = Vec::new();
             // 200 ms of stereo input in uneven pieces.
             let pcm = tone(9600, 2);
@@ -360,7 +386,7 @@ mod tests {
 
     #[test]
     fn muted_frames_are_still_sent_and_say_why() {
-        let mut sender = AudioSender::new(STREAM_MIC, ladder(3));
+        let mut sender = AudioSender::new(STREAM_MIC, ladder(3), true);
         let mut frames: Vec<Vec<u8>> = Vec::new();
         let pcm = tone(960, 1);
         sender.push(&pcm, 1, Sending::Audio, &mut |p| frames.push(p.to_vec()));

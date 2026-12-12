@@ -1,10 +1,23 @@
 //! The phone-to-station audio link of `docs/live/remote-link.md`, as a pure library.
 //!
 //! No I/O, no clock, no threads: [`Station`] and [`Phone`] are given datagrams and a time and
-//! give back datagrams, audio and events. The same code runs in the station (`aired-live`),
-//! the test client and the phone app.
+//! give back datagrams and events. The same code runs in the station (`aired-live`), the
+//! test client and the phone app.
 //!
-//! How a caller drives either end:
+//! **Each end is two objects.** [`Station::new`] gives a [`Station`] and a [`StationAudio`];
+//! [`Phone::new`] gives a [`Phone`] and a [`PhoneAudio`].
+//!
+//! - The first half decides: handshakes, pairing, control messages, the drop rule, and all
+//!   encryption. The thread that owns the socket owns it.
+//! - The audio half (`pull_block`, `push_return`, `push_mic`, `pull_return`) belongs to the
+//!   thread that mixes, captures or plays. It never allocates, never takes a lock and never
+//!   does a handshake. The two halves share only fixed-size state behind atomics; encoded
+//!   frames cross from the audio half to the other in a small lock-free queue and are
+//!   encrypted and sent there. After a push that returns `true`, the socket's thread should
+//!   call `poll_transmit` within a few milliseconds (wake it, or let it wake every 5 ms
+//!   while a phone is connected).
+//!
+//! How a caller drives the first half of either end:
 //!
 //! 1. every datagram that arrives goes to `handle_datagram` with the time it arrived;
 //! 2. `poll_transmit` is called until it gives `None`, and every datagram it gives is sent;
@@ -19,10 +32,13 @@
 //! pairing, the session (replay window, roaming, reliable messages, timers) and the drop
 //! rule, with the sending half of the audio. The receiving half of the audio (jitter buffer,
 //! concealment, drift), the rate rule and the quality figures are the next slice: until
-//! then [`Station::pull_block`] and [`Phone::pull_return`] give silence and say so.
+//! then [`StationAudio::pull_block`] and [`PhoneAudio::pull_return`] give silence and say so.
 //!
-//! Security: no key, secret or plaintext ever appears in an event, an error or `Debug`
-//! output; a datagram that fails its tag changes nothing.
+//! Security: no key, secret or plaintext ever appears in an error or in `Debug` output, and
+//! none in an event but one: [`StationEvent::PairRequest`] carries the invite's one-time
+//! secret (so the caller can tell which invite was used), which `Debug` hides. A datagram
+//! that fails its tag changes nothing. Key material this crate holds is overwritten when it
+//! is dropped; what remains inside `snow` is listed in `docs/live/remote-link-vectors.md`.
 
 mod audio_tx;
 pub mod control;
@@ -34,6 +50,7 @@ mod phone;
 mod reliable;
 pub mod replay;
 mod session;
+mod shared;
 mod station;
 #[cfg(test)]
 mod vectors;
@@ -46,10 +63,11 @@ pub use invite::{Invite, InviteError, MAX_INVITE_ADDRESSES};
 pub use keys::{Identity, PhoneId, constant_time_eq, device_id, key_id};
 pub use link::{DropRule, LinkChange, LinkState};
 pub use noise::{PROLOGUE, PROTOCOL_NAME};
-pub use phone::{ConnectionState, PairedStation, PairingState, Phone, PhoneEvent, RequestState};
+pub use phone::{ConnectionState, PairedStation, PairingState, Phone, PhoneAudio, PhoneEvent, RequestState};
 pub use station::{
-    KnownDevice, LinkStats, PullInfo, STATUS_ACCEPTED, STATUS_BAD_INVITE, STATUS_NOT_PAIRED, STATUS_PAIRING_WAITS,
-    STATUS_REMOVED, STATUS_SWITCHED_OFF, STATUS_TOO_MANY, STATUS_WRONG_VERSION, Station, StationConfig, StationEvent,
+    KnownDevice, LinkStats, MAX_CONNECTED, PullInfo, STATUS_ACCEPTED, STATUS_BAD_INVITE, STATUS_NOT_PAIRED,
+    STATUS_PAIRING_WAITS, STATUS_REMOVED, STATUS_SWITCHED_OFF, STATUS_TOO_MANY, STATUS_WRONG_VERSION, Station,
+    StationAudio, StationConfig, StationEvent,
 };
 
 /// The largest datagram either end sends or accepts.

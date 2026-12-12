@@ -156,7 +156,9 @@ fn hello_malformed() {
     // Writing: a name that is empty or too long, a session of 0, a buffer too small.
     assert_eq!(Hello { name: String::new(), ..hello() }.write(&mut [0u8; 128]), Err(WireError::BadLength));
     assert_eq!(Hello { name: "x".repeat(65), ..hello() }.write(&mut [0u8; 128]), Err(WireError::BadLength));
-    assert_eq!(Hello { session: 0, ..hello() }.write(&mut [0u8; 128]), Err(WireError::BadValue));
+    let mut no_session = hello();
+    no_session.session = 0;
+    assert_eq!(no_session.write(&mut [0u8; 128]), Err(WireError::BadValue));
     assert_eq!(hello().write(&mut [0u8; 39]), Err(WireError::NoRoom));
     assert_eq!(Hello { name: "x".repeat(64), ..hello() }.write(&mut [0u8; 128]), Ok(Hello::MAX_LEN));
     // The secret never shows in Debug output.
@@ -475,8 +477,11 @@ fn random_text(rng: &mut Rng, max_bytes: usize) -> String {
 }
 
 fn random_name(rng: &mut Rng) -> String {
-    let name = random_text(rng, 64);
-    if name.is_empty() { "x".to_string() } else { name }
+    // A name is read back without characters that are not shown (see
+    // `names_lose_control_and_direction_characters`), so none are put in here.
+    let name = random_text(rng, 64).replace('\u{0}', "");
+    // … and a name of nothing but spaces is read back as "?".
+    if name.trim().is_empty() { "x".to_string() } else { name }
 }
 
 fn random_message(rng: &mut Rng) -> Message {
@@ -659,4 +664,28 @@ fn random_bytes_never_panic() {
             let _ = Message::parse(kind, &bytes);
         }
     }
+}
+
+/// A phone's name is shown to a person ("Allow this phone?"): what could hide or reorder the
+/// words on that screen is taken out when the name is read.
+#[test]
+fn names_lose_control_and_direction_characters() {
+    let mut h = hello();
+    h.name = "Sam\u{202E}s\n pho\u{7}ne\u{200B}\u{FEFF}!".to_string();
+    let mut bytes = [0u8; 128];
+    let n = h.write(&mut bytes).unwrap();
+    assert_eq!(Hello::parse(&bytes[..n]).unwrap().name, "Sams phone!");
+    h.name = "\u{202E}\n\t".to_string();
+    let n = h.write(&mut bytes).unwrap();
+    assert_eq!(Hello::parse(&bytes[..n]).unwrap().name, "?", "never empty");
+    // Ordinary names in any script are untouched.
+    for name in ["Sam's phone", "Zoë – Küche", "ラジオ", "راديو"] {
+        h.name = name.to_string();
+        let n = h.write(&mut bytes).unwrap();
+        assert_eq!(Hello::parse(&bytes[..n]).unwrap().name, name);
+    }
+    assert!(aired_remote::wire::is_session_packet(&[3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(aired_remote::wire::is_session_packet(&[4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]));
+    assert!(!aired_remote::wire::is_session_packet(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(!aired_remote::wire::is_session_packet(&[3, 1, 0]));
 }

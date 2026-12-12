@@ -21,9 +21,30 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (x, y) in a.iter().zip(b) {
-        diff |= std::hint::black_box(x ^ y);
+        diff |= x ^ y;
+        // SAFETY: `diff` is a live local; reading it through a volatile read only stops the
+        // compiler from proving the loop can end early.
+        diff = unsafe { std::ptr::read_volatile(&diff) };
     }
-    std::hint::black_box(diff) == 0
+    diff == 0
+}
+
+/// Secret bytes this crate holds: overwritten with zeros when dropped, never printed.
+///
+/// Every copy of key material that this crate controls lives in one of these (or in a local
+/// that is wiped by hand before it goes out of scope).
+pub(crate) struct Secret<const N: usize>(pub(crate) [u8; N]);
+
+impl<const N: usize> Drop for Secret<N> {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+impl<const N: usize> fmt::Debug for Secret<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(secret)")
+    }
 }
 
 /// An X25519 key pair: a station's identity or a phone's.
@@ -31,7 +52,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// The private half never appears in `Debug` output, events or errors. It leaves this type
 /// only through [`Identity::private_bytes`], for the one file that stores it.
 pub struct Identity {
-    private: [u8; 32],
+    private: Secret<32>,
     public: [u8; 32],
 }
 
@@ -47,14 +68,17 @@ impl Identity {
 
     /// The key pair of a stored private key.
     #[must_use]
-    pub fn from_private(bytes: [u8; 32]) -> Identity {
-        Identity { private: bytes, public: noise::public_key(&bytes) }
+    pub fn from_private(mut bytes: [u8; 32]) -> Identity {
+        let identity = Identity { public: noise::public_key(&bytes), private: Secret(bytes) };
+        wipe(&mut bytes);
+        identity
     }
 
     /// The 32 private bytes, for storing in a file only the owner can read. Never log them.
+    /// The copy this gives out is the caller's to overwrite when it has been written.
     #[must_use]
     pub fn private_bytes(&self) -> [u8; 32] {
-        self.private
+        self.private.0
     }
 
     /// The public key.
@@ -70,13 +94,7 @@ impl Identity {
     }
 
     pub(crate) fn private(&self) -> &[u8; 32] {
-        &self.private
-    }
-}
-
-impl Drop for Identity {
-    fn drop(&mut self) {
-        wipe(&mut self.private);
+        &self.private.0
     }
 }
 
@@ -176,5 +194,20 @@ mod tests {
         }
         assert_eq!(identity.private_bytes(), expected);
         assert_eq!(identity.public(), Identity::from_private(expected).public());
+    }
+
+    #[test]
+    fn a_secret_is_overwritten_when_dropped_and_never_printed() {
+        let mut secret = std::mem::ManuallyDrop::new(Secret([0x5au8; 32]));
+        assert_eq!(format!("{:?}", *secret), "(secret)");
+        // SAFETY: dropped exactly once; the storage stays alive in the `ManuallyDrop`, and a
+        // byte array is still plain bytes after its owner's `Drop` has run.
+        unsafe { std::mem::ManuallyDrop::drop(&mut secret) };
+        assert_eq!(secret.0, [0u8; 32]);
+
+        let identity = Identity::from_private([7u8; 32]);
+        assert!(!format!("{identity:?}").contains("07, 07") && !format!("{identity:?}").contains("0707"));
+        assert!(constant_time_eq(&[1, 2, 3], &[1, 2, 3]));
+        assert!(!constant_time_eq(&[1, 2, 3], &[1, 2, 4]) && !constant_time_eq(&[1, 2], &[1, 2, 3]));
     }
 }

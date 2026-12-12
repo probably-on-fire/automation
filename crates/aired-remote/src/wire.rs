@@ -221,6 +221,14 @@ impl Probe {
     }
 }
 
+/// Whether a datagram claims to belong to a session that is up (type 3 or 4). A caller with
+/// several datagrams waiting hands these over before any other, so audio never waits behind
+/// a handshake. (Whether the claim is true is settled by the tag, later.)
+#[must_use]
+pub fn is_session_packet(datagram: &[u8]) -> bool {
+    datagram.len() >= HEADER_LEN && matches!(datagram[0], 3 | 4) && datagram[1] == 1
+}
+
 /// `hello`: the payload of handshake-1 (section 5).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Hello {
@@ -237,6 +245,12 @@ pub struct Hello {
     pub secret: [u8; 16],
     /// The phone's name as the person typed it.
     pub name: String,
+}
+
+impl Drop for Hello {
+    fn drop(&mut self) {
+        crate::keys::wipe(&mut self.secret);
+    }
 }
 
 impl std::fmt::Debug for Hello {
@@ -460,7 +474,18 @@ fn read_name(bytes: &[u8], at: usize) -> Result<String, WireError> {
         return Err(WireError::BadLength);
     }
     let name = bytes.get(at + 1..at + 1 + n).ok_or(WireError::BadLength)?;
-    Ok(String::from_utf8_lossy(name).into_owned())
+    // A name is shown to a person ("Allow this phone?"): nothing in it may move the cursor,
+    // break the line or turn the text around.
+    let clean: String = String::from_utf8_lossy(name).chars().filter(|c| !is_hidden(*c)).collect();
+    Ok(if clean.trim().is_empty() { "?".to_string() } else { clean })
+}
+
+/// Control characters, and the format characters that hide or reorder text.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
 }
 
 fn name_bytes(name: &str) -> Result<&[u8], WireError> {

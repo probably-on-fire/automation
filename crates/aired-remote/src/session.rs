@@ -12,9 +12,10 @@ use crate::wire::{CONTROL_MARK, HEADER_LEN, Header, MAX_PLAINTEXT, PacketType, S
 use crate::{MAX_DATAGRAM, Micros, PeerAddr};
 
 /// An end that has sent nothing for this long sends an empty control packet. The contract's
-/// bound is 1 s; half of it is used, because the other end calls the connection "reconnecting"
-/// after exactly 1 s of hearing nothing, and a keep-alive sent at 1 s would arrive too late.
-pub(crate) const KEEP_ALIVE: Micros = 500_000;
+/// bound is 1 s; 300 ms is used, because the other end calls the connection "reconnecting"
+/// after exactly 1 s of hearing nothing: a keep-alive sent at 1 s would arrive too late, and
+/// at 500 ms a single lost one would do the same. At 300 ms three in a row must be lost.
+pub(crate) const KEEP_ALIVE: Micros = 300_000;
 /// A bare acknowledgement is owed within 50 ms; it is sent after this, to leave the caller's
 /// timer some room.
 pub(crate) const ACK_DELAY: Micros = 20_000;
@@ -221,7 +222,7 @@ impl Session {
     }
 
     fn owe_ack(&mut self, now: Micros) {
-        let due = now + ACK_DELAY;
+        let due = now.saturating_add(ACK_DELAY);
         self.ack_due = Some(self.ack_due.map_or(due, |d| d.min(due)));
     }
 
@@ -260,7 +261,7 @@ impl Session {
 
     /// When [`Session::flush`] next has something to do.
     pub(crate) fn next_deadline(&self) -> Micros {
-        let mut at = self.last_tx + KEEP_ALIVE;
+        let mut at = self.last_tx.saturating_add(KEEP_ALIVE);
         if !self.unreliable.is_empty() {
             at = 0;
         }
@@ -281,8 +282,54 @@ impl Session {
         for i in 0..3 {
             start_packet(self.inbox.ack(), &mut plain);
             write_message(0, kind::BYE, &body, &mut plain);
-            self.seal(PacketType::Control, &plain, now + i * BYE_GAP, tx);
+            self.seal(PacketType::Control, &plain, now.saturating_add(i * BYE_GAP), tx);
         }
         self.last_tx = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::noise;
+
+    fn pair() -> (Session, Session) {
+        let station_key = [3u8; 32];
+        let mut m1 = [0u8; 200];
+        let (initiator, n1) =
+            noise::initiate(&[9u8; 32], &noise::public_key(&station_key), &[4u8; 32], b"hi", &mut m1).unwrap();
+        let mut payload = [0u8; 200];
+        let (responder, _) = noise::respond(&station_key, &[5u8; 32], &m1[..n1], &mut payload).unwrap();
+        let mut m2 = [0u8; 200];
+        let (station, n2, _) = responder.finish(b"yo", &mut m2).unwrap();
+        let (phone, _, _) = initiator.finish(&m2[..n2], &mut payload).unwrap();
+        let addr = PeerAddr { ip: [0; 16], port: 1, v6: false };
+        (Session::new(1, 2, phone, addr, 0), Session::new(2, 1, station, addr, 0))
+    }
+
+    /// A numbered message of a kind this version does not know is skipped, and acknowledged
+    /// like any other: that is how the protocol grows (section 7).
+    #[test]
+    fn an_unknown_numbered_kind_is_skipped_and_acknowledged() {
+        let (mut phone, mut station) = pair();
+        let mut tx = TxQueue::new();
+        assert_eq!(phone.outbox.push(200, vec![1, 2, 3]), Some(1));
+        let second = phone.send_reliable(&Message::LeaveAir { why: 0 });
+        assert_eq!(second, 2);
+        phone.flush(0, &mut tx);
+        let mut datagram = [0u8; MAX_DATAGRAM];
+        let (_, n) = tx.pop(0, &mut datagram).unwrap();
+        let (header, sealed) = Header::parse(&datagram[..n]).unwrap();
+        let mut plain = [0u8; MAX_PLAINTEXT];
+        let len = station.open(&header, sealed, phone.addr, 0, &mut plain).unwrap();
+        let got = station.receive_control(&plain[..len], 0);
+        assert_eq!(got, vec![(2, Message::LeaveAir { why: 0 })], "the unknown one is not handed over");
+        // The acknowledgement covers both.
+        station.flush(ACK_DELAY, &mut tx);
+        let (_, n) = tx.pop(ACK_DELAY, &mut datagram).unwrap();
+        let (header, sealed) = Header::parse(&datagram[..n]).unwrap();
+        let len = phone.open(&header, sealed, station.addr, ACK_DELAY, &mut plain).unwrap();
+        assert!(phone.receive_control(&plain[..len], ACK_DELAY).is_empty());
+        assert!(phone.outbox.is_acknowledged(1) && phone.outbox.is_acknowledged(2));
     }
 }

@@ -20,6 +20,15 @@ Owner-approved: `snow` 0.10.3 for the phone-to-station link (`aired-remote`), wi
 - Compiled into Aired (15 new packages): snow, blake2, chacha20poly1305, aead, cipher, inout, poly1305, universal-hash, ctutils, cmov, curve25519-dalek, curve25519-dalek-derive (build time), subtle, and at build time only rustc_version and semver (already in the list for other packages' optional features). digest, block-buffer, crypto-common, hybrid-array, typenum, chacha20, cpufeatures and cfg-if are compiled for it too and were already listed.
 - In Cargo.lock only, never compiled (Cargo locks every optional dependency of snow and of what it uses, switched on or not): base16ct, base64ct, blake3, constant_time_eq, cpubits, crypto-bigint, der, ecdsa, elliptic-curve, ff, fiat-crypto, getrandom 0.2.17, group, hkdf, hmac, p256, pkcs8, primefield, primeorder, ring, sec1, serdect, sha2, signature, spki, untrusted, wasi, windows-sys 0.52.0, windows-targets and its seven windows_* parts, wnaf, zeroize. ring (Apache-2.0 AND ISC) contains C and assembly; it is behind snow's `ring-resolver` feature, which Aired does not switch on.
 
+## Notices that must ship with the binaries (added with snow)
+
+BSD-3-Clause asks that a binary carries the copyright notice, the list of conditions and the disclaimer "in the documentation and/or other materials provided with the distribution". Two packages that are compiled into Aired through snow are under it, so their licence texts go into whatever ships with the programs, the same duty Aired already has for libopus below:
+
+- curve25519-dalek 5.1.0: BSD-3-Clause. Copyright (c) 2016-2021 isis agora lovecruft, (c) 2016-2021 Henry de Valence, (c) 2025-2026 The Beneficial AI Foundation (the first lines of the package's `LICENSE` file, which also carries notices for the code it derives from; ship the whole file).
+- subtle 2.6.1: BSD-3-Clause. Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence, and (c) 2016-2024 Isis Agora Lovecruft (the package's `LICENSE` file; ship the whole file).
+
+Take the texts from the packages' own `LICENSE` files in the Cargo registry at the locked versions, not from this summary. (Written by hand by track LIVE-C, 2026-12-11, fix round 1; scripts/dependency-licences.py does not write this section, so running the script again removes it until the script is taught to.)
+
 ## C libraries built from source
 
 - audiopus_sys 0.2.2: libopus 1.3.1 (static feature): BSD-3-Clause (opus/COPYING; Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin and others), subject to the royalty-free patent licences of Xiph.Org, Microsoft and Broadcom that COPYING names (IETF IPR disclosures 1524, 1914, 1526).

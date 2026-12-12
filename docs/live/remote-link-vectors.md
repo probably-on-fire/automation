@@ -116,14 +116,14 @@ can write them in or overrule them.
 
 | # | Call | Why | Cost if wrong |
 |---|---|---|---|
-| C1 | A keep-alive is sent after **500 ms** of sending nothing, not 1 s | 9.4 has the phone say "reconnecting" after exactly 1 s of hearing nothing; a keep-alive sent at 1 s arrives just too late, so an idle session (no return feed, no digest) would say "reconnecting" every second. 1 s stays the upper bound the contract sets | about 70 bytes a second on an idle session |
+| C1 | A keep-alive is sent after **300 ms** of sending nothing, not 1 s (500 ms in slice 1; at 500 ms one lost keep-alive on an idle link was enough for "reconnecting", now it takes three) | 9.4 has the phone say "reconnecting" after exactly 1 s of hearing nothing; a keep-alive sent at 1 s arrives just too late, so an idle session (no return feed, no digest) would say "reconnecting" every second. 1 s stays the upper bound the contract sets | about 120 bytes a second on an idle session |
 | C2 | A bare acknowledgement is sent after 20 ms (the contract says "within 50 ms") | leaves the caller's timer 30 ms of room | none |
 | C3 | An invite's secret is tied to the **first phone key that presents it**: that same key may present it again (its handshake-1 is sent to several addresses and again every second), any other key gets status 6. The person at the station is asked once | 10.2 says "marks it used"; taken literally the phone's own second copy of handshake-1 would be refused | none to security: the secret still admits one phone |
 | C4 | `hello` and `welcome` may be followed by bytes this version does not know; they are ignored | the same growth rule the contract gives feature bits and control kinds | a stricter reader would reject a later phone |
 | C5 | A readable handshake whose `hello` cannot be read (too short, a purpose that is neither 1 nor 2) is answered status 5, "wrong version", if at least its session number can be read; otherwise not at all | "always answered with a status" needs somewhere to send the answer | none |
 | C6 | `max_connected: 0` is how a station says "phone remotes are switched off" (status 4) | `StationConfig` in `tracks.md` has no other switch | track B may prefer not to run the core at all |
 | C7 | At most 8 phones wait to be allowed at once; a 9th gets status 3 | bounded memory; the contract gives no number | a classroom of phones pairing in the same ten minutes |
-| C8 | When all 8 half-open places are taken, a further readable handshake gets no answer (the phone tries again a second later) | "at most 8 half-open sessions exist" | a slower connect while someone replays handshakes at the limit of 5 a second |
+| C8 | When all 8 half-open places are taken by other phones' keys, a further readable handshake gets no answer (the phone tries again a second later). Since fix round 1 a phone key holds at most one place, so a recording cannot fill them | "at most 8 half-open sessions exist" | a slower connect when eight other phones are mid-handshake in the same 5 s |
 | C9 | Two phones that race for the last free place: the one whose session opens second is told `bye` with reason 5 and gets the plain "too many phones" when it tries again | the limit is checked when the handshake is answered and again when the session opens; half-open sessions must not count, or a replayed handshake could keep real phones out | a moment's wrong wording on the losing phone |
 | C10 | In an audio packet, a copy length with *back* 0, or *back* without a length, makes the packet invalid | "0 = no copy" covers only the whole field being 0 | a sender that does this loses those frames |
 | C11 | A control message of a known kind whose body is too short or holds a value that is not allowed is skipped like an unknown kind, and acknowledged if it was numbered | otherwise it would be sent again for ever | none |
@@ -134,3 +134,81 @@ can write them in or overrule them.
 | C16 | After the phone declared the drop itself, its microphone is withheld (frames flagged silence, no Opus packet) **until its `leave_air` is acknowledged**; then it sends real audio again, in standby. A late `air: on_air` from the station in between is not shown | "from that moment" has no stated end; the acknowledgement is when the station knows | none |
 | C17 | A phone that hears nothing for 1 s starts its new handshake whether or not it is on air; `continues` is set by the contract's four conditions and nothing else | a station that restarted can only be reached again by a handshake | one handshake's work per second of silence |
 | C18 | `Phone::set_battery` (not in `tracks.md`) carries the battery byte of `state` | V4 has a battery of 87; without it the byte is always 255 | none |
+
+C1, C3 and C8 contradict sentences of `remote-link.md` as written; they are put to the
+contract's owner in that file's last section, "Proposed amendments from LIVE-C" (A1 to A3).
+
+## 4. Fix round 1 (2026-12-11): limits, and what is wiped
+
+### 4.1 Unauthenticated packets: the numbers
+
+| What | Limit | Counted |
+|---|---|---|
+| Handshake-1 worked on (one key agreement or more each) | 20 a second in all | before any key agreement |
+| … from one IP address (the port does not matter) | 4 a second | before any key agreement |
+| The same handshake-1 again while its place exists: stored answer sent again | 20 a second in all, 4 a second per IP address | after one BLAKE2s hash; not counted as work |
+| New answers to an accepted session handshake (status 0) | 2 a second per phone key | after reading it |
+| Any other answer (status 1 and the refusals 2 to 7) | 5 a second in all, 1 a second per IP address | after reading it |
+| Half-open places | 8 in all, **2 per phone key** (a third takes the older), 5 s | |
+| Probe answers | 10 a second in all | |
+| Handshake-2 the phone works on | 20 a second per attempt | before any key agreement |
+
+"A second" is any second: each limit remembers the times of its last N passes, so there is
+no window edge to burst across. Why these numbers: a handshake-1 costs the station about
+0.1 to 0.2 ms of one core (three X25519 operations); 20 a second is under half a percent of
+a core, and a real station sees a handshake when a phone connects or changes network, a few
+an hour. 4 per address lets a phone send its handshake to several of the station's
+addresses and retry, and leaves 16 of the 20 for everyone else when one address floods.
+
+**Under a flood, new connections suffer and existing sessions do not.** Packets of a session
+that is up never touch these limits (they are told apart by their type byte and found by
+session number, one table lookup and one tag check), and `wire::is_session_packet` lets a
+caller hand them over first. A flood from one address leaves other phones able to connect.
+A recording of a real handshake-1 played back, at any rate and from any addresses, costs one
+key agreement every 5 s and one of its own phone's two places; other phones and that phone
+itself still connect. A flood of *different* packets from many addresses (20 a second or
+more, which on the open internet means forged source addresses) can use up the 20 and so
+delay new connections for as long as it lasts; it cannot end, stall or take over a session,
+and a phone that is on air stays on air.
+
+The controller's ruling was one place per phone key. The code gives two, on purpose: with
+one, a recording played back fast replaces the phone's own new handshake in the few
+milliseconds before the phone's first transport packet arrives, and the phone never gets
+in. With two, the recording sits in one and the phone uses the other. One recording still
+holds exactly one place, which is what the ruling was for.
+
+`hello` carries no time and no counter, so nothing of the kind is enforced; see amendment A4
+in `remote-link.md` for the proposed change and for what a recording can still do without it.
+
+### 4.2 Key material: what is overwritten and what is not
+
+Overwritten when dropped (a volatile write of zeros, then a compiler fence):
+
+- the long-term private key (`Identity`, held once in a `Secret<32>`; never copied per
+  handshake: `snow`'s builder borrows it),
+- each handshake's ephemeral private key (ours in a `Secret<32>`; the copy `snow` holds, see
+  below),
+- invite secrets (`Invite`, `Hello`, the station's invite table, half-open sessions),
+- the plaintext `hello` an attempt keeps for re-sending, and handshake scratch buffers,
+- the private keys and the two transport keys **inside `snow`'s own objects**: our resolver
+  hands `snow` its X25519 and ChaCha20-Poly1305 objects wrapped, and the wrapper's `Drop`
+  sets an all-zero key over the real one.
+
+Not overwritten, because it lives in `snow` 0.10.3 and its interface gives no way in (and
+`snow` 0.10.3 has **no `zeroize` feature**; the slice 1 report was wrong to say it had):
+
+- the handshake's chaining key `ck` and hash `h` in `SymmetricState` (32 bytes each; `ck`
+  with the transcript gives the transport keys of that one session),
+- temporaries on the stack: the 32-byte result of each X25519 in `HandshakeState` (`dh_out`),
+  the scalar copies inside `Dh25519::set`/`dh`, HMAC/HKDF pads and outputs in the BLAKE2s
+  code, the two transport keys as they are returned from `split`,
+- ChaCha20-Poly1305's per-packet key stream and Poly1305 key (inside the `chacha20poly1305`
+  package),
+- and the overwrite of `snow`'s key holders goes through `set(&[0; 32])`, an ordinary write
+  the compiler could in theory remove when the object is freed right after (it does not
+  today: the call goes through a `Box<dyn …>`, which it cannot see through).
+
+All of these are per-session values that live for the length of one handshake (well under a
+millisecond of work) or one session. The long-term private key is in none of them. The way
+to close the rest is in `snow` (a `zeroize` feature upstream) or a hand-written Noise IK;
+neither was in this round's remit.

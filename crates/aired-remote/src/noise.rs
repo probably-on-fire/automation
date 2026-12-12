@@ -54,7 +54,89 @@ impl Drop for OneKey {
     }
 }
 
-/// `snow`'s own pure-Rust primitives, with the random source replaced by [`OneKey`].
+/// `snow`'s X25519 with one addition: when it is dropped, the private key it holds is
+/// overwritten. `snow` keeps one of these for the long-term key and one for the one-time key
+/// of every handshake, and never clears them itself.
+struct WipingDh(Box<dyn Dh>);
+
+impl Dh for WipingDh {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn pub_len(&self) -> usize {
+        self.0.pub_len()
+    }
+    fn priv_len(&self) -> usize {
+        self.0.priv_len()
+    }
+    fn set(&mut self, privkey: &[u8]) {
+        self.0.set(privkey);
+    }
+    fn generate(&mut self, rng: &mut dyn Random) -> Result<(), snow::Error> {
+        self.0.generate(rng)
+    }
+    fn pubkey(&self) -> &[u8] {
+        self.0.pubkey()
+    }
+    fn privkey(&self) -> &[u8] {
+        self.0.privkey()
+    }
+    fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
+        self.0.dh(pubkey, out)
+    }
+    fn dh_len(&self) -> usize {
+        self.0.dh_len()
+    }
+}
+
+impl WipingDh {
+    /// Overwrites the private key where it lies. The only way in is to set another key.
+    fn scrub(&mut self) {
+        self.0.set(&[0u8; 32]);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for WipingDh {
+    fn drop(&mut self) {
+        self.scrub();
+    }
+}
+
+/// `snow`'s ChaCha20-Poly1305 with the same addition: the key is overwritten on drop. The
+/// handshake's cipher and both transport ciphers of every session are these.
+struct WipingCipher(Box<dyn Cipher>);
+
+impl Cipher for WipingCipher {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn set(&mut self, key: &[u8; 32]) {
+        self.0.set(key);
+    }
+    fn encrypt(&self, nonce: u64, authtext: &[u8], plaintext: &[u8], out: &mut [u8]) -> usize {
+        self.0.encrypt(nonce, authtext, plaintext, out)
+    }
+    fn decrypt(&self, nonce: u64, authtext: &[u8], ciphertext: &[u8], out: &mut [u8]) -> Result<usize, snow::Error> {
+        self.0.decrypt(nonce, authtext, ciphertext, out)
+    }
+}
+
+impl WipingCipher {
+    fn scrub(&mut self) {
+        self.0.set(&[0u8; 32]);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for WipingCipher {
+    fn drop(&mut self) {
+        self.scrub();
+    }
+}
+
+/// `snow`'s own pure-Rust primitives, with the random source replaced by [`OneKey`] and the
+/// key-holding ones wrapped so they clear themselves.
 struct Resolver {
     ephemeral: [u8; 32],
 }
@@ -64,13 +146,13 @@ impl CryptoResolver for Resolver {
         Some(Box::new(OneKey { key: self.ephemeral, used: false }))
     }
     fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {
-        DefaultResolver.resolve_dh(choice)
+        Some(Box::new(WipingDh(DefaultResolver.resolve_dh(choice)?)))
     }
     fn resolve_hash(&self, choice: &HashChoice) -> Option<Box<dyn Hash>> {
         DefaultResolver.resolve_hash(choice)
     }
     fn resolve_cipher(&self, choice: &CipherChoice) -> Option<Box<dyn Cipher>> {
-        DefaultResolver.resolve_cipher(choice)
+        Some(Box::new(WipingCipher(DefaultResolver.resolve_cipher(choice)?)))
     }
 }
 
@@ -85,14 +167,33 @@ fn builder<'a>(ephemeral: &[u8; 32]) -> Result<Builder<'a>, NoiseFailed> {
     Ok(Builder::with_resolver(params, Box::new(Resolver { ephemeral: *ephemeral })))
 }
 
+fn wiping_dh() -> Option<WipingDh> {
+    Some(WipingDh(DefaultResolver.resolve_dh(&DHChoice::Curve25519)?))
+}
+
 /// The X25519 public key of a private key.
 pub(crate) fn public_key(private: &[u8; 32]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    if let Some(mut dh) = DefaultResolver.resolve_dh(&DHChoice::Curve25519) {
+    if let Some(mut dh) = wiping_dh() {
         dh.set(private);
         out.copy_from_slice(&dh.pubkey()[..32]);
     }
     out
+}
+
+/// Whether a public key is one of the few "low-order" values with which every key agreement
+/// gives the same all-zero secret. Such a key is nobody's identity: a handshake that names it
+/// is refused. (X25519 clears the cofactor, so one agreement with any private key shows it.)
+pub(crate) fn is_low_order(public: &[u8; 32]) -> bool {
+    let Some(mut dh) = wiping_dh() else { return true };
+    let mut probe = [0x55u8; 32];
+    dh.set(&probe);
+    wipe(&mut probe);
+    let mut shared = [0xffu8; 32];
+    let failed = dh.dh(public, &mut shared).is_err();
+    let zero = crate::keys::constant_time_eq(&shared, &[0u8; 32]);
+    wipe(&mut shared);
+    failed || zero
 }
 
 /// BLAKE2s-256 of `data`.
@@ -205,6 +306,9 @@ pub(crate) fn respond(
         Some(key) if key.len() == 32 => phone_key.copy_from_slice(key),
         _ => return Err(NoiseFailed),
     }
+    if is_low_order(&phone_key) {
+        return Err(NoiseFailed);
+    }
     Ok((Responder { state, phone_key }, n))
 }
 
@@ -233,4 +337,71 @@ fn handshake_hash(state: &HandshakeState) -> [u8; 32] {
         out.copy_from_slice(hash);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The well-known low-order points of Curve25519 (and two ordinary keys that are not).
+    #[test]
+    fn low_order_keys_are_told_apart() {
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        let mut p_minus_1 = [0xffu8; 32];
+        p_minus_1[0] = 0xec;
+        p_minus_1[31] = 0x7f;
+        let mut p = p_minus_1;
+        p[0] = 0xed;
+        let mut p_plus_1 = p_minus_1;
+        p_plus_1[0] = 0xee;
+        for (name, key) in [("zero", [0u8; 32]), ("one", one), ("p-1", p_minus_1), ("p", p), ("p+1", p_plus_1)] {
+            assert!(is_low_order(&key), "{name}");
+        }
+        assert!(!is_low_order(&public_key(&[7u8; 32])));
+        assert!(!is_low_order(&public_key(&[0x20u8; 32])));
+    }
+
+    /// A handshake that names a low-order key as the phone's identity is not readable.
+    #[test]
+    fn a_handshake_from_a_low_order_identity_is_refused() {
+        // A phone whose private key is such that... there is none: so the check is shown on
+        // the function `respond` relies on, and on an ordinary handshake still passing.
+        let station = [3u8; 32];
+        let station_public = public_key(&station);
+        let mut message = [0u8; 200];
+        let (_, n) = initiate(&[9u8; 32], &station_public, &[4u8; 32], b"hello", &mut message).unwrap();
+        let mut payload = [0u8; 200];
+        let (responder, len) = respond(&station, &[5u8; 32], &message[..n], &mut payload).unwrap();
+        assert_eq!(&payload[..len], b"hello");
+        assert_eq!(responder.phone_key, public_key(&[9u8; 32]));
+    }
+
+    /// What `Drop` does to the key holders inside `snow`: afterwards the key is gone from
+    /// where it lay.
+    #[test]
+    fn the_key_holders_inside_snow_are_scrubbed() {
+        let mut dh = wiping_dh().unwrap();
+        dh.set(&[0x42; 32]);
+        assert_eq!(dh.privkey(), &[0x42; 32]);
+        dh.scrub();
+        assert_eq!(dh.privkey(), &[0u8; 32]);
+
+        let resolver = Resolver { ephemeral: [1; 32] };
+        let mut cipher = resolver.resolve_cipher(&CipherChoice::ChaChaPoly).unwrap();
+        let mut zero = resolver.resolve_cipher(&CipherChoice::ChaChaPoly).unwrap();
+        cipher.set(&[0x42; 32]);
+        zero.set(&[0u8; 32]);
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        cipher.encrypt(1, &[], b"sixteen byte msg", &mut a);
+        zero.encrypt(1, &[], b"sixteen byte msg", &mut b);
+        assert_ne!(a, b);
+        // The resolver hands out the wiping kind: its `Drop` runs `scrub`. Shown on one made
+        // by hand, since a dropped box cannot be looked into.
+        let mut wiping = WipingCipher(DefaultResolver.resolve_cipher(&CipherChoice::ChaChaPoly).unwrap());
+        wiping.set(&[0x42; 32]);
+        wiping.scrub();
+        wiping.encrypt(1, &[], b"sixteen byte msg", &mut a);
+        assert_eq!(a, b, "after the scrub it encrypts as the all-zero key does");
+    }
 }

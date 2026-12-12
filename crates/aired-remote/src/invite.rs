@@ -73,6 +73,12 @@ impl fmt::Debug for Invite {
     }
 }
 
+impl Drop for Invite {
+    fn drop(&mut self) {
+        crate::keys::wipe(&mut self.secret);
+    }
+}
+
 impl Invite {
     /// Reads the text of a QR code or link. Parameters this version does not know (a relay's
     /// `r=`, later) are ignored.

@@ -637,3 +637,84 @@ send `live_may_start` or `closure`, delete a stream, or change `silence_seconds`
 | F | after C | downloads not approved yet |
 | H | after D's `closure` command and its own page | — |
 | E, I | not now | — |
+
+---
+
+## Proposed amendments from LIVE-C
+
+*Written by track LIVE-C (fix round 1, 2026-12-11) for the contract's owner to fold in or
+overrule. Nothing above this line was changed. This is what `aired-remote` on branch
+`live/c` really offers; track B and the test client should build against this.*
+
+### The two ends are two objects each
+
+The security review (I6) found that one object doing handshakes and audio forces a lock
+between the socket thread and the audio thread. So:
+
+```rust
+impl Station {
+    pub fn new(identity: Identity, cfg: StationConfig, random: Box<dyn FnMut(&mut [u8]) + Send>)
+        -> (Station, StationAudio);
+}
+impl StationAudio {                 // Send; owned by the thread that mixes
+    pub fn pull_block(&mut self, phone: PhoneId, now: Micros, out: &mut [f32; 960]) -> PullInfo;
+    pub fn push_return(&mut self, phone: PhoneId, now: Micros, pcm: &[f32; 960]) -> bool;
+}
+impl Phone {
+    pub fn new(identity: Identity, name: String, random: Box<dyn FnMut(&mut [u8]) + Send>)
+        -> (Phone, PhoneAudio);
+}
+impl PhoneAudio {                   // Send; owned by the thread that captures and plays
+    pub fn push_mic(&mut self, now: Micros, pcm: &[f32]) -> bool;
+    pub fn pull_return(&mut self, now: Micros, out: &mut [f32]);
+}
+```
+
+- `pull_block`, `push_return`, `push_mic` and `pull_return` are gone from `Station` and
+  `Phone`. Everything else stays where it was.
+- The audio halves never allocate, lock or do a handshake (`tests/audio_alloc.rs` counts).
+  They encode; the other half encrypts and sends. The two share fixed-size state only.
+- **The wake rule.** A push that returns `true` has put a frame in a small queue (8 frames a
+  phone) for the other half. The thread that owns `Station`/`Phone` must then call
+  `poll_transmit` soon: wake it, or let it wake every 5 ms while a phone is connected.
+  `next_timeout` returns a time that is not in the future while a frame waits. If nobody
+  calls for 160 ms the queue is full and further frames are lost (as if the network lost
+  them).
+- **Audio first.** `aired_remote::wire::is_session_packet(datagram) -> bool` says whether a
+  datagram claims to belong to a session that is up. A caller that has read several
+  datagrams from its socket hands those to `handle_datagram` before the others. Handshake
+  work is budgeted inside the core (20 a second in all, 4 a second per IP address), so even
+  a caller that does not sort spends at most about 20 key agreements a second on strangers.
+
+### Other things track B needs to know
+
+- `pub const MAX_CONNECTED: u8 = 32`: `StationConfig.max_connected` above that is treated as
+  32 (the audio half has a fixed table).
+- `StationEvent::AirLink { phone, change }` (stalled, with the grace left; returned;
+  dropped): the drop rule runs inside the core. `Station::set_air(…)` with an on-air state
+  arms it; it counts from the time of the last call that was given a time
+  (`handle_datagram`, `handle_timeout`, `poll_transmit`), so call one of those first if the
+  loop has been asleep.
+- `Station::restore_grant(phone, now, since_last_on_air_ms) -> bool`: how `aired-live` hands
+  a grant back after its own restart.
+- `Station::set_devices` acts at once: a phone that is no longer in the list, or is now
+  revoked, loses its live session (`AirLink::Dropped` if it was on air, then `Closed` with
+  why 3), any half-open handshake and any restored grant. Call it **before** `paired(phone,
+  0)`: allowing a phone that is not in the list is carried out as a refusal.
+- `StationEvent::PairRequest` is emitted once per waiting phone, when that phone's session
+  opens (not at its handshake), and carries the invite's secret so the caller can tell which
+  invite was used; `Debug` output hides it. Do not log the event's fields by hand.
+- Event order when a phone reconnects: `Closed { why: 4 }` for the old session, then
+  `Connected { continues }` for the new one, both for the same `PhoneId`. Only `continues:
+  false` means the grant is gone (and then `AirLink::Dropped` comes first).
+- `StationEvent::LeaveAir` can arrive twice for one press (the phone sends it again on a new
+  session if the first was not acknowledged). The second is dropped by the core when it is
+  still in the queue behind the first; otherwise the caller sees it and should treat it as
+  "already done".
+- The event queue holds 1024 events. When the caller does not poll and it fills, the oldest
+  event that is only information is thrown away to make room; events that take a phone off
+  air or end something (`LeaveAir`, `AirLink`, `Closed`, `PairRequest`, `Connected`) are
+  kept, up to 4096, after which the caller is far too late for anything to be right.
+- A random source that returns zeros makes `Phone::connect`/`pair` fail with a plain
+  sentence and makes the station answer no handshake; neither hangs.
+- `Phone::set_battery(percent)` carries the battery byte of `state`.

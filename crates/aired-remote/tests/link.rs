@@ -65,14 +65,14 @@ eff68a4ba8a49417ff56474ee201";
 
     let mut phone_script = key(0x40).to_vec();
     phone_script.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-    let mut phone = Phone::new(phone_identity, "Test phone".to_string(), scripted(phone_script));
+    let (mut phone, _phone_audio) = Phone::new(phone_identity, "Test phone".to_string(), scripted(phone_script));
     phone.set_route(true, false);
     phone.open_mic(false);
     phone.set_battery(Some(87));
 
     let mut station_script = key(0x60).to_vec();
     station_script.extend_from_slice(&[0xa1, 0xb2, 0xc3, 0xd4]);
-    let mut station = Station::new(station_identity, config(5000), scripted(station_script));
+    let (mut station, _station_audio) = Station::new(station_identity, config(5000), scripted(station_script));
     station.set_devices(vec![KnownDevice { key: phone_key, name: "Test phone".into(), revoked: false }]);
 
     let paired = PairedStation { id: "wxyz-fm".into(), name: "WXYZ-FM".into(), key: station_key, addresses: vec![station_addr] };
@@ -135,7 +135,7 @@ fn connect_then_live_both_ways() {
 
     w.run_for(3 * SECOND);
     let mut block = [1.0f32; 960];
-    let info = w.station.pull_block(id, w.now, &mut block);
+    let info = w.station_audio.pull_block(id, w.now, &mut block);
     assert!(info.since_last_playable_ms <= 20, "{info:?}");
     assert_eq!(info.peak_db, -12.0);
     assert!(!info.muted && !info.silent_flag);
@@ -159,12 +159,12 @@ fn connect_then_live_both_ways() {
     // Mute acts in the phone at once; the frames keep coming and say why they are quiet.
     w.phones[0].phone.set_mute(true, false);
     w.run_for(100 * MS);
-    let info = w.station.pull_block(id, w.now, &mut block);
+    let info = w.station_audio.pull_block(id, w.now, &mut block);
     assert!(info.muted && info.since_last_playable_ms <= 20 && info.peak_db == -12.0, "{info:?}");
     w.phones[0].phone.set_mute(false, false);
     w.phones[0].phone.set_mute(true, true);
     w.run_for(100 * MS);
-    assert!(w.station.pull_block(id, w.now, &mut block).muted);
+    assert!(w.station_audio.pull_block(id, w.now, &mut block).muted);
     assert!(w.station_events_since(t0).iter().any(|e| matches!(e, StationEvent::PhoneState { interrupted: true, .. })));
     assert!(air_links(&w.station_events_since(t0)).is_empty(), "muted is quiet on purpose, not gone");
 }
@@ -312,8 +312,7 @@ fn a_continuing_handshake_keeps_the_grant_and_a_fresh_one_never_does() {
     w.connect_with_mic(0);
     on_air(&mut w, 0);
     let t0 = w.now;
-    w.phones[0].phone = Phone::new(Identity::from_private(key(0x20)), "Phone 0".into(), Rng::source(99));
-    w.phones[0].events.clear();
+    w.restart_phone(0, 99);
     w.connect_with_mic(0);
     let events = w.station_events_since(t0);
     assert!(events.iter().any(|e| matches!(e, StationEvent::Connected { continues: false, .. })), "{events:?}");
@@ -399,7 +398,7 @@ fn the_phone_takes_itself_off_air_when_it_cannot_hear_the_station() {
     w.net.blackout_to_phone = true;
     w.run_for(4900 * MS);
     let mut block = [0f32; 960];
-    assert!(!w.station.pull_block(id, w.now, &mut block).silent_flag, "still sending its microphone");
+    assert!(!w.station_audio.pull_block(id, w.now, &mut block).silent_flag, "still sending its microphone");
     w.run_for(300 * MS);
 
     let timed: Vec<(u64, &PhoneEvent)> =
@@ -423,7 +422,7 @@ fn the_phone_takes_itself_off_air_when_it_cannot_hear_the_station() {
     assert!((4980..=5020).contains(&dropped), "off after {dropped} ms");
 
     // From that moment its microphone is withheld, and the station is told to take it off.
-    let info = w.station.pull_block(id, w.now, &mut block);
+    let info = w.station_audio.pull_block(id, w.now, &mut block);
     assert!(info.silent_flag && info.since_last_playable_ms <= 20, "{info:?}");
     let events = w.station_events_since(t0);
     assert!(events.iter().any(|e| matches!(e, StationEvent::LeaveAir { why: 2, .. })), "{events:?}");
@@ -454,7 +453,7 @@ fn the_phone_takes_itself_off_air_when_it_cannot_hear_the_station() {
     let phone = w.phone_events_since(0, t0);
     assert_eq!(connection_states(&phone).last(), Some(&ConnectionState::Direct));
     assert!(!phone.iter().any(|e| matches!(e, PhoneEvent::Air { state: AirState::OffDropped, .. })));
-    assert!(!w.station.pull_block(id, w.now, &mut block).silent_flag);
+    assert!(!w.station_audio.pull_block(id, w.now, &mut block).silent_flag);
     assert!(!w.station_events_since(t0).iter().any(|e| matches!(e, StationEvent::LeaveAir { .. })));
 
     // With the station's grace at 0 the phone's own rule still waits a full second.
@@ -590,7 +589,7 @@ fn pairing_with_an_invite_and_a_person_who_allows_it() {
     assert_eq!(w.phones[sam].phone.request_air(false), 0);
     assert_eq!(w.phones[sam].phone.command("{}"), 0);
     let mut block = [0f32; 960];
-    assert_eq!(w.station.pull_block(id, w.now, &mut block).since_last_playable_ms, u32::MAX);
+    assert_eq!(w.station_audio.pull_block(id, w.now, &mut block).since_last_playable_ms, u32::MAX);
     w.station.set_air(id, AirState::OnAir, 0, 0, 0, "");
     w.run_for(SECOND);
     assert!(!w.phones[sam].events.iter().any(|(_, e)| matches!(e, PhoneEvent::Air { .. })), "not while waiting");
@@ -617,7 +616,7 @@ fn pairing_with_an_invite_and_a_person_who_allows_it() {
     // What the phone said about itself while it waited is told now, after `Connected`.
     assert!(matches!(w.station_events.last().unwrap().1, StationEvent::PhoneState { mic_open: true, .. }));
     // Now it is an ordinary session: audio arrives, and it may ask to go on air.
-    assert!(w.station.pull_block(id, w.now, &mut block).since_last_playable_ms <= 20);
+    assert!(w.station_audio.pull_block(id, w.now, &mut block).since_last_playable_ms <= 20);
     let number = w.phones[sam].phone.request_air(true);
     assert_ne!(number, 0);
     w.run_for(200 * MS);
@@ -752,7 +751,7 @@ fn every_refusal_has_its_status_and_its_sentence() {
     assert!(w.station_events.iter().any(|(_, e)| matches!(e, StationEvent::Refused { status: 3, .. })));
     // A phone that is already connected may always connect again (it replaces itself).
     let now = w.now;
-    w.phones[0].phone = Phone::new(Identity::from_private(key(0x20)), "Phone 0".into(), Rng::source(5));
+    w.restart_phone(0, 5);
     let station = w.paired_station();
     w.phones[0].phone.connect(now, &station, &[]);
     w.run_for(SECOND);
@@ -843,53 +842,66 @@ fn probes_are_answered_only_for_this_station_and_at_most_ten_a_second() {
 
 // ---- hostile input ---------------------------------------------------------------------------
 
-#[test]
-fn handshake_answers_are_limited_and_half_open_sessions_disturb_nothing() {
-    let mut w = World::new(50, config(5000), 2);
-    w.connect_with_mic(0);
-    on_air(&mut w, 0);
-    // Record phone 1's handshake-1 without letting it arrive.
+/// Records phone `i`'s handshake-1 without letting it reach the station.
+fn record_handshake(w: &mut World, i: usize) -> Vec<u8> {
+    let (kept, blocked) = (w.net.keep_sent, w.net.blackout_to_station);
     w.net.keep_sent = true;
     w.net.blackout_to_station = true;
-    w.connect(1);
-    w.run_for(100 * MS);
+    let from = w.net.sent.len();
+    w.connect(i);
+    w.run_for(50 * MS);
     let now = w.now;
-    w.phones[1].phone.disconnect(now);
-    w.net.blackout_to_station = false;
-    let recorded = w.net.sent.iter().find(|(_, _, _, _, d)| d[0] == 1).unwrap().4.clone();
-    // Phone 0's own handshake-1 is in nobody's hands; an attacker replays phone 1's.
-    w.net.sent.clear();
-    let t0 = w.now;
+    w.phones[i].phone.disconnect(now);
+    w.run_for(200 * MS);
+    let recorded = w.net.sent[from..].iter().find(|s| s.4[0] == 1).unwrap().4.clone();
+    w.net.keep_sent = kept;
+    w.net.blackout_to_station = blocked;
+    w.phones[i].events.clear();
+    recorded
+}
 
-    // Twenty copies at once, each from another address: five answers.
-    for i in 0..20 {
+fn handshake_answers(w: &World) -> usize {
+    w.net.sent.iter().filter(|(_, dir, _, _, d)| *dir == Dir::ToPhone && d[0] == 2).count()
+}
+
+/// What a recording of a paired phone's handshake-1 can and cannot do when it is played
+/// back: it is answered within fixed limits, never with more than it brought, and it opens
+/// nothing.
+#[test]
+fn a_replayed_handshake_is_answered_within_limits_and_opens_nothing() {
+    let mut w = World::new(50, config(5000), 2);
+    let work = w.count_station_work(config(5000), 2);
+    w.connect_with_mic(0);
+    on_air(&mut w, 0);
+    let recorded = record_handshake(&mut w, 1);
+    w.run_for(6 * SECOND);
+    w.net.keep_sent = true;
+    w.net.sent.clear();
+    let (t0, work0) = (w.now, work.load(std::sync::atomic::Ordering::Relaxed));
+
+    // A hundred copies at once, each from another address: the station does the costly part
+    // once and gives that one answer again to twenty more, and to no more than that.
+    for i in 0..100 {
         w.net.inject(w.now, addr(120 + i, 6000), w.station_addr, &recorded);
     }
     w.run_for(200 * MS);
-    let answers = |w: &World| w.net.sent.iter().filter(|(_, dir, _, _, d)| *dir == Dir::ToPhone && d[0] == 2).count();
-    assert_eq!(answers(&w), 5, "five answers a second in all");
-    // The same address five times in the next second: one answer.
+    assert_eq!(handshake_answers(&w), 21, "the answer, and twenty a second sent again");
+    assert_eq!(work.load(std::sync::atomic::Ordering::Relaxed) - work0, 1, "one key agreement, not twenty");
+    let first = w.net.sent.iter().find(|s| s.4[0] == 2).unwrap().4.clone();
+    assert!(w.net.sent.iter().filter(|s| s.4[0] == 2).all(|s| s.4 == first), "the same answer every time");
+    // One address, ten times in the next second: four.
     w.run_until(t0 + 1100 * MS);
-    for _ in 0..5 {
-        w.net.inject(w.now, addr(200, 6000), w.station_addr, &recorded);
+    for port in 0..10 {
+        w.net.inject(w.now, addr(119, 7000 + port), w.station_addr, &recorded);
     }
     w.run_for(200 * MS);
-    assert_eq!(answers(&w), 6, "one a second per address");
-    // Keep going: never more than 8 half-open sessions, so answers stop at 8 until they expire.
-    for i in 0..10 {
-        w.net.inject(w.now, addr(140 + i, 6000), w.station_addr, &recorded);
-    }
-    w.run_for(900 * MS);
-    for i in 0..10 {
-        w.net.inject(w.now, addr(160 + i, 6000), w.station_addr, &recorded);
-    }
-    w.run_for(900 * MS);
-    assert_eq!(answers(&w), 8, "eight half-open sessions at most");
-    // After 5 s they are forgotten and there is room again.
+    assert_eq!(handshake_answers(&w), 25, "four a second from one address, whatever the port");
+    // After 5 s the half-open session is forgotten; the recording then makes one again.
     w.run_until(t0 + 8 * SECOND);
-    w.net.inject(w.now, addr(190, 6000), w.station_addr, &recorded);
+    w.net.inject(w.now, addr(119, 6000), w.station_addr, &recorded);
     w.run_for(200 * MS);
-    assert_eq!(answers(&w), 9);
+    assert_eq!(handshake_answers(&w), 26);
+    assert_eq!(work.load(std::sync::atomic::Ordering::Relaxed) - work0, 2);
 
     // None of it meant anything: nobody connected, nobody was closed, phone 0 is still on air.
     let events = w.station_events_since(t0);
@@ -897,9 +909,230 @@ fn handshake_answers_are_limited_and_half_open_sessions_disturb_nothing() {
     assert!(air_links(&w.station_events_since(0)).is_empty());
     let mut block = [0f32; 960];
     let id = w.phones[0].id;
-    assert!(w.station.pull_block(id, w.now, &mut block).since_last_playable_ms <= 20);
+    assert!(w.station_audio.pull_block(id, w.now, &mut block).since_last_playable_ms <= 20);
     // And every answer was smaller than what provoked it.
-    assert!(w.net.sent.iter().filter(|(_, _, _, _, d)| d[0] == 2).all(|(_, _, _, _, d)| d.len() < recorded.len()));
+    assert!(w.net.sent.iter().filter(|s| s.4[0] == 2).all(|s| s.4.len() < recorded.len()));
+}
+
+/// A stranger with no key sends handshake-1 packets that cannot be read, as fast as it
+/// likes. The station does a bounded amount of work, the phone on air is not disturbed, and
+/// (when the flood comes from one address) another phone still connects.
+#[test]
+fn a_flood_of_unreadable_handshakes_costs_a_bounded_amount() {
+    let mut w = World::new(53, config(5000), 2);
+    let work = w.count_station_work(config(5000), 2);
+    w.connect_with_mic(0);
+    on_air(&mut w, 0);
+    let mut rng = Rng(0xF100D);
+    let junk = |rng: &mut Rng| {
+        let mut d = vec![0u8; 150];
+        rng.fill(&mut d);
+        d[..14].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        d
+    };
+
+    // 20 000 in two seconds from two hundred addresses.
+    let (t0, work0) = (w.now, work.load(std::sync::atomic::Ordering::Relaxed));
+    for step in 0..100u64 {
+        for n in 0..200u8 {
+            let d = junk(&mut rng);
+            w.net.inject(w.now, addr(n, 6000 + step as u16), w.station_addr, &d);
+        }
+        w.run_for(20 * MS);
+    }
+    let done = work.load(std::sync::atomic::Ordering::Relaxed) - work0;
+    assert!(done <= 60, "{done} key agreements for 20 000 packets in 2 s: the budget is 20 a second");
+    assert!(done >= 20, "{done}: the budget is used, not zero");
+    assert!(w.station_events_since(t0).is_empty(), "{:?}", w.station_events_since(t0));
+    assert!(air_links(&w.station_events_since(0)).is_empty(), "the phone on air never stalled");
+
+    // The same from one address: 4 a second, and the rest of the budget is everyone else's.
+    w.run_for(2 * SECOND);
+    let (t1, work1) = (w.now, work.load(std::sync::atomic::Ordering::Relaxed));
+    for step in 0..100u64 {
+        for _ in 0..100 {
+            let d = junk(&mut rng);
+            w.net.inject(w.now, addr(66, 6000 + step as u16), w.station_addr, &d);
+        }
+        if step == 10 {
+            w.connect_with_mic(1);
+        } else {
+            w.run_for(20 * MS);
+        }
+    }
+    let done = work.load(std::sync::atomic::Ordering::Relaxed) - work1;
+    assert!(done <= 4 * 4 + 2, "{done} key agreements: 4 a second for the flooding address, 1 for the phone");
+    let connected: Vec<_> = w.station_events.iter().filter(|(t, e)| *t >= t1 && matches!(e, StationEvent::Connected { .. })).collect();
+    assert_eq!(connected.len(), 1, "phone 1 got in during the flood");
+    assert!((connected[0].0 - t1) / MS < 700);
+    assert!(air_links(&w.station_events_since(0)).is_empty());
+}
+
+/// An attacker holds a recording of phone 1's handshake-1 and plays it back fifty times a
+/// second from made-up addresses. One recording holds one place (phone 1's own), so another
+/// phone connects as if nothing were going on; phone 0's live session is not touched, not
+/// even by a recording of its own handshake; and phone 1 itself still gets in.
+#[test]
+fn a_real_phone_gets_in_while_a_recording_is_replayed() {
+    let mut w = World::new(54, config(5000), 3);
+    w.net.keep_sent = true;
+    w.connect_with_mic(0);
+    on_air(&mut w, 0);
+    let own = w.net.sent.iter().find(|s| s.4[0] == 1).unwrap().4.clone();
+    w.net.keep_sent = false;
+    let recorded = record_handshake(&mut w, 1);
+    w.run_for(6 * SECOND);
+    let t0 = w.now;
+    let mut rng = Rng(0xA77);
+    let step = |w: &mut World, rng: &mut Rng| {
+        // 20 ms of the attack: one playback of each recording.
+        let from = addr(100 + rng.below(100) as u8, 1024 + rng.below(60000) as u16);
+        w.net.inject(w.now, from, w.station_addr, &recorded);
+        w.net.inject(w.now, w.phones[0].addr, w.station_addr, &own);
+        w.run_for(20 * MS);
+    };
+    for _ in 0..100 {
+        step(&mut w, &mut rng);
+    }
+    // Phone 2 connects in the middle of it.
+    w.connect(2);
+    w.phones[2].phone.open_mic(false);
+    w.phones[2].mic = true;
+    let t1 = w.now;
+    for _ in 0..100 {
+        step(&mut w, &mut rng);
+    }
+    let id2 = w.phones[2].id;
+    let at = w
+        .station_events
+        .iter()
+        .find(|(_, e)| matches!(e, StationEvent::Connected { phone, .. } if *phone == id2))
+        .map(|(t, _)| (*t - t1) / MS)
+        .expect("phone 2 connected while the recording was replayed");
+    assert!(at < 500, "phone 2 was in after {at} ms");
+    // So does phone 1, whose own recording it is.
+    w.connect(1);
+    let t2 = w.now;
+    for _ in 0..150 {
+        step(&mut w, &mut rng);
+    }
+    let id1 = w.phones[1].id;
+    let at = w
+        .station_events
+        .iter()
+        .find(|(_, e)| matches!(e, StationEvent::Connected { phone, .. } if *phone == id1))
+        .map(|(t, _)| (*t - t2) / MS)
+        .expect("phone 1 connected while its own recording was replayed");
+    assert!(at < 2500, "phone 1 was in after {at} ms");
+    // Phone 0: on air all along, same session, never stalled, never closed.
+    let id0 = w.phones[0].id;
+    let about_0: Vec<_> = w
+        .station_events
+        .iter()
+        .filter(|(t, e)| *t >= t0 && matches!(e, StationEvent::Closed { phone, .. } | StationEvent::AirLink { phone, .. } | StationEvent::Connected { phone, .. } if *phone == id0))
+        .collect();
+    assert!(about_0.is_empty(), "{about_0:?}");
+    assert!(w.phone_events_since(0, t0).is_empty(), "{:?}", w.phone_events_since(0, t0));
+    let mut block = [0f32; 960];
+    assert!(w.station_audio.pull_block(id0, w.now, &mut block).since_last_playable_ms <= 20);
+}
+
+/// The device list is asked again at every step that lets a phone in. A phone that shook
+/// hands and was then removed does not get the session it shook hands for.
+#[test]
+fn a_phone_removed_while_its_handshake_is_half_open_gets_no_session() {
+    for how in ["revoked", "deleted", "closed"] {
+        let mut w = World::new(55, config(5000), 1);
+        let id = w.phones[0].id;
+        // The handshake goes through; what the phone sends next is held back.
+        w.net.keep_sent = true;
+        w.net.filter = Some(Box::new(|dir, data| dir == Dir::ToStation && data[0] != 1));
+        w.connect(0);
+        w.phones[0].phone.open_mic(false);
+        w.phones[0].mic = true;
+        w.run_for(100 * MS);
+        assert!(w.station_events.is_empty(), "half open: {:?}", w.station_events);
+        assert!(matches!(&w.phones[0].events.last().unwrap().1, PhoneEvent::Connection { state: ConnectionState::Direct, .. }));
+        let held: Vec<Vec<u8>> = w.net.sent.iter().filter(|s| s.1 == Dir::ToStation && s.4[0] != 1).map(|s| s.4.clone()).collect();
+        assert!(held.iter().any(|d| d[0] == 4) && held.iter().any(|d| d[0] == 3));
+
+        // The operator removes the phone (or ends its connection).
+        match how {
+            "revoked" => {
+                let mut devices = w.devices(1);
+                devices[0].revoked = true;
+                w.station.set_devices(devices);
+            }
+            "deleted" => w.station.set_devices(Vec::new()),
+            _ => w.station.close(id, 2),
+        }
+        // Now the phone's packets arrive: valid, under keys the station itself agreed to.
+        w.net.filter = None;
+        for d in &held {
+            w.net.inject(w.now, w.phones[0].addr, w.station_addr, d);
+        }
+        w.run_for(300 * MS);
+        assert!(w.station_events.is_empty(), "{how}: {:?}", w.station_events);
+        assert!(w.station.stats(id).is_none(), "{how}: no session");
+        if how == "closed" {
+            // `close` ends what there was. The phone is still paired and may connect anew
+            // (it will, a second after it last heard the station), never on the old handshake.
+            continue;
+        }
+        w.run_for(2 * SECOND);
+        assert!(
+            !w.station_events.iter().any(|(_, e)| !matches!(e, StationEvent::Refused { .. })),
+            "{how}: {:?}",
+            w.station_events
+        );
+        assert!(w.station.stats(id).is_none(), "{how}: no session");
+        let mut block = [0f32; 960];
+        assert_eq!(w.station_audio.pull_block(id, w.now, &mut block).since_last_playable_ms, u32::MAX, "{how}");
+    }
+
+    // Removed between the handshake and the first packet with nothing held back by a test:
+    // the same through the ordinary path, with the phone told why.
+    let mut w = World::new(56, config(5000), 1);
+    w.net.blackout_to_station = false;
+    w.net.delay = 30 * MS;
+    w.connect(0);
+    w.run_for(45 * MS); // handshake-1 arrived at 30 ms; the answer is on its way
+    let mut devices = w.devices(1);
+    devices[0].revoked = true;
+    w.station.set_devices(devices);
+    w.run_for(2 * SECOND);
+    assert!(!w.station_events.iter().any(|(_, e)| matches!(e, StationEvent::Connected { .. })), "{:?}", w.station_events);
+    assert!(
+        w.phones[0].events.iter().any(|(_, e)| matches!(e, PhoneEvent::Connection { state: ConnectionState::Failed, why: "removed", .. })),
+        "{:?}",
+        w.phones[0].events
+    );
+}
+
+/// The same for a phone on air: removing it takes it off air at once, with the events in
+/// the order that says so.
+#[test]
+fn removing_a_phone_on_air_takes_it_off_at_once() {
+    let mut w = World::new(57, config(5000), 1);
+    let id = w.phones[0].id;
+    w.connect_with_mic(0);
+    on_air(&mut w, 0);
+    let t0 = w.now;
+    w.station.set_devices(Vec::new());
+    assert_eq!(w.station.poll_event(), Some(StationEvent::AirLink { phone: id, change: LinkChange::Dropped }));
+    assert_eq!(w.station.poll_event(), Some(StationEvent::Closed { phone: id, why: 3 }));
+    w.run_for(SECOND);
+    assert!(w.station.stats(id).is_none());
+    assert!(w.station_events_since(t0).iter().all(|e| matches!(e, StationEvent::Refused { status: 7, .. })));
+    // A grant handed back after a restart, for a phone that is then removed: dropped too.
+    let mut w = World::new(58, config(5000), 1);
+    let id = w.phones[0].id;
+    assert!(w.station.restore_grant(id, w.now, 100));
+    w.station.set_devices(Vec::new());
+    w.run_for(3 * SECOND);
+    let links = air_links(&w.station_events_since(0));
+    assert!(links.contains(&LinkChange::Dropped), "{links:?}");
+    assert!(!w.station_events.iter().any(|(_, e)| matches!(e, StationEvent::Connected { .. })));
 }
 
 /// Replays, damage and garbage change nothing at either end.
@@ -996,7 +1229,7 @@ fn a_changed_header_fails() {
     let control = fresh.iter().rev().find(|d| d[0] == 4).unwrap().clone();
     let before = w.station_events.len();
     let mut block = [0f32; 960];
-    let quiet = w.station.pull_block(id, w.now, &mut block).since_last_playable_ms;
+    let quiet = w.station_audio.pull_block(id, w.now, &mut block).since_last_playable_ms;
 
     for original in [&audio, &control] {
         let (header, _) = Header::parse(original).unwrap();
@@ -1025,14 +1258,14 @@ fn a_changed_header_fails() {
     }
     w.run_for(50 * MS);
     assert_eq!(w.station_events.len(), before, "{:?}", &w.station_events[before..]);
-    assert!(w.station.pull_block(id, w.now, &mut block).since_last_playable_ms >= quiet + 50);
+    assert!(w.station_audio.pull_block(id, w.now, &mut block).since_last_playable_ms >= quiet + 50);
 
     // None of the damaged twins spent its packet's counter: the untouched packet is still
     // accepted afterwards, once.
     w.net.inject(w.now, w.phones[0].addr, w.station_addr, &audio);
     w.net.inject(w.now, w.phones[0].addr, w.station_addr, &audio);
     w.run_for(10 * MS);
-    assert!(w.station.pull_block(id, w.now, &mut block).since_last_playable_ms <= 10);
+    assert!(w.station_audio.pull_block(id, w.now, &mut block).since_last_playable_ms <= 10);
     for d in fresh.iter().filter(|d| d[0] == 4) {
         w.net.inject(w.now, w.phones[0].addr, w.station_addr, d);
         w.net.inject(w.now, w.phones[0].addr, w.station_addr, d);
@@ -1077,7 +1310,7 @@ fn an_idle_session_stays_up_on_keep_alives_alone() {
     let sent = &w.net.sent[sent0..];
     for dir in [Dir::ToStation, Dir::ToPhone] {
         let times: Vec<u64> = sent.iter().filter(|s| s.1 == dir).map(|s| s.0).collect();
-        assert!(times.len() >= 30 && times.len() <= 70, "{} keep-alives in 30 s", times.len());
+        assert!(times.len() >= 95 && times.len() <= 130, "{} keep-alives in 30 s", times.len());
         assert!(times.windows(2).all(|p| p[1] - p[0] <= SECOND), "never more than a second of silence");
     }
     assert!(sent.iter().all(|s| s.4[0] == 4 && s.4.len() == 14 + 5 + 16), "an empty control packet is 35 bytes");
@@ -1106,7 +1339,7 @@ fn fifteen_seconds_of_nothing_ends_the_session_at_both_ends() {
         .collect();
     assert_eq!(phone.len(), 2, "{phone:?}");
     assert_eq!(phone[0].1, ConnectionState::Reconnecting);
-    assert!((500..=1010).contains(&phone[0].0));
+    assert!((300..=1010).contains(&phone[0].0));
     assert_eq!(phone[1].1, ConnectionState::Failed);
     assert!((14_400..=15_100).contains(&phone[1].0));
     // Not on air: no air events were made up.
@@ -1243,4 +1476,341 @@ fn the_same_seed_gives_the_same_datagrams() {
     assert!(a.0.iter().zip(&b.0).all(|(x, y)| x.0 == y.0 && x.4 == y.4));
     assert_eq!(a.1, b.1);
     assert_eq!(a.2, b.2);
+}
+
+// ---- "leave air" is never lost (fix round 1) ------------------------------------------------
+
+/// The talent presses leave while the phone is finding its way back to the station. Whatever
+/// the network does next, the station ends up told to take the phone off, and never keeps
+/// the grant on the strength of a handshake made before the press.
+/// The session numbers in use right now (both directions), read off the wire.
+fn session_numbers(w: &mut World) -> Vec<[u8; 4]> {
+    let kept = w.net.keep_sent;
+    w.net.keep_sent = true;
+    let from = w.net.sent.len();
+    w.run_for(100 * MS);
+    let mut numbers: Vec<[u8; 4]> =
+        w.net.sent[from..].iter().filter(|s| matches!(s.4[0], 3 | 4)).map(|s| [s.4[2], s.4[3], s.4[4], s.4[5]]).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    w.net.keep_sent = kept;
+    assert_eq!(numbers.len(), 2);
+    numbers
+}
+
+/// The network works again, but nothing of the sessions in `old` ever arrives: what happens
+/// next can only happen on a new session.
+fn only_new_sessions(w: &mut World, old: Vec<[u8; 4]>) {
+    w.net.blackout_to_phone = false;
+    w.net.blackout_to_station = false;
+    w.net.filter = Some(Box::new(move |_, d| matches!(d[0], 3 | 4) && old.iter().any(|n| n[..] == d[2..6])));
+}
+
+#[test]
+fn leave_air_pressed_during_a_reconnect_takes_the_talent_off() {
+    // (a) The station hears the phone; the phone hears nothing. After a second the phone has
+    // a handshake on its way that says "I continue". Then the talent presses leave.
+    let mut w = World::new(100, config(5000), 1);
+    let id = w.phones[0].id;
+    w.connect_with_mic(0);
+    on_air(&mut w, 0);
+    let t0 = w.now;
+    w.net.blackout_to_phone = true;
+    w.run_for(1200 * MS);
+    assert!(connection_states(&w.phone_events_since(0, t0)).contains(&ConnectionState::Reconnecting));
+    assert!(w.station_events_since(t0).iter().all(|e| matches!(e, StationEvent::AirLink { .. })), "nothing opened yet");
+    let number = w.phones[0].phone.leave_air();
+    assert_ne!(number, 0);
+    w.run_for(1500 * MS);
+    // Handshake answers get through again; the old session stays unheard, so the phone goes
+    // on to the new one.
+    w.net.blackout_to_phone = false;
+    deaf_session(&mut w);
+    w.run_for(1500 * MS);
+    let events = w.station_events_since(t0);
+    assert!(events.iter().any(|e| matches!(e, StationEvent::LeaveAir { phone, why: 0, .. } if *phone == id)), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, StationEvent::Connected { continues: false, .. })), "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, StationEvent::Connected { continues: true, .. })), "{events:?}");
+
+    // (b) Worse: nothing gets through either way, so the leave can only arrive on the new
+    // session. It does, and the new session did not keep the grant.
+    let mut w = World::new(101, config(5000), 1);
+    let id = w.phones[0].id;
+    w.connect_with_mic(0);
+    on_air(&mut w, 0);
+    let old = session_numbers(&mut w);
+    let t0 = w.now;
+    w.net.blackout_to_phone = true;
+    w.net.blackout_to_station = true;
+    w.run_for(1200 * MS);
+    w.phones[0].phone.leave_air();
+    w.run_for(1500 * MS);
+    only_new_sessions(&mut w, old);
+    w.run_for(1500 * MS);
+    let events = w.station_events_since(t0);
+    assert!(!events.iter().any(|e| matches!(e, StationEvent::Connected { continues: true, .. })), "{events:?}");
+    assert!(air_links(&events).contains(&LinkChange::Dropped), "a session that does not continue drops the grant: {events:?}");
+    assert!(events.iter().any(|e| matches!(e, StationEvent::LeaveAir { phone, why: 0, .. } if *phone == id)), "{events:?}");
+    let phone = w.phone_events_since(0, t0);
+    assert!(
+        phone.iter().any(|e| matches!(e, PhoneEvent::Air { state: AirState::Off, why: "talent", by_station: false, .. })),
+        "{phone:?}"
+    );
+    assert!(!phone.iter().any(|e| matches!(e, PhoneEvent::Air { state: AirState::OffDropped, .. })), "{phone:?}");
+
+    // (c) Leave pressed just before the phone would start its way back: the handshake it
+    // then makes does not say "I continue" while the leave is unacknowledged.
+    let mut w = World::new(102, config(5000), 1);
+    w.connect_with_mic(0);
+    on_air(&mut w, 0);
+    let old = session_numbers(&mut w);
+    let t0 = w.now;
+    w.net.blackout_to_phone = true;
+    w.net.blackout_to_station = true;
+    w.run_for(300 * MS);
+    w.phones[0].phone.leave_air();
+    w.run_for(2 * SECOND);
+    only_new_sessions(&mut w, old);
+    w.run_for(1500 * MS);
+    let events = w.station_events_since(t0);
+    assert!(!events.iter().any(|e| matches!(e, StationEvent::Connected { continues: true, .. })), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, StationEvent::Connected { continues: false, .. })), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, StationEvent::LeaveAir { why: 0, .. })), "{events:?}");
+}
+
+/// Pressing leave once does not cost the rest of the session its grace: back on air, a short
+/// loss of the station is ridden out like any other.
+#[test]
+fn after_leaving_and_going_back_on_air_the_grace_is_there_again() {
+    let mut w = World::new(103, config(5000), 1);
+    let id = w.phones[0].id;
+    w.connect_with_mic(0);
+    on_air(&mut w, 0);
+    w.phones[0].phone.leave_air();
+    w.run_for(200 * MS);
+    w.station.set_air(id, AirState::Off, 1, 0, 1, "You are off air.");
+    w.run_for(SECOND);
+    w.station.set_air(id, AirState::OnAir, 2, 0, 2, "You are on air.");
+    w.run_for(SECOND);
+    let t0 = w.now;
+    deaf_session(&mut w);
+    w.run_for(1500 * MS);
+    w.net.filter = None;
+    w.run_for(SECOND);
+    let events = w.station_events_since(t0);
+    assert!(events.iter().any(|e| matches!(e, StationEvent::Connected { continues: true, .. })), "{events:?}");
+    assert!(air_links(&events).is_empty(), "no stall, no drop: {events:?}");
+    let phone = w.phone_events_since(0, t0);
+    assert!(!phone.iter().any(|e| matches!(e, PhoneEvent::Air { state: AirState::OffDropped, .. })), "{phone:?}");
+    // The same after a drop the phone declared itself and the station then undid.
+    let mut w = World::new(104, config(5000), 1);
+    let id = w.phones[0].id;
+    w.connect_with_mic(0);
+    on_air(&mut w, 0);
+    w.net.blackout_to_phone = true;
+    w.run_for(5200 * MS);
+    w.net.blackout_to_phone = false;
+    w.run_for(SECOND);
+    assert!(w.station_events.iter().any(|(_, e)| matches!(e, StationEvent::LeaveAir { why: 2, .. })));
+    w.station.set_air(id, AirState::OnAir, 2, 0, 2, "You are on air.");
+    w.run_for(SECOND);
+    let t0 = w.now;
+    deaf_session(&mut w);
+    w.run_for(1500 * MS);
+    w.net.filter = None;
+    w.run_for(SECOND);
+    let events = w.station_events_since(t0);
+    assert!(events.iter().any(|e| matches!(e, StationEvent::Connected { continues: true, .. })), "{events:?}");
+    assert!(air_links(&events).is_empty(), "{events:?}");
+}
+
+// ---- smaller things (fix round 1) -----------------------------------------------------------
+
+/// The half-open table is full when a phone with an invite shakes hands, so it gets no
+/// answer. When there is room again and it is answered, the person at the station is asked:
+/// the request is not lost with the first try.
+#[test]
+fn a_pairing_request_is_not_lost_when_there_was_no_room_at_first() {
+    let mut cfg = config(5000);
+    cfg.max_connected = 16;
+    let mut w = World::new(110, cfg, 8);
+    let sam = w.add_stranger(0x05, "Sam's phone");
+    let secret = [0x5a; 16];
+    w.station.set_invites(vec![(secret, WALL + 600)]);
+    // Eight paired phones shake hands and then nothing more of theirs arrives: eight half-open.
+    w.net.filter = Some(Box::new(|dir, data| dir == Dir::ToStation && data[0] != 1));
+    for i in 0..8 {
+        w.connect(i);
+    }
+    w.run_for(100 * MS);
+    for i in 0..8 {
+        let now = w.now;
+        w.phones[i].phone.disconnect(now);
+    }
+    w.run_for(100 * MS);
+    w.net.filter = None;
+    let invite = invite_for(&w, secret, WALL + 600);
+    let (now, t0) = (w.now, w.now);
+    w.phones[sam].phone.pair(now, &invite);
+    w.run_for(2 * SECOND);
+    assert_eq!(pairing_states(&w, sam), vec![PairingState::Connecting], "no room: no answer yet");
+    assert!(w.station_events_since(t0).is_empty(), "{:?}", w.station_events_since(t0));
+    w.run_for(5 * SECOND);
+    assert_eq!(pairing_states(&w, sam), vec![PairingState::Connecting, PairingState::Waiting]);
+    let requests = w.station_events.iter().filter(|(_, e)| matches!(e, StationEvent::PairRequest { .. })).count();
+    assert_eq!(requests, 1, "{:?}", w.station_events);
+}
+
+#[test]
+fn allowing_a_phone_that_is_not_in_the_device_list_refuses_it_and_the_invite_is_spent() {
+    let mut w = World::new(111, config(5000), 0);
+    let sam = w.add_stranger(0x90, "Sam's phone");
+    let id = w.phones[sam].id;
+    w.station.set_invites(vec![([3; 16], WALL + 600)]);
+    let invite = invite_for(&w, [3; 16], WALL + 600);
+    let now = w.now;
+    w.phones[sam].phone.pair(now, &invite);
+    w.run_for(SECOND);
+    // The caller forgot `set_devices`.
+    w.station.paired(id, 0);
+    w.run_for(3 * SECOND);
+    assert_eq!(pairing_states(&w, sam), vec![PairingState::Connecting, PairingState::Waiting, PairingState::Refused]);
+    assert!(!w.station_events.iter().any(|(_, e)| matches!(e, StationEvent::Connected { .. })));
+    // Trying the same invite again does not ask the person again.
+    let now = w.now;
+    w.phones[sam].events.clear();
+    w.phones[sam].phone.pair(now, &invite);
+    w.run_for(2 * SECOND);
+    assert_eq!(pairing_states(&w, sam), vec![PairingState::Connecting, PairingState::Expired]);
+    assert_eq!(w.station_events.iter().filter(|(_, e)| matches!(e, StationEvent::PairRequest { .. })).count(), 1);
+}
+
+/// A random source that gives nothing but zeros: the phone says so in plain words and
+/// stops, it does not spin for ever or go out with a key anyone can guess.
+#[test]
+fn a_phone_with_a_broken_random_source_says_so() {
+    let station = PairedStation { id: "x".into(), name: "X".into(), key: key(0x33), addresses: vec![addr(1, 47001)] };
+    let (mut phone, _audio) = Phone::new(Identity::from_private(key(0x20)), "P".into(), Box::new(|out| out.fill(0)));
+    phone.connect(1000, &station, &[]);
+    let mut events = Vec::new();
+    while let Some(e) = phone.poll_event() {
+        events.push(e);
+    }
+    assert!(
+        matches!(events.last(), Some(PhoneEvent::Connection { state: ConnectionState::Failed, text, .. }) if text.contains("random numbers")),
+        "{events:?}"
+    );
+    let mut buf = [0u8; MAX_DATAGRAM];
+    assert!(phone.poll_transmit(1000, &mut buf).is_none(), "nothing was sent");
+    let invite = Invite {
+        station_id: "x".into(),
+        station_name: "X".into(),
+        station_key: key(0x33),
+        addresses: vec![addr(1, 47001)],
+        secret: [1; 16],
+        expires_unix: WALL + 60,
+    };
+    phone.pair(2000, &invite);
+    let mut last = None;
+    while let Some(e) = phone.poll_event() {
+        last = Some(e);
+    }
+    assert!(matches!(last, Some(PhoneEvent::Pairing { state: PairingState::Failed, .. })), "{last:?}");
+}
+
+/// Probe replies are not signed, so anyone can write one. Twenty forged ones do not use up
+/// the phone's list of addresses: the real station's reply is still taken.
+#[test]
+fn forged_probe_replies_cannot_crowd_out_the_station() {
+    let mut w = World::new(112, config(5000), 1);
+    w.net.keep_sent = true;
+    let mut station = w.paired_station();
+    station.addresses = vec![addr(9, 47001)]; // where the station used to be
+    let (now, t0) = (w.now, w.now);
+    w.phones[0].phone.connect(now, &station, &[addr(255, 47001)]);
+    // The first round of probes goes unanswered (the reply is lost).
+    w.net.blackout_to_phone = true;
+    w.run_for(2500 * MS);
+    let probe = w.net.sent.iter().find(|s| s.1 == Dir::ToStation && s.4[0] == 5).map(|s| Probe::parse(&s.4).unwrap()).unwrap();
+    w.net.blackout_to_phone = false;
+    let mut out = [0u8; 50];
+    for n in 0..20u8 {
+        Probe { seen: Some(w.phones[0].addr), ..probe }.write(&mut out).unwrap();
+        w.net.inject(w.now, addr(200 + n, 47001), w.phones[0].addr, &out);
+    }
+    w.run_for(2 * SECOND);
+    let connected = w.station_events.iter().find(|(_, e)| matches!(e, StationEvent::Connected { .. }));
+    let at = connected.map(|(t, _)| (*t - t0) / MS).expect("the station was found all the same");
+    assert!((3000..=3100).contains(&at), "found at the next probe round: {at} ms");
+    // And the forged addresses got a handshake from at most four at a time.
+    let tried: std::collections::BTreeSet<u8> =
+        w.net.sent.iter().filter(|s| s.1 == Dir::ToStation && s.4[0] == 1 && s.3.ip[3] >= 200).map(|s| s.3.ip[3]).collect();
+    assert!(tried.len() <= 20 && !tried.is_empty());
+    let at_once = w.net.sent.iter().filter(|s| s.0 == t0 + 3000 * MS && s.4[0] == 1 && s.3.ip[3] >= 200).count();
+    assert!(at_once <= 4, "{at_once} forged addresses were tried in one round");
+}
+
+/// One keep-alive lost on an idle link is nothing: the phone does not call it "reconnecting"
+/// and no new handshake replaces the session.
+#[test]
+fn one_lost_keep_alive_does_not_start_a_new_handshake() {
+    let mut w = World::new(113, config(5000), 1);
+    w.net.delay = 5 * MS;
+    w.net.jitter = 40 * MS;
+    w.connect(0);
+    w.run_for(2 * SECOND);
+    let t0 = w.now;
+    for round in 0..10u32 {
+        // Lose exactly one packet from the station, then let ten seconds pass.
+        let mut lost = false;
+        w.net.filter = Some(Box::new(move |dir, _| {
+            let drop = dir == Dir::ToPhone && !lost;
+            lost |= drop;
+            drop
+        }));
+        w.run_for(SECOND + u64::from(round) * 37 * MS);
+    }
+    w.net.filter = None;
+    w.run_for(SECOND);
+    assert!(w.phone_events_since(0, t0).is_empty(), "{:?}", w.phone_events_since(0, t0));
+    assert!(w.station_events_since(t0).is_empty(), "{:?}", w.station_events_since(t0));
+}
+
+/// A packet that is valid and not seen before, but older than the newest, does not move the
+/// session to the address it came from (only the newest valid packet does).
+#[test]
+fn an_older_valid_packet_from_elsewhere_does_not_move_the_session() {
+    let mut w = World::new(114, config(5000), 1);
+    let id = w.phones[0].id;
+    w.connect_with_mic(0);
+    w.run_for(200 * MS);
+    // Hold back two fresh packets.
+    w.net.keep_sent = true;
+    w.net.blackout_to_station = true;
+    w.run_for(60 * MS);
+    w.net.blackout_to_station = false;
+    w.net.keep_sent = false;
+    let held: Vec<Vec<u8>> = w.net.sent.iter().filter(|s| s.1 == Dir::ToStation && s.4[0] == 3).map(|s| s.4.clone()).collect();
+    assert!(held.len() >= 2);
+    let (older, newer) = (&held[0], &held[1]);
+    let thief = addr(66, 6666);
+    w.net.inject(w.now, w.phones[0].addr, w.station_addr, newer);
+    w.run_for(MS);
+    w.net.inject(w.now, thief, w.station_addr, older);
+    w.run_for(MS);
+    assert_eq!(w.station.stats(id).unwrap().addr, w.phones[0].addr, "accepted, but the session stays where it is");
+    // The newest valid packet from a new address does move it (that is roaming).
+    w.phones[0].addr = thief;
+    w.run_for(100 * MS);
+    assert_eq!(w.station.stats(id).unwrap().addr, thief);
+}
+
+/// The two halves of each end can live on different threads.
+#[test]
+fn every_half_can_be_sent_to_another_thread() {
+    fn sendable<T: Send>() {}
+    sendable::<Station>();
+    sendable::<aired_remote::StationAudio>();
+    sendable::<Phone>();
+    sendable::<aired_remote::PhoneAudio>();
 }

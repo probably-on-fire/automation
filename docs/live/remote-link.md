@@ -764,3 +764,132 @@ v4 = packet(4, 0xA1B2C3D4, 0, k_phone_to_station, bytes.fromhex("100000000000000
 | L13 | A grace of 0 means "never back on air by itself": no `stalled` state, no `continues`; the phone's own rule never goes under 1 s | 9.4. With 0, a half-second Wi-Fi blip ends the remote until a person acts |
 | L14 | The digest carries `ends_at_next_timed`, `asked_ms_left` and the station's `contact` (cut short) | about 90 more bytes a second; the phone's screen needs no API key |
 | L12 | No timestamp against replay of handshake-1 (WireGuard has one): phone clocks are not trusted; L6 covers it | a replay makes the station do one handshake's work, rate-limited |
+
+---
+
+## Proposed amendments from LIVE-C
+
+*Written by track LIVE-C (fix round 1, 2026-12-11) for the contract's owner to fold in or
+overrule. Nothing above this line was changed. Where the code already does what an amendment
+says, the amendment says "built"; where it needs a new protocol version, it says "not built".*
+
+### A1. Keep-alive after 300 ms, not 1 s (section 7, table 9.6) — built
+
+9.6 says "Keep-alive after 1 s of sending nothing"; 9.4 has the phone say "reconnecting" and
+start a new handshake after 1 s of hearing nothing. With both at 1 s, an idle session (no
+return feed) reconnects every second. The code sends a keep-alive after **300 ms** of sending
+nothing, so three in a row must be lost before the 1 s rule fires. Proposed text for 9.6:
+"Keep-alive after | 300 ms of sending nothing". Cost: about 120 bytes a second each way on
+an idle session.
+
+### A2. An invite is tied to the first phone key that presents it (section 10.2, step 2) — built
+
+10.2 says the station "marks it used" on the first handshake. A phone sends handshake-1 to
+every address it knows and again every second, so its own second copy would be refused.
+Proposed text: "…checks the secret (right station, not expired, not yet tied to another
+phone's key), ties it to this phone's key once its answer has been sent, records the phone
+as **waiting** when the phone's first valid transport packet arrives, and answers status 1.
+The same key may present the secret again until a person has answered; any other key gets
+status 6. Once a person has allowed or refused, the secret is spent for every key."
+
+### A3. What a readable handshake-1 gets (section 5, station rules; table 9.6) — built
+
+The contract says a readable handshake "is always answered with a status, at most 5 answers
+a second in all and 1 a second per sender address", and that at most 8 half-open sessions
+exist. The security review showed that these two together let one recording of a paired
+phone's handshake-1 keep every phone out (the recording used up the answers and the
+half-open places), and that the unreadable ones cost a key agreement each with no limit.
+Proposed replacement for the second and third station rules:
+
+- **Work before answers.** The station does the costly part (the key agreements) for no
+  more than **20 handshake-1 packets a second in all and 4 a second from one IP address**
+  (the address, not the port). The rest are dropped unanswered. These limits are counted
+  before any key agreement. Packets of sessions that are up (types 3 and 4) are not counted
+  against them and are handled first.
+- **The same handshake-1 again costs a hash.** While a half-open place exists, a
+  byte-for-byte copy of the handshake-1 that made it gets the stored answer again and
+  creates nothing; it is recognised by a BLAKE2s hash of the packet, before the work limits
+  and without touching them. Stored answers sent again have their own limit, 20 a second in
+  all and 4 a second per IP address. So a recording played back, however fast, costs the
+  station one key agreement every 5 s and holds one place.
+- **Two half-open places per phone key at most.** A third different handshake-1 from the
+  same key takes the older of the two. (One place is enough for a phone; the second is so
+  that a recording of the phone being played back cannot push the phone's own new handshake
+  out in the moment before its first transport packet arrives.) At most 8 places exist, 5 s
+  each; when all are taken and the key has fewer than two of them, a further handshake gets
+  **no answer** and the phone tries again a second later ("always answered" no longer holds
+  there).
+- **Answers.** An accepted session handshake (status 0): at most 2 new answers a second per
+  phone key. Every other status (1, pairing waits, and the refusals 2 to 7): at most 5 a
+  second in all and 1 a second per IP address, as the contract has it now.
+- **No answer is longer than the handshake-1 it answers.** The station's name in `welcome`
+  is cut short if it must be (it only matters for a handshake-1 whose `hello` is too short to
+  be a `hello`).
+- **The device list is asked again** when the first valid transport packet arrives: a phone
+  removed in between is sent `bye` 3 and gets no session. Removing a phone ends its live
+  session and any half-open one at once.
+
+Table 9.6: "Handshake answers | 5 a second in all, 1 a second per address" becomes
+"Handshake-1 worked on | 20 a second in all, 4 a second per IP address", "Stored answers
+sent again | 20 a second in all, 4 a second per IP address" and "New handshake answers |
+status 0: 2 a second per phone key; any other status: 5 a second in all, 1 a second per IP
+address". "Half-open sessions | 8, 5 s each" gains "two per phone key".
+
+What is left, all of it about new connections and none about sessions that are up:
+
+- Someone who can send 20 *different* handshake-1 packets a second from more than five
+  addresses (made-up packets will do; on the open internet that means forged source
+  addresses) uses up the station's handshake work, and new connections wait while it lasts.
+  No fixed budget can avoid this; A4's first check makes each such packet cost a hash.
+- Someone with **two or more different** recordings of the same phone can keep that phone's
+  two places turning over and use up its two answers a second, which keeps *that phone* from
+  connecting while they send. Other phones are not affected.
+- Someone with recordings of four or more different paired phones, two of each, can fill
+  the 8 places and keep every phone out while they send.
+
+A4 closes the last two.
+
+### A4. A counter in `hello`, and a cheap first check (sections 5 and 13, L6 and L12) — not built, needs a new version
+
+`hello` carries no time and no counter, so the station cannot tell an old handshake-1 from a
+new one; the code enforces nothing here because there is nothing to enforce, and no wire
+change was made. L12 ("no timestamp: phone clocks are not trusted; L6 covers it") does not
+hold up: L6 covers the live session, not the places and answers a recording uses.
+
+Proposed for protocol version 2 (a v1 station keeps answering v1 phones as today):
+
+1. `hello` offset 5 (now "u8, 0") stays 0; a new **u64 "handshake counter"** is appended
+   after the name. The phone keeps one counter per station, stored with its key, and adds 1
+   for every handshake-1 it builds (never reused, also across app restarts; a phone that
+   lost its storage pairs again). It need not be a clock, so phone clocks stay untrusted.
+2. The station stores, per paired device, the highest counter of a handshake whose session
+   **opened** (first valid transport packet), and ignores without an answer any handshake-1
+   whose counter is not higher. The stored value survives restarts (it belongs in the device
+   list; `KnownDevice` gains `last_handshake_counter: u64` and the station reports a new one
+   with an event).
+3. Optional, after that: WireGuard's `mac1`, a 16-byte keyed hash of handshake-1 under a key
+   derived from the station's public key, checked before any key agreement. It turns away
+   packets from someone who does not know the station's public key at the cost of one hash,
+   where today they cost a key agreement inside the 20-a-second budget.
+
+With 1 and 2, a recording is worth nothing once its phone has connected again, and L6's
+text can become: "a replayed handshake costs one hash".
+
+### A5. Smaller things the code does that the contract does not say — built
+
+- Section 7, `leave_air`: it survives a new handshake. If the session is replaced before the
+  station acknowledged it, the phone sends it again on the new session; and while it is
+  unacknowledged (or after the phone declared the drop itself) a new handshake carries
+  `continues` 0. A handshake-1 already built with `continues` set is thrown away when the
+  talent presses leave. The station may therefore see `leave_air` twice for one press.
+- Section 9.4, the four conditions for `continues`: add a fifth, "the talent has not asked
+  to leave since" (this is the one above, seen from the station).
+- Section 5, `hello` name and section 4 station name: characters that are not shown or that
+  change the direction of text (controls, U+00AD, U+061C, U+180E, U+200B–U+200F,
+  U+2028–U+202E, U+2060–U+206F, U+FEFF, U+FFF9–U+FFFB) are taken out when the name is read;
+  a name left empty becomes "?".
+- Section 4, probes: an address learnt from a probe reply never replaces a remembered one;
+  the phone tries at most 4 such addresses at a time, newest first out.
+- Section 5, phone rules: the phone works on at most 20 handshake-2 packets a second for one
+  attempt.
+- A phone whose identity key is one of the few "low order" X25519 values is not answered.

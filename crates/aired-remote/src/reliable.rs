@@ -62,14 +62,14 @@ impl Outbox {
 
     /// When something is next due to be sent (0 for "now"), if anything is outstanding.
     pub(crate) fn next_deadline(&self) -> Option<Micros> {
-        self.queue.iter().take(WINDOW).map(|p| p.sent_at.map_or(0, |t| t + RETRY)).min()
+        self.queue.iter().take(WINDOW).map(|p| p.sent_at.map_or(0, |t| t.saturating_add(RETRY))).min()
     }
 
     /// Appends every outstanding message that is due and fits. Says whether any was added.
     pub(crate) fn write_due(&mut self, now: Micros, out: &mut Vec<u8>) -> bool {
         let mut any = false;
         for p in self.queue.iter_mut().take(WINDOW) {
-            let due = p.sent_at.is_none_or(|t| now >= t + RETRY);
+            let due = p.sent_at.is_none_or(|t| now >= t.saturating_add(RETRY));
             if due && write_message(p.number, p.kind, &p.body, out) {
                 p.sent_at = Some(now);
                 any = true;
@@ -114,6 +114,7 @@ impl Inbox {
         if number - self.delivered > WINDOW as u32 {
             return Arrival::TooEarly;
         }
+        // (`number > delivered`, so `delivered + 1` cannot overflow.)
         if number != self.delivered + 1 {
             if !self.early.iter().any(|m| m.0 == number) && self.early.len() < WINDOW {
                 self.early.push((number, kind, body.to_vec()));
@@ -122,7 +123,7 @@ impl Inbox {
         }
         let mut ready = vec![(number, kind, body.to_vec())];
         self.delivered = number;
-        while let Some(i) = self.early.iter().position(|m| m.0 == self.delivered + 1) {
+        while let Some(i) = self.early.iter().position(|m| Some(m.0) == self.delivered.checked_add(1)) {
             let message = self.early.swap_remove(i);
             self.delivered = message.0;
             ready.push(message);
