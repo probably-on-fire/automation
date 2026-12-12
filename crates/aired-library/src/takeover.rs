@@ -38,6 +38,12 @@ pub const APART_BLOCKS: u64 = 500;
 /// this is worth a warning: 5.5 s, the 5 s a sound output may be from that clock plus the
 /// look-ahead. Up to here the log takes over within 8 s by the station's clock all the same.
 pub const STATION_AHEAD_BLOCKS: u64 = PAST_CLOCK_BLOCKS - PAST_POSITION_BLOCKS;
+/// A record that is not fresh but says a position ahead of "now" by up to this (1 hour) is
+/// honoured: the log takes over after it. Further ahead it is taken for a leftover.
+pub const STOPPED_AHEAD_BLOCKS: u64 = 360_000;
+/// A record that is not fresh, whose written time is within this of this computer's clock
+/// (60 s), "looks recent": worth a warning when nothing of the station is seen alive.
+pub const LOOKS_RECENT_MS: u64 = 60_000;
 /// A block or a time outside 2000-01-01 .. 2200-01-01 is not a time at all (a field never
 /// written, or damaged): it is left out.
 const EARLIEST_BLOCK: u64 = 94_668_480_000;
@@ -78,6 +84,9 @@ pub enum Rule {
     PastStationClock,
     /// 8 s past this computer's clock: nothing of the station tells the time.
     PastThisClock,
+    /// 2.5 s past what a program that has since stopped had played or made ready, ahead of
+    /// "now" by up to an hour.
+    PastStopped,
 }
 
 /// What [`take_over`] answers.
@@ -106,6 +115,15 @@ pub struct TakeOver {
     /// computer's clock, more than [`STATION_AHEAD_BLOCKS`]: the log takes over that much
     /// later.
     pub station_ahead: Option<u64>,
+    /// A record that is not fresh says this block was played or made ready, ahead of `now`
+    /// by up to an hour, and the log takes over later because of it.
+    pub stopped_ahead: Option<u64>,
+    /// A record that is not fresh says this block, more than an hour ahead of `now`: taken
+    /// for a leftover, not waited for.
+    pub ignored_ahead: Option<u64>,
+    /// No record is fresh, yet one was written within a minute of this computer's clock:
+    /// whether the station is running could not be told.
+    pub unsure: bool,
 }
 
 fn is_a_time(block: u64) -> bool {
@@ -138,16 +156,22 @@ fn is_a_time(block: u64) -> bool {
 ///    stopped an hour ago) still pins `now` to the station computer's present, and a wrong
 ///    clock on the importing computer never decides while anything of the station tells the
 ///    time.
-/// 3. **Stale records change nothing.** Removing a record that is not fresh, or changing its
-///    fields in any way, gives the same answer. (So blocks a sound output played ahead of
-///    the clock before it stopped, after its clock was set back, are not protected once it
-///    has been silent for 2 s and no engine remembers them: nothing can tell such a record
-///    from one left behind months ago.)
+/// 3. **Stale records never decide what time it is, and never bring the take-over forward.**
+///    `now`, `station_clock`, `clocks_apart` and `station_ahead` are the same with every
+///    stale record removed. A stale record does one thing: when its playhead or
+///    `next_unrendered` is a time ahead of `now` by at most an hour (a program played ahead
+///    of the clock after the clock was set back, then stopped), the block is at least that
+///    position + 250, and `stopped_ahead` says so. A record left months ago lies behind
+///    `now` and changes nothing. One more than an hour ahead is not waited for (one bad
+///    value must not hold every later import back): `ignored_ahead` says so. And when no
+///    record at all is fresh but one was written within 60 s of this computer's clock,
+///    `unsure` is set: this computer's clock is used, and the person is told.
 /// 4. **A field that is no time changes nothing.** 0, or anything outside 2000..2200, is as
 ///    if its field were absent; the record's other fields still count.
 /// 5. **No overflow, no panic.** Every sum saturates.
-/// 6. **Not later than needed.** `block <= max(P, R, now) + 800`.
-/// 7. **The floor agrees.** `floor = max(P + 40, R, now) <= block - 210`: a publisher held
+/// 6. **Not later than needed.** `block <= max(P, R, now, S) + 800`, `S` being the stale
+///    position honoured under 3, at most `now` + 1 hour.
+/// 7. **The floor agrees.** `floor = max(P + 40, R, now, S) <= block - 210`: a publisher held
 ///    to `floor` can never refuse `block`.
 /// 8. **Warnings name what is really apart.** `clocks_apart` compares this computer's clock
 ///    with `C` (the station computer's clock; with `P` only when no sign of life tells the
@@ -191,6 +215,30 @@ pub fn take_over(clock_ms: u64, outputs: &[OutputSeen], engines: &[EngineSeen]) 
         .max(playing.map_or(0, |p| p.saturating_add(PAST_PLAYING_AT_LEAST)))
         .max(made_ready.unwrap_or(0));
 
+    // Records that are not fresh: positions ahead of now, and whether any looks recent.
+    let stale_positions = || {
+        outputs
+            .iter()
+            .filter(|o| !fresh(o.heartbeat_age_ms))
+            .map(|o| o.playhead)
+            .chain(engines.iter().filter(|e| !fresh(e.heartbeat_age_ms)).map(|e| e.next_unrendered))
+            .filter(|&at| is_a_time(at) && at > now)
+    };
+    let honoured = stale_positions().filter(|&at| at - now <= STOPPED_AHEAD_BLOCKS).max();
+    let ignored_ahead = stale_positions().filter(|&at| at - now > STOPPED_AHEAD_BLOCKS).max();
+    let past_stopped = honoured.map_or(0, |at| at.saturating_add(PAST_POSITION_BLOCKS));
+    let stopped_ahead = honoured.filter(|_| past_stopped > block);
+    let (block, rule, margin) =
+        if stopped_ahead.is_some() { (past_stopped, Rule::PastStopped, PAST_POSITION_BLOCKS) } else { (block, rule, margin) };
+    let floor = floor.max(honoured.unwrap_or(0));
+    let none_fresh = !outputs.iter().map(|o| o.heartbeat_age_ms).chain(engines.iter().map(|e| e.heartbeat_age_ms)).any(fresh);
+    let unsure = none_fresh
+        && outputs
+            .iter()
+            .map(|o| o.heartbeat_ms)
+            .chain(engines.iter().map(|e| e.heartbeat_ms))
+            .any(|ms| is_a_time(ms / 10) && ms.abs_diff(clock_ms) <= LOOKS_RECENT_MS);
+
     // What tells the station computer's time: a sign of life; a playhead only without one.
     let told = station_clock.or(playing);
     let clocks_apart = told
@@ -199,7 +247,64 @@ pub fn take_over(clock_ms: u64, outputs: &[OutputSeen], engines: &[EngineSeen]) 
     let station_ahead = station_clock
         .and_then(|c| playing.max(made_ready).map(|at| at.saturating_sub(c)))
         .filter(|&ahead| ahead > STATION_AHEAD_BLOCKS);
-    TakeOver { block, floor, rule, margin, playing, now, station_clock: told, clocks_apart, station_ahead }
+    TakeOver { block, floor, rule, margin, playing, now, station_clock: told, clocks_apart, station_ahead, stopped_ahead, ignored_ahead, unsure }
+}
+
+/// Watching records for signs of life, as a state machine with no clock and no I/O: the
+/// caller looks at every record's sign-of-life field now and then and hands in what it read,
+/// with the time of the look on its own monotonic clock (ms since it began).
+///
+/// A record is alive when its field is seen to change. How old its last sign of life is, is
+/// counted from the look *before* the one that last saw a change: the change came some time
+/// between the two, so this is the oldest it can be, and a slow computer (looks far apart)
+/// makes a record look older, never fresher. A record never seen to change is as old as the
+/// whole watch.
+///
+/// The watch is over ([`Watching::done`]) as soon as every record is settled: seen changing
+/// within [`FRESH_MS`], or watched for longer than [`FRESH_MS`]. So a station on air with no
+/// leftovers is settled at the first change of its slowest record, and a leftover record
+/// costs the full 2 s but costs the live records nothing: theirs are counted from their own
+/// last change.
+#[derive(Debug, Clone)]
+pub struct Watching {
+    /// Per record: the last reading, and the time of the look before the last change seen.
+    records: Vec<(Option<u64>, Option<u64>)>,
+    last_look_ms: u64,
+}
+
+impl Watching {
+    /// Begins with the first look (time 0). A reading of `None` or 0 is "could not be read"
+    /// (a record being replaced, or not written yet): it is no change, whatever came before.
+    pub fn begin(first: &[Option<u64>]) -> Watching {
+        Watching { records: first.iter().map(|r| (r.filter(|&v| v != 0), None)).collect(), last_look_ms: 0 }
+    }
+
+    /// One more look at every record, `at_ms` after the first (never earlier than the last).
+    pub fn look(&mut self, at_ms: u64, readings: &[Option<u64>]) {
+        let at_ms = at_ms.max(self.last_look_ms);
+        for ((last, changed), reading) in self.records.iter_mut().zip(readings) {
+            let Some(reading) = reading.filter(|&v| v != 0) else { continue };
+            // The first reading ever, after looks that could not read it, is no change: it
+            // may have been written long ago.
+            if last.is_some_and(|l| l != reading) {
+                *changed = Some(self.last_look_ms);
+            }
+            *last = Some(reading);
+        }
+        self.last_look_ms = at_ms;
+    }
+
+    /// How old each record's last sign of life is at the last look, at the most (ms); for a
+    /// record never seen to change, the length of the watch, and more than [`FRESH_MS`] once
+    /// the watch is done.
+    pub fn ages_ms(&self) -> Vec<u64> {
+        self.records.iter().map(|&(_, changed)| self.last_look_ms - changed.unwrap_or(0)).collect()
+    }
+
+    /// Every record is settled: there is nothing more to learn by watching on.
+    pub fn done(&self) -> bool {
+        self.last_look_ms > FRESH_MS || self.records.iter().all(|&(_, changed)| changed.is_some_and(|c| self.last_look_ms - c <= FRESH_MS))
+    }
 }
 
 /// Blocks as seconds, in plain words ("2.5 s", "3600 s").
@@ -226,6 +331,10 @@ impl TakeOver {
             (Rule::PastStationClock, _) => {
                 format!("it takes over at {at}, {margin} from now by the station computer's clock{unseen}")
             }
+            (Rule::PastStopped, _) => format!(
+                "it takes over at {at}, {margin} after the last sound that a program of this station, stopped since, had \
+                 played or made ready"
+            ),
             (Rule::PastThisClock, _) => format!(
                 "it takes over at {at}, {margin} from now by this computer's clock, as nothing of this station was found \
                  running"
@@ -254,6 +363,34 @@ impl TakeOver {
                  happens for a while after that clock is set back). The new log takes over once the station is past \
                  that: at {at}. Nothing needs doing unless that is too late; then check the station computer's clock.",
                 seconds(ahead),
+            ));
+        }
+        if let Some(stopped) = self.stopped_ahead {
+            out.push(format!(
+                "warning: a program of this station that has stopped had played, or made ready, sound up to {}, which \
+                 is {} ahead of now (this happens when the clock was set back). So that nothing already played is \
+                 changed, the new log takes over after that: at {at}. If the station's clock was not set back, import \
+                 again once the station is running.",
+                aired_log::utc_time_of_block(stopped),
+                seconds(stopped.saturating_sub(self.now)),
+            ));
+        }
+        if let Some(ignored) = self.ignored_ahead {
+            out.push(format!(
+                "warning: a record left by a program of this station that has stopped says it had played, or made \
+                 ready, sound up to {}, more than an hour ahead of now. Aired took that for a leftover and did not wait \
+                 for it: the new log takes over at {at}. Only if the station's clock was set back by more than an hour \
+                 today can that be too early; then import the log again after {}.",
+                aired_log::utc_time_of_block(ignored),
+                aired_log::utc_time_of_block(ignored),
+            ));
+        }
+        if self.unsure {
+            out.push(format!(
+                "warning: Aired could not tell whether this station is running: its programs wrote their records \
+                 within the last minute, but nothing in them changed during the 2 s Aired watched. Aired went by this \
+                 computer's clock: the new log takes over at {at}. If the station is on air, import again; if this \
+                 comes again, check that the station's programs are running."
             ));
         }
         out
@@ -380,8 +517,57 @@ mod tests {
 
     /// Every numbered guarantee of [`take_over`], for one input.
     fn check(g: &mut Gen, clock_ms: u64, outputs: &[OutputSeen], engines: &[EngineSeen]) {
-        let t = take_over(clock_ms, outputs, engines);
-        let case = format!("clock {clock_ms} outputs {outputs:?} engines {engines:?} -> {t:?}");
+        let whole = take_over(clock_ms, outputs, engines);
+        // What the records that are not fresh add (guarantee 3), found the long way round;
+        // `t` is the answer with those effects taken out again, checked as before.
+        let fresh_outputs: Vec<OutputSeen> = outputs.iter().copied().filter(|o| o.heartbeat_age_ms <= 2_000).collect();
+        let fresh_engines: Vec<EngineSeen> = engines.iter().copied().filter(|e| e.heartbeat_age_ms <= 2_000).collect();
+        let t = take_over(clock_ms, &fresh_outputs, &fresh_engines);
+        let case = format!("clock {clock_ms} outputs {outputs:?} engines {engines:?} -> {whole:?}");
+        {
+            let (mut honoured, mut ignored, mut recent) = (None::<u64>, None::<u64>, false);
+            let mut stale = Vec::new();
+            for o in outputs.iter().filter(|o| o.heartbeat_age_ms > 2_000) {
+                stale.push((o.playhead, o.heartbeat_ms));
+            }
+            for e in engines.iter().filter(|e| e.heartbeat_age_ms > 2_000) {
+                stale.push((e.next_unrendered, e.heartbeat_ms));
+            }
+            for &(at, ms) in &stale {
+                if at >= EARLIEST_BLOCK && at <= LATEST_BLOCK && at > t.now {
+                    if at - t.now <= 360_000 {
+                        honoured = honoured.max(Some(at));
+                    } else {
+                        ignored = ignored.max(Some(at));
+                    }
+                }
+                let a_time = ms / 10 >= EARLIEST_BLOCK && ms / 10 <= LATEST_BLOCK;
+                recent |= a_time && (ms.max(clock_ms) - ms.min(clock_ms)) <= 60_000;
+            }
+            let raised = honoured.filter(|h| h + 250 > t.block);
+            assert_eq!(whole.block, raised.map_or(t.block, |h| h + 250), "3 block: {case}");
+            assert!(whole.block >= t.block, "3 never earlier: {case}");
+            assert_eq!(whole.stopped_ahead, raised, "3 stopped ahead: {case}");
+            assert_eq!(whole.ignored_ahead, ignored, "3 ignored: {case}");
+            assert_eq!(whole.unsure, recent && fresh_outputs.is_empty() && fresh_engines.is_empty(), "3 unsure: {case}");
+            assert_eq!(whole.floor, t.floor.max(honoured.unwrap_or(0)), "3 floor: {case}");
+            assert!(whole.floor + 210 <= whole.block, "7 with stale: {case}");
+            if let Some(h) = raised {
+                assert!(whole.rule == Rule::PastStopped && h - t.now <= 360_000 && whole.block <= t.now + 360_250, "3: {case}");
+            } else {
+                assert_eq!((whole.rule, whole.margin), (t.rule, t.margin), "3 rule: {case}");
+            }
+            // What time it is never comes from a stale record.
+            assert_eq!(
+                (whole.now, whole.station_clock, whole.clocks_apart, whole.station_ahead, whole.playing),
+                (t.now, t.station_clock, t.clocks_apart, t.station_ahead, t.playing),
+                "3 time: {case}"
+            );
+            let extra = usize::from(raised.is_some()) + usize::from(ignored.is_some()) + usize::from(whole.unsure);
+            assert_eq!(whole.warnings().len(), t.warnings().len() + extra, "3 warnings: {case}");
+            assert_plain(&whole);
+            assert!(!t.unsure && t.stopped_ahead.is_none() && t.ignored_ahead.is_none(), "{case}");
+        }
         let (p, r, c) = counted(outputs, engines);
         let (p_max, r_max, c_max) = (p.iter().copied().max(), r.iter().copied().max(), c.iter().copied().max());
 
@@ -410,7 +596,7 @@ mod tests {
         if !(p.is_empty() && c.is_empty()) {
             // This computer's clock has no say while the station tells the time.
             for other in [0, clock_ms / 2, clock_ms.saturating_add(36_000_000), u64::MAX] {
-                let u = take_over(other, outputs, engines);
+                let u = take_over(other, &fresh_outputs, &fresh_engines);
                 assert_eq!((u.block, u.floor, u.rule, u.now), (t.block, t.floor, t.rule, t.now), "2 clock {other}: {case}");
             }
         }
@@ -427,6 +613,7 @@ mod tests {
             Rule::PastMadeReady => assert_eq!(Some(t.block), r_max.map(|x| x + 250), "rule: {case}"),
             Rule::PastStationClock => assert!(t.block == now + t.margin && !(p.is_empty() && c.is_empty()), "rule: {case}"),
             Rule::PastThisClock => assert!(t.block == clock_ms / 10 + 800 && p.is_empty() && c.is_empty(), "rule: {case}"),
+            Rule::PastStopped => panic!("no stale record here: {case}"),
         }
         assert!(t.margin == 250 || t.margin == 800, "margin: {case}");
 
@@ -457,31 +644,13 @@ mod tests {
         assert_eq!(t.warnings().len(), usize::from(apart.is_some()) + usize::from(ahead.is_some()), "8: {case}");
         assert_plain(&t);
 
-        // 3. Stale records change nothing: taken away, or holding anything else.
-        let fresh_outputs: Vec<OutputSeen> = outputs.iter().copied().filter(|o| o.heartbeat_age_ms <= 2_000).collect();
-        let fresh_engines: Vec<EngineSeen> = engines.iter().copied().filter(|e| e.heartbeat_age_ms <= 2_000).collect();
-        assert_eq!(take_over(clock_ms, &fresh_outputs, &fresh_engines), t, "3 removed: {case}");
-        let other_outputs: Vec<OutputSeen> = outputs
-            .iter()
-            .map(|o| match o.heartbeat_age_ms > 2_000 {
-                true => OutputSeen { playhead: g.block(), heartbeat_ms: g.ms(), heartbeat_age_ms: g.pick(&[2_001, 86_400_000, u64::MAX]) },
-                false => *o,
-            })
-            .collect();
-        let other_engines: Vec<EngineSeen> = engines
-            .iter()
-            .map(|e| match e.heartbeat_age_ms > 2_000 {
-                true => EngineSeen { next_unrendered: g.block(), heartbeat_ms: g.ms(), heartbeat_age_ms: g.pick(&[2_001, 86_400_000, u64::MAX]) },
-                false => *e,
-            })
-            .collect();
-        assert_eq!(take_over(clock_ms, &other_outputs, &other_engines), t, "3 changed: {case}");
-        // And more stale records, or records in another order, change nothing either.
+        // 3, the rest: a stale record behind now, with no time in it that looks recent, and
+        // the order of the records, change nothing at all.
         let mut more_outputs: Vec<OutputSeen> = outputs.iter().rev().copied().collect();
-        more_outputs.push(OutputSeen { playhead: g.near(), heartbeat_ms: g.near() * 10, heartbeat_age_ms: 2_001 });
+        more_outputs.push(OutputSeen { playhead: whole.now.saturating_sub(g.next() % 50_000_000), heartbeat_ms: g.pick(&NOT_MS), heartbeat_age_ms: 2_001 });
         let mut more_engines: Vec<EngineSeen> = engines.iter().rev().copied().collect();
-        more_engines.push(EngineSeen { next_unrendered: g.near(), heartbeat_ms: g.near() * 10, heartbeat_age_ms: u64::MAX });
-        assert_eq!(take_over(clock_ms, &more_outputs, &more_engines), t, "3 added: {case}");
+        more_engines.push(EngineSeen { next_unrendered: whole.now.saturating_sub(g.next() % 50_000_000), heartbeat_ms: 0, heartbeat_age_ms: u64::MAX });
+        assert_eq!(take_over(clock_ms, &more_outputs, &more_engines), whole, "3 left months ago: {case}");
 
         // 4. A field that is no time changes nothing, whatever it holds.
         let block_field = |g: &mut Gen, b: u64| if b < EARLIEST_BLOCK || b > LATEST_BLOCK { g.pick(&NOT_BLOCKS) } else { b };
@@ -494,7 +663,7 @@ mod tests {
             .iter()
             .map(|e| EngineSeen { next_unrendered: block_field(g, e.next_unrendered), heartbeat_ms: ms_field(g, e.heartbeat_ms), ..*e })
             .collect();
-        assert_eq!(take_over(clock_ms, &same_outputs, &same_engines), t, "4: {case}");
+        assert_eq!(take_over(clock_ms, &same_outputs, &same_engines), whole, "4: {case}");
     }
 
     /// 20 000 made-up stations: records fresh and stale, fields zero and absurd, positions
@@ -504,7 +673,7 @@ mod tests {
     #[test]
     fn every_guarantee_holds_for_thousands_of_stations() {
         let mut g = Gen(0x0a1e_d000_2026_1211);
-        let mut seen = [0u32; 4];
+        let mut seen = [0u32; 5];
         let (mut none_at_all, mut warned) = (0, 0);
         for _ in 0..20_000 {
             let (clock_ms, outputs, engines) = (g.clock_ms(), g.outputs(), g.engines());
@@ -653,6 +822,179 @@ mod tests {
         let w = t.warnings();
         assert!(w.len() == 1 && w[0].contains("30.5 s ahead of its own computer's clock"), "{w:?}");
         assert!(!w[0].contains("this computer"), "{w:?}");
+    }
+
+    /// Round-4 review, m-R4-1: a sound output played ahead of the clock (the clock was set
+    /// back) and then stopped; no engine is alive that remembers. Its record is not fresh,
+    /// but it says a position ahead of now: up to an hour ahead it is honoured, with a
+    /// warning; further, it is a leftover, and the warning says it was not waited for. A
+    /// record behind now (left months ago, or a minute ago) changes nothing.
+    #[test]
+    fn m_r4_1_a_stopped_program_ahead_of_now() {
+        let plain = take_over(T * 10, &[], &[]);
+        for ahead in [551, 3_000, HOUR] {
+            let t = take_over(T * 10, &[output(T + ahead, T - 400, 5_000)], &[]);
+            assert_eq!((t.block, t.rule, t.floor, t.now), (T + ahead + 250, Rule::PastStopped, T + ahead, T), "{ahead}");
+            assert_eq!((t.stopped_ahead, t.ignored_ahead), (Some(T + ahead), None));
+            let w = t.warnings().join(" ");
+            assert!(w.contains("a program of this station that has stopped") && w.contains("takes over after that"), "{w}");
+            assert!(t.words().contains("2.5 s after the last sound"), "{}", t.words());
+            assert_plain(&t);
+        }
+        // An engine's record the same; with the station alive, measured from its own now.
+        let t = take_over((T + HOUR) * 10, &[], &[engine(0, T, 0), engine(T + 3_000, T - 400, 5_000)]);
+        assert_eq!((t.block, t.rule, t.now), (T + 3_250, Rule::PastStopped, T));
+        // Ahead, but not past what the rule gives anyway: honoured without a word.
+        let t = take_over(T * 10, &[output(T + 550, T - 400, 5_000)], &[]);
+        assert_eq!((t.block, t.rule, t.floor, t.stopped_ahead), (T + 800, Rule::PastThisClock, T + 550, None));
+        // More than an hour ahead: not waited for, and said.
+        let t = take_over(T * 10, &[output(T + HOUR + 1, T - 400 - 2 * HOUR, 5_000)], &[]);
+        assert_eq!((t.block, t.rule, t.floor), (plain.block, plain.rule, plain.floor));
+        assert_eq!((t.stopped_ahead, t.ignored_ahead, t.unsure), (None, Some(T + HOUR + 1), false));
+        let w = t.warnings();
+        assert!(w.len() == 1 && w[0].contains("more than an hour ahead") && w[0].contains("did not wait"), "{w:?}");
+        // Behind now: nothing, not even a warning (its time is an hour old).
+        let t = take_over(T * 10, &[output(T - 1, T - HOUR, 3_600_000)], &[engine(T - 30_000, T - HOUR, u64::MAX)]);
+        assert_eq!(t, plain);
+    }
+
+    /// Round-4 review: when nothing of the station is seen alive, yet its records were
+    /// written within the last minute, this computer's clock is used, but not silently.
+    #[test]
+    fn nothing_alive_but_records_that_look_recent_is_said() {
+        let plain = take_over(T * 10, &[], &[]);
+        for (outputs, engines) in [
+            (vec![output(T - 300, T - 300, 2_001)], vec![]),
+            (vec![], vec![engine(T - 250, T - 5_999, 2_500)]),
+            (vec![output(0, T + 6_000, u64::MAX)], vec![engine(0, T - HOUR, 4_000)]),
+        ] {
+            let t = take_over(T * 10, &outputs, &engines);
+            assert_eq!((t.block, t.rule, t.floor), (plain.block, Rule::PastThisClock, plain.floor));
+            assert!(t.unsure);
+            let w = t.warnings();
+            assert!(w.len() == 1 && w[0].contains("could not tell whether this station is running"), "{w:?}");
+            assert!(w[0].contains("went by this computer's clock"), "{w:?}");
+            assert_plain(&t);
+        }
+        // Written more than a minute from this clock, either way: a leftover, no word.
+        assert!(!take_over(T * 10, &[output(T - 300, T - 6_001, 2_001)], &[]).unsure);
+        assert!(!take_over(T * 10, &[], &[engine(T - 300, T + 6_001, 2_001)]).unsure);
+        // Anything alive: the station tells the time, nothing is unsure.
+        assert!(!take_over(T * 10, &[output(T, T, 2_001)], &[engine(0, T, 0)]).unsure);
+    }
+
+    // ---- watching for signs of life, without sleeping ----
+
+    /// Looks every `step` ms from 0 until the watch is done; `beat(record, time)` is what
+    /// record number `record` reads at that time. The ages, and how long the watch took.
+    fn watch(records: usize, step: u64, beat: impl Fn(usize, u64) -> Option<u64>) -> (Vec<u64>, u64) {
+        let read = |at: u64| (0..records).map(|r| beat(r, at)).collect::<Vec<_>>();
+        let mut w = Watching::begin(&read(0));
+        let mut at = 0;
+        while !w.done() {
+            at += step;
+            assert!(at <= 10_000, "the watch never ended");
+            w.look(at, &read(at));
+        }
+        (w.ages_ms(), at)
+    }
+
+    /// A program that writes its sign of life every `every` ms (the time written, as real
+    /// ones do), and one that stopped at `until`.
+    fn beating(every: u64) -> impl Fn(u64) -> Option<u64> {
+        move |at| Some(1_800_000_000_000 + at / every * every)
+    }
+
+    /// Round-4 review, I-R4-1: a leftover record that never moves, beside a sound output
+    /// (every 50 ms) and an engine (every 100 ms) that are alive. The watch runs its 2 s for
+    /// the leftover, and the live records are as fresh at the end as at the start: their age
+    /// is counted from their last change, not their first.
+    #[test]
+    fn i_r4_1_a_leftover_record_costs_live_ones_nothing() {
+        let (sound, maker) = (beating(50), beating(100));
+        let (ages, took) = watch(3, 20, |r, at| match r {
+            0 => sound(at),
+            1 => Some(1_799_999_000_000),
+            _ => maker(at),
+        });
+        assert_eq!(took, 2_020);
+        assert!(ages[0] <= 80 && ages[2] <= 120, "{ages:?}");
+        assert!(ages[1] > FRESH_MS, "{ages:?}");
+        // What the rule makes of it: the live ones count, the leftover does not.
+        let t = take_over(
+            T * 10,
+            &[OutputSeen { playhead: T, heartbeat_ms: T * 10, heartbeat_age_ms: ages[0] }, output(T - 9_000, T - 9_000, ages[1])],
+            &[EngineSeen { next_unrendered: T + 50, heartbeat_ms: T * 10, heartbeat_age_ms: ages[2] }],
+        );
+        assert_eq!((t.playing, t.rule, t.unsure), (Some(T), Rule::PastMadeReady, false));
+        // Without the leftover the watch is over at the first change of the slower record.
+        let (ages, took) = watch(2, 20, |r, at| if r == 0 { sound(at) } else { maker(at) });
+        assert_eq!(took, 100);
+        assert!(ages.iter().all(|&a| a <= 100), "{ages:?}");
+    }
+
+    /// A slow computer: the looks come 300 ms apart. Live records still count (each look
+    /// sees a change; the age is at most one gap), a leftover is still left out, and the
+    /// watch still ends at the first look past 2 s.
+    #[test]
+    fn watching_on_a_slow_computer() {
+        let (sound, maker) = (beating(50), beating(100));
+        let (ages, took) = watch(3, 300, |r, at| match r {
+            0 => sound(at),
+            1 => maker(at),
+            _ => Some(42),
+        });
+        assert_eq!((ages[0], ages[1], took), (300, 300, 2_100));
+        assert!(ages[2] > FRESH_MS);
+        let (ages, took) = watch(2, 300, |r, at| if r == 0 { sound(at) } else { maker(at) });
+        assert_eq!((ages, took), (vec![300, 300], 300));
+        // One look that came 5 s late (the computer was held up): what changed in between
+        // may have stopped long ago, so it is not fresh on that look alone; the next looks
+        // settle it.
+        let mut w = Watching::begin(&[sound(0)]);
+        w.look(5_000, &[sound(5_000)]);
+        assert_eq!(w.ages_ms(), [5_000]);
+        w.look(5_020, &[sound(5_020)]);
+        w.look(5_060, &[sound(5_060)]);
+        assert!(w.done() && w.ages_ms()[0] <= 40, "{:?}", w.ages_ms());
+    }
+
+    /// Nothing moves at all: every record is stale, after one look past 2 s. No records: done
+    /// at once.
+    #[test]
+    fn watching_records_that_are_all_still() {
+        let (ages, took) = watch(3, 20, |r, _| [Some(1_800_000_000_000), Some(7), None][r]);
+        assert_eq!(took, 2_020);
+        assert!(ages.iter().all(|&a| a > FRESH_MS), "{ages:?}");
+        let (ages, took) = watch(0, 20, |_, _| None);
+        assert_eq!((ages, took), (vec![], 0));
+    }
+
+    /// A record that changes once and then stops (its program died just then), beside a live
+    /// one and a leftover: it is as old as the time since that one change, so fresh if that
+    /// was under 2 s before the end of the watch and stale if not. A reading that cannot be
+    /// made (the record is being replaced), or a first reading after none, is no change.
+    #[test]
+    fn watching_a_record_that_changes_once_then_stops() {
+        let live = beating(50);
+        let died_at = |when: u64| move |at: u64| Some(1_800_000_000_000 + at.min(when) / 10);
+        let (early, late) = (died_at(10), died_at(900));
+        let (ages, took) = watch(4, 20, |r, at| match r {
+            0 => live(at),
+            1 => early(at),
+            2 => late(at),
+            _ => Some(1),
+        });
+        assert_eq!(took, 2_020);
+        // Last seen changing at the look at 20 (so alive after 0), and at 900 (alive after 880).
+        assert_eq!((ages[1], ages[2]), (2_020, 2_020 - 880), "{ages:?}");
+        assert!(ages[0] <= 80 && ages[1] > FRESH_MS && ages[2] <= FRESH_MS && ages[3] > FRESH_MS, "{ages:?}");
+        // Unreadable now and then, and 0 (not written yet): never a sign of life.
+        let (ages, _) = watch(2, 20, |r, at| match r {
+            0 => (at / 20 % 2 == 0).then_some(5),
+            _ => (at >= 500).then_some(1_800_000_000_000).or(Some(0)),
+        });
+        assert!(ages.iter().all(|&a| a > FRESH_MS), "{ages:?}");
     }
 
     /// The margins are the documented ones.

@@ -106,9 +106,12 @@ be replaced while the station is on air.)
   written in the record with this computer's clock (the record carries the station
   computer's clock; the import may run on another computer, or one of the clocks may be
   wrong): the import watches the records, and a record whose sign of life changes is alive
-  (an output writes it every 50 ms, an engine every 100 ms). One that has not changed after
-  2 s is stale and left out altogether. With the station on air the import spends about a
-  tenth of a second on this; 2 s only when a record is left from a program that has stopped.
+  (an output writes it every 50 ms, an engine every 100 ms), as old as its *last* change
+  (counted from the look before the one that saw it, so a slow computer makes a record look
+  older, never fresher). One that has not changed for 2 s is stale. With the station on air
+  the import spends about a tenth of a second on this; 2 s when a record is left from a
+  program that has stopped, which costs the live records nothing. The watching is a small
+  state machine with no clock of its own (`takeover::Watching`), tested without sleeping.
   A field that is 0 or no time at all (outside the years 2000 to 2200) is left out: an
   engine that has just started says it has made ready up to block 0.
 
@@ -142,9 +145,18 @@ be replaced while the station is on air.)
   gives (`max(P + 40, R, now)`, always at least 210 blocks below the block): it answers
   "unchanged" for a log identical to the newest version, and otherwise refuses a
   `from_block` below the floor, writing nothing, with an error that gives times.
-  What this cannot protect: blocks an output played *ahead* of the clock (after the clock
-  was set back) once that output has been silent for 2 s and no engine is alive that
-  remembers them; a record that does not move cannot be told from one left months ago.
+  A stale record never says what time it is and never brings the take-over forward. It
+  does three things:
+  - **Ahead of `now` by up to an hour** (a program played ahead of the clock after the clock
+    was set back, then stopped): its position is honoured, the log takes over 250 blocks
+    past it, and a warning says so. A record left months ago lies behind `now` and changes
+    nothing.
+  - **More than an hour ahead**: taken for a leftover and not waited for (one bad value must
+    not hold every later import back); a warning says so and when to import again if the
+    clock really was set back that far.
+  - **No record alive at all, but one written within a minute of this computer's clock**:
+    Aired cannot tell whether the station is running. It goes by this computer's clock and
+    says exactly that, with what to do.
 - **Which logs are read.** For each block the engine uses, for the dates from the day before
   the block's UTC date to two days after it, the newest version of each in force at that
   block. Item times must lie within a day of their log's date, so these four are exactly the

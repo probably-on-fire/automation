@@ -693,6 +693,11 @@ impl Drop for Watch {
 
 /// Starts a watch on `dir` and waits for its first status (written once it holds the lock).
 fn start_watch(dir: &Path, extra: &[&str]) -> Watch {
+    start_watch_saying(dir, extra, std::process::Stdio::null())
+}
+
+/// [`start_watch`], with what the watch says (stderr) sent to `said`.
+fn start_watch_saying(dir: &Path, extra: &[&str], said: std::process::Stdio) -> Watch {
     use std::time::{Duration, Instant};
     let watch = Watch(
         Command::new(env!("CARGO_BIN_EXE_aired-library"))
@@ -701,7 +706,7 @@ fn start_watch(dir: &Path, extra: &[&str]) -> Watch {
             .args(["watch", "--interval-seconds", "1"])
             .args(extra)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(said)
             .spawn()
             .unwrap(),
     );
@@ -976,9 +981,10 @@ fn import_takes_over_past_the_station_playhead() {
     let rt = tmp.path().join("run");
     let ahead = now_block() + 3_000;
     let _main = Beating::output(&rt, "main", ahead);
-    // A second output that is not playing (no heartbeat) is not counted.
+    // A second output that is not playing (no heartbeat), left where it stopped a while ago,
+    // is not counted.
     let dead = aired_ring::ControlBlock::open(&aired_ring::ctl_path(&rt, "test-station", "spare").unwrap()).unwrap();
-    dead.publish(ahead + 50_000, 0);
+    dead.publish(ahead - 50_000, 0);
     let (out, from) = import_today(&dir, &["--runtime-dir", rt.to_str().unwrap()]);
     assert_eq!(from, ahead + aired_ring::MAX_LOOKAHEAD_BLOCKS + 200);
     assert!(out.contains("2.5 s after what the station is playing now"), "{out}");
@@ -1035,7 +1041,9 @@ fn import_song_today(dir: &Path, song: &str) -> (String, String, u64, u64, u64) 
     (text, err, from, before, after)
 }
 
-/// How far a test engine's last sign of life may lie behind the clock on a slow PC (blocks).
+/// How far the station's time, as told by a test engine's signs of life, may be from this
+/// PC's clock on a slow PC (blocks): the sign of life is up to 100 ms old when read, and its
+/// age is counted at the most it can be.
 const BEAT_SLACK: u64 = 200;
 
 /// Re-review C-1 and round 3, I-R3-1. An engine that has just started (or opened its ring
@@ -1052,7 +1060,7 @@ fn import_with_idle_engines_goes_by_the_station_clock() {
         let _a = Beating::engine(&dir, "a", a);
         let _b = Beating::engine(&dir, "b", b);
         let (text, err, from, before, after) = import_song_today(&dir, song);
-        assert!((before + 800 - BEAT_SLACK..=after + 800).contains(&from), "{a} {b}: {from} not near {before}+800..={after}+800");
+        assert!((before + 800 - BEAT_SLACK..=after + 800 + BEAT_SLACK).contains(&from), "{a} {b}: {from} not near {before}+800..={after}+800");
         assert!(text.contains("8 s from now by the station computer's clock (no sound output was found playing)"), "{text}");
         assert!(err.is_empty(), "{err}");
     }
@@ -1073,12 +1081,29 @@ fn import_from_a_computer_whose_clock_is_an_hour_out() {
         let _b = Beating::engine_on_a_clock(&dir, "b", 0, ahead_ms);
         let (text, err, from, before, after) = import_song_today(&dir, song);
         let (before, after) = (before.checked_add_signed(ahead_ms / 10).unwrap(), after.checked_add_signed(ahead_ms / 10).unwrap());
-        assert!((before + 800 - BEAT_SLACK..=after + 800).contains(&from), "{from} not near {before}+800..={after}+800");
+        assert!((before + 800 - BEAT_SLACK..=after + 800 + BEAT_SLACK).contains(&from), "{from} not near {before}+800..={after}+800");
         assert!(text.contains("8 s from now by the station computer's clock"), "{text}");
         assert!(err.contains("warning: this computer's clock is") && err.contains(&format!("{way} the station computer's clock")), "{err}");
         assert!(err.contains("Check both clocks"), "{err}");
         assert_eq!(err.lines().count(), 1, "{err}");
     }
+}
+
+/// Round-4 review, I-R4-1: a record left by a program that has stopped (here engine B's, and
+/// a sound output's that never beat) beside a live engine. The import watches its 2 s for the
+/// leftovers; the live engine still counts at the end, and decides.
+#[test]
+fn import_with_a_leftover_record_beside_a_live_engine() {
+    let (tmp, dir) = scanned_station();
+    let rt = tmp.path().join("run");
+    let next = now_block() + 3_000;
+    drop(Beating::engine(&dir, "b", next + 90_000_000));
+    let dead = aired_ring::ControlBlock::open(&aired_ring::ctl_path(&rt, "test-station", "old").unwrap()).unwrap();
+    dead.publish(next - 90_000_000, 0);
+    let _a = Beating::engine(&dir, "a", next);
+    let (out, from) = import_today(&dir, &["--runtime-dir", rt.to_str().unwrap()]);
+    assert_eq!(from, next + 250);
+    assert!(out.contains("2.5 s after what the station's engines have made ready"), "{out}");
 }
 
 /// A record left by a program that has stopped is not taken for a running one, however
@@ -1092,7 +1117,26 @@ fn import_leaves_out_a_record_that_does_not_move() {
     let (text, err, from, before, after) = import_song_today(&dir, "songs/a.wav");
     assert!((before + 800..=after + 800).contains(&from), "{from} not in {before}+800..={after}+800");
     assert!(text.contains("nothing of this station was found running"), "{text}");
-    assert!(err.is_empty(), "{err}");
+    // Not silently: the record was written a moment ago, so Aired says it could not tell
+    // whether the station is running and which clock it went by; and that it did not wait
+    // for a position more than an hour ahead.
+    assert!(err.contains("could not tell whether this station is running") && err.contains("went by this computer's clock"), "{err}");
+    assert!(err.contains("more than an hour ahead") && err.contains("did not wait"), "{err}");
+    assert_eq!(err.lines().count(), 2, "{err}");
+}
+
+/// Round-4 review, m-R4-1: a program that has stopped left a record saying it had played, or
+/// made ready, sound ahead of now by five minutes (the clock was set back before it
+/// stopped). Nothing already played is changed: the log takes over after that, and says why.
+#[test]
+fn import_goes_past_what_a_stopped_program_had_played_ahead() {
+    let (_tmp, dir) = scanned_station();
+    let ahead = now_block() + 30_000;
+    drop(Beating::engine(&dir, "a", ahead));
+    let (text, err, from, _, _) = import_song_today(&dir, "songs/a.wav");
+    assert_eq!(from, ahead + 250);
+    assert!(text.contains("2.5 s after the last sound"), "{text}");
+    assert!(err.contains("a program of this station that has stopped") && err.contains("takes over after that"), "{err}");
 }
 
 /// For tests only (the soak uses it): while the file named by
@@ -1107,10 +1151,15 @@ fn watch_pretends_the_disk_is_full_while_the_test_file_exists() {
     let pretend = tmp.path().join("pretend-disk-full");
     fs::write(&pretend, b"").unwrap();
     common::write_tone(&dir, "songs/a.wav", 300);
-    let watch = start_watch(&dir, &["--test-pretend-disk-full-file", pretend.to_str().unwrap()]);
+    let said_path = tmp.path().join("watch-said.txt");
+    let said = fs::File::create(&said_path).unwrap();
+    let watch = start_watch_saying(&dir, &["--test-pretend-disk-full-file", pretend.to_str().unwrap()], said.into());
     let newest = || Index::open_ro(&dir).ok().and_then(|ix| ix.lookup("songs/a.wav", u64::MAX).ok().flatten());
     let st = status_when(&dir, "a full disk", |s| s.disk_full == 1);
     assert!(st.last_pass_wall_ms > 0, "{st:?}");
+    // Never quietly: the status says it is pretend, in words to show as they are.
+    assert_eq!(st.test_mode.map(|t| t.words()), Some("TEST MODE: pretending the disk is full"), "{st:?}");
+    assert!(fs::read_to_string(aired_library::status_path(&dir)).unwrap().contains("TEST MODE: pretending the disk is full"));
     let row = newest().unwrap();
     assert_eq!((row.status, row.store_file), (aired_library::Status::Rejected(aired_library::DISK_FULL.into()), None));
     // It stays so, pass after pass, and nothing is converted.
@@ -1127,8 +1176,17 @@ fn watch_pretends_the_disk_is_full_while_the_test_file_exists() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(dir.join("store").join(newest().unwrap().store_file.unwrap()).is_file());
-    status_when(&dir, "room again", |s| s.disk_full == 0);
+    let st = status_when(&dir, "room again", |s| s.disk_full == 0 && s.test_mode.is_none());
+    assert!(st.last_pass_wall_ms > 0);
     drop(watch);
+    // Said at the start, and on every pass while it lasted (at least the two passes above).
+    let said = fs::read_to_string(&said_path).unwrap();
+    assert!(said.contains("TEST MODE: this watch was started with --test-pretend-disk-full-file"), "{said}");
+    assert!(said.matches("TEST MODE: pretending the disk is full").count() >= 2, "{said}");
+    // A watch started the ordinary way never says it.
+    let plain = start_watch(&dir, &[]);
+    assert_eq!(aired_library::read_status(&dir).unwrap().unwrap().test_mode, None);
+    drop(plain);
     let help = ok(&run(&dir, &["watch", "--help"]));
     assert!(help.contains("--interval-seconds") && !help.contains("pretend"), "{help}");
 }

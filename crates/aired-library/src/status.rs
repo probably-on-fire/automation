@@ -2,7 +2,7 @@
 //! index itself does not record, for the supervisor's alarms, and whether the watch is alive:
 //! `{"held_removals":N,"disk_full":N,"store_away":N,"store_is_away":bool,"last_pass_wall_ms":N,
 //! "alive_wall_ms":N,"pass_files_done":N,"pass_files_total":N,"waiting_for_lock":bool,
-//! "lock_holder_pid":N|null}`.
+//! "lock_holder_pid":N|null,"test_mode":"..."|null}`.
 //!
 //! Written by `aired-library watch` (temporary file, sync, rename, so a reader sees a whole
 //! file or none) when it starts, after every pass, and **during a pass at least every
@@ -70,6 +70,30 @@ pub struct LibraryStatus {
     /// The process id of the program waited for, when it is known.
     #[serde(default)]
     pub lock_holder_pid: Option<u32>,
+    /// Set only while the watch is pretending something for a test (it was started with a
+    /// `--test-...` option and that option is at work); in the file, the words to show,
+    /// beginning "TEST MODE:" ([`TestMode::words`]). What the status says is then not the station's real state. Never set on
+    /// a station that was started the ordinary way.
+    #[serde(default)]
+    pub test_mode: Option<TestMode>,
+}
+
+/// What a watch started with a `--test-...` option is pretending. In the status file each is
+/// the very words to show a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TestMode {
+    /// `--test-pretend-disk-full-file`, while its file exists.
+    #[serde(rename = "TEST MODE: pretending the disk is full")]
+    PretendingDiskFull,
+}
+
+impl TestMode {
+    /// The words to show and to log: they begin "TEST MODE:".
+    pub fn words(self) -> &'static str {
+        match self {
+            TestMode::PretendingDiskFull => "TEST MODE: pretending the disk is full",
+        }
+    }
 }
 
 impl LibraryStatus {
@@ -194,18 +218,20 @@ mod tests {
             pass_files_total: 40,
             waiting_for_lock: true,
             lock_holder_pid: Some(4242),
+            test_mode: Some(TestMode::PretendingDiskFull),
         };
         write_status(dir.path(), &s).unwrap();
         assert_eq!(read_status(dir.path()).unwrap(), Some(s));
         let text = fs::read_to_string(status_path(dir.path())).unwrap();
         assert!(text.contains("\"held_removals\":12"), "{text}");
+        assert!(text.contains(&format!("\"test_mode\":\"{}\"", TestMode::PretendingDiskFull.words())), "{text}");
         assert!(!own_tmp(&status_path(dir.path())).exists());
         // A file from before `store_away` was written reads as 0 of them.
         fs::write(status_path(dir.path()), r#"{"held_removals":1,"disk_full":0,"last_pass_wall_ms":5}"#).unwrap();
         let old = read_status(dir.path()).unwrap().unwrap();
         assert_eq!((old.held_removals, old.store_away, old.store_is_away, old.last_pass_wall_ms), (1, 0, false, 5));
         assert_eq!((old.alive_wall_ms, old.pass_files_done, old.pass_files_total, old.alive_at_wall_ms()), (0, 0, 0, 5));
-        assert_eq!((old.waiting_for_lock, old.lock_holder_pid), (false, None));
+        assert_eq!((old.waiting_for_lock, old.lock_holder_pid, old.test_mode), (false, None, None));
     }
 
     /// Two writers (a second watch started by hand) each write their own temporary file: one

@@ -11,11 +11,11 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aired_library::{
-    ALIVE_EVERY_MS, Folders, Index, LibraryStatus, LockError, Progress, Row, ScanReport, Status, WatchMemory,
+    ALIVE_EVERY_MS, Folders, Index, LibraryStatus, TestMode, LockError, Progress, Row, ScanReport, Status, WatchMemory,
     lock_station, missing_store_files_with, read_status, run_pass, store_is_away_with, sweep_with, wall_clock_ns,
     write_status,
 };
-use aired_library::takeover::{EngineSeen, FRESH_MS, OutputSeen, take_over};
+use aired_library::takeover::{EngineSeen, OutputSeen, Watching, take_over};
 use aired_log::{Item, Kind, Log, Segue, Timing};
 use aired_media::PROGRAM_RATE;
 use clap::{Parser, Subcommand};
@@ -245,6 +245,7 @@ fn cmd_watch(
     start.pass_files_total = 0;
     start.waiting_for_lock = false;
     start.lock_holder_pid = None;
+    start.test_mode = None;
     let pulse = Pulse::new(dir, start);
     let pid_path = pid_at.map(|(runtime_dir, station)| aired_proc::pid_file_path(runtime_dir, station, "library"));
     let write_pid = |path: &Path| {
@@ -396,10 +397,18 @@ fn watch_loop(
 ) -> Result<(), String> {
     // The free space of the store's disk; none while the test file exists (see
     // `--test-pretend-disk-full-file`): the pass then takes the same path as on a full disk.
-    let free = |store: &Path| match pretend_full {
-        Some(file) if file.exists() => Ok(0),
-        _ => aired_library::free_bytes(store),
-    };
+    let pretending = || pretend_full.is_some_and(Path::exists);
+    let free = |store: &Path| if pretending() { Ok(0) } else { aired_library::free_bytes(store) };
+    // Never quietly: said at the start, on every pass while it lasts, and in the status.
+    if let Some(file) = pretend_full {
+        aired_proc::say(format!(
+            "TEST MODE: this watch was started with --test-pretend-disk-full-file; while {} exists it pretends the disk \
+             is full and converts nothing. This is for tests only: take the option out of the command that starts the \
+             library.",
+            file.display()
+        ));
+        pulse.status.borrow_mut().test_mode = pretending().then_some(TestMode::PretendingDiskFull);
+    }
     let dir = folders.station.as_path();
     let mut ix = Index::open_rw(dir).map_err(err)?;
     let interval = Duration::from_secs(interval_seconds);
@@ -435,6 +444,12 @@ fn watch_loop(
                 Err(e) => aired_proc::say(format!("error\tstore check: {e}")),
             }
         }
+        // Looked at once per pass for the words; the pass itself looks before each file.
+        let test_mode = pretending();
+        if test_mode {
+            aired_proc::say(format!("{} (this is not a real full disk)", TestMode::PretendingDiskFull.words()));
+        }
+        pulse.status.borrow_mut().test_mode = test_mode.then_some(TestMode::PretendingDiskFull);
         let mut convert = |s: &Path, d: &Path| aired_media::write_store_file_with(s, d, &mut || pulse.alive());
         let r = aired_library::run_pass_with_space(
             folders,
@@ -466,6 +481,7 @@ fn watch_loop(
                 pass_files_total: 0,
                 waiting_for_lock: false,
                 lock_holder_pid: None,
+                test_mode: (test_mode || pretending()).then_some(TestMode::PretendingDiskFull),
             };
         }
         pulse.write();
@@ -862,11 +878,13 @@ enum Alive {
 ///
 /// How old a record's sign of life is cannot be told from the time written in it: that is
 /// the station computer's clock, and this may be another computer, or a clock that is wrong.
-/// So the records are watched instead: a sound output writes its sign of life every 50 ms
-/// and an engine every 100 ms, and a record seen to change is alive. A record that has not
-/// changed after 2 s is stale (what a stopped program leaves behind). With the station on
-/// air this takes about a tenth of a second; with nothing found, no time at all; 2 s only
-/// when a record is left over from a program that has stopped.
+/// So the records are watched instead ([`Watching`], which holds the rule and is tested
+/// without a clock): a sound output writes its sign of life every 50 ms and an engine every
+/// 100 ms, and a record seen to change is alive, as old as its last change. A record that
+/// has not changed after 2 s is stale (what a stopped program leaves behind). With the
+/// station on air this takes about a tenth of a second; with nothing found, no time at all;
+/// 2 s when a record is left over from a program that has stopped, which costs the live
+/// records nothing.
 fn station_evidence(runtime: Option<&Path>, station: &str, state: &Path) -> (u64, Vec<OutputSeen>, Vec<EngineSeen>) {
     let engine = |role: &str| aired_ring::engine_status::read_status(state, role);
     let mut found: Vec<Alive> = runtime
@@ -880,34 +898,27 @@ fn station_evidence(runtime: Option<&Path>, station: &str, state: &Path) -> (u64
         .map(Alive::Output)
         .collect();
     found.extend(ENGINE_ROLES.iter().filter(|role| engine(role).is_some()).map(|role| Alive::Engine(role)));
-    let beat = |a: &Alive| match a {
-        Alive::Output(c) => c.heartbeat_ms(),
-        Alive::Engine(role) => engine(role).map_or(0, |s| s.heartbeat_ms),
+    // A record that cannot be read at a look (it is being replaced) is no sign of life.
+    let beats = || -> Vec<Option<u64>> {
+        found
+            .iter()
+            .map(|a| match a {
+                Alive::Output(c) => Some(c.heartbeat_ms()),
+                Alive::Engine(role) => engine(role).map(|s| s.heartbeat_ms),
+            })
+            .collect()
     };
-    let first: Vec<u64> = found.iter().map(beat).collect();
-    let mut changed: Vec<Option<Instant>> = vec![None; found.len()];
-    let started = Instant::now();
-    loop {
-        let now = Instant::now();
-        for (i, a) in found.iter().enumerate() {
-            if changed[i].is_none() && beat(a) != first[i] {
-                changed[i] = Some(now);
-            }
-        }
-        if changed.iter().all(Option::is_some) || now.duration_since(started) > Duration::from_millis(FRESH_MS) {
-            break;
-        }
-        std::thread::sleep(LOOK_EVERY);
-    }
-    let end = Instant::now();
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let started = Instant::now();
+    let mut watching = Watching::begin(&beats());
+    while !watching.done() {
+        std::thread::sleep(LOOK_EVERY);
+        // The time is taken before the look: a record is never called fresher than it is.
+        let at = ms(started.elapsed());
+        watching.look(at, &beats());
+    }
     let (mut outputs, mut engines) = (Vec::new(), Vec::new());
-    for (a, changed) in found.iter().zip(changed) {
-        // Seen to change: that long ago. Never seen to: watched for more than 2 s.
-        let heartbeat_age_ms = match changed {
-            Some(at) => ms(end.duration_since(at)),
-            None => ms(end.duration_since(started)).max(FRESH_MS + 1),
-        };
+    for (a, heartbeat_age_ms) in found.iter().zip(watching.ages_ms()) {
         match a {
             Alive::Output(c) => outputs.push(OutputSeen {
                 playhead: c.playhead_block().unwrap_or(0),
