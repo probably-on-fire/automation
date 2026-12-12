@@ -99,7 +99,7 @@ const String arrivingKeySessionName = 'aired.key.arriving'; // not shown
 ///
 /// 1. A key still in the address (the bootstrap script did not run) is taken out of the
 ///    address bar and the history by the app core, and kept for the session.
-/// 2. A key the bootstrap script handed over is taken, **its hand-over entry is blanked at
+/// 2. A key the bootstrap script handed over is taken, **its hand-over entry is removed at
 ///    once**, and it is kept where the core keeps the session's key. It wins over a key
 ///    kept from earlier: it is the newer one.
 /// 3. Otherwise the key kept for this browser session (a reload).
@@ -109,7 +109,7 @@ String? takeArrivingKey([BrowserPage? page]) {
   final kept = takeBrowserKey(p);
   final arriving = p.readSession(arrivingKeySessionName);
   if (arriving == null || arriving.isEmpty) return kept;
-  p.writeSession(arrivingKeySessionName, '');
+  p.removeSession(arrivingKeySessionName);
   if (keyFromFragment('key=$arriving') == null) return kept; // not shown
   p.writeSession(browserKeySessionName, arriving);
   return arriving;

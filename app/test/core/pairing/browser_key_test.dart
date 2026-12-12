@@ -24,6 +24,9 @@ class FakePage implements BrowserPage {
 
   @override
   void writeSession(String name, String value) => session[name] = value;
+
+  @override
+  void removeSession(String name) => session.remove(name);
 }
 
 final String key = 'a1' * 32;

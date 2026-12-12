@@ -83,6 +83,12 @@ void main() {
 
         void bothThere(String state, {String back = BoardWords.backToLog}) {
           expect(tester.takeException(), isNull, reason: state);
+          // What is on air keeps at least three tenths of the height (N2).
+          expect(
+            tester.getSize(find.byKey(AiredPage.middleKey)).height,
+            greaterThanOrEqualTo(size.height * 0.3 - 1),
+            reason: '$state: the middle of the page',
+          );
           for (final label in [BoardWords.stop, back]) {
             final box = button(label).first;
             expect(box, findsOneWidget, reason: '$state: $label');
@@ -94,8 +100,10 @@ void main() {
             );
             // Nothing is in front of it: a press at its middle reaches it.
             expect(box.hitTestable(), findsOneWidget, reason: '$state: $label can be pressed');
-            // Still a size a finger can press (design 15: 44 at the very least).
-            expect(rect.height, greaterThanOrEqualTo(44), reason: '$state: $label height');
+            // The design's size for a control (design 15): 64 on studio layouts, 56 on
+            // phones. Never drawn smaller.
+            expect(rect.height, greaterThanOrEqualTo(phone ? 56 : 64),
+                reason: '$state: $label height');
             expect(rect.width, greaterThanOrEqualTo(88), reason: '$state: $label width');
             // It is not inside anything that scrolls.
             expect(
@@ -127,6 +135,55 @@ void main() {
         await aired.drop(tester);
         await aired.pass(tester, const Duration(seconds: 62));
         bothThere('long gone');
+      });
+    }
+
+    for (final (name, size, scale, phone) in [
+      ('the smallest phone, text at 200%', const Size(320, 640), 2.0, true),
+      ('a phone on its side', const Size(740, 360), 1.0, true),
+      ('a laptop', const Size(1366, 625), 1.0, false),
+    ]) {
+      testWidgets('$name: STOP is the very same size and place before, during and after a '
+          'hold (N4)', (tester) async {
+        // Aired is busy: the station is not stopped, so the same button comes back.
+        aired.commandAnswers.add('commands.503-not-taken');
+        await show(tester, size: size, textScale: scale, phone: phone);
+        await aired.live(tester);
+        Rect stop() => tester.getRect(button(BoardWords.stop).first);
+        Rect back() => tester.getRect(button(BoardWords.onTheLog).first);
+        final before = stop();
+        final backBefore = back();
+
+        // A hold let go early: nothing sent, a note appears under the button.
+        var g = await tester.startGesture(before.center);
+        for (var gone = 0; gone < 400; gone += 100) {
+          aired.clock.advanceMs(100);
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(stop(), before, reason: 'held for $gone ms');
+        }
+        expect(find.text(Words.holdKeepHolding), findsOneWidget);
+        await g.up();
+        await tester.pump();
+        expect(aired.commands, isEmpty);
+        expect(stop(), before, reason: 'after letting go early');
+        expect(back(), backBefore);
+
+        // A full hold, the finger a little off the middle and moving a little.
+        g = await tester.startGesture(before.center + const Offset(0, 12));
+        for (var gone = 0; gone < 1100; gone += 100) {
+          aired.clock.advanceMs(100);
+          await g.moveBy(Offset(0, gone.isEven ? 1 : -1));
+          await tester.pump(const Duration(milliseconds: 100));
+          if (aired.commands.isEmpty) expect(stop(), before, reason: 'held for $gone ms');
+        }
+        await g.up();
+        await tester.pump();
+        await tester.pump();
+        expect(aired.commands.single['command'], 'stop'); // not shown
+        await aired.send(tester, statusBody('ws.status.on-air'));
+        expect(stop(), before, reason: 'after the hold');
+        expect(back(), backBefore);
+        expect(tester.takeException(), isNull);
       });
     }
 
@@ -208,6 +265,52 @@ void main() {
       expect(aired.level.isLive, isTrue, reason: 'the display is live again');
       expect(find.text(BoardWords.skipYes), findsNothing);
       expect(find.text(Words.notSentNotLive), findsWidgets);
+      expect(aired.commands, isEmpty);
+    });
+
+    testWidgets('an interruption noticed while another screen is being built does not '
+        'redraw the board in the middle of that build (N1)', (tester) async {
+      addTearDown(aired.close);
+      var interrupt = false;
+      late StateSetter again;
+      await pumpScreen(
+        tester,
+        Column(
+          children: [
+            Expanded(
+              child: BoardScreen(
+                session: aired.session,
+                controller: aired.controller,
+                onOpenAlarms: () {},
+                onOpenMenu: () {},
+                onPairAgain: () {},
+              ),
+            ),
+            // Stands for another screen whose build is what notices the interruption.
+            StatefulBuilder(
+              builder: (context, setState) {
+                again = setState;
+                if (interrupt) {
+                  interrupt = false;
+                  aired.session.suspended();
+                }
+                return const SizedBox(height: 1);
+              },
+            ),
+          ],
+        ),
+      );
+      await aired.live(tester);
+      await tap(tester, BoardWords.skip);
+      expect(find.text(BoardWords.skipYes), findsOneWidget);
+      again(() => interrupt = true);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      // Dead at once, whatever is drawn.
+      expect(aired.controller.question?.closedLine, Words.notSentNotLive);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text(BoardWords.skipYes), findsNothing);
       expect(aired.commands, isEmpty);
     });
 

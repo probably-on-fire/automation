@@ -275,6 +275,9 @@ class AiredPage extends StatelessWidget {
   final int? itemCount;
   final Widget Function(BuildContext context, int index)? itemBuilder;
 
+  /// The middle of the page (what scrolls), for tests to measure.
+  static const Key middleKey = ValueKey<String>('aired-page-middle'); // not shown
+
   /// Wider than this, a screen lays out side by side (design 8: Wide).
   static const double wideFrom = 900;
 
@@ -283,23 +286,29 @@ class AiredPage extends StatelessWidget {
   static const double smallBelow = 600;
   static const double shortBelow = 560;
 
-  /// The most of the height each fixed part may take where the header and the footer
-  /// are fixed too. Together they are less than the whole, so nothing can ever be pushed
-  /// off the screen; a part that needs more scrolls inside itself, except the strip,
-  /// which is drawn smaller.
-  static const double headerShare = 0.2;
-  static const double bandShare = 0.18;
-  static const double footerShare = 0.3;
-  static const double fixedShare = 0.3;
+  /// Between a phone and a wide screen (a tablet upright), the footer and the strip are
+  /// fixed one above the other, which needs this much height.
+  static const double tallFrom = 760;
 
-  /// On a wide screen the footer and the strip share one fixed area, side by side.
-  static const double controlsShare = 0.5;
+  /// The most of the height each fixed part may take. In every layout they leave the
+  /// middle (what is on air) at least three tenths of the height; a part that needs more
+  /// scrolls inside itself, except the strip, whose words are drawn smaller.
+  static const double headerShare = 0.15;
+  static const double bandShare = 0.15;
+
+  /// A tablet upright: the footer above the strip.
+  static const double footerShare = 0.2;
+  static const double fixedShare = 0.2;
+
+  /// A wide screen: the footer and the strip share one fixed area, side by side.
+  static const double controlsShare = 0.4;
   static const double stripWidthShare = 0.4;
 
-  /// On a small screen only the band and the strip are fixed.
-  static const double bandShareSmall = 0.3;
+  /// A small screen: only the band and the strip are fixed.
+  static const double bandShareSmall = 0.2;
   static const double fixedShareSmall = 0.5;
-  static const double fixedShareVerySmall = 0.6;
+  static const double bandShareVerySmall = 0.15;
+  static const double fixedShareVerySmall = 0.55;
 
   /// The text size inside the fixed strip: the person's own ([chosen]), but no more than
   /// the window has room for, and never below the ordinary size because of this.
@@ -329,13 +338,14 @@ class AiredPage extends StatelessWidget {
       child: SafeArea(
         child: LayoutBuilder(
           builder: (context, box) {
-            final small =
-                box.maxWidth < smallBelow || box.maxHeight < shortBelow * scale;
-            // The strip, drawn [wide] wide and at most [high] high. Never scrolled and
-            // never cut off. Where the window is too small for the chosen text size, the
-            // strip's sentences are set smaller first (never below the ordinary size), so
-            // that the buttons keep a size a finger can press; only then is the whole
-            // strip drawn smaller.
+            final small = box.maxWidth < smallBelow ||
+                box.maxHeight < (box.maxWidth >= wideFrom ? shortBelow : tallFrom) * scale;
+            // The strip, [wide] wide and at most [high] high. Never scrolled, never cut
+            // off, and its buttons never drawn smaller than the design's size: the strip
+            // lays itself out inside this height, and the words under its buttons are
+            // what give way (see the board's strip). Where the window is too small for
+            // the chosen text size, the strip's text is set smaller (never below the
+            // ordinary size).
             Widget stripBox(Widget strip, {required double wide, required double high}) =>
                 ConstrainedBox(
                   constraints: BoxConstraints(maxHeight: high),
@@ -350,11 +360,7 @@ class AiredPage extends StatelessWidget {
                           stripTextScale(scale, Size(wide, box.maxHeight)),
                         ),
                       ),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: Alignment.topLeft,
-                        child: SizedBox(width: wide - look.pad * 2, child: strip),
-                      ),
+                      child: strip,
                     ),
                   ),
                 );
@@ -377,7 +383,12 @@ class AiredPage extends StatelessWidget {
                 ? null
                 : ConstrainedBox(
                     constraints: BoxConstraints(
-                      maxHeight: box.maxHeight * (small ? bandShareSmall : bandShare),
+                      maxHeight: box.maxHeight *
+                          (!small
+                              ? bandShare
+                              : box.maxHeight < 480
+                                  ? bandShareVerySmall
+                                  : bandShareSmall),
                     ),
                     child: SingleChildScrollView(child: top),
                   );
@@ -408,7 +419,11 @@ class AiredPage extends StatelessWidget {
               }
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [?bandBox, Expanded(child: middle), ?bottom],
+                children: [
+                  ?bandBox,
+                  Expanded(child: KeyedSubtree(key: middleKey, child: middle)),
+                  ?bottom,
+                ],
               );
             }
             return Column(
@@ -420,16 +435,19 @@ class AiredPage extends StatelessWidget {
                 ),
                 ?bandBox,
                 Expanded(
-                  child: list != null
-                      ? ListView.builder(
-                          padding: EdgeInsets.all(look.pad),
-                          itemCount: itemCount,
-                          itemBuilder: list,
-                        )
-                      : SingleChildScrollView(
-                          padding: EdgeInsets.all(look.pad),
-                          child: body,
-                        ),
+                  child: KeyedSubtree(
+                    key: middleKey,
+                    child: list != null
+                        ? ListView.builder(
+                            padding: EdgeInsets.all(look.pad),
+                            itemCount: itemCount,
+                            itemBuilder: list,
+                          )
+                        : SingleChildScrollView(
+                            padding: EdgeInsets.all(look.pad),
+                            child: body,
+                          ),
+                  ),
                 ),
                 if (foot != null && strip != null && sideBySide)
                   // A wide screen: all the controls in one fixed area, the on-air ones

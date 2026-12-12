@@ -4,10 +4,11 @@
 //
 // Three lists below keep this honest:
 // - [walked]: the keys of `app_must_show` this test checks on the board.
-// - [expectedDifferences]: entries where the scenario file and the contract disagree and
+// - [expectedDifferences]: steps where the scenario file and the contract disagree and
 //   the app follows the contract. The files are not edited here; the list is for the
-//   contract's owner. Each entry is checked to really differ, so a corrected file fails
-//   this test until the entry is taken out.
+//   contract's owner. Each entry gives what the app must show instead, which is asserted,
+//   and is checked to really differ from the file, so a corrected file fails this test
+//   until the entry is taken out.
 // - [notWalked]: keys this walk does not check, each with the reason and where it is
 //   tested instead.
 // A key in a scenario file that is in none of the three fails the test.
@@ -54,49 +55,120 @@ const Set<String> walked = {
   'stop_sentence',
 };
 
-/// Where a scenario file and the contract disagree; the app follows the contract.
-/// `(file, step, key)` to the reason.
-const Map<(String, int, String), String> expectedDifferences = {
-  // Call 2. Contract 6.2 row 6: while fallback audio is on air the item of the log is not
-  // on air, so there is nothing to skip and Play now is off. The files list both as on.
-  ('scenario.engines-stopped', 1, 'controls_on'):
-      'FALLBACK: Skip and Play now are off (contract 6.2), the file lists them as on',
-  ('scenario.engines-stopped', 2, 'controls_on'):
-      'FALLBACK: Skip and Play now are off (contract 6.2), the file lists them as on',
-  ('scenario.silent', 2, 'controls_on'):
-      'FALLBACK: Skip and Play now are off (contract 6.2), the file lists them as on',
-  // Call 5. The result line is "Aired answered: " and Aired's own `detail` (design 9.3:
-  // Aired's words, never the app's). The files give a sentence of the old web page.
-  ('scenario.normal-day', 2, 'result_line'):
-      "the result line is Aired's own detail, not the page's sentence",
-  ('scenario.slow', 2, 'result_line'):
-      "the result line is Aired's own detail, not the page's sentence",
-  ('scenario.stopped', 1, 'result_line'):
-      "the result line is Aired's own detail, not the page's sentence",
-  ('scenario.stopped', 3, 'result_line'):
-      "the result line is Aired's own detail, not the page's sentence",
-  // The band of an urgent alarm is "URGENT — <what happened>" (the app's words file,
-  // design 11); the files write "URGENT: <what happened>".
-  ('scenario.engines-stopped', 2, 'band'): 'the app writes "URGENT — …", the file "URGENT: …"',
-  ('scenario.silent', 2, 'band'): 'the app writes "URGENT — …", the file "URGENT: …"',
-  // The picture is "as of" the moment Aired made it: this step's message is from 3:14:23
-  // and is 4 seconds old. The file's band says 3:14:23 and its headline 3:14:07 (the
-  // time of step 0); the two cannot both be right.
-  ('scenario.slow', 4, 'headline'): '"as of" is when Aired made the picture; the file is not',
+/// One step where a scenario file and the contract disagree; the app follows the
+/// contract. What the app must show instead is given entry by entry and each is asserted
+/// on the board; and the file's entry must really differ, so a corrected file fails this
+/// test until the entry is taken out.
+class Difference {
+  const Difference(this.reason, this.appShows, [this.also = const {}]);
+  final String reason;
+
+  /// Instead of the file's entry of the same name, which must really differ.
+  final Map<String, Object?> appShows;
+
+  /// More that the app must show at this step (not checked to differ from the file).
+  final Map<String, Object?> also;
+}
+
+const String _notLiveBand0 = 'NOT LIVE — showing what was on air at 3:14:07 pm. '
+    'Losing this screen does not stop the station.';
+
+/// `(file, step)` to the difference. The reviewer's rulings (app-A3-rereview.md) are that
+/// the app is right in each; the files are for the contract's owner to correct.
+const Map<(String, int), Difference> expectedDifferences = {
+  // Call 2.
+  ('scenario.engines-stopped', 1): Difference(
+    'FALLBACK: Skip and Play now are off (contract 6.2 row 6); the file lists them as on',
+    {
+      'controls_on': ['stop'],
+    },
+    {
+      'controls_off': ['skip', 'play_now', 'back_to_log'],
+    },
+  ),
+  // Call 2, and the band of an urgent alarm is "URGENT — <what happened>" (the app's
+  // words file, as every band of design 8.0); the files write "URGENT: …".
+  ('scenario.engines-stopped', 2): Difference(
+    'FALLBACK: Skip and Play now are off (contract 6.2 row 6); the band is "URGENT — …"',
+    {
+      'controls_on': ['stop'],
+      'band': "URGENT — The station's programme stopped reaching the air.",
+    },
+    {
+      'controls_off': ['skip', 'play_now', 'back_to_log'],
+    },
+  ),
+  ('scenario.silent', 2): Difference(
+    'FALLBACK: Skip and Play now are off (contract 6.2 row 6); the band is "URGENT — …"',
+    {
+      'controls_on': ['stop'],
+      'band': 'URGENT — The programme was silent for 20 seconds.',
+    },
+    {
+      'controls_off': ['skip', 'play_now', 'back_to_log'],
+    },
+  ),
+  // Call 5. The result line is "Aired answered: " and Aired's own `detail` (contract 9.1,
+  // design 9.3). The files give a sentence of the old web page.
+  ('scenario.normal-day', 2): Difference(
+    "the result line is Aired's own detail, not the page's sentence",
+    {'result_line': 'Aired answered: skipped item s0412 (Blue Sky Morning)'},
+  ),
+  ('scenario.slow', 2): Difference(
+    "the result line is Aired's own detail, not the page's sentence",
+    {'result_line': 'Aired answered: skipped item s0412 (Blue Sky Morning)'},
+  ),
+  ('scenario.stopped', 1): Difference(
+    "the result line is Aired's own detail, not the page's sentence",
+    {'result_line': 'Aired answered: stopped (silence; the log moves on underneath)'},
+  ),
+  ('scenario.stopped', 3): Difference(
+    "the result line is Aired's own detail, not the page's sentence",
+    {'result_line': 'Aired answered: back to the log'},
+  ),
+  // The picture is "as of" the moment Aired made it: this step's message is from 3:14:23.
+  // The file's band says 3:14:23 and its headline 3:14:07 (left over from step 0).
+  ('scenario.slow', 4): Difference(
+    '"as of" is the time of the picture (contract 8.2); the file contradicts itself',
+    {'headline': "greyed, headed 'as of 3:14:23 pm'"},
+  ),
   // A closed connection is known at once: contract 8.2 says "not live: over 3 s, or no
-  // connection", and the app core goes not live the moment the connection closes. The
-  // file keeps LIVE for 1.5 s and SLOW for 3 s after the drop, as if only messages had
-  // stopped. ('*': the step as a whole; at least one of its entries must differ.)
-  ('scenario.connection-dropped', 1, '*'):
-      'no connection is not live at once (contract 8.2); the file still says LIVE',
-  ('scenario.connection-dropped', 2, '*'):
-      'no connection is not live at once (contract 8.2); the file says SLOW',
+  // connection". The file keeps LIVE for 1.5 s and SLOW for 3 s after the drop, as if
+  // only the messages had stopped.
+  ('scenario.connection-dropped', 1): Difference(
+    'no connection is not live at once (contract 8.2); the file says LIVE',
+    {
+      'mark': 'NOT LIVE',
+      'band': _notLiveBand0,
+      'controls_on': ['stop', 'back_to_log'],
+      'controls_off': ['skip', 'play_now'],
+      'top_line': 'Not connected to Aired — showing the last thing known',
+    },
+    {
+      'line': 'Not connected: these are off until the live display is back.',
+      'headline': "greyed, headed 'as of 3:14:07 pm'",
+    },
+  ),
+  ('scenario.connection-dropped', 2): Difference(
+    'no connection is not live at once (contract 8.2); the file says SLOW',
+    {
+      'mark': 'NOT LIVE',
+      'band': _notLiveBand0,
+      'controls_on': ['stop', 'back_to_log'],
+      'controls_off': ['skip', 'play_now'],
+      'meters': 'greyed with the rest of the picture, not marked as slow',
+    },
+    {
+      'line': 'Not connected: these are off until the live display is back.',
+      'headline': "greyed, headed 'as of 3:14:07 pm'",
+    },
+  ),
   // For the first minute the band of a display that is not live says when its picture
-  // was made ("NOT LIVE — showing what was on air at …", design 9.2); the reason is
-  // said once it has been gone a long time. The file gives the reason at once. To be
-  // decided by the contract's owner; the band is the UI kit's.
-  ('scenario.status-stale', 2, 'band'):
-      'the band says "as of" first and the reason after a minute; the file says the reason',
+  // was made (contract 8.2; the reason is named only when long gone, 8.5).
+  ('scenario.status-stale', 2): Difference(
+    'the band says "as of" first and the reason after a minute; the file says the reason',
+    {'band': _notLiveBand0},
+  ),
 };
 
 /// Keys this walk does not check, and why.
@@ -167,7 +239,7 @@ void main() {
     }
   });
 
-  final seenDifferences = <(String, int, String)>{};
+  final seenDifferences = <(String, int)>{};
 
   for (final file in files) {
     final name = file.uri.pathSegments.last.replaceAll('.json', '');
@@ -285,31 +357,34 @@ void main() {
 
         final show = step['app_must_show'] as Map<String, Object?>?;
         if (show == null) continue;
-        final wholeStep = expectedDifferences[(name, i, '*')];
-        var differs = 0;
+        final difference = expectedDifferences[(name, i)];
+        final where = '$name step $i';
+        String onScreen() =>
+            'on screen: ${tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).join(' | ')}';
         for (final entry in show.entries) {
           final key = entry.key;
           if (!walked.contains(key)) continue;
-          final where = '$name step $i ($key: ${entry.value})\n'
-              'on screen: ${tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).join(' | ')}';
           final problem = _check(tester, aired, key, entry.value, http);
-          final known = expectedDifferences[(name, i, key)];
-          if (wholeStep != null) {
-            if (problem != null) differs++;
-          } else if (known != null) {
-            seenDifferences.add((name, i, key));
+          if (difference != null && difference.appShows.containsKey(key)) {
             expect(problem, isNotNull,
-                reason: '$where is listed as an expected difference ($known) but the app '
-                    'now shows what the file says: take it off the list');
+                reason: '$where ($key: ${entry.value}) is listed as an expected difference '
+                    '(${difference.reason}) but the app now shows what the file says: take '
+                    'it off the list');
           } else {
-            expect(problem, isNull, reason: where);
+            expect(problem, isNull, reason: '$where ($key: ${entry.value})\n${onScreen()}');
           }
         }
-        if (wholeStep != null) {
-          seenDifferences.add((name, i, '*'));
-          expect(differs, greaterThan(0),
-              reason: '$name step $i is listed as an expected difference ($wholeStep) but '
-                  'nothing in it differs: take it off the list');
+        if (difference != null) {
+          seenDifferences.add((name, i));
+          // What the app must show instead, asserted entry by entry.
+          for (final entry in {...difference.appShows, ...difference.also}.entries) {
+            expect(
+              _check(tester, aired, entry.key, entry.value, http),
+              isNull,
+              reason: '$where: the app must show ${entry.key}: ${entry.value} '
+                  '(${difference.reason})\n${onScreen()}',
+            );
+          }
         }
       }
     });
@@ -403,6 +478,10 @@ String? _check(
       }
       return null;
     case 'meters':
+      if ((want! as String).startsWith('greyed')) {
+        final meter = tester.widget<LevelMeter>(find.byType(LevelMeter).first);
+        return meter.notLive && !meter.slow ? null : 'the meter is not greyed';
+      }
       return _shownWithin(Words.slowMeters) ? null : 'the meter is not marked (slow)';
     case 'countdowns':
       final c = tester.widget<Countdown>(find.byType(Countdown).first);

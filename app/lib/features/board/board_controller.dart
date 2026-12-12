@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../../core/commands/command_request.dart';
 import '../../core/commands/command_sender.dart';
@@ -433,7 +434,24 @@ class BoardController extends ChangeNotifier {
       _result = const ResultLine(Words.notSentNotLive, ResultTone.problem);
       changed = true;
     }
-    if (changed) notifyListeners();
+    if (changed) _notifyWhenSafe();
+  }
+
+  /// Tells the screens, but never in the middle of a build: the connection can notice
+  /// that it stopped being live while some screen is being built (reading the staleness
+  /// is what notices it). What the controller holds has already changed; only the redraw
+  /// waits for the frame to end.
+  void _notifyWhenSafe() {
+    final binding = SchedulerBinding.instance;
+    if (binding.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      binding.addPostFrameCallback((_) {
+        if (!_disposed) notifyListeners();
+      });
+      // Make sure another frame follows, to draw what changed.
+      binding.scheduleFrame();
+    } else {
+      notifyListeners();
+    }
   }
 
   void _leftScreen() {
@@ -442,7 +460,7 @@ class BoardController extends ChangeNotifier {
     _question = null;
     _choosing = false;
     _repeats.clear();
-    if (!_disposed) notifyListeners();
+    if (!_disposed) _notifyWhenSafe();
   }
 
   void _show(ResultLine line) {

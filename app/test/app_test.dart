@@ -267,7 +267,7 @@ void main() {
         'once, and kept for the session', () {
       final page = FakePage()..session[arrivingKeySessionName] = 'a' * 64;
       expect(takeArrivingKey(page), 'a' * 64);
-      expect(page.session[arrivingKeySessionName], '');
+      expect(page.session.containsKey(arrivingKeySessionName), isFalse);
       expect(page.session[browserKeySessionName], 'a' * 64);
       // A reload: the kept key.
       expect(takeArrivingKey(page), 'a' * 64);
@@ -284,7 +284,7 @@ void main() {
     test('something that is not a key is blanked and not used', () {
       final page = FakePage()..session[arrivingKeySessionName] = 'not a key';
       expect(takeArrivingKey(page), isNull);
-      expect(page.session[arrivingKeySessionName], '');
+      expect(page.session.containsKey(arrivingKeySessionName), isFalse);
       expect(page.session.containsKey(browserKeySessionName), isFalse);
     });
 
@@ -340,4 +340,7 @@ class FakePage implements BrowserPage {
 
   @override
   void writeSession(String name, String value) => session[name] = value;
+
+  @override
+  void removeSession(String name) => session.remove(name);
 }

@@ -4,7 +4,7 @@
 // the address bar (and the tab's history entry) for that time. So this small script:
 // 1. removes the #... part from the address and from this history entry, at once;
 // 2. hands a well-formed key to the app through this tab's own sessionStorage, under
-//    "aired.key.arriving". The app takes it from there when it starts, blanks that entry,
+//    "aired.key.arriving". The app takes it from there when it starts, removes that entry,
 //    and keeps the key where it keeps it for the session (lib/app.dart, takeArrivingKey).
 // Nothing here is logged or shown. If the tab's storage is turned off the key is dropped
 // and the app asks for it. Note: the browser's own list of visited addresses may have

@@ -66,4 +66,13 @@ class _WebPage implements BrowserPage {
       // Storage turned off: the key lasts for this page only.
     }
   }
+
+  @override
+  void removeSession(String name) {
+    try {
+      _object(globalContext, 'sessionStorage')?.callMethod<JSAny?>('removeItem'.toJS, name.toJS);
+    } on Object {
+      // Storage turned off: there is nothing kept to remove.
+    }
+  }
 }

@@ -304,7 +304,14 @@ class ButtonWords extends StatelessWidget {
     this.stateShape = AiredShape.cross,
     this.line,
     this.shape,
+    this.detailAlso,
   });
+
+  /// Another [detail] this control shows at other moments, whose room is kept too. The
+  /// hold button gives its other hint ("Hold for 1 second" / "Keep holding"), so that
+  /// changing from one to the other can never make the button a different size under a
+  /// finger that is holding it. It is not drawn and not read out.
+  final String? detailAlso;
 
   /// The most lines the label and the item line may each take. A longer one ends in "…"
   /// (a screen reader still gets all of it), so a long title can never push the controls
@@ -351,12 +358,30 @@ class ButtonWords extends StatelessWidget {
             ],
           ),
           if (detail != null)
-            Text(
-              detail!,
-              style: little,
-              textAlign: TextAlign.center,
-              maxLines: mostLines,
-              overflow: TextOverflow.ellipsis,
+            Stack(
+              alignment: Alignment.center,
+              children: [
+                if (detailAlso != null)
+                  ExcludeSemantics(
+                    child: Opacity(
+                      opacity: 0,
+                      child: RichText(
+                        text: TextSpan(text: detailAlso, style: little),
+                        textAlign: TextAlign.center,
+                        maxLines: mostLines,
+                        overflow: TextOverflow.ellipsis,
+                        textScaler: MediaQuery.textScalerOf(context),
+                      ),
+                    ),
+                  ),
+                Text(
+                  detail!,
+                  style: little,
+                  textAlign: TextAlign.center,
+                  maxLines: mostLines,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
             ),
           if (stateWord != null)
             Row(

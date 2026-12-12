@@ -75,6 +75,7 @@ class HoldToConfirmButton extends StatefulWidget {
     this.askFor = const Duration(seconds: 5),
     this.askForAssistive = const Duration(seconds: 20),
     this.clock,
+    this.fitWords = false,
   });
 
   /// The words on the button: `STOP`, `HOLD TO GO LIVE`.
@@ -110,6 +111,13 @@ class HoldToConfirmButton extends StatefulWidget {
   /// A finger the button has heard nothing from for this long is forgotten: three times
   /// the hold, so never during a hold.
   Duration get forgetAfter => hold * 3;
+
+  /// For a place of limited height (the board's fixed strip): the button keeps its full
+  /// size and its place, and everything under it (the sentence, the added line, a note,
+  /// the keyboard's question) is drawn smaller when there is not room for it. Nothing
+  /// under the button can then move or resize the button, during a hold or at any time:
+  /// room is kept for both of the button's hints and one line is kept for the note.
+  final bool fitWords;
 
   /// The steady clock the hold is timed with; tests pass a fake one.
   final MonotonicClock? clock;
@@ -508,6 +516,11 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
             child: ButtonWords(
               label: widget.label,
               detail: _on ? under : null,
+              // In a place of limited height the button must not change size when the
+              // hint changes under a finger: room is kept for both hints.
+              detailAlso: widget.fitWords
+                  ? (holding ? Words.holdHint(seconds) : Words.holdKeepHolding)
+                  : null,
               stateWord: _on ? null : under,
               stateShape: widget.waiting ? AiredShape.dots : AiredShape.cross,
               shape: widget.kind == BigButtonKind.danger ? AiredShape.square : null,
@@ -518,15 +531,49 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
       ),
     );
 
-    return Column(
+    final words = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        button,
         SizedBox(height: look.gap * 0.5),
         Text(widget.sentence, style: look.body),
         if (line != null) Text(line, style: look.small),
-        if (_note != null)
+        if (widget.fitWords)
+          // One line is always kept for the note, so that a note coming or going can
+          // never move the button (a new hold clears the note under the finger).
+          Stack(
+            children: [
+              ExcludeSemantics(
+                child: Opacity(
+                  opacity: 0,
+                  child: RichText(
+                    text: TextSpan(text: Words.holdCancelled, style: look.small),
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.clip,
+                    textScaler: MediaQuery.textScalerOf(context),
+                  ),
+                ),
+              ),
+              if (_note != null)
+                Positioned.fill(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        _note!,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: look.small.copyWith(color: c.text),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          )
+        else if (_note != null)
           Semantics(
             liveRegion: true,
             child: Text(_note!, style: look.small.copyWith(color: c.text)),
@@ -576,6 +623,25 @@ class _HoldToConfirmButtonState extends State<HoldToConfirmButton>
             ),
           ),
         ],
+      ],
+    );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        button,
+        if (!widget.fitWords)
+          words
+        else
+          Flexible(
+            child: LayoutBuilder(
+              builder: (context, box) => FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.topLeft,
+                child: SizedBox(width: box.maxWidth, child: words),
+              ),
+            ),
+          ),
       ],
     );
   }

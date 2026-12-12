@@ -470,6 +470,10 @@ class _SafeStrip extends StatelessWidget {
   final StationMoment moment;
   final BoardController controller;
 
+  /// How many control heights the strip must have for the two to sit one above the other:
+  /// STOP, BACK TO LOG with its added line, and a little for the sentence.
+  static const double stackedNeeds = 4.5;
+
   @override
   Widget build(BuildContext context) {
     final look = AiredTheme.of(context);
@@ -496,6 +500,8 @@ class _SafeStrip extends StatelessWidget {
             level: level,
             waiting: controller.waiting(AiredControl.stop),
             clock: moment.session.clock,
+            // The button keeps its size and place; only the words under it give way.
+            fitWords: true,
             onConfirmed: controller.stopConfirmed,
           );
     // Back to log is lit only when it would do something; while the display is not live
@@ -513,13 +519,18 @@ class _SafeStrip extends StatelessWidget {
     final scale = MediaQuery.textScalerOf(context).scale(1);
     return LayoutBuilder(
       builder: (context, box) {
-        // Side by side where there is room for two; otherwise one above the other, so
-        // each keeps the full width to be pressed.
-        if (box.maxWidth < 440 * scale) {
+        // Neither button is ever drawn smaller than the design's size for a control
+        // (design 15), and nothing under STOP can move or resize it: the words under it
+        // are what give way when the strip is short.
+        // One above the other where the strip is narrow and has the height for two, so
+        // each keeps the full width; otherwise side by side.
+        final stacked =
+            box.maxWidth < 440 * scale && box.maxHeight >= stackedNeeds * look.target * scale;
+        if (stacked) {
           return Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [stop, SizedBox(height: look.gap), back],
+            children: [Flexible(child: stop), SizedBox(height: look.gap), back],
           );
         }
         return Row(

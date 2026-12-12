@@ -15,6 +15,9 @@ abstract interface class BrowserPage {
   /// when nothing is kept or it cannot be read.
   String? readSession(String name);
   void writeSession(String name, String value);
+
+  /// Takes [name] out of the session's storage altogether.
+  void removeSession(String name);
 }
 
 /// Name of the key in the browser session's storage.
